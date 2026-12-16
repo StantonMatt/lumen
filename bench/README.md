@@ -68,7 +68,7 @@ already-running host on port `49989`:
 ```bash
 python3 bench/run.py --external \
   --host 127.0.0.1 --port 49989 \
-  --pin-hook '/home/mjstanton/Projects/lumen/target/release/lumen pair {pin}' \
+  --pin-hook './target/release/lumen pair {pin}' \
   --host-pid "$(pgrep -x lumen)" \
   --output DP-4 --tag lumen
 ```
@@ -126,3 +126,70 @@ accepts the PIN. Pass `--pair-only` to pair without starting a stream, or
   utilization across the GPU so Vulkan Video and CUDA/NVENC hosts are
   comparable; it includes any concurrent encoder work on the same GPU (such as a
   live Sunshine session).
+
+## Replaying a constrained uplink
+
+Run `link.py` as the desktop user on Linux with NVIDIA, KWin Wayland, a running
+PipeWire session, Python Pillow, DejaVu Sans Mono, iproute2, ethtool, util-linux
+and non-interactive sudo. Use the release host and the bench build above. For
+scoring, build the Netflix VMAF v3.0.0 CLI with floating-point features and
+built-in models. From its source directory with Meson, Ninja and NASM installed,
+
+```sh
+meson setup out libvmaf --buildtype release --default-library static \
+  -Denable_tests=false -Denable_docs=false -Denable_float=true
+ninja -C out tools/vmaf
+install -Dm755 out/tools/vmaf ~/.local/share/lumen-tools/vmaf-3.0.0
+```
+
+From the lumen root, each command measures 60 seconds after three seconds of
+unshaped warmup with propagation delay. Run them sequentially for a fair comparison.
+
+```sh
+python3 -m unittest discover -s bench
+python3 bench/link.py steady
+python3 bench/link.py wifi
+for rate in 40000 20000 10000 8000 5000; do
+  python3 bench/link.py starlink --kbps "$rate"
+done
+```
+
+The runner creates separate host, router and client network namespaces, private
+pairing state and an invisible 2560×1440 KWin with its own session bus. Desktop
+audio and input are disabled. Only network setup, inspection, namespace entry
+and cleanup use sudo. The host and probe run as the invoking user. No physical
+output or existing server is used. Run logs have unique directories under
+`~/.cache/agent-scratch/lumen/bench-results/`. Raw image samples and private
+identities are deleted on exit.
+
+All paths have MTU 1280 with segmentation and receive offloads disabled.
+Each direction has 16 ms of propagation and seeded 1–5 ms release slots.
+The host sends through a 4 KiB token bucket with a 128 KiB queue. These are
+synthetic stress scenarios. Real scheduling and packet counts vary.
+
+| Profile | Host capacity | Additional forward impairment |
+| --- | --- | --- |
+| steady | 100 Mbps | None |
+| wifi | 100 Mbps | 120 ms release slots for 150 ms at 9, 29 and 49 seconds |
+| starlink | 20, 8 and 14 Mbps for 5 seconds each, repeating | Drop all traffic for 80 ms at 12 seconds in each cycle |
+
+`trace.json` records scheduled and applied changes and queue counters.
+`summary.json` gives host egress after shaping (including FEC, headers and
+control, before simulated loss, without tunnel overhead), queue and router
+drops, and the following measurements from the pinned Moonlight library.
+The probe requests encrypted remote IPv4 HEVC, 1024-byte packets, reference
+invalidation and 60 fps. This measures Linux decode including readback.
+Mac presentation and physical input latency need separate tests.
+
+- The source scrolls synthetic color text eight pixels per refresh. Each
+  unique decoded barcode is matched by sequence and commit timestamp.
+  Latency runs from surface commit to first decode. Check update rate and
+  unmatched counts alongside percentiles, which describe survivors only.
+- Stalls are gaps of at least 100 ms between matched updates, clipped to
+  the measurement window, including both edges. Stalled percentage counts
+  the entire duration of those gaps. A total freeze can count as one stall.
+- At most four times per second the probe saves a 1280×512 text crop below
+  the barcode. VMAF scores matched samples against the corresponding limited
+  range Rec.709 luma, with neutral chroma. Report mean per-sample PSNR-Y,
+  float SSIM, VMAF and sample count. A tiny sample cannot establish quality.
+  This comparison excludes chroma fidelity and missing updates.
