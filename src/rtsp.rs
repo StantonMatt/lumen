@@ -56,7 +56,8 @@ enum EncryptionFlags {
 }
 
 fn video_bitrate_bps(kbps: usize) -> Option<usize> {
-	kbps.checked_mul(1_000).filter(|bps| u32::try_from(*bps).is_ok())
+	kbps.checked_mul(1_000)
+		.filter(|bps| *bps > 0 && u32::try_from(*bps).is_ok())
 }
 
 #[derive(Clone)]
@@ -399,6 +400,7 @@ impl RtspServer {
 			height,
 			fps,
 			packet_size,
+			configured_bitrate: bitrate,
 			bitrate: video_bitrate,
 			minimum_fec_packets,
 			fec_percentage,
@@ -627,6 +629,7 @@ mod tests {
 
 	#[test]
 	fn client_bitrate_conversion_rejects_overflow() {
+		assert_eq!(video_bitrate_bps(0), None);
 		assert_eq!(video_bitrate_bps(150_000), Some(150_000_000));
 		// The encoder accepts u32 bits/sec, so the RTSP value must fit this too.
 		let largest_kbps = (u32::MAX as usize) / 1_000;

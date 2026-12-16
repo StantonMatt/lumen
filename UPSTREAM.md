@@ -17,9 +17,9 @@ see lumen's changes.
 | `webserver/pairing.rs` | The PIN comes from `lumen pair` (`src/pair.rs`) instead of a desktop notification and web page. |
 | `session/mod.rs`, `session/manager.rs` | Rewritten small: one session, launched over HTTPS, started by RTSP PLAY, ended when the client leaves; audio failing ends only the audio. |
 | `session/stream/mod.rs` | Module list only. |
-| `session/stream/control/mod.rs` | Control channel without gamepads, HDR or feedback; input events go to `input.rs`; the session ends when the client disconnects or is silent for 10 s. |
+| `session/stream/control/mod.rs` | Control channel without gamepads or HDR, using ENet timing for rate control; input events go to `input.rs`; the session ends when the client disconnects or is silent for 10 s. |
 | `session/stream/video/mod.rs` | Stream context, bitrate and packet-size rules; the handle sends commands to the capture thread. |
-| `session/stream/video/pipeline/mod.rs` | Encoding on the PipeWire thread, and a plain send thread that waits for each bitstream and packetizes, encrypts and sends it, instead of a task on a multi-thread runtime. |
+| `session/stream/video/pipeline/mod.rs` | Encoding on the PipeWire thread, and a send thread that packetizes, encrypts and paces video, instead of a task on a multi-thread runtime. |
 | `session/stream/video/pipeline/encoder.rs` | One pixelforge `Encoder` behind a few calls (no PyroWave); uses pixelforge's own DMA-BUF import. |
 | `session/stream/video/gso_socket.rs` | A blocking std socket, which also reads the client's `PING`s. |
 | `session/stream/video/packetizer.rs` | FEC matrices warmed on all cores. |

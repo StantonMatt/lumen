@@ -303,6 +303,16 @@ fn send_to_peer(
 	}
 }
 
+/// Estimate the latest RTT from tokio-enet's 1/8 moving average. Multiple ACKs can
+/// arrive in one poll, so only the smoothed value is used for the baseline.
+fn reconstruct_enet_rtt(prev: u32, curr: u32) -> u32 {
+	if curr >= prev {
+		prev.saturating_add((curr - prev).saturating_mul(8)).clamp(1, 2_000)
+	} else {
+		prev.saturating_sub((prev - curr).saturating_mul(8)).max(1)
+	}
+}
+
 /// How long the session waits for a client that stopped talking.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -342,6 +352,7 @@ pub(crate) async fn run_control_loop(
 	// The session's client: the first peer to connect from the address that launched it. Other
 	// peers are disconnected and their packets ignored.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
+	let mut last_rtt: Option<(u32, bool, Instant)> = None;
 
 	while !stop_session_manager.is_shutdown_triggered() {
 		if last_heard.elapsed() > CLIENT_TIMEOUT {
@@ -350,7 +361,7 @@ pub(crate) async fn run_control_loop(
 		}
 
 		match host
-			.service(Duration::from_millis(100))
+			.service(Duration::from_millis(25))
 			.await
 			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
 		{
@@ -359,6 +370,10 @@ pub(crate) async fn run_control_loop(
 				if connected_peer.is_none() && address.is_some_and(|a| a.ip().to_canonical() == client_ip) {
 					connected_peer = Some(peer_id);
 					last_heard = Instant::now();
+					if let Some(peer) = host.peer_mut(peer_id) {
+						peer.set_ping_interval(50);
+						last_rtt = Some((peer.round_trip_time(), false, Instant::now()));
+					}
 				} else {
 					tracing::warn!("Refused a control connection from {address:?}.");
 					host.disconnect_now(peer_id, 0);
@@ -403,6 +418,19 @@ pub(crate) async fn run_control_loop(
 			Ok(Some(_)) => (),
 			Ok(None) => (),
 			Err(_) => break,
+		}
+
+		if let Some(peer) = connected_peer.and_then(|id| host.peer(id))
+			&& let Some((prev, converging, reported_at)) = &mut last_rtt
+		{
+			let rtt = peer.round_trip_time();
+			if rtt != *prev {
+				video_handle.report_rtt(Some(reconstruct_enet_rtt(*prev, rtt)), rtt);
+				(*prev, *converging, *reported_at) = (rtt, true, Instant::now());
+			} else if *converging && reported_at.elapsed() >= Duration::from_millis(200) {
+				*reported_at = Instant::now();
+				video_handle.report_rtt(None, rtt);
+			}
 		}
 	}
 
@@ -455,5 +483,12 @@ mod tests {
 		// So is an encrypted message inside another.
 		let nested = encode_control(&KEY, 2, &from_client, b'C').unwrap();
 		assert_eq!(decrypt_packet(&nested, &KEY), None);
+	}
+
+	#[test]
+	fn reconstructs_enet_rtt_from_ema_steps() {
+		assert_eq!(reconstruct_enet_rtt(500, 442), 36);
+		assert_eq!(reconstruct_enet_rtt(43, 52), 115);
+		assert_eq!(reconstruct_enet_rtt(43, 43), 43);
 	}
 }

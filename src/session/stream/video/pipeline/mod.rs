@@ -2,16 +2,15 @@
 //!
 //! The capture thread runs the PipeWire loop: each frame KWin sends is imported and submitted to
 //! pixelforge, and its buffer goes back to KWin as soon as the GPU has read it. The send thread
-//! waits for each frame's bitstream and packetizes, encrypts and sends it at once, so a frame
-//! leaves as soon as the GPU finishes it, independent of the capture loop's cadence.
+//! waits for each bitstream, packetizes and encrypts it, then paces the datagrams independently
+//! of capture. When the queue fills, capture keeps only the newest unsubmitted buffer.
 
+mod adaptive;
 mod encoder;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -22,21 +21,14 @@ use crate::capture::{self, Buffer, Screencast};
 use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
-use crate::session::stream::video::gso_socket::UdpGsoSocket;
+use crate::session::stream::video::gso_socket::{UdpGsoSocket, batch_wire_bytes};
 use crate::session::stream::video::packetizer::{FrameType, Packetizer};
 
+use adaptive::AdaptiveRate;
 use encoder::StreamEncoder;
 
-/// Maximum number of frames in flight (submitted to the encoder but not yet
-/// sent) before we start dropping new captures.
-///
-/// This is the pipeline's backpressure policy, chosen for low latency: rather
-/// than let already-captured frames queue up (growing end-to-end latency), when
-/// the send thread falls this far behind we *drop the new capture before encoding
-/// it* so the stream stays realtime. Dropping pre-encode keeps the encoded
-/// P-frame chain valid — a dropped frame never enters the encoder's reference
-/// state. Sized just above pixelforge's encode pipeline depth (2) to keep the
-/// GPU fed plus one slot of slack, bounding added latency to ~3 frames.
+/// Two encoder slots and one frame of slack. Coalesce before encoding to keep the
+/// prediction chain valid and bound latency even when sending takes longer than capture.
 const MAX_FRAMES_IN_FLIGHT: usize = 3;
 
 /// Frames the queue to the send thread holds: the in-flight frames, plus key or recovery frames
@@ -47,14 +39,24 @@ const QUEUE_CAPACITY: usize = MAX_FRAMES_IN_FLIGHT + 2;
 /// 10 s without video.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What the control stream asks of the video pipeline.
+/// Messages from control and the video sender to capture.
 pub(crate) enum Command {
 	/// Make the next frame a key frame.
-	Idr,
+	Idr { client: bool },
 	/// The client lost the frames `first..=last`.
 	Invalidate(u32, u32),
+	/// A send slot is available, even if KWin has no further damage.
+	Sent,
+	/// One follow-up after damage stops lets Moonlight detect a missing final frame.
+	Idle,
+	/// ENet peer RTT estimate and smoothed RTT in milliseconds.
+	Rtt(Option<u32>, u32),
 	/// End the stream.
 	Stop,
+}
+
+fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
+	rate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether an invalidation request for the lost display orders `first..=last`
@@ -66,14 +68,12 @@ fn covered_by(answered: Option<(u64, u64)>, first: u64, last: u64) -> bool {
 	answered.is_some_and(|(answered_first, answer)| first >= answered_first && last < answer)
 }
 
-/// Decrements the in-flight frame counter when dropped, once the send thread is done with the
-/// frame. This is what tells the capture thread a slot has freed up so it can stop dropping new
-/// captures.
-struct InFlightGuard(Arc<AtomicUsize>);
+/// Release a slot on every exit, including readback and packetization errors.
+struct InFlightGuard<'a>(&'a pw::channel::Sender<Command>);
 
-impl Drop for InFlightGuard {
+impl Drop for InFlightGuard<'_> {
 	fn drop(&mut self) {
-		self.0.fetch_sub(1, Ordering::Relaxed);
+		let _ = self.0.send(Command::Sent);
 	}
 }
 
@@ -83,6 +83,7 @@ struct Submitted {
 	captured_at: Instant,
 	/// When it was submitted to the encoder.
 	submitted_at: Instant,
+	arm_refresh: bool,
 	future: EncodeFuture,
 }
 
@@ -97,14 +98,20 @@ pub(super) fn run(
 	stop: &ShutdownManager<SessionShutdownReason>,
 ) -> Result<(), String> {
 	// The send thread warms its FEC encoders while the encoder and the capture start.
-	let in_flight = Arc::new(AtomicUsize::new(0));
+	let max_wire = ctx.configured_bitrate.max(ctx.bitrate);
+	let adaptive = Arc::new(Mutex::new(AdaptiveRate::new(
+		max_wire,
+		ctx.bitrate,
+		ctx.fps,
+		Instant::now(),
+	)));
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
 	let sender = std::thread::Builder::new()
 		.name("video-send".to_string())
 		.spawn({
 			let packetizer = Packetizer::new(ctx.encrypt_video, keys_rx);
-			let (ctx, in_flight, stop) = (ctx.clone(), in_flight.clone(), stop.clone());
-			move || run_sender(frames_rx, socket, packetizer, ctx, in_flight, commands_tx, stop)
+			let (ctx, rate, stop) = (ctx.clone(), adaptive.clone(), stop.clone());
+			move || run_sender(frames_rx, socket, packetizer, ctx, commands_tx, rate, stop)
 		})
 		.map_err(|e| format!("Failed to start the send thread: {e}"))?;
 
@@ -124,13 +131,12 @@ pub(super) fn run(
 		encoder,
 		context,
 		frames: frames_tx,
-		in_flight,
+		in_flight: 0,
+		adaptive,
 		stop: stop.clone(),
-		has_encoded: false,
 		owes_frame: false,
 		submitted_count: 0,
 		last_invalidation: None,
-		last_drop_warn: None,
 	};
 	let result = capture::run(&screencast, ctx.fps, &modifiers, commands_rx, encoding);
 	drop(screencast);
@@ -150,10 +156,9 @@ struct Encoding {
 	context: VideoContext,
 	frames: mpsc::SyncSender<Submitted>,
 	/// Frames submitted but not sent yet.
-	in_flight: Arc<AtomicUsize>,
+	in_flight: usize,
+	adaptive: Arc<Mutex<AdaptiveRate>>,
 	stop: ShutdownManager<SessionShutdownReason>,
-	/// Whether there is a last frame to encode again.
-	has_encoded: bool,
 	/// Whether the client waits for a key or recovery frame that the full queue held back. The
 	/// next captured frame is that frame, and it isn't held back by the in-flight limit.
 	owes_frame: bool,
@@ -162,26 +167,18 @@ struct Encoding {
 	submitted_count: u64,
 	/// The last invalidation answered, for `covered_by`.
 	last_invalidation: Option<(u64, u64)>,
-	/// Rate-limits the drop-to-catch-up warning.
-	last_drop_warn: Option<Instant>,
 }
 
 impl Encoding {
-	/// Whether the queue to the send thread has room for one more frame. Only this thread adds to
-	/// it, and every queued frame counts as in flight, so a frame encoded now can be queued.
-	fn has_room(&self) -> bool {
-		self.in_flight.load(Ordering::Relaxed) < QUEUE_CAPACITY
-	}
-
-	/// Hand a submitted frame to the send thread. Never blocks: callers check `has_room` first.
-	fn send(&mut self, captured_at: Instant, future: EncodeFuture) {
-		self.in_flight.fetch_add(1, Ordering::Relaxed);
+	/// Only capture increments the count, so a free slot guarantees a non-blocking send.
+	fn send(&mut self, captured_at: Instant, future: EncodeFuture, arm_refresh: bool) {
+		self.in_flight += 1;
 		self.submitted_count += 1;
-		self.has_encoded = true;
 		self.owes_frame = false;
 		let submitted = Submitted {
 			captured_at,
 			submitted_at: Instant::now(),
+			arm_refresh,
 			future,
 		};
 		// Only a send thread that ended fails this, never a full queue.
@@ -199,18 +196,11 @@ impl Encoding {
 		}
 	}
 
-	/// Encode the last frame again: a static screen sends no new frame for a client that waits
-	/// for a key or recovery frame. Not held back by the in-flight limit, as the client needs it.
-	fn repeat(&mut self) {
-		if !self.has_encoded {
-			return;
-		}
-		if !self.has_room() {
-			self.owes_frame = true;
-			return;
-		}
+	fn repeat(&mut self, arm_refresh: bool) {
+		let bitrate = lock_rate(&self.adaptive).encoder_bps();
+		self.encoder.set_bitrate(bitrate);
 		match self.encoder.repeat() {
-			Ok(future) => self.send(Instant::now(), future),
+			Ok(future) => self.send(Instant::now(), future, arm_refresh),
 			Err(e) => self.failed("Failed to encode the last frame again", e),
 		}
 	}
@@ -219,26 +209,18 @@ impl Encoding {
 impl capture::Handler for Encoding {
 	type Command = Command;
 
-	fn frame(&mut self, buffer: &Buffer) {
-		let captured_at = Instant::now();
-		// Drop-to-catch-up: if the send thread is too far behind, skip this capture *before*
-		// encoding it so the stream stays realtime instead of accumulating latency.
-		let limit = if self.owes_frame {
-			QUEUE_CAPACITY
-		} else {
-			MAX_FRAMES_IN_FLIGHT
-		};
-		if self.in_flight.load(Ordering::Relaxed) >= limit {
-			if self
-				.last_drop_warn
-				.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+	fn frame(&mut self, buffer: &Buffer) -> bool {
+		let bitrate = {
+			let rate = lock_rate(&self.adaptive);
+			if self.in_flight >= QUEUE_CAPACITY
+				|| (!self.owes_frame
+					&& (self.in_flight >= MAX_FRAMES_IN_FLIGHT || rate.paced_backlog(self.in_flight, Instant::now())))
 			{
-				tracing::warn!("Video backpressure: dropping captured frames before encode to stay realtime.");
-				self.last_drop_warn = Some(captured_at);
+				return false;
 			}
-			return;
-		}
-		let image = match self.imports.entry(buffer.key) {
+			rate.encoder_bps()
+		};
+		let image = match self.imports.entry(buffer.key()) {
 			Entry::Occupied(entry) => entry.into_mut(),
 			Entry::Vacant(entry) => match self.encoder.import(buffer) {
 				Ok(image) => {
@@ -247,19 +229,21 @@ impl capture::Handler for Encoding {
 				},
 				Err(e) => {
 					tracing::warn!("Failed to import a captured frame: {e}");
-					return;
+					return true;
 				},
 			},
 		};
+		self.encoder.set_bitrate(bitrate);
 		let submitted = self.encoder.submit(image);
 		// KWin draws into the buffer again once it's back, so the encoder must be done reading it.
 		if let Err(e) = encoder::wait_released(&self.context, image) {
 			tracing::warn!("{e}");
 		}
 		match submitted {
-			Ok(future) => self.send(captured_at, future),
+			Ok(future) => self.send(buffer.captured_at, future, true),
 			Err(e) => self.failed("Failed to encode a frame", e),
 		}
+		true
 	}
 
 	fn buffer_removed(&mut self, key: usize) {
@@ -270,13 +254,24 @@ impl capture::Handler for Encoding {
 		self.imports.clear();
 	}
 
-	fn command(&mut self, command: Command) -> bool {
+	fn command(&mut self, command: Command, pending: bool) -> bool {
 		match command {
 			Command::Stop => return false,
-			Command::Idr => {
+			Command::Sent => self.in_flight -= 1,
+			Command::Idle => {
+				if self.in_flight == 0 && !pending {
+					self.repeat(false);
+				}
+				return true;
+			},
+			Command::Rtt(sample, smoothed) => lock_rate(&self.adaptive).report_rtt(sample, smoothed, Instant::now()),
+			Command::Idr { client } => {
 				tracing::debug!("IDR frame requested");
+				if client && self.submitted_count > 10 {
+					lock_rate(&self.adaptive).report_frame_loss(Instant::now());
+				}
 				self.encoder.request_idr();
-				self.repeat();
+				self.owes_frame = true;
 			},
 			Command::Invalidate(first, last) => {
 				let first = u64::from(first.max(1)) - 1;
@@ -285,12 +280,16 @@ impl capture::Handler for Encoding {
 					return true;
 				}
 				tracing::debug!("Reference frame invalidation requested from display order {first}");
+				lock_rate(&self.adaptive).report_frame_loss(Instant::now());
 				// When no reference from before the loss is left, the encoder makes the next frame
 				// a key frame itself.
 				self.encoder.invalidate_reference_frames(first);
 				self.last_invalidation = Some((first, self.submitted_count));
-				self.repeat();
+				self.owes_frame = true;
 			},
+		}
+		if self.owes_frame && !pending && self.submitted_count > 0 && self.in_flight < QUEUE_CAPACITY {
+			self.repeat(true);
 		}
 		true
 	}
@@ -322,8 +321,8 @@ fn run_sender(
 	mut socket: UdpGsoSocket,
 	mut packetizer: Packetizer,
 	ctx: VideoStreamContext,
-	in_flight: Arc<AtomicUsize>,
 	commands: pw::channel::Sender<Command>,
+	adaptive: Arc<Mutex<AdaptiveRate>>,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
 	packetizer.warm_up(ctx.fec_percentage, ctx.minimum_fec_packets);
@@ -332,10 +331,29 @@ fn run_sender(
 	let mut epoch = None;
 	let mut next_rtp_ticks = 0u64;
 	let mut last_send_warn: Option<Instant> = None;
+	let mut pace_clock = Instant::now();
 	let mut stats = Stats::default();
 
-	while let Ok(frame) = frames.recv() {
-		let _slot = InFlightGuard(in_flight.clone());
+	let mut refresh = false;
+	loop {
+		// Only the idle refresh itself leaves the timer disarmed.
+		let frame = if refresh {
+			match frames.recv_timeout(Duration::from_millis(120)) {
+				Ok(frame) => frame,
+				Err(mpsc::RecvTimeoutError::Timeout) => {
+					let _ = commands.send(Command::Idle);
+					refresh = false;
+					continue;
+				},
+				Err(mpsc::RecvTimeoutError::Disconnected) => break,
+			}
+		} else if let Ok(frame) = frames.recv() {
+			frame
+		} else {
+			break;
+		};
+		refresh = frame.arm_refresh;
+		let _slot = InFlightGuard(&commands);
 		let packet = match block_on(encoder::resolve(frame.future)) {
 			Ok(packet) => packet,
 			Err(e) => {
@@ -344,7 +362,7 @@ fn run_sender(
 				// Its number is used, so that frame numbers keep matching display orders.
 				tracing::warn!("Failed to read back an encoded frame: {e}; requesting IDR");
 				frame_number += 1;
-				let _ = commands.send(Command::Idr);
+				let _ = commands.send(Command::Idr { client: false });
 				continue;
 			},
 		};
@@ -391,7 +409,10 @@ fn run_sender(
 			let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 			break;
 		};
-		let failed_chunks = socket.send_batch(&shards, client);
+		let wire = batch_wire_bytes(&shards, client);
+		let recovery = packet.key_frame || packet.recovery_frame;
+		let plan = lock_rate(&adaptive).on_frame_packetized(wire, recovery, Instant::now());
+		let failed_chunks = socket.send_paced(&shards, client, plan, &mut pace_clock, || stop.is_shutdown_triggered());
 		if failed_chunks > 0 && last_send_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
 			tracing::warn!("GSO send failed for {failed_chunks} chunk(s), sent per-shard instead");
 			last_send_warn = Some(Instant::now());

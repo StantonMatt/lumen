@@ -109,6 +109,9 @@ pub struct VideoStreamContext {
 	/// Size of each encoded packet in bytes.
 	pub packet_size: usize,
 
+	/// Client-requested total stream bitrate ceiling in bits per second.
+	pub configured_bitrate: usize,
+
 	/// Target bitrate for the video stream in bits per second.
 	pub bitrate: usize,
 
@@ -142,7 +145,7 @@ pub(crate) struct VideoStreamHandle(pw::channel::Sender<Command>);
 impl VideoStreamHandle {
 	/// Request an IDR (key) frame from the encoder.
 	pub fn request_idr_frame(&self) {
-		let _ = self.0.send(Command::Idr);
+		let _ = self.0.send(Command::Idr { client: true });
 	}
 
 	/// Request reference frame invalidation for the inclusive client frame-index
@@ -153,6 +156,11 @@ impl VideoStreamHandle {
 	/// reference survives — much cheaper than always re-sending a keyframe.
 	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
 		let _ = self.0.send(Command::Invalidate(first, last));
+	}
+
+	/// Forward the connected ENet peer’s estimated and smoothed RTT in milliseconds.
+	pub fn report_rtt(&self, sample_ms: Option<u32>, smoothed_ms: u32) {
+		let _ = self.0.send(Command::Rtt(sample_ms, smoothed_ms));
 	}
 
 	/// End the stream.

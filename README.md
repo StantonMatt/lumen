@@ -49,6 +49,12 @@ Moonlight must ask for that monitor's exact resolution: lumen doesn't scale yet,
 says which size to pick otherwise. `serverinfo` lists the monitor's mode. The pointer moves only
 within that monitor, wherever it sits in the desktop layout.
 
+Moonlight’s requested bitrate sets the ceiling. During a stream, lumen lowers the
+encoder target when loss or sustained delay indicates congestion, then probes for
+more bandwidth during active updates. After the screen stops changing, one extra
+frame lets Moonlight notice a lost final update and request recovery. A longer
+outage can still hide both frames until the screen changes again.
+
 Other keys: `input` (default `true`: inject the client's keyboard and mouse), `audio` (default
 `true`: stream the default sink), `encrypt_video` (default `true`: AES-GCM video for clients that
 ask for it; off sends the desktop in the clear, at slightly less CPU), `port` (default 49989),

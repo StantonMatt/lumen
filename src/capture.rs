@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 use std::os::fd::RawFd;
 use std::rc::Rc;
+use std::time::Instant;
 
 use pipewire as pw;
 use pw::spa;
@@ -245,10 +246,11 @@ impl Drop for Screencast {
 	}
 }
 
-/// A captured frame's DMA-BUF. Valid only during [`Handler::frame`].
+/// A dequeued DMA-BUF, valid until returned to PipeWire or removed by the stream.
 pub struct Buffer {
 	/// Tells the stream's buffers apart for as long as the stream has them.
-	pub key: usize,
+	raw: *mut pw::sys::pw_buffer,
+	pub captured_at: Instant,
 	pub fd: RawFd,
 	pub width: u32,
 	pub height: u32,
@@ -259,17 +261,48 @@ pub struct Buffer {
 	pub planes: Vec<(u64, u64)>,
 }
 
+impl Buffer {
+	pub fn key(&self) -> usize {
+		self.raw as usize
+	}
+}
+
 /// What a capture stream calls on its thread.
 pub trait Handler {
 	type Command;
-	/// A new frame. The buffer goes back to KWin when this returns, so its reads must be done.
-	fn frame(&mut self, buffer: &Buffer);
+	/// Return true when done reading, or false to retry after the next command.
+	fn frame(&mut self, buffer: &Buffer) -> bool;
 	/// The stream no longer uses the buffer with this key.
 	fn buffer_removed(&mut self, key: usize);
 	/// The stream's format changed: buffers seen so far may not be used again.
 	fn format_changed(&mut self);
-	/// A command sent to the stream. False ends the stream.
-	fn command(&mut self, command: Self::Command) -> bool;
+	/// A command and whether a fresh capture awaits submission. False ends the stream.
+	fn command(&mut self, command: Self::Command, pending: bool) -> bool;
+}
+
+// All callbacks run on one PipeWire loop. Keep at most the latest valid capture while
+// the sender is busy. Returning it early would let KWin overwrite the final change.
+struct Capture<H> {
+	handler: H,
+	pending: Option<Buffer>,
+}
+
+impl<H: Handler> Capture<H> {
+	fn release(&mut self, stream: &pw::stream::Stream) {
+		if let Some(buffer) = self.pending.take() {
+			// SAFETY: only dequeue installs a buffer. remove_buffer clears it before
+			// PipeWire destroys it. No GPU reads survive a successful frame callback.
+			unsafe { stream.queue_raw_buffer(buffer.raw) };
+		}
+	}
+
+	fn submit(&mut self, stream: &pw::stream::Stream) {
+		if let Some(buffer) = &self.pending
+			&& self.handler.frame(buffer)
+		{
+			self.release(stream);
+		}
+	}
 }
 
 fn serialize(object: Object) -> Vec<u8> {
@@ -349,8 +382,8 @@ pub fn run<H: Handler + 'static>(
 	let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
 	let context = pw::context::ContextRc::new(&main_loop, None).map_err(error)?;
 	let core = context.connect_rc(None).map_err(error)?;
-	let stream = pw::stream::StreamBox::new(
-		&core,
+	let stream = pw::stream::StreamRc::new(
+		core,
 		"lumen",
 		pw::properties::properties! {
 			*pw::keys::MEDIA_TYPE => "Video",
@@ -360,7 +393,7 @@ pub fn run<H: Handler + 'static>(
 	)
 	.map_err(error)?;
 
-	let handler = Rc::new(RefCell::new(handler));
+	let capture = Rc::new(RefCell::new(Capture { handler, pending: None }));
 	let failure: Rc<RefCell<Option<String>>> = Rc::default();
 	let _listener = stream
 		.add_local_listener_with_user_data(VideoInfoRaw::default())
@@ -379,10 +412,14 @@ pub fn run<H: Handler + 'static>(
 			}
 		})
 		.param_changed({
-			let (main_loop, failure, handler) = (main_loop.clone(), failure.clone(), handler.clone());
+			let (main_loop, failure, capture) = (main_loop.clone(), failure.clone(), capture.clone());
 			let size = screencast.size;
 			move |stream, format, id, param| {
-				let Some(param) = param.filter(|_| id == ParamType::Format.as_raw()) else {
+				if id != ParamType::Format.as_raw() {
+					return;
+				}
+				capture.borrow_mut().release(stream);
+				let Some(param) = param else {
 					return;
 				};
 				if format.parse(param).is_err() {
@@ -404,7 +441,7 @@ pub fn run<H: Handler + 'static>(
 					main_loop.quit();
 					return;
 				}
-				handler.borrow_mut().format_changed();
+				capture.borrow_mut().handler.format_changed();
 				tracing::info!(
 					"Capturing {:?} {}x{}, modifier {:#x}, up to {}/{} fps",
 					format.format(),
@@ -430,33 +467,33 @@ pub fn run<H: Handler + 'static>(
 			}
 		})
 		.remove_buffer({
-			let handler = handler.clone();
-			move |_, _, buffer| handler.borrow_mut().buffer_removed(buffer as usize)
+			let capture = capture.clone();
+			move |_, _, buffer| {
+				let mut c = capture.borrow_mut();
+				if c.pending.as_ref().is_some_and(|pending| pending.raw == buffer) {
+					c.pending = None;
+				}
+				c.handler.buffer_removed(buffer as usize);
+			}
 		})
 		.process({
-			let handler = handler.clone();
+			let capture = capture.clone();
 			move |stream, format| {
-				// Take the newest frame and give the older ones back.
-				let mut newest: *mut pw::sys::pw_buffer = std::ptr::null_mut();
+				let mut c = capture.borrow_mut();
 				loop {
-					// SAFETY: buffers come from this stream and go back to it once.
-					let buffer = unsafe { stream.dequeue_raw_buffer() };
-					if buffer.is_null() {
+					// SAFETY: each buffer is returned once to this stream, or removed by it.
+					let raw = unsafe { stream.dequeue_raw_buffer() };
+					if raw.is_null() {
 						break;
 					}
-					if !newest.is_null() {
-						unsafe { stream.queue_raw_buffer(newest) };
+					if let Some(buffer) = unsafe { dmabuf(raw, format) } {
+						c.release(stream);
+						c.pending = Some(buffer);
+					} else {
+						unsafe { stream.queue_raw_buffer(raw) };
 					}
-					newest = buffer;
 				}
-				if newest.is_null() {
-					return;
-				}
-				// SAFETY: a dequeued buffer and its data stay valid until it is queued again.
-				if let Some(buffer) = unsafe { dmabuf(newest, format) } {
-					handler.borrow_mut().frame(&buffer);
-				}
-				unsafe { stream.queue_raw_buffer(newest) };
+				c.submit(stream);
 			}
 		})
 		.register()
@@ -486,13 +523,19 @@ pub fn run<H: Handler + 'static>(
 	let (wake_tx, wake_rx) = pw::channel::channel::<()>();
 	let _wake = wake_rx.attach(main_loop.loop_(), {
 		let (main_loop, queued) = (main_loop.clone(), queued.clone());
+		let (capture, stream) = (capture.clone(), stream.clone());
 		move |()| loop {
 			let Some(command) = queued.borrow_mut().pop_front() else {
 				break;
 			};
-			if !handler.borrow_mut().command(command) {
+			let mut c = capture.borrow_mut();
+			let pending = c.pending.is_some();
+			if !c.handler.command(command, pending) {
+				queued.borrow_mut().clear();
 				main_loop.quit();
+				return;
 			}
+			c.submit(&stream);
 		}
 	});
 	let _commands = commands.attach(main_loop.loop_(), move |command| {
@@ -501,6 +544,7 @@ pub fn run<H: Handler + 'static>(
 	});
 	main_loop.run();
 	let failure = failure.take();
+	capture.borrow_mut().release(&stream);
 	let _ = stream.disconnect();
 	match failure {
 		Some(failure) => Err(failure),
@@ -544,7 +588,8 @@ unsafe fn dmabuf(buffer: *mut pw::sys::pw_buffer, format: &VideoInfoRaw) -> Opti
 		return None;
 	}
 	Some(Buffer {
-		key: buffer as usize,
+		raw: buffer,
+		captured_at: Instant::now(),
 		fd: first.fd as RawFd,
 		width: format.size().width,
 		height: format.size().height,
