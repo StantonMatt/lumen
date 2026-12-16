@@ -386,7 +386,8 @@ static struct {
     bool use_cuda;
     bool want_sw;
     int src_w, src_h;
-    FILE *csv;
+    FILE *csv, *samples;
+    uint64_t next_sample;
     uint64_t frames_rx;
     uint64_t frames_dec;
     uint64_t bc_ok;
@@ -505,6 +506,18 @@ static int dr_submit(PDECODE_UNIT du) {
                 (unsigned long long)rx_ns, (unsigned)du->frameHostProcessingLatency,
                 (unsigned long long)dec_ns, ok, seq, (unsigned long long)bc_ns);
     }
+    // Offline scoring uses the barcode to reconstruct this scrolling text crop.
+    if (g_dec.samples && ok && dec_ns >= g_dec.next_sample) {
+        g_dec.next_sample = dec_ns + 250000000;
+        if (luma_mode || f->width != 2560 || f->height != 1440 ||
+            fwrite(&seq, sizeof(seq), 1, g_dec.samples) != 1) {
+            fprintf(stderr, "expected 1440p 8-bit samples and writable output\n");
+            exit(1);
+        }
+        for (int y = 928; y < 1440; y++)
+            if (fwrite(f->data[0] + y * f->linesize[0], 1, 1280, g_dec.samples) != 1280)
+                exit(1);
+    }
     av_frame_unref(g_dec.frame);
     return DR_OK;
 }
@@ -618,12 +631,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--pair-only")) pair_only = true;
         else if (!strcmp(argv[i], "--encrypt-audio")) encrypt_audio = true;
         else if (!strcmp(argv[i], "--input-test")) input = true;
+        else if (!strcmp(argv[i], "--link-samples") && i + 1 < argc) {
+            g_dec.samples = fopen(argv[++i], "wb");
+            if (!g_dec.samples) { perror("link samples"); return 1; }
+        }
         else {
             fprintf(stderr, "Usage: %s [--host 127.0.0.1] [--port 48989] [--width 1920] "
                     "[--height 1080] [--fps 60] [--bitrate 20000] [--codec h264|hevc|av1] "
                     "[--duration 60] [--out file.csv] [--state-dir dir] [--pin 1234] "
                     "[--app Desktop] [--sw-decode] [--pair-only] [--encrypt-audio] "
-                    "[--input-test]\n", argv[0]);
+                    "[--input-test] [--link-samples file]\n", argv[0]);
             return 2;
         }
     }
@@ -757,6 +774,12 @@ int main(int argc, char **argv) {
     dr.cleanup = dr_cleanup;
     dr.submitDecodeUnit = dr_submit;
     dr.capabilities = CAPABILITY_DIRECT_SUBMIT;
+    if (g_dec.samples) {
+        sc.packetSize = 1024;
+        sc.streamingRemotely = STREAM_CFG_REMOTE;
+        sc.encryptionFlags = ENCFLG_ALL;
+        dr.capabilities |= CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC;
+    }
 
     AUDIO_RENDERER_CALLBACKS ar;
     LiInitializeAudioCallbacks(&ar);
@@ -788,13 +811,16 @@ int main(int argc, char **argv) {
     g_width = width;
     g_height = height;
     if (input) pthread_create(&input_thread, NULL, input_test, NULL);
-    uint64_t end_ns = monotonic_ns() + (uint64_t)(duration_s * 1e9);
+    uint64_t start_ns = monotonic_ns();
+    if (g_dec.samples) fprintf(stderr, "start_ns=%llu\n", (unsigned long long)start_ns);
+    uint64_t end_ns = start_ns + (uint64_t)(duration_s * 1e9);
     while (!g_stop && !g_terminated && monotonic_ns() < end_ns) {
         struct timespec sl = { .tv_sec = 0, .tv_nsec = 50000000L };
         nanosleep(&sl, NULL);
     }
 
     LiStopConnection();
+    if (g_dec.samples && (fclose(g_dec.samples) || g_terminated)) return 1;
     snprintf(url, sizeof(url), "https://%s:%d/cancel?uniqueid=%s", host, https_port, uid);
     free(http_get(url, cert_path, key_path, 5));
     if (g_dec.csv) fclose(g_dec.csv);

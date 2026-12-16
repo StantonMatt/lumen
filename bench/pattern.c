@@ -55,6 +55,8 @@ static FILE *g_csv = NULL;
 static uint32_t g_seq = 0;
 static bool g_continuous = true;
 static bool g_frame_pending = false;
+static uint32_t *g_page;
+static int g_width = BC_WIDTH, g_height = BC_HEIGHT;
 
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 
@@ -144,9 +146,11 @@ static const struct zwlr_layer_surface_v1_listener g_ls_listener = {
     .configure = ls_configure, .closed = ls_closed,
 };
 
+static void commit_frame(void);
 static void buf_release(void *d, struct wl_buffer *b) {
     (void)b;
     ((struct shm_buf *)d)->busy = false;
+    if (g_continuous && !g_frame_pending && !g_stop) commit_frame();
 }
 static const struct wl_buffer_listener g_buf_listener = { .release = buf_release };
 
@@ -177,8 +181,6 @@ static const struct wp_presentation_feedback_listener g_fb_listener = {
     .sync_output = fb_sync_output, .presented = fb_presented, .discarded = fb_discarded,
 };
 
-static void commit_frame(void);
-
 static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
     (void)d; (void)t;
     wl_callback_destroy(cb);
@@ -188,15 +190,15 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
 static const struct wl_callback_listener g_frame_listener = { .done = frame_done };
 
 static bool create_shm_buf(struct shm_buf *b) {
-    size_t stride = (size_t)BC_WIDTH * 4;
-    b->size = stride * (size_t)BC_HEIGHT;
+    size_t stride = (size_t)g_width * 4;
+    b->size = stride * (size_t)g_height;
     int fd = memfd_create("lumen-pattern", MFD_CLOEXEC);
     if (fd < 0) return false;
     if (ftruncate(fd, (off_t)b->size) < 0) { close(fd); return false; }
     b->pixels = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (b->pixels == MAP_FAILED) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(g_shm, fd, (int32_t)b->size);
-    b->wl_buf = wl_shm_pool_create_buffer(pool, 0, BC_WIDTH, BC_HEIGHT,
+    b->wl_buf = wl_shm_pool_create_buffer(pool, 0, g_width, g_height,
                                           (int32_t)stride, WL_SHM_FORMAT_XRGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
@@ -214,15 +216,21 @@ static void commit_frame(void) {
     for (int i = 0; i < NUM_BUFS; i++) {
         if (!g_bufs[i].busy) { b = &g_bufs[i]; break; }
     }
-    if (!b) b = &g_bufs[0];
+    if (!b) return; // wait for release instead of overwriting a compositor-owned buffer
 
     uint32_t seq = ++g_seq;
+    if (g_page) {
+        size_t offset = (seq * 8 % g_height) * g_width;
+        size_t tail = g_width * g_height - offset;
+        memcpy(b->pixels, g_page + offset, tail * 4);
+        memcpy(b->pixels + tail, g_page, offset * 4);
+    }
     uint64_t commit_ns = monotonic_ns();
-    bc_draw_xrgb8888(b->pixels, BC_WIDTH, seq, commit_ns);
+    bc_draw_xrgb8888(b->pixels, g_width, seq, commit_ns);
     b->busy = true;
 
     wl_surface_attach(g_surface, b->wl_buf, 0, 0);
-    wl_surface_damage_buffer(g_surface, 0, 0, BC_WIDTH, BC_HEIGHT);
+    wl_surface_damage_buffer(g_surface, 0, 0, g_width, g_height);
 
     if (use_presentation()) {
         struct pres_ctx *ctx = malloc(sizeof(*ctx));
@@ -258,8 +266,19 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) csv_path = argv[++i];
         else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) duration_s = atof(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) rng = strtoull(argv[++i], NULL, 0);
-        else {
-            fprintf(stderr, "Usage: %s [--output DP-4] [--mode continuous|sparse] [--out file.csv] [--duration sec] [--seed N]\n", argv[0]);
+        else if (strcmp(argv[i], "--page") == 0 && i + 1 < argc) {
+            g_width = 2560;
+            g_height = 1440;
+            FILE *file = fopen(argv[++i], "rb");
+            size_t size = g_width * g_height * 4;
+            g_page = malloc(size);
+            if (!file || !g_page || fread(g_page, 1, size, file) != size) {
+                fprintf(stderr, "expected a 2560x1440 XRGB8888 page\n");
+                return 1;
+            }
+            fclose(file);
+        } else {
+            fprintf(stderr, "Usage: %s [--output DP-4] [--mode continuous|sparse] [--out file.csv] [--duration sec] [--seed N] [--page file]\n", argv[0]);
             return 2;
         }
     }
@@ -318,7 +337,7 @@ int main(int argc, char **argv) {
     g_layer_surface = zwlr_layer_shell_v1_get_layer_surface(
         g_layer_shell, g_surface, target,
         ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "lumen-bench-pattern");
-    zwlr_layer_surface_v1_set_size(g_layer_surface, BC_WIDTH, BC_HEIGHT);
+    zwlr_layer_surface_v1_set_size(g_layer_surface, g_width, g_height);
     zwlr_layer_surface_v1_set_anchor(g_layer_surface,
         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
     zwlr_layer_surface_v1_set_exclusive_zone(g_layer_surface, -1);
@@ -396,5 +415,6 @@ int main(int argc, char **argv) {
         munmap(g_bufs[i].pixels, g_bufs[i].size);
     }
     wl_display_disconnect(dpy);
+    free(g_page);
     return 0;
 }
