@@ -13,17 +13,23 @@ use pixelforge::{
 use crate::capture::Buffer;
 use crate::session::stream::video::{VideoFormat, VideoStreamContext};
 
-pub(super) struct StreamEncoder(Encoder);
+pub(super) struct StreamEncoder {
+	encoder: Encoder,
+	max_bitrate: u32,
+	current_bitrate: u32,
+}
 
 impl StreamEncoder {
 	/// An encoder for the client's stream, with the settings for low latency.
 	pub fn new(context: &VideoContext, ctx: &VideoStreamContext) -> Result<Self, String> {
+		let max_bitrate = (ctx.bitrate as u64).clamp(1, u32::MAX as u64) as u32;
 		let config = match ctx.video_format {
 			VideoFormat::H264 => EncodeConfig::h264(ctx.width, ctx.height),
 			VideoFormat::Hevc => EncodeConfig::h265(ctx.width, ctx.height),
 			VideoFormat::Av1 => EncodeConfig::av1(ctx.width, ctx.height),
 		}
-		.with_encoder_tuning_mode(EncoderTuningMode::LowLatency)
+		// On NVIDIA, LowLatency substantially overshoots the target at low bitrates.
+		.with_encoder_tuning_mode(EncoderTuningMode::UltraLowLatency)
 		.with_chroma_format(ChromaFormat::Yuv420)
 		.with_bit_depth(pixelforge::BitDepth::Eight)
 		// KWin's frames: sRGB, 8 bits, BGRx or BGRA in memory.
@@ -35,10 +41,8 @@ impl StreamEncoder {
 				ColorRange::Limited
 			},
 		})
-		// The 1-frame VBV below caps every frame.
-		.with_rate_control(RateControl::Cbr {
-			bitrate: ctx.bitrate as u32,
-		})
+		// Keep the rate-control buffer to one frame interval.
+		.with_rate_control(RateControl::Cbr { bitrate: max_bitrate })
 		.with_frame_rate(ctx.fps, 1)
 		.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
 		.with_max_reference_frames(ctx.max_reference_frames)
@@ -48,13 +52,33 @@ impl StreamEncoder {
 		.with_virtual_buffer_size_ms(1000 / ctx.fps)
 		.with_initial_virtual_buffer_size_ms(0);
 		Encoder::new(context.clone(), config)
-			.map(Self)
+			.map(|encoder| Self {
+				encoder,
+				max_bitrate,
+				current_bitrate: max_bitrate,
+			})
 			.map_err(|e| format!("Failed to create the {:?} encoder: {e}", ctx.video_format))
+	}
+
+	/// Update CBR bitrate in-session without forcing an IDR, clamped to the initial ceiling.
+	pub fn set_bitrate(&mut self, bitrate: u32) {
+		let br = bitrate.clamp(1, self.max_bitrate);
+		let min_step = (self.current_bitrate / 20).max(50_000);
+		if br == self.current_bitrate || (br != self.max_bitrate && br.abs_diff(self.current_bitrate) < min_step) {
+			return;
+		}
+		if let Err(e) = self.encoder.set_rate_control(RateControl::Cbr { bitrate: br }) {
+			tracing::warn!("Failed to update encoder bitrate to {br}: {e}");
+		} else {
+			let (from, to) = (self.current_bitrate / 1000, br / 1000);
+			tracing::debug!("Updated encoder CBR target: {from} -> {to} kbps");
+			self.current_bitrate = br;
+		}
 	}
 
 	/// The DRM format modifiers the encoder can import, the ones it reads with no copy first.
 	pub fn modifiers(&self) -> Result<Vec<u64>, String> {
-		let format = self.0.dmabuf_format().map_err(|e| e.to_string())?;
+		let format = self.encoder.dmabuf_format().map_err(|e| e.to_string())?;
 		let mut modifiers: Vec<_> = format.modifiers.iter().filter(|m| m.importable).collect();
 		modifiers.sort_by_key(|m| !m.zero_copy);
 		Ok(modifiers.iter().map(|m| m.modifier).collect())
@@ -78,28 +102,28 @@ impl StreamEncoder {
 				.map(|&(offset, stride)| DmaBufPlane { offset, stride })
 				.collect(),
 		};
-		self.0.import(&dmabuf).map_err(|e| e.to_string())
+		self.encoder.import(&dmabuf).map_err(|e| e.to_string())
 	}
 
 	/// Encode a frame.
 	pub fn submit(&mut self, image: &DmaBufImage) -> Result<EncodeFuture, PixelForgeError> {
-		self.0.submit(Frame::external(image))
+		self.encoder.submit(Frame::external(image))
 	}
 
 	/// Encode the last frame again, for a client that waits for a key or recovery frame.
 	pub fn repeat(&mut self) -> Result<EncodeFuture, PixelForgeError> {
-		self.0.repeat()
+		self.encoder.repeat()
 	}
 
 	/// Make the next frame a key frame.
 	pub fn request_idr(&mut self) {
-		self.0.request_idr();
+		self.encoder.request_idr();
 	}
 
 	/// Stop predicting from the frames from `first_lost_display_order`. False when the next frame
 	/// must be a key frame instead.
 	pub fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool {
-		self.0.invalidate_reference_frames(first_lost_display_order)
+		self.encoder.invalidate_reference_frames(first_lost_display_order)
 	}
 }
 

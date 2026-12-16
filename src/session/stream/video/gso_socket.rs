@@ -16,6 +16,20 @@ const MAX_PINGS_PER_CALL: usize = 32;
 /// value is safe for both.
 const MAX_UDP_PAYLOAD: usize = 65507;
 
+/// Ethernet, IP and UDP headers per datagram, excluding any outer tunnel.
+fn wire_overhead(addr: SocketAddr) -> usize {
+	if addr.is_ipv6() { 62 } else { 42 }
+}
+
+pub(crate) fn batch_wire_bytes(batch: &ShardBatch, addr: SocketAddr) -> usize {
+	let s = batch.shard_size();
+	if s == 0 {
+		0
+	} else {
+		batch.as_bytes().len() + (batch.as_bytes().len() / s) * wire_overhead(addr)
+	}
+}
+
 /// Number of shards per GSO send: the kernel's segment-count cap or the
 /// datagram-size cap, whichever binds first. Never zero, even for a shard
 /// larger than a datagram (such a chunk fails at send time and falls back
@@ -191,37 +205,75 @@ impl UdpGsoSocket {
 		self.client
 	}
 
-	/// Send a shard batch to `addr`.
-	///
-	/// Returns the number of chunks that fell back to per-shard sends because
-	/// the kernel rejected the GSO send (0 on success).
-	///
-	/// GSO availability is re-checked on every call: quinn-udp disables it at
-	/// runtime if the kernel or NIC rejects a segmented send.
-	pub fn send_batch(&self, batch: &ShardBatch, addr: SocketAddr) -> u32 {
+	/// Send a shard batch, pacing small GSO chunks when `plan` is `Some((bps, earliest))`,
+	/// or unpaced at full GSO width when `None`. Returns chunks that fell back to per-shard sends.
+	pub fn send_paced(
+		&self,
+		batch: &ShardBatch,
+		addr: SocketAddr,
+		plan: Option<(u64, Instant)>,
+		pace_clock: &mut Instant,
+		stopped: impl Fn() -> bool,
+	) -> u32 {
 		let shard_size = batch.shard_size();
 		if shard_size == 0 {
 			return 0;
 		}
-		if self.udp_state.max_gso_segments() <= 1 {
-			self.send_shards(batch.as_bytes(), shard_size, addr);
-			return 0;
-		}
-		let segments_per_send = gso_segments_per_send(self.udp_state.max_gso_segments(), shard_size);
-
+		let max_gso = self.udp_state.max_gso_segments();
+		let plan = plan.filter(|&(bps, _)| bps > 0);
+		let segs = match plan {
+			None => {
+				*pace_clock = Instant::now();
+				if max_gso <= 1 {
+					self.send_shards(batch.as_bytes(), shard_size, addr);
+					return 0;
+				}
+				gso_segments_per_send(max_gso, shard_size)
+			},
+			Some((bps, earliest)) => {
+				let now = Instant::now();
+				*pace_clock = (*pace_clock)
+					.max(now.max(earliest))
+					.min(now + Duration::from_millis(120));
+				let max_burst = if bps >= 12_000_000 { 3_600 } else { 2_400 };
+				(max_burst / shard_size)
+					.clamp(1, 3)
+					.min(gso_segments_per_send(max_gso.max(1), shard_size))
+			},
+		};
+		let overhead = wire_overhead(addr);
 		let mut failed_chunks = 0u32;
-		for chunk in batch.as_bytes().chunks(segments_per_send * shard_size) {
-			let transmit = Transmit {
-				destination: addr,
-				ecn: None,
-				contents: chunk,
-				segment_size: Some(shard_size),
-				src_ip: None,
-			};
-			if let Err(e) = self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit) {
-				failed_chunks += 1;
-				tracing::debug!("GSO send failed ({e}), falling back to per-shard sends for this chunk");
+		for chunk in batch.as_bytes().chunks(segs * shard_size) {
+			if plan.is_some() {
+				while let Some(wait) = pace_clock.checked_duration_since(Instant::now()) {
+					if stopped() {
+						return failed_chunks;
+					}
+					std::thread::sleep(wait.min(Duration::from_millis(20)));
+				}
+				if stopped() {
+					return failed_chunks;
+				}
+			}
+			if max_gso > 1 {
+				let transmit = Transmit {
+					destination: addr,
+					ecn: None,
+					contents: chunk,
+					segment_size: Some(shard_size),
+					src_ip: None,
+				};
+				if let Err(e) = self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit) {
+					failed_chunks += 1;
+					tracing::debug!("GSO send failed ({e}), falling back to per-shard sends for this chunk");
+					self.send_shards(chunk, shard_size, addr);
+				}
+			} else {
 				self.send_shards(chunk, shard_size, addr);
+			}
+			if let Some((bps, _)) = plan {
+				let wire = (chunk.len() + (chunk.len() / shard_size) * overhead) as u128;
+				*pace_clock += Duration::from_nanos((wire * 8_000_000_000 / u128::from(bps)) as u64);
 			}
 		}
 		failed_chunks
@@ -291,5 +343,29 @@ mod tests {
 				assert!(chunk.len() / shard_size <= 64, "chunk must respect segment cap");
 			}
 		}
+	}
+
+	#[test]
+	fn paced_send_delivers_all_shards_in_order_and_respects_stop() {
+		let recv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+		recv.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+		let dst = recv.local_addr().unwrap();
+		let sender = UdpGsoSocket::new("127.0.0.1", 0, [127, 0, 0, 1].into()).unwrap();
+		let mut buf = super::super::shard_batch::ShardBuf::new(6, 1000, 0);
+		for i in 0..6 {
+			buf.shard_mut(i)[0] = i as u8;
+		}
+		let batch = buf.into_batch();
+		assert_eq!(batch_wire_bytes(&batch, dst), 6 * (1000 + 42));
+		let (mut clock, mut pkt) = (Instant::now(), [0u8; 1024]);
+		sender.send_paced(&batch, dst, Some((8_000_000, clock)), &mut clock, || false);
+		for expected in 0..6u8 {
+			assert_eq!((recv.recv(&mut pkt).unwrap(), pkt[0]), (1000, expected));
+		}
+		let start = Instant::now();
+		let mut future = start + Duration::from_secs(1);
+		sender.send_paced(&batch, dst, Some((8_000_000, start)), &mut future, || true);
+		recv.set_nonblocking(true).unwrap();
+		assert_eq!(recv.recv(&mut pkt).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 	}
 }
