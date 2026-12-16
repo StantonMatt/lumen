@@ -128,11 +128,12 @@ impl AdaptiveRate {
 				let ratio = (measured as f64 / f64::from(enc.max(1))).clamp(0.85, 2.0);
 				self.wire_per_enc = self.wire_per_enc * 0.75 + ratio * 0.25;
 			}
-			let ready = self
+			let probe_cooldown_elapsed = self
 				.last_cut_at
 				.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(750));
 			if self.target_wire_bps < self.max_wire_bps
-				&& ready && self.high_delay_since.is_none()
+				&& probe_cooldown_elapsed
+				&& self.high_delay_since.is_none()
 				&& self.queue_delay_ms < 15
 				&& measured >= self.target_wire_bps * 78 / 100
 			{
