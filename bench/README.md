@@ -1,0 +1,128 @@
+# lumen bench
+
+Headless latency and resource measurement harness for Moonlight-compatible hosts
+(upstream Sunshine baseline and `lumen`).
+
+## Components
+
+- `barcode.h`: 16x8 (128-bit) luma barcode (`32x32 px` cells, 32 px black border,
+  `0xA55A` magic, 32-bit sequence number, 48-bit `CLOCK_MONOTONIC` microseconds,
+  IEEE CRC-32). Shared by `pattern`, `probe`, and `test_barcode.c`.
+- `pattern.c`: `zwlr_layer_shell_v1` overlay (`layer=overlay`,
+  `keyboard_interactivity=none`, empty input region) anchored top-left on a named
+  Wayland output (default `DP-4`). Records `wp_presentation` timestamps
+  (`CLOCK_MONOTONIC`) when available, falling back to commit time. Supports
+  `continuous` (every monitor refresh) and `sparse` (random 200-500 ms updates).
+- `probe.c`: headless Moonlight test client built on upstream `moonlight-common-c`
+  (pinned commit in `Makefile`). Performs GameStream v7 PIN pairing (prints
+  `PIN: XXXX` on stdout), launches `"Desktop"` with `localAudioPlayMode=1`,
+  decodes video via FFmpeg (`CUDA`/NVDEC preferred, CPU fallback), tolerates
+  hosts that send no audio, and logs per-frame receive-complete time,
+  `frameHostProcessingLatency` (0.1 ms units), decode-done time, and decoded
+  barcode fields to CSV.
+- `sample.py`: per-process CPU %, RSS (MiB), thread count, per-process GPU
+  framebuffer memory (`nvidia-smi pmon -c 1 -s mu`, covering compute and
+  graphics/Vulkan contexts), per-process encoder utilization (`pmon`,
+  CUDA/NVENC only), and GPU-wide encoder utilization (`nvidia-smi
+  --query-gpu=utilization.encoder`).
+- `run.py`: orchestrates either an isolated throwaway Sunshine instance (port
+  base `48989`, isolated `XDG_CONFIG_HOME` and explicit state/cert/log paths) or
+  an external Moonlight host, joins `probe` + `pattern` CSVs, checks safety
+  invariants, and writes JSON + Markdown summaries.
+
+## Prerequisites
+
+```bash
+sudo apt-get install -y libavcodec-dev libavutil-dev libcurl4-openssl-dev \
+  wayland-protocols libwayland-dev libssl-dev cmake gcc pkg-config wayland-scanner
+```
+
+## Build and Test
+
+All external sources (`moonlight-common-c`, `wlr-layer-shell-unstable-v1.xml`),
+generated protocol glue, and binaries go under
+`~/.cache/agent-scratch/lumen/bench/` by default (override `SCRATCH=` or
+`BUILD=`).
+
+```bash
+make -C bench all test
+```
+
+## Run Sunshine Baseline Matrix
+
+Runs an isolated throwaway Sunshine on port base `48989` targeting Dell
+AW2518HF (`DP-4`), with `stream_audio = disabled` and input disabled:
+
+```bash
+python3 bench/run.py --tag sunshine-baseline
+```
+
+Results are written to `~/.cache/agent-scratch/lumen/bench-results/sunshine-baseline.{md,json}`,
+and raw per-frame/per-sample CSVs to `~/.cache/agent-scratch/lumen/bench/runs-sunshine-baseline/`.
+
+## Point at Another Host (e.g., `lumen`)
+
+Run the full 4-case matrix (1080p60/120 x continuous/sparse) against an
+already-running host on port `49989`:
+
+```bash
+python3 bench/run.py --external \
+  --host 127.0.0.1 --port 49989 \
+  --pin-hook '/home/mjstanton/Projects/lumen/target/release/lumen pair {pin}' \
+  --host-pid "$(pgrep -x lumen)" \
+  --output DP-4 --tag lumen
+```
+
+`--pin-hook` receives the 4-digit PIN via `{pin}` substitution (or as the final
+shell argument if `{pin}` is absent) and in `BENCH_PIN`.
+
+Or invoke `probe` directly:
+
+```bash
+~/.cache/agent-scratch/lumen/bench/build/probe \
+  --host 127.0.0.1 --port 49989 \
+  --width 1920 --height 1080 --fps 120 --bitrate 40000 --codec hevc \
+  --duration 60 --out /tmp/probe.csv
+```
+
+When unpaired, `probe` prints `PIN: XXXX` on stdout and waits while the host
+accepts the PIN. Pass `--pair-only` to pair without starting a stream, or
+`--state-dir <dir>` to isolate client certificates per host.
+
+`probe --input-test` sends real input and must only be used against an isolated
+`kwin_wayland --virtual` session.
+
+## Latency Metric Definitions
+
+- **Host processing latency**: `DECODE_UNIT.frameHostProcessingLatency * 0.1` ms
+  (host-reported capture-to-packetize time on non-repeated frames).
+- **End-to-end pattern latency (`E2E(pres)`)**: `probe decode_done_ns - pattern
+  presented_ns` (`CLOCK_MONOTONIC`, joined by barcode `seq`).
+  - Includes: wait from hardware scanout (`wp_presentation`) to capture (can be
+    negative for compositor push capture like KWin PipeWire, which captures at
+    compositing time before the local panel's next DRM vblank), color conversion
+    / buffer copy, NVENC encode, RTP packetization + loopback UDP + reassembly,
+    NVDEC hardware decode, and `av_hwframe_transfer_data` CUDA-to-CPU readback
+    (~1.1-1.5 ms total for NVDEC + readback on RTX 4090).
+  - Excludes: local monitor scanout/pixel response, client GPU rendering/display
+    scanout, and WAN/LAN network propagation (loopback only).
+  - In `sparse` mode, measured on the **first** decoded frame carrying each new
+    barcode `seq` so unchanged repeated frames are not counted.
+  - `E2E(commit)` (`decode_done_ns - pattern commit_ns`) is also recorded to
+    compare commit-to-decode directly without the KWin pre-vblank sign offset.
+  - Summary percentiles/max exclude the first 1.0 s of each stream (one-time
+    IDR/CUDA context warmup); all frames are kept in raw CSVs.
+
+## Resource Metric Scope
+
+- **Per-process**: `CPU%`, `RSS`, `Thr`, and `GPU MiB` in Markdown (and
+  `cpu_pct`, `rss_mib`, `threads`, `gpu_mem_mib`, `proc_enc_pct` in CSV) are
+  measured for the target host PID. `GPU MiB` comes from `nvidia-smi pmon -s mu`
+  so it includes graphics/Vulkan as well as compute allocations; `proc_enc_pct`
+  is kept in raw CSV/JSON but only populates for CUDA/NVENC processes (Vulkan
+  Video reports `0`).
+- **GPU-wide**: `GPU-wide Enc%` in Markdown (`gpu_enc_pct` in CSV, from
+  `nvidia-smi --query-gpu=utilization.encoder`) measures total hardware encoder
+  utilization across the GPU so Vulkan Video and CUDA/NVENC hosts are
+  comparable; it includes any concurrent encoder work on the same GPU (such as a
+  live Sunshine session).
