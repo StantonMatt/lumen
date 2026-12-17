@@ -218,12 +218,13 @@ impl AdaptiveRate {
 		} else {
 			750
 		};
-		let can_probe = self
+		let probe_cooldown_elapsed = self
 			.last_cut_at
 			.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(cooldown));
 		if !self.native {
 			if target < self.max_wire_bps
-				&& can_probe && self.high_delay_since.is_none()
+				&& probe_cooldown_elapsed
+				&& self.high_delay_since.is_none()
 				&& self.queue_delay_ms < 15
 				&& measured >= target * 78 / 100
 			{
@@ -248,7 +249,7 @@ impl AdaptiveRate {
 		let initial = self.initial_wire_bps;
 		// Trim a standing or rising queue before the larger congestion cut kicks in.
 		if active
-			&& can_probe
+			&& probe_cooldown_elapsed
 			&& target > initial
 			&& ((min >= 10 && peak >= 14) || (queue >= 15 && peak >= 18 && queue > start))
 		{
@@ -263,7 +264,7 @@ impl AdaptiveRate {
 			self.clean_probes = 0;
 			return;
 		}
-		if target >= self.max_wire_bps || !can_probe || self.high_delay_since.is_some() {
+		if target >= self.max_wire_bps || !probe_cooldown_elapsed || self.high_delay_since.is_some() {
 			return;
 		}
 
