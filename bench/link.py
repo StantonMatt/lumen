@@ -49,8 +49,8 @@ def network(stack):
         root("ip", "netns", "add", ns)
         stack.callback(root, "ip", "netns", "del", ns)
         root("ip", "-n", ns, "link", "set", "lo", "up")
-    for ns, name, peer, addr, gateway in [(host, "send0", "tohost", HOST, "100.64.0.2"),
-                                          (client, "recv0", "toclient", CLIENT, "100.64.0.6")]:
+    for ns, name, peer, addr, gateway in [(host, "tailscale0", "tohost", HOST, "100.64.0.2"),
+                                          (client, "tailscale0", "toclient", CLIENT, "100.64.0.6")]:
         root("ip", "-n", ns, "link", "add", name, "type", "veth", "peer", "name", peer, "netns", router)
         for space, dev, ip in [(ns, name, addr), (router, peer, gateway)]:
             root("ip", "-n", space, "addr", "add", ip + "/30", "dev", dev)
@@ -75,7 +75,7 @@ def playback(net, profile, start, seconds):
     for offset, mbps, slot, loss in events(profile, seconds):
         time.sleep(max(0, start + offset - time.monotonic()))
         if rate != mbps:
-            root("tc", "-n", host, "qdisc", "change" if rate else "add", "dev", "send0",
+            root("tc", "-n", host, "qdisc", "change" if rate else "add", "dev", "tailscale0",
                  "root", "handle", "1:", "tbf", "rate", f"{mbps}mbit", "burst", "4096", "limit", "131072")
             rate = mbps
         root("tc", "-n", router, "qdisc", "change", "dev", "toclient", "root", "handle", "2:",
@@ -85,7 +85,7 @@ def playback(net, profile, start, seconds):
                           mbps=mbps, slot_min_ms=slot, loss_pct=loss))
     time.sleep(max(0, start + seconds - time.monotonic()))
     queues = [json.loads(root("tc", "-n", ns, "-s", "-j", "qdisc", "show", "dev", dev))[0]
-              for ns, dev in [(host, "send0"), (router, "toclient")]]
+              for ns, dev in [(host, "tailscale0"), (router, "toclient")]]
     return dict(events=trace, tbf=queues[0], netem=queues[1], warmup_drops=before["drops"])
 
 

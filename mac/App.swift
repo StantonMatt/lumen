@@ -2,18 +2,15 @@ import AppKit
 import CoreVideo
 
 @main
-final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let small = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 410, height: 202),
                          styleMask: [.titled,.closable,.miniaturizable], backing: .buffered, defer: false)
     let stream = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
                           styleMask: [.titled,.closable,.miniaturizable,.resizable], backing: .buffered, defer: false)
     let screen = Screen(frame: .zero)
-    let field = NSTextField(), primary = NSButton(title: "", target: nil, action: nil)
     let more = NSButton(frame: NSRect(x: 0, y: 0, width: 44, height: 26))
-    var address: String { field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
     var saved: Desktop?
     private var link: Link?
-    private var comparisonState = Comparison.waiting
     private var streaming = false, loadFailed = false
     private var dimensions: UInt32 = 0
     private var lastFrame: UInt32?
@@ -43,8 +40,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         do {
             saved = try Desktop.load()
             loadFailed = false
-            home()
+            if saved == nil { discover() } else { connect() }
         } catch {
+            saved = nil
             loadFailed = true
             failure(9)
         }
@@ -57,11 +55,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        link?.mayCancel() == false ? .terminateCancel : .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) { stop() }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === stream { cancel() }
-        else { stop(); small.orderOut(nil) }
+        else if link?.mayCancel() != false { stop(); small.orderOut(nil) }
         return false
     }
 
@@ -84,8 +86,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         if streaming { UserDefaults.standard.set(false, forKey: "FullScreen") }
     }
 
-    func controlTextDidChange(_ notification: Notification) { primary.isEnabled = validAddress(address) }
-
     @objc func forget() {
         let alert = NSAlert()
         alert.messageText = "Forget Desktop?"
@@ -96,35 +96,49 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
             guard result == .alertSecondButtonReturn else { return }
             guard Desktop.forget() else { self.failure(9, retry: #selector(self.forget)); return }
             self.saved = nil
-            self.field.stringValue = ""
             UserDefaults.standard.removeObject(forKey: "Display")
-            self.home()
+            self.discover()
         }
     }
 
-    @objc func pair() {
-        guard link == nil, validAddress(address) else { return }
-        start(address, credentials: nil)
+    @objc func discover() {
+        searching(offline: false)
+        start(.discover)
     }
 
-    @objc func approve() {
-        guard let link, link.pairing, comparisonState.approve() else { return }
-        guard link.send(9, 1) else { failure(2); return }
-        primary.isEnabled = false
+    @objc func pair(_ button: NSButton) {
+        guard button.window === small, let candidate = button.cell?.representedObject as? Candidate else { return }
+        start(.pair(candidate))
     }
 
     @objc func connect() {
-        guard let saved, link == nil else { return }
-        start(saved.address, credentials: saved.credentials)
+        if let saved { start(.connect(saved)) }
     }
 
-    private func start(_ name: String, credentials: Data?) {
-        if !streaming { pending(name) }
-        link = Link(address: name, credentials: credentials) { [weak self] sender, event in
+    private func start(_ request: Link.Request) {
+        guard link == nil else { return }
+        switch request {
+        case .discover: break
+        case let .pair(candidate): pending("Connecting to \(candidate.name)…")
+        case let .connect(desktop):
+            if !streaming { pending("Connecting to \(desktop.address)…") }
+        }
+        link = Link(request) { [weak self] sender, event in
             guard let self, self.link === sender else { return }
             self.receive(event, sender)
         }
-        if link == nil { failure(2, pairing: credentials == nil) }
+        if link == nil { failure(2, request: request) }
+    }
+
+    private func found(_ choices: [Candidate], offline: Bool = false) {
+        link?.stop()
+        link = nil
+        if choices.isEmpty {
+            searching(offline: offline)
+            watchdog = after(3) { self.start(.discover) }
+        } else {
+            choose(choices)
+        }
     }
 
     private func after(_ seconds: Double, _ body: @escaping () -> Void) -> Timer {
@@ -135,17 +149,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
 
     private func receive(_ event: Link.Event, _ sender: Link) {
         switch event {
-        case .code(let code):
-            guard sender.pairing, comparisonState.show(code) else { failure(5); return }
-            comparison(code)
-            watchdog = after(120) { self.failure(6) }
+        case let .snapshot(text):
+            guard case .discover = sender.request, let choices = Candidate.snapshot(text) else { failure(2); return }
+            found(choices)
+        case .awaitingApproval:
+            guard case let .pair(candidate) = sender.request else { failure(5); return }
+            pending("Approve on \(candidate.name)", detail: "Choose Allow in the Lumen notification.")
+        case .committing:
+            pending("Pairing…", cancel: false)
         case .paired(let credentials):
-            guard sender.pairing, comparisonState.canSave() else { failure(6); return }
-            let desktop = Desktop(address: address, credentials: credentials)
+            guard case let .pair(candidate) = sender.request else { failure(5); return }
+            let desktop = candidate.paired(credentials)
             do { try desktop.save() } catch { failure(9); return }
             saved = desktop
             UserDefaults.standard.removeObject(forKey: "Display")
-            cancel()
+            stop()
+            connect()
         case .admitted(let size):
             dimensions = size
             watchDecoder()
@@ -179,7 +198,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         case .unavailable(let feature): disable(feature)
         case .cursor(let shape): screen.setCursor(shape)
         case .lost(let reason):
-            if streaming && (reason == 1 || reason == 2) { recover(reason) }
+            if case .discover = sender.request, reason == 1 { found([], offline: true) }
+            else if streaming && (reason == 1 || reason == 2) { recover(reason) }
             else { failure(reason) }
         }
     }
@@ -251,7 +271,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
         unavailable.removeAll()
         watchdog?.invalidate()
         watchdog = nil
-        comparisonState = .waiting
         lastFrame = nil
         deferredFrame = nil
         link?.stop()
@@ -293,43 +312,45 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldD
     }
 
     @objc func cancel() {
+        guard link?.mayCancel() != false else { return }
         finish()
-        if loadFailed { small.orderOut(nil) }
-        else { home() }
+        if let saved, !loadFailed { home(saved) }
+        else { small.orderOut(nil) }
     }
 
-    @objc func replace() {
-        if let saved { field.stringValue = saved.address }
-        entry()
-    }
-
-    private func failure(_ reason: UInt32, pairing: Bool = false, retry: Selector? = nil) {
-        let adding = pairing || link?.pairing == true
+    private func failure(_ reason: UInt32, retry: Selector? = nil, request: Link.Request? = nil) {
+        let attempt = request ?? link?.request
         finish()
-        if reason == 5 || reason == 6 {
-            entry(reason == 5 ? "Pairing declined" : "Pairing expired")
-            return
+        var candidate: Candidate?
+        var action = loadFailed ? #selector(restore) : #selector(connect)
+        switch attempt {
+        case .discover: action = #selector(discover)
+        case let .pair(choice):
+            candidate = choice
+            action = #selector(pair(_:))
+        default: break
         }
         let issue: (String, String)
         switch reason {
         case 1: issue = ("Tailscale unavailable", "Connect to Tailscale, then retry.")
         case 3: issue = ("Another session is open", "")
-        case 4: issue = ("Desktop identity changed", "Verify the desktop before pairing again.")
+        case 4: issue = ("Desktop identity changed", "Pair again only if you expected this change.")
+        case 5: issue = ("Pairing declined", "")
+        case 6: issue = ("Pairing expired", "Make sure the desktop is unlocked, then retry.")
         case 7: issue = ("Desktop display unavailable", "")
         case 8: issue = ("HEVC video decoder unavailable", "")
         case 9: issue = ("Keychain unavailable", "Check access to your login keychain.")
         case 10: issue = ("Metal display unavailable", "")
         default: issue = ("Desktop unreachable", "Check that both devices are on Tailscale.")
         }
-        clear(menu: saved != nil && reason != 4 && !adding)
-        label(adding ? address : saved?.address ?? "Lumen", y: 145)
+        clear(menu: saved != nil && reason != 4 && candidate == nil)
+        label(candidate?.name ?? saved?.address ?? "Lumen", y: 145)
         label(issue.0, y: 107, size: 13, color: .systemRed)
         label(issue.1, y: 82, size: 12, color: .secondaryLabelColor)
         if reason == 4 {
-            buttons("Pair Again…", #selector(replace))
+            buttons("Pair Again…", #selector(discover))
         } else {
-            let retryConnection = adding ? #selector(pair) : #selector(connect)
-            buttons("Retry", retry ?? (loadFailed ? #selector(restore) : retryConnection))
+            buttons("Retry", retry ?? action, candidate: candidate)
         }
     }
 }

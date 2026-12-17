@@ -17,6 +17,7 @@ use tokio::time::timeout;
 
 pub mod clipboard;
 pub mod pair;
+pub mod tailnet;
 
 pub const SERVER_NAME: &str = "lumen.invalid";
 const ALPN: &[u8] = b"lumen/1";
@@ -33,7 +34,7 @@ pub struct Identity {
 pub fn check_path(local: IpAddr, peer: IpAddr) -> io::Result<()> {
 	let tailnet = |addr: IpAddr| match addr {
 		IpAddr::V4(ip) => matches!(ip.octets(), [100, 64..=127, ..]),
-		IpAddr::V6(ip) => matches!(ip.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
+		IpAddr::V6(ip) => matches!(ip.segments(), [0xfd7a, 0x115c, 0xa1e0, fourth, ..] if fourth != 0xb1a),
 	};
 	if local.is_ipv4() == peer.is_ipv4()
 		&& ((local.is_loopback() && peer.is_loopback()) || (tailnet(local) && tailnet(peer)))
@@ -103,6 +104,11 @@ fn transport() -> TransportConfig {
 	config
 }
 
+fn endpoint(local: SocketAddr) -> io::Result<Endpoint> {
+	let socket = tailnet::socket(local, socket2::Type::DGRAM)?;
+	Endpoint::new(Default::default(), None, socket.into(), Arc::new(quinn::TokioRuntime))
+}
+
 /// One bound address. Only the currently enrolled peer can open a session.
 pub struct Listener {
 	endpoint: Endpoint,
@@ -119,17 +125,24 @@ impl Listener {
 	) -> io::Result<Self> {
 		check_path(local.ip(), peer)?;
 		let mut listener = Self {
-			endpoint: Endpoint::client(local)?,
+			endpoint: endpoint(local)?,
 			peer,
 			pin: None,
 		};
-		listener.set_pin(identity, pin.into())?;
+		listener.set_pin(identity, peer, pin.into())?;
 		Ok(listener)
 	}
 
 	/// The caller closes any admitted session before changing the pin. An in-flight
 	/// request borrows this listener and must have been discarded first.
-	pub fn set_pin(&mut self, identity: &Identity, pin: Option<CertificateDer<'static>>) -> io::Result<()> {
+	pub fn set_pin(
+		&mut self,
+		identity: &Identity,
+		peer: IpAddr,
+		pin: Option<CertificateDer<'static>>,
+	) -> io::Result<()> {
+		check_path(self.local_addr()?.ip(), peer)?;
+		self.peer = peer;
 		self.endpoint.set_server_config(None);
 		// Pending Incoming objects retain the configuration from when they arrived.
 		let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -181,6 +194,10 @@ pub struct Request<'a> {
 }
 
 impl Request<'_> {
+	pub fn address(&self) -> SocketAddr {
+		self.connection.remote_address()
+	}
+
 	pub fn peer_certificate(&self) -> &CertificateDer<'static> {
 		self.pin
 	}
@@ -230,7 +247,7 @@ pub async fn connect(
 	let mut limits = transport();
 	limits.keep_alive_interval(Some(Duration::from_secs(1)));
 	config.transport_config(Arc::new(limits));
-	let endpoint = Endpoint::client((local, 0).into())?;
+	let endpoint = endpoint((local, 0).into())?;
 	timeout(SETUP_TIMEOUT, async {
 		let connection = endpoint
 			.connect_with(config, host, SERVER_NAME)

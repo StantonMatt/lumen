@@ -10,17 +10,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
-use lumen_protocol::{Identity, pair};
+use lumen_protocol::{Identity, Listener, pair, tailnet};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::{ShutdownReason, state::write_private};
 
-type Pin = Option<CertificateDer<'static>>;
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct Grant {
+	pub ip: IpAddr,
+	pub node: String,
+	pub certificate: Vec<u8>,
+}
+type Pin = Option<Grant>;
 pub(crate) type Update = (Pin, oneshot::Sender<io::Result<()>>);
-type Registration = (Arc<Identity>, Pin, mpsc::Receiver<Update>);
+type Registration = (Arc<Identity>, Listener, Option<String>, mpsc::Receiver<Update>);
 
 fn socket_path() -> io::Result<PathBuf> {
 	dirs::runtime_dir()
@@ -31,7 +37,7 @@ fn socket_path() -> io::Result<PathBuf> {
 fn identity(dir: &Path) -> io::Result<Identity> {
 	let key = dir.join("host.key");
 	let cert = dir.join("host.der");
-	if !cert.try_exists()? && !dir.join("client.der").try_exists()? {
+	if !cert.try_exists()? && !dir.join("client.der").try_exists()? && !dir.join("paired.toml").try_exists()? {
 		let host = pair::generate_identity()?;
 		write_private(&key, host.key.secret_der())?;
 		write_private(&cert, &host.certificate)?;
@@ -43,21 +49,55 @@ fn identity(dir: &Path) -> io::Result<Identity> {
 	})
 }
 
-pub fn serve(
-	local: SocketAddr,
-	peer: IpAddr,
-	state_dir: &Path,
-	shutdown: ShutdownManager<ShutdownReason>,
-) -> io::Result<Registration> {
-	start(pair::Listener::bind(local, peer)?, state_dir, socket_path()?, shutdown)
+fn load(path: &Path, allowed: Option<IpAddr>) -> io::Result<Pin> {
+	match fs::read_to_string(path) {
+		Ok(data) => {
+			let grant: Grant = toml::from_str(&data).map_err(Error::other)?;
+			Ok(Some(grant).filter(|g| allowed.is_none_or(|ip| ip == g.ip)))
+		},
+		Err(e) if e.kind() == ErrorKind::NotFound => {
+			let legacy = path.with_file_name("client.der");
+			if let Some(ip) = allowed
+				&& legacy.try_exists()?
+			{
+				return Ok(Some(Grant {
+					ip,
+					node: String::new(),
+					certificate: fs::read(legacy)?,
+				}));
+			}
+			Ok(None)
+		},
+		Err(e) => Err(e),
+	}
 }
 
-fn start(
-	listener: pair::Listener,
+pub fn serve(
+	local: SocketAddr,
+	allowed: Option<IpAddr>,
 	state_dir: &Path,
-	socket: PathBuf,
+	desktop: Arc<Mutex<()>>,
 	shutdown: ShutdownManager<ShutdownReason>,
 ) -> io::Result<Registration> {
+	let listener = pair::bind(local)?;
+	let socket = socket_path()?;
+	let dir = state_dir.join("native");
+	let path = dir.join("paired.toml");
+	let host = Arc::new(identity(&dir)?);
+	let pin = load(&path, allowed)?;
+	let peer = pin.as_ref().map_or(local.ip(), |g| g.ip);
+	let mut node = None;
+	let quic = Listener::bind(
+		local,
+		&host,
+		peer,
+		pin.map(|grant| {
+			if !grant.node.is_empty() {
+				node = Some(grant.node);
+			}
+			CertificateDer::from(grant.certificate)
+		}),
+	)?;
 	let delay = shutdown.delay_shutdown_token().map_err(|_| ErrorKind::Interrupted)?;
 	if fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
 		&& std::os::unix::net::UnixStream::connect(&socket).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
@@ -66,29 +106,31 @@ fn start(
 	}
 	let control = UnixListener::bind(&socket)?;
 	fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
-	let dir = state_dir.join("native");
-	let host = Arc::new(identity(&dir)?);
-	let path = dir.join("client.der");
-	let pin = match fs::read(&path) {
-		Ok(der) => Some(der.into()),
-		Err(e) if e.kind() == ErrorKind::NotFound => None,
-		Err(e) => return Err(e),
-	};
 	let (pins, updates) = mpsc::channel(1);
 	let identity = host.clone();
 	tokio::spawn(async move {
 		let _delay = delay;
-		let task = run(listener, &identity, control, &path, pins);
+		let task = run(&listener, allowed, &identity, control, &path, pins, &desktop);
+		// SO_BINDTODEVICE retains the old ifindex when tailscaled recreates its TUN.
+		let detached = async {
+			loop {
+				tokio::time::sleep(Duration::from_secs(5)).await;
+				if !matches!(socket2::SockRef::from(&listener).device(), Ok(Some(name)) if name == b"tailscale0") {
+					break;
+				}
+			}
+		};
 		tokio::select! {
 			biased;
 			_ = shutdown.wait_shutdown_triggered() => {},
+			_ = detached => {},
 			result = task => if let Err(e) = result {
 				tracing::error!("Native pairing stopped: {e}");
 			},
 		}
 		let _ = fs::remove_file(socket);
 	});
-	Ok((host, pin, updates))
+	Ok((host, quic, node, updates))
 }
 
 // The desktop and Mac must not see success until the listener has drained
@@ -96,12 +138,20 @@ fn start(
 async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin) -> io::Result<()> {
 	let slot = pins.reserve().await.map_err(|_| ErrorKind::BrokenPipe)?;
 	let dir = fs::File::open(path.parent().unwrap())?;
-	if let Some(cert) = &pin {
-		write_private(path, cert)?;
-	} else if let Err(e) = fs::remove_file(path)
-		&& e.kind() != ErrorKind::NotFound
-	{
-		return Err(e);
+	let legacy = path.with_file_name("client.der");
+	if let Some(grant) = &pin {
+		write_private(path, toml::to_string(grant).map_err(Error::other)?.as_bytes())?;
+		if legacy.exists() {
+			let _ = fs::remove_file(legacy);
+		}
+	} else {
+		for file in [legacy.as_path(), path] {
+			if let Err(e) = fs::remove_file(file)
+				&& e.kind() != ErrorKind::NotFound
+			{
+				return Err(e);
+			}
+		}
 	}
 	let synced = dir.sync_all();
 	let (applied, done) = oneshot::channel();
@@ -111,38 +161,99 @@ async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin) -> io::Resul
 }
 
 async fn run(
-	listener: pair::Listener,
+	listener: &TcpListener,
+	allowed: Option<IpAddr>,
 	host: &Identity,
 	control: UnixListener,
 	path: &Path,
 	pins: mpsc::Sender<Update>,
+	desktop: &Mutex<()>,
 ) -> io::Result<()> {
+	let local = listener.local_addr()?.ip();
 	loop {
-		// The local prompt and its reply belong to this TLS connection only.
 		let (offer, mut waiting) = oneshot::channel();
 		let mut prompt = None;
+		let (started, mut active) = oneshot::channel();
 		let result = {
-			let attempt = listener.request(
-				host,
-				async |code| {
-					let (tx, rx) = oneshot::channel::<UnixStream>();
-					let _ = offer.send(tx);
-					let (mut input, output) = rx.await.map_err(Error::other)?.into_split();
-					prompt.insert(output).write_all(code.as_bytes()).await?;
-					if input.read_u8().await? != b'Y' {
-						return Ok(None);
-					}
-					Ok(Some(async move {
-						let _ = input.read_u8().await;
-					}))
-				},
-				|pin| change(path, &pins, Some(pin)),
-			);
+			let attempt = async {
+				let Some((mut tcp, addr)) = crate::webserver::accept(listener).await else {
+					return Ok(());
+				};
+				let _ = started.send(());
+				if allowed.is_some_and(|ip| ip != addr.ip()) {
+					return Err(ErrorKind::PermissionDenied.into());
+				}
+				let peer = tailnet::identify(local, addr, "tcp").await?;
+				if !pair::enrolling(&mut tcp).await? {
+					return Ok(());
+				}
+				let replacing = path.try_exists()? || path.with_file_name("client.der").try_exists()?;
+				let mut reservation = None;
+				pair::request(
+					tcp,
+					host,
+					async || {
+						// Remote input must never be able to approve another device.
+						let Ok(permit) = desktop.try_lock() else {
+							return Ok(None);
+						};
+						reservation = Some(permit);
+						let (tx, rx) = oneshot::channel::<UnixStream>();
+						let _ = offer.send(tx);
+						let mut cli = tokio::select! {
+							biased;
+							cli = rx => Some(cli.map_err(Error::other)?),
+							allow = crate::notice::approve(&peer.name, replacing) => {
+								if !allow { return Ok(None); }
+								None
+							}
+						};
+						let mut input = None;
+						if let Some(stream) = cli.take() {
+							let (mut read, write) = stream.into_split();
+							let out = prompt.insert(write);
+							out.write_u8(peer.name.len() as u8).await?;
+							out.write_all(peer.name.as_bytes()).await?;
+							if read.read_u8().await? != b'Y' {
+								return Ok(None);
+							}
+							input = Some(read);
+						}
+						Ok(Some(async move {
+							if let Some(mut cli) = input {
+								let _ = cli.read_u8().await;
+							} else {
+								std::future::pending().await
+							}
+						}))
+					},
+					async || {
+						if peer != tailnet::identify(local, addr, "tcp").await? {
+							return Err(ErrorKind::PermissionDenied.into());
+						}
+						Ok(())
+					},
+					async |cert| {
+						let grant = Grant {
+							ip: addr.ip(),
+							node: peer.id.clone(),
+							certificate: cert,
+						};
+						change(path, &pins, Some(grant)).await
+					},
+				)
+				.await
+			};
 			tokio::pin!(attempt);
+			let mut pending = false;
 			loop {
 				let (mut cli, _) = tokio::select! {
+					biased;
 					result = &mut attempt => break result,
+					_ = &mut active, if !pending => { pending = true; continue; }
 					stream = control.accept() => stream?,
+					// Never queue a second approval behind an outstanding request.
+					_ = crate::webserver::accept(listener), if pending => continue,
 				};
 				match tokio::time::timeout(Duration::from_secs(1), cli.read_u8()).await {
 					Ok(Ok(b'P')) => match waiting.try_recv() {
@@ -150,13 +261,13 @@ async fn run(
 							let _ = tx.send(cli);
 						},
 						Err(_) => {
-							let _ = cli.write_u8(b'-').await;
+							let _ = cli.write_u8(0).await;
 						},
 					},
 					Ok(Ok(b'U')) => {
 						let result = change(path, &pins, None).await;
 						if let Err(e) = &result {
-							tracing::error!("Could not revoke the native client: {e}");
+							tracing::error!("Could not revoke the native client: {e}")
 						}
 						let _ = cli.write_u8(if result.is_ok() { b'Y' } else { b'N' }).await;
 						break Err(ErrorKind::ConnectionAborted.into());
@@ -184,7 +295,7 @@ fn invoke(unpair: bool) -> io::Result<()> {
 		let mut cli = std::os::unix::net::UnixStream::connect(&path)?;
 		cli.write_all(if unpair { b"U" } else { b"P" })?;
 		cli.read_exact(&mut reply)?;
-		if unpair || reply[0] != b'-' || std::time::Instant::now() >= deadline {
+		if unpair || reply[0] != 0 || std::time::Instant::now() >= deadline {
 			break cli;
 		}
 		if !waiting {
@@ -193,15 +304,15 @@ fn invoke(unpair: bool) -> io::Result<()> {
 		}
 		std::thread::sleep(Duration::from_millis(500));
 	};
-	if !unpair && reply[0].is_ascii_digit() {
-		let mut code = [reply[0]; 6];
-		cli.read_exact(&mut code[1..])?;
-		if !code.iter().all(u8::is_ascii_digit) {
+	if !unpair && (1..=63).contains(&reply[0]) {
+		let mut name = vec![0; reply[0] as usize];
+		cli.read_exact(&mut name)?;
+		if !name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
 			return Err(ErrorKind::InvalidData.into());
 		}
 		eprintln!(
-			"Compare {} with the Mac. If the codes match, type yes to pair and replace any previous Mac.",
-			String::from_utf8_lossy(&code)
+			"Allow {} to view and control your desktop, hear audio and share clipboard text? Type yes to pair and replace any previous Mac.",
+			String::from_utf8_lossy(&name)
 		);
 		// The command exits on cancellation or expiry even while waiting for input.
 		let mut answer = cli.try_clone()?;
@@ -214,7 +325,7 @@ fn invoke(unpair: bool) -> io::Result<()> {
 	}
 	match reply[0] {
 		b'Y' => Ok(()),
-		b'-' => Err(Error::other("No Mac is waiting for approval")),
+		0 => Err(Error::other("No Mac is waiting for approval")),
 		_ => Err(Error::other("Pairing change did not complete")),
 	}
 }
@@ -239,104 +350,45 @@ pub fn command(unpair: bool) -> ExitCode {
 		},
 	}
 }
-
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::net::Ipv4Addr;
-
-	async fn issue(socket: &Path, request: u8) -> UnixStream {
-		let mut cli = UnixStream::connect(socket).await.unwrap();
-		cli.write_u8(request).await.unwrap();
-		cli
-	}
 
 	#[tokio::test]
-	async fn only_two_matches_replace_the_pin_and_unpair_cancels_pending_requests() {
-		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-		let listener = pair::Listener::bind((ip, 0).into(), ip).unwrap();
-		let addr = listener.local_addr().unwrap();
+	async fn legacy_pins_need_their_configured_peer_and_never_revive_after_unpair() {
 		let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-		fs::create_dir(&root).unwrap();
-		let path = root.join("native/client.der");
-		let socket = root.join("pair.sock");
-		let shutdown = ShutdownManager::new();
-		let (host, initial, mut updates) = start(listener, &root, socket.clone(), shutdown.clone()).unwrap();
-		assert_eq!(identity(&root.join("native")).unwrap().certificate, host.certificate);
-		assert!(initial.is_none());
-		let mut current = initial;
-		assert_eq!(issue(&socket, b'P').await.read_u8().await.unwrap(), b'-');
-
-		for (desktop, mac) in [(true, true), (true, false), (false, true)] {
-			let mut prompt = None;
-			let attempt = pair::enroll(ip, addr, async |code| {
-				let cli = prompt.insert(issue(&socket, b'P').await);
-				let mut digits = [0; 6];
-				cli.read_exact(&mut digits).await.unwrap();
-				assert!(digits.iter().all(u8::is_ascii_digit) && digits == code.as_bytes());
-				cli.write_u8(if desktop { b'Y' } else { b'N' }).await.unwrap();
-				mac
-			});
-			let result = {
-				tokio::pin!(attempt);
-				if desktop && mac {
-					let (pin, applied) = tokio::select! {
-						update = updates.recv() => update.unwrap(),
-						_ = &mut attempt => panic!("enrollment finished before pin change"),
-					};
-					assert!(
-						tokio::time::timeout(Duration::from_millis(10), &mut attempt)
-							.await
-							.is_err()
-					);
-					current = pin;
-					applied.send(Ok(())).unwrap();
-				}
-				attempt.await
+		let path = root.join("paired.toml");
+		let host = identity(&root).unwrap();
+		let ip = "100.64.0.3".parse().unwrap();
+		write_private(&root.join("client.der"), b"old").unwrap();
+		assert!(load(&path, None).unwrap().is_none());
+		assert_eq!(load(&path, Some(ip)).unwrap().unwrap().certificate, b"old");
+		let (tx, mut updates) = mpsc::channel(1);
+		for pin in [
+			Some(Grant {
+				ip,
+				node: "node".into(),
+				certificate: b"new".to_vec(),
+			}),
+			None,
+		] {
+			let revoke = pin.is_none();
+			let mut operation = std::pin::pin!(change(&path, &tx, pin));
+			let (grant, applied) = tokio::select! {
+				change = &mut operation => panic!("finished before listener update: {change:?}"),
+				update = updates.recv() => update.unwrap(),
 			};
-			let status = prompt.unwrap().read_u8().await.unwrap();
-			if desktop && mac {
-				let (client, server) = result.unwrap();
-				assert_eq!(status, b'Y');
-				assert_eq!(server, host.certificate);
-				assert_eq!(current.as_ref(), Some(&client.certificate));
-			} else {
-				assert_eq!(status, b'N');
-				assert!(result.is_err() && updates.is_empty());
+			assert_eq!(grant.is_none(), revoke);
+			let saved = load(&path, Some(ip)).unwrap();
+			assert_eq!(saved.is_none(), revoke);
+			if let Some(saved) = saved {
+				assert_eq!(saved.certificate, b"new");
+				assert!(load(&path, Some("100.64.0.4".parse().unwrap())).unwrap().is_none());
 			}
-			assert_eq!(fs::read(&path).unwrap(), current.as_ref().unwrap().as_ref());
-		}
-		let dropped = pair::enroll(ip, addr, async |_| {
-			let mut cli = issue(&socket, b'P').await;
-			cli.read_exact(&mut [0; 6]).await.unwrap();
-			cli.write_u8(b'Y').await.unwrap();
-			drop(cli);
-			true
-		})
-		.await;
-		assert!(dropped.is_err() && updates.is_empty());
-		let mut stale = None;
-		let result = pair::enroll(ip, addr, async |_| {
-			let mut code = [0; 6];
-			stale
-				.insert(issue(&socket, b'P').await)
-				.read_exact(&mut code)
-				.await
-				.unwrap();
-			let mut revoke = issue(&socket, b'U').await;
-			let (pin, applied) = updates.recv().await.unwrap();
-			assert!(pin.is_none() && !path.exists());
 			applied.send(Ok(())).unwrap();
-			assert_eq!(revoke.read_u8().await.unwrap(), b'Y');
-			true
-		})
-		.await;
-		assert!(result.is_err());
-		assert_eq!(stale.unwrap().read_u8().await.unwrap(), b'N');
-		assert!(!path.exists());
-		shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
-		shutdown.wait_shutdown_complete().await;
-		assert!(!socket.exists() && updates.recv().await.is_none());
+			operation.await.unwrap();
+		}
+		assert_eq!(identity(&root).unwrap().certificate, host.certificate);
 		fs::remove_dir_all(root).unwrap();
 	}
 }

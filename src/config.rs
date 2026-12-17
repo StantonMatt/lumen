@@ -10,7 +10,7 @@ pub struct Config {
 	pub name: String,
 	/// Address to listen on. `::` listens on IPv4 and IPv6.
 	pub address: String,
-	/// Exact client address on the tailnet. Absent keeps native sessions disabled.
+	/// Optional additional restriction to one exact Tailscale client address.
 	pub native_peer: Option<std::net::IpAddr>,
 	/// Total native stream rate ceiling, in bits per second.
 	pub native_bitrate: usize,
@@ -43,7 +43,7 @@ impl Default for Config {
 			native_bitrate: 5_000_000,
 			port: 49989,
 			rtsp_port: None,
-			output: "DP-4".to_string(),
+			output: String::new(),
 			fec_percentage: 20,
 			encrypt_video: true,
 			max_packet_size: 0,

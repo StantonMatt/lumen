@@ -1,7 +1,7 @@
 import AppKit
 import Security
 
-func validAddress(_ value: String) -> Bool {
+private func tailnetIP(_ value: String) -> Bool {
     guard !value.isEmpty, !value.utf8.contains(0) else { return false }
     var v4 = in_addr(), v6 = in6_addr()
     if inet_pton(AF_INET, value, &v4) == 1 {
@@ -10,6 +10,11 @@ func validAddress(_ value: String) -> Bool {
     if inet_pton(AF_INET6, value, &v6) == 1 {
         return withUnsafeBytes(of: v6) { $0.starts(with: [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]) }
     }
+    return false
+}
+
+func validAddress(_ value: String) -> Bool {
+    if tailnetIP(value) { return true }
     let name = value.hasSuffix(".") ? value.dropLast() : value[...]
     return name.utf8.count <= 253 && name.contains(where: \.isLetter)
         && name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
@@ -18,32 +23,45 @@ func validAddress(_ value: String) -> Bool {
         }
 }
 
-// The timer updates the UI. The clock also covers a suspended app or a sleeping Mac.
-enum Comparison {
-    case waiting, visible(ContinuousClock.Instant), approved(ContinuousClock.Instant)
+struct Candidate {
+    let name: String
+    let token: String
 
-    mutating func show(_ code: String, at now: ContinuousClock.Instant = .now) -> Bool {
-        guard case .waiting = self, code.utf8.count == 6,
-              code.utf8.allSatisfy({ (48...57).contains($0) }) else { return false }
-        self = .visible(now + .seconds(120))
-        return true
+    init?(_ token: String) {
+        let parts = token.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 3, let name = parts.first, (1...63).contains(name.utf8.count),
+              name.first != "-", name.last != "-",
+              name.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }),
+              (1...96).contains(parts[1].utf8.count),
+              parts[1].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              tailnetIP(String(parts[2])) else { return nil }
+        self.name = String(name)
+        self.token = token
     }
 
-    mutating func approve(at now: ContinuousClock.Instant = .now) -> Bool {
-        guard case let .visible(expiry) = self, now < expiry else { return false }
-        self = .approved(expiry)
-        return true
+    static func snapshot(_ text: String) -> [Candidate]? {
+        if text.isEmpty { return [] }
+        let rows = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let choices = rows.compactMap { Candidate(String($0)) }
+        guard choices.count == rows.count, Set(choices.map(\.name)).count == rows.count else { return nil }
+        return choices
     }
 
-    func canSave(at now: ContinuousClock.Instant = .now) -> Bool {
-        guard case let .approved(expiry) = self else { return false }
-        return now < expiry
+    func paired(_ credentials: Data) -> Desktop {
+        Desktop(address: name, credentials: credentials, target: token)
     }
 }
 
 struct Desktop: Codable {
     let address: String
     let credentials: Data
+    let target: String?
+
+    var valid: Bool {
+        guard !credentials.isEmpty else { return false }
+        if let target { return Candidate(target)?.name == address }
+        return validAddress(address)
+    }
 
     // Replace the entire record in one update, so a failed re-pair keeps the old pin.
     private static let key: [CFString: Any] = [
@@ -57,12 +75,12 @@ struct Desktop: Codable {
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let bytes = result as? Data else { throw CocoaError(.fileReadNoPermission) }
         let desktop = try JSONDecoder().decode(Self.self, from: bytes)
-        guard validAddress(desktop.address), !desktop.credentials.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        guard desktop.valid else { throw CocoaError(.fileReadCorruptFile) }
         return desktop
     }
 
     func save() throws {
-        guard validAddress(address), !credentials.isEmpty else { throw CocoaError(.fileWriteUnknown) }
+        guard valid else { throw CocoaError(.fileWriteUnknown) }
         let bytes = try JSONEncoder().encode(self)
         var status = SecItemUpdate(Self.key as CFDictionary, [kSecValueData: bytes] as CFDictionary)
         if status == errSecItemNotFound {

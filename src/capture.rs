@@ -24,6 +24,7 @@ use wayland_client::protocol::{wl_output, wl_registry};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_plasma::fake_input::client::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
+use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1::{self, KdeOutputOrderV1};
 use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_stream_unstable_v1::{
 	self as stream_v1, ZkdeScreencastStreamUnstableV1,
 };
@@ -129,6 +130,7 @@ pub(crate) struct Wayland {
 	pub fake_input: Option<OrgKdeKwinFakeInput>,
 	xdg_outputs: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
 	pub outputs: Vec<Output>,
+	primary: Option<String>,
 	/// KWin's answer to `stream_output`: the PipeWire node, or why it failed.
 	node: Option<Result<u32, String>>,
 }
@@ -149,6 +151,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Wayland {
 		} = event
 		{
 			match interface.as_str() {
+				"kde_output_order_v1" => {
+					registry.bind::<KdeOutputOrderV1, _, _>(name, 1, qh, ());
+				},
 				"wl_output" if version >= 4 => {
 					let wl_output = registry.bind::<wl_output::WlOutput, _, _>(name, 4, qh, ());
 					state.outputs.push(Output {
@@ -166,6 +171,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Wayland {
 				"zxdg_output_manager_v1" if version >= 2 => state.xdg_outputs = Some(registry.bind(name, 2, qh, ())),
 				_ => {},
 			}
+		}
+	}
+}
+
+impl Dispatch<KdeOutputOrderV1, ()> for Wayland {
+	fn event(
+		state: &mut Self,
+		_: &KdeOutputOrderV1,
+		event: kde_output_order_v1::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let kde_output_order_v1::Event::Output { output_name } = event {
+			state.primary.get_or_insert(output_name);
 		}
 	}
 }
@@ -263,11 +283,33 @@ pub(crate) fn connect(
 	}
 	// The second roundtrip gets the outputs' names, modes and positions.
 	queue.roundtrip(&mut state).map_err(error)?;
-	let index = state.outputs.iter().position(|o| o.name == name).ok_or_else(|| {
-		let names: Vec<&str> = state.outputs.iter().map(|o| o.name.as_str()).collect();
-		format!("No output named {name}; there are {names:?}")
-	})?;
+	let index = if name.is_empty() {
+		state
+			.outputs
+			.iter()
+			.enumerate()
+			.filter(|(_, o)| !o.name.is_empty() && o.size.0 > 0 && o.size.1 > 0)
+			.max_by_key(|(_, o)| {
+				(
+					Some(&o.name) == state.primary.as_ref(),
+					u64::from(o.size.0) * u64::from(o.size.1),
+				)
+			})
+			.map(|(i, _)| i)
+			.ok_or("No active outputs")?
+	} else {
+		state.outputs.iter().position(|o| o.name == name).ok_or_else(|| {
+			let names: Vec<&str> = state.outputs.iter().map(|o| o.name.as_str()).collect();
+			format!("No output named {name}; there are {names:?}")
+		})?
+	};
 	Ok((connection, queue, state, index))
+}
+
+/// Resolve the default once so input and capture always target the same connector.
+pub fn default_output() -> Result<String, String> {
+	let (_, _, mut state, index) = connect("", false)?;
+	Ok(state.outputs.swap_remove(index).name)
 }
 
 /// The current width, height and refresh rate of the output named `name`.
@@ -293,7 +335,7 @@ impl Screencast {
 	pub fn start(output: &str, cursor: Option<CursorSender>) -> Result<Self, String> {
 		let (connection, mut queue, mut state, index) = connect(output, false)?;
 		let screencast = state.screencast.clone().ok_or(
-			"KWin did not offer zkde_screencast_unstable_v1: add the lumen .desktop file from the README, then log \
+			"KWin did not offer zkde_screencast_unstable_v1: run ./install.sh, then log \
 			 out and in (or set KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 for KWin)",
 		)?;
 		let Output { wl_output, size, .. } = state.outputs[index].clone();

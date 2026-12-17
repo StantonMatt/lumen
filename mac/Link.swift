@@ -5,25 +5,45 @@ import Synchronization
 // Rust calls back serially on its worker. Only that worker submits video.
 // The main thread owns the handle and checks the sender before consuming events.
 final class Link {
+    enum Request {
+        case discover, pair(Candidate), connect(Desktop)
+    }
+
     enum Event {
-        case code(String), paired(Data), admitted(UInt32), frame(UInt32, CVPixelBuffer?)
+        case snapshot(String), awaitingApproval, committing, paired(Data), admitted(UInt32), frame(UInt32, CVPixelBuffer?)
         case submissionFailed, audio(Data), clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32)
     }
 
-    let pairing: Bool
+    let request: Request
     private var handle: UnsafeMutableRawPointer?
     private let decoder = Decoder()
+    // Exactly one of Cancel on the main thread and ACK on the worker wins.
+    private let decided = Atomic(false)
+    func mayCancel() -> Bool {
+        guard case .pair = request else { return true }
+        return !decided.exchange(true, ordering: .acquiringAndReleasing)
+    }
     private let disconnected = Atomic(false)
     private let frameLock = NSLock()
     private var pending: (UInt32, CVPixelBuffer)?
     private let receive: (Link, Event) -> Void
 
-    init?(address: String, credentials: Data?, receive: @escaping (Link, Event) -> Void) {
+    init?(_ request: Request, receive: @escaping (Link, Event) -> Void) {
         self.receive = receive
-        pairing = credentials == nil
+        self.request = request
+        let address: String
+        var credentials: Data?
+        switch request {
+        case .discover: address = ""
+        case let .pair(candidate): address = candidate.token
+        case let .connect(desktop):
+            address = desktop.target ?? desktop.address
+            credentials = desktop.credentials
+        }
         guard credentials?.isEmpty != true else { return nil }
         handle = (credentials ?? Data()).withUnsafeBytes { bytes in
-            lumen_start(address, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, { raw, kind, seq, data, count in
+            let pointer = bytes.isEmpty ? nil : bytes.bindMemory(to: UInt8.self).baseAddress
+            return lumen_start(address, pointer, bytes.count, { raw, kind, seq, data, count in
                 let link = Unmanaged<Link>.fromOpaque(raw!).takeUnretainedValue()
                 return link.event(kind, seq, UnsafeBufferPointer(start: data, count: count))
             }, Unmanaged.passUnretained(self).toOpaque())
@@ -63,10 +83,12 @@ final class Link {
 
     private func event(_ kind: UInt32, _ seq: UInt32, _ bytes: UnsafeBufferPointer<UInt8>) -> Int32 {
         switch kind {
-        case 1: post(.code(String(decoding: bytes, as: UTF8.self)))
+        case 1:
+            guard bytes.isEmpty else { post(.lost(2)); return -1 }
+            post(.awaitingApproval)
         case 2: post(.paired(Data(bytes)))
         case 3:
-            guard !pairing else { return -1 }
+            guard case .connect = request else { return -1 }
             decoder.dimensions = seq
             post(.admitted(seq))
         case 4:
@@ -79,6 +101,10 @@ final class Link {
             post(.lost(seq))
         case 8: post(.unavailable(seq))
         case 9: post(.cursor(Data(bytes)))
+        case 10: post(.snapshot(String(decoding: bytes, as: UTF8.self)))
+        case 11:
+            guard case .pair = request, !decided.exchange(true, ordering: .acquiringAndReleasing) else { return -1 }
+            post(.committing)
         default: return -1
         }
         return 0
