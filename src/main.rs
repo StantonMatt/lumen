@@ -5,6 +5,7 @@ mod capture;
 mod clients;
 mod config;
 mod crypto;
+mod enrollment;
 mod gpu;
 mod input;
 mod native;
@@ -30,6 +31,8 @@ use crate::session::manager::SessionManager;
 use crate::webserver::Webserver;
 
 const USAGE: &str = "Usage: lumen [--config <path>]   run the host (default config: ~/.config/lumen/config.toml)
+       lumen pair                 approve a Mac after comparing the codes
+       lumen unpair               revoke the paired Mac
        lumen pair <PIN>           give the running host the PIN a pairing client shows";
 
 /// Reasons for initiating a global shutdown.
@@ -45,6 +48,8 @@ pub enum ShutdownReason {
 fn main() -> ExitCode {
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	let config_path = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+		["pair"] => return enrollment::command(false),
+		["unpair"] => return enrollment::command(true),
 		["pair", pin] => return pair::send(pin),
 		[] => dirs::config_dir().unwrap_or_default().join("lumen/config.toml"),
 		["--config", path] => PathBuf::from(path),

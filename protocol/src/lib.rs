@@ -15,6 +15,8 @@ use quinn::rustls::{
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, ServerConfig, TransportConfig};
 use tokio::time::timeout;
 
+pub mod pair;
+
 pub const SERVER_NAME: &str = "lumen.invalid";
 const ALPN: &[u8] = b"lumen/1";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -52,10 +54,39 @@ fn check_leaf(connection: &Connection, pin: &CertificateDer<'_>) -> io::Result<(
 	let chain = connection
 		.peer_identity()
 		.and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok());
-	if chain.as_ref().and_then(|certs| certs.first()) != Some(pin) {
+	check_pin(chain.as_deref().and_then(|certs| certs.first()), pin)
+}
+
+fn check_pin(leaf: Option<&CertificateDer<'_>>, pin: &CertificateDer<'_>) -> io::Result<()> {
+	if leaf != Some(pin) {
 		return Err(Error::new(ErrorKind::PermissionDenied, "peer certificate changed"));
 	}
 	Ok(())
+}
+
+impl Identity {
+	fn server_tls(&self, pin: &CertificateDer<'_>, alpn: &[u8]) -> io::Result<rustls::ServerConfig> {
+		let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(pin)?))
+			.build()
+			.map_err(Error::other)?;
+		let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+			.with_client_cert_verifier(verifier)
+			.with_single_cert(vec![self.certificate.clone()], self.key.clone_key())
+			.map_err(Error::other)?;
+		tls.alpn_protocols = vec![alpn.to_vec()];
+		tls.send_tls13_tickets = 0;
+		Ok(tls)
+	}
+
+	fn client_tls(&self, pin: &CertificateDer<'_>, alpn: &[u8]) -> io::Result<rustls::ClientConfig> {
+		let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+			.with_root_certificates(roots(pin)?)
+			.with_client_auth_cert(vec![self.certificate.clone()], self.key.clone_key())
+			.map_err(Error::other)?;
+		tls.alpn_protocols = vec![alpn.to_vec()];
+		tls.resumption = rustls::client::Resumption::disabled();
+		Ok(tls)
+	}
 }
 
 fn transport() -> TransportConfig {
@@ -70,12 +101,11 @@ fn transport() -> TransportConfig {
 	config
 }
 
-/// One listener for a specific enrolled peer. The caller must supply addresses
-/// from the active tailnet and revoke this listener before replacing its pin.
+/// One bound address. Only the currently enrolled peer can open a session.
 pub struct Listener {
 	endpoint: Endpoint,
 	peer: IpAddr,
-	pin: CertificateDer<'static>,
+	pin: Option<CertificateDer<'static>>,
 }
 
 impl Listener {
@@ -83,25 +113,37 @@ impl Listener {
 		local: SocketAddr,
 		identity: &Identity,
 		peer: IpAddr,
-		pin: CertificateDer<'static>,
+		pin: impl Into<Option<CertificateDer<'static>>>,
 	) -> io::Result<Self> {
 		check_path(local.ip(), peer)?;
-		let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(&pin)?))
-			.build()
-			.map_err(Error::other)?;
-		let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-			.with_client_cert_verifier(verifier)
-			.with_single_cert(vec![identity.certificate.clone()], identity.key.clone_key())
-			.map_err(Error::other)?;
-		tls.alpn_protocols = vec![ALPN.to_vec()];
-		tls.send_tls13_tickets = 0;
-		let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(Error::other)?));
-		config.transport_config(Arc::new(transport())).migration(false);
-		Ok(Self {
-			endpoint: Endpoint::server(config, local)?,
+		let mut listener = Self {
+			endpoint: Endpoint::client(local)?,
 			peer,
-			pin,
-		})
+			pin: None,
+		};
+		listener.set_pin(identity, pin.into())?;
+		Ok(listener)
+	}
+
+	/// The caller closes any admitted session before changing the pin. An in-flight
+	/// request borrows this listener and must have been discarded first.
+	pub fn set_pin(&mut self, identity: &Identity, pin: Option<CertificateDer<'static>>) -> io::Result<()> {
+		self.endpoint.set_server_config(None);
+		// Pending Incoming objects retain the configuration from when they arrived.
+		let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+		while let std::task::Poll::Ready(Some(stale)) = std::pin::pin!(self.endpoint.accept()).poll(&mut cx) {
+			stale.ignore();
+		}
+		self.pin = None;
+		if let Some(leaf) = pin {
+			let tls = identity.server_tls(&leaf, ALPN)?;
+			let mut config =
+				ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(Error::other)?));
+			config.transport_config(Arc::new(transport())).migration(false);
+			self.endpoint.set_server_config(Some(config));
+			self.pin = Some(leaf);
+		}
+		Ok(())
 	}
 
 	pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -116,13 +158,11 @@ impl Listener {
 			return Err(ErrorKind::PermissionDenied.into());
 		}
 		timeout(SETUP_TIMEOUT, async {
+			let pin = self.pin.as_ref().ok_or(ErrorKind::PermissionDenied)?;
 			let connection = incoming.await?;
-			check_leaf(&connection, &self.pin)?;
+			check_leaf(&connection, pin)?;
 			expect(&connection, b"open").await?;
-			Ok(Request {
-				connection,
-				pin: &self.pin,
-			})
+			Ok(Request { connection, pin })
 		})
 		.await?
 	}
@@ -182,12 +222,7 @@ pub async fn connect(
 	pin: &CertificateDer<'_>,
 ) -> io::Result<Connection> {
 	check_path(local, host.ip())?;
-	let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-		.with_root_certificates(roots(pin)?)
-		.with_client_auth_cert(vec![identity.certificate.clone()], identity.key.clone_key())
-		.map_err(Error::other)?;
-	tls.alpn_protocols = vec![ALPN.to_vec()];
-	tls.resumption = rustls::client::Resumption::disabled();
+	let tls = identity.client_tls(pin, ALPN)?;
 	let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(Error::other)?));
 	// An idle desktop may produce no media for longer than QUIC's idle timeout.
 	let mut limits = transport();
