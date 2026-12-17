@@ -281,7 +281,7 @@ impl Injector {
 	fn open(output: &str, client: &str) -> Result<Self, String> {
 		let (connection, queue, state, output) = capture::connect(output, true)?;
 		let device = state.fake_input.clone().ok_or(
-			"KWin did not offer org_kde_kwin_fake_input: add it to the lumen .desktop file from the README, then \
+			"KWin did not offer org_kde_kwin_fake_input: run ./install.sh, then \
 			 log out and in",
 		)?;
 		device.authenticate("lumen".to_string(), format!("Input from a {client} client"));

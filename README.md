@@ -12,45 +12,32 @@ and a native macOS client.
   Run `cargo test -p lumen-protocol --test transport` to exercise both ends on
   loopback with temporary identities. The host starts no QUIC listener by default. See the isolated native benchmark in [bench](bench/README.md).
 
-## Build on Linux
+## Install on Linux
 
-```bash
-sudo apt-get install libpipewire-0.3-dev libspa-0.2-dev libclang-dev libopus-dev
-cargo build --release
-```
+From a Plasma Wayland session with Rust and the build dependencies installed,
+run `./install.sh` as your regular user. On Kubuntu you can install the
+build dependencies with `sudo apt-get install libpipewire-0.3-dev libspa-0.2-dev libclang-dev libopus-dev`.
 
-## Grant the KWin permissions
+The installer builds a release, installs `~/.local/bin/lumen`, registers its
+KWin permissions and enables the user service at graphical login. It starts
+the host immediately on a fresh install. An existing host keeps running until
+the next login. If KWin hasn't picked up the new permissions, log out and
+back in. The installer leaves settings and pairings alone.
 
-KWin offers its screencast and fake input protocols only to programs a `.desktop` file names.
-Write `~/.local/share/applications/lumen.desktop`, with the absolute path of the binary, then log
-out and in:
+## Pair Moonlight
 
-```ini
-[Desktop Entry]
-Type=Application
-Name=lumen
-Exec=/path/to/lumen/target/release/lumen
-X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input,org_kde_plasma_window_management
-NoDisplay=true
-```
-
-The last permission lets the native host check the active app ID for terminal
-copy and paste. If unavailable, those shortcuts use the standard Control modifier.
-
-## Run the host and pair Moonlight
-
-```bash
-target/release/lumen            # settings: ~/.config/lumen/config.toml (optional)
-target/release/lumen pair 1234  # the PIN Moonlight shows while pairing
-```
+Run `lumen pair 1234` with the PIN Moonlight shows while pairing.
 
 In Moonlight, add the host by IP and port (`192.168.1.10:49989`), set the resolution to the
 streamed monitor's and the audio to stereo, and start "Desktop".
 
-lumen streams one monitor, picked by its connector name in `config.toml`:
+At startup lumen selects Plasma's primary monitor or the largest active
+monitor by pixel count if the primary is unknown. To always stream a specific
+connector, set `output` in `~/.config/lumen/config.toml` and restart the
+idle host with `systemctl --user restart lumen`.
 
 ```toml
-output = "HDMI-A-5"   # as `kscreen-doctor -o` lists it; default "DP-4"
+output = "DP-1"   # as `kscreen-doctor -o` lists it
 ```
 
 Moonlight must ask for that monitor's exact resolution: lumen doesn't scale yet, and `/launch`

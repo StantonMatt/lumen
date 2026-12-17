@@ -85,13 +85,22 @@ fn main() -> ExitCode {
 	tracing_subscriber::fmt()
 		.with_env_filter(EnvFilter::try_from_env("LUMEN_LOG").unwrap_or_else(|_| EnvFilter::new("info")))
 		.init();
-	let config = match Config::load(&config_path) {
-		Ok(config) => Arc::new(config),
+	let mut config = match Config::load(&config_path) {
+		Ok(config) => config,
 		Err(e) => {
 			tracing::error!("Failed to read the configuration: {e}");
 			return ExitCode::FAILURE;
 		},
 	};
+	if config.output.is_empty() {
+		config.output = match capture::default_output() {
+			Ok(name) => name,
+			Err(e) => {
+				tracing::error!("Could not select a monitor: {e}");
+				return ExitCode::FAILURE;
+			},
+		};
+	}
 	// HTTP, RTSP and the control stream share this one thread; video runs on threads of its own.
 	let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
 		Ok(runtime) => runtime,
@@ -100,7 +109,7 @@ fn main() -> ExitCode {
 			return ExitCode::FAILURE;
 		},
 	};
-	match runtime.block_on(run(config)) {
+	match runtime.block_on(run(Arc::new(config))) {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(()) => ExitCode::FAILURE,
 	}

@@ -43,7 +43,7 @@ impl Default for Config {
 			native_bitrate: 5_000_000,
 			port: 49989,
 			rtsp_port: None,
-			output: "DP-4".to_string(),
+			output: String::new(),
 			fec_percentage: 20,
 			encrypt_video: true,
 			max_packet_size: 0,
