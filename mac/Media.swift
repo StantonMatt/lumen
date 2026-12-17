@@ -89,9 +89,9 @@ func fitted(_ size: CGSize, in bounds: CGRect) -> CGRect {
     return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
 }
 
-// Metal's texture origin is the upper left, Core Image's is the lower left.
+// Core Image already orients a CAMetalLayer drawable for display.
 func metalImage(_ buffer: CVPixelBuffer) -> CIImage {
-    CIImage(cvPixelBuffer: buffer).oriented(.downMirrored)
+    CIImage(cvPixelBuffer: buffer)
 }
 
 final class Cursors {
