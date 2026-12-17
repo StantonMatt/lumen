@@ -20,6 +20,51 @@ from run import BUILD, RESULTS_DIR, SCRATCH, pct
 HOST, CLIENT = "100.64.0.1", "100.64.0.5"
 WARMUP = 3
 VMAF = Path.home() / ".local/share/lumen-tools/vmaf-3.0.0"
+REPLAY_LOSS = 0.16
+
+
+def netem_args(spec, loss, seed):
+    kind, a, b, delay = spec
+    slot = ["distribution", "paretonormal", f"{a}ms", f"{b}ms"] if kind == "dist" else [f"{a}ms", f"{b}ms"]
+    args = ["netem", "limit", "4096", "delay", f"{delay}ms", "slot", *slot]
+    if loss is not None:
+        args += ["loss", f"{loss}%"]
+    return [*args, "seed", str(seed)]
+
+
+def replay_events(seconds):
+    # (offset_s, mbps, fwd_spec, rev_spec, forward_loss_pct)
+    # Slot specs give the distribution, two slot parameters and one-way delay in ms.
+    norm_f, norm_r = ("dist", 13, 8, 11), ("dist", 12, 7, 11)
+    elev_f, elev_r = ("dist", 15, 9, 11), ("dist", 13, 7, 16)
+    low_f, low_r = ("dist", 8, 5, 11), ("dist", 8, 5, 11)
+    yield 0, 20, norm_f, norm_r, REPLAY_LOSS
+    for t in range(0, seconds, 15):
+        cycle = t // 15
+        steps = [
+            (2.0, 20, elev_f, elev_r, REPLAY_LOSS),
+            (5.0, 8, norm_f, norm_r, REPLAY_LOSS),
+            (8.0, 8, low_f, low_r, REPLAY_LOSS),
+            (10.0, 14, norm_f, norm_r, REPLAY_LOSS),
+            (12.0, 14, norm_f, norm_r, 100),
+            (12.08, 14, norm_f, norm_r, REPLAY_LOSS),
+            (15.0, 20, norm_f, norm_r, REPLAY_LOSS),
+        ]
+        if cycle % 2 == 1:
+            steps.extend([
+                (3.0, 20, ("slot", 35, 45, 11), ("dist", 12, 7, 44), REPLAY_LOSS),
+                (3.15, 20, elev_f, ("dist", 12, 7, 44), REPLAY_LOSS),
+                (3.65, 20, elev_f, elev_r, REPLAY_LOSS),
+            ])
+        if cycle % 4 == 1:
+            steps.extend([
+                (13.5, 14, ("slot", 45, 55, 11), ("dist", 12, 7, 70), REPLAY_LOSS),
+                (13.65, 14, norm_f, ("dist", 12, 7, 70), REPLAY_LOSS),
+                (14.15, 14, norm_f, norm_r, REPLAY_LOSS),
+            ])
+        for offset, rate, fwd, rev, loss in sorted(steps):
+            if t + offset < seconds:
+                yield t + offset, rate, fwd, rev, loss
 
 
 def events(profile, seconds):
@@ -42,7 +87,7 @@ def root(*args):
     return sp.check_output(["sudo", "-n", *args], text=True, timeout=10)
 
 
-def network(stack):
+def network(stack, profile="steady"):
     # A separate router keeps propagation delay out of the bottleneck queue.
     host, router, client = [f"lumen-{os.getpid()}-{x}" for x in "hrc"]
     for ns in host, router, client:
@@ -60,9 +105,12 @@ def network(stack):
         root("ip", "-n", ns, "route", "add", "default", "via", gateway)
     root("ip", "netns", "exec", router, "sysctl", "-qw", "net.ipv4.ip_forward=1")
     # Jitter the release slots. Per-packet delay jitter reorders bursts.
-    for dev, seed in [("tohost", "17"), ("toclient", "23")]:
+    plain = ("slot", 1, 5, 16)
+    replay = profile == "replay"
+    for dev, spec, seed, loss in [("tohost", ("dist", 12, 7, 11), 17, None),
+                                  ("toclient", ("dist", 12, 8, 11), 23, REPLAY_LOSS)]:
         root("tc", "-n", router, "qdisc", "add", "dev", dev, "root", "handle", "2:",
-             "netem", "limit", "4096", "delay", "16ms", "slot", "1ms", "5ms", "seed", seed)
+             *netem_args(spec if replay else plain, loss if replay else None, seed))
     return host, router, client
 
 
@@ -72,17 +120,25 @@ def playback(net, profile, start, seconds):
     rate = None
     time.sleep(max(0, start - 0.05 - time.monotonic()))
     before = json.loads(root("tc", "-n", router, "-s", "-j", "qdisc", "show", "dev", "toclient"))[0]
-    for offset, mbps, slot, loss in events(profile, seconds):
+    schedule = replay_events(seconds) if profile == "replay" else (
+        (offset, mbps, ("slot", slot, max(5, slot), 16), None, loss)
+        for offset, mbps, slot, loss in events(profile, seconds))
+    reverse = None
+    for step, (offset, mbps, fwd, rev, loss) in enumerate(schedule):
         time.sleep(max(0, start + offset - time.monotonic()))
         if rate != mbps:
             root("tc", "-n", host, "qdisc", "change" if rate else "add", "dev", "tailscale0",
                  "root", "handle", "1:", "tbf", "rate", f"{mbps}mbit", "burst", "4096", "limit", "131072")
             rate = mbps
+        if rev != reverse:
+            root("tc", "-n", router, "qdisc", "change", "dev", "tohost", "root", "handle", "2:",
+                 *netem_args(rev, None, 17 + step))
+            reverse = rev
         root("tc", "-n", router, "qdisc", "change", "dev", "toclient", "root", "handle", "2:",
-             "netem", "limit", "4096", "delay", "16ms", "slot", f"{slot}ms", f"{max(5, slot)}ms",
-             "loss", f"{loss}%", "seed", "23")
+             *netem_args(fwd, loss, 23 + step if rev else 23))
+        slots = dict(fwd=fwd, rev=rev) if rev else dict(slot_min_ms=fwd[1])
         trace.append(dict(target_s=offset, applied_s=time.monotonic() - start,
-                          mbps=mbps, slot_min_ms=slot, loss_pct=loss))
+                          mbps=mbps, loss_pct=loss, **slots))
     time.sleep(max(0, start + seconds - time.monotonic()))
     queues = [json.loads(root("tc", "-n", ns, "-s", "-j", "qdisc", "show", "dev", dev))[0]
               for ns, dev in [(host, "tailscale0"), (router, "toclient")]]
@@ -121,9 +177,18 @@ def stop(proc):
             proc.wait()
 
 
+def host_config(native, kbps):
+    settings = f'address = "{HOST}"\noutput = "Virtual-0"\ninput = false\naudio = false\n'
+    if native:
+        settings += f'native_peer = "{CLIENT}"\n'
+        if kbps != "auto":
+            settings += f"native_bitrate = {kbps * 1000}\n"
+    return settings
+
+
 def stream(args, work, out):
     with ExitStack() as stack:
-        net = network(stack)
+        net = network(stack, args.profile)
         host, _, client = net
         env = {k: str(work) for k in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME",
                                       "XDG_DATA_HOME", "XDG_CACHE_HOME")}
@@ -151,13 +216,11 @@ def stream(args, work, out):
                               "--no-global-shortcuts", "--no-kactivities"])
         wait_for(kwin, (work / "link").is_socket)
         config = work / "host.toml"
-        settings = f'address = "{HOST}"\noutput = "Virtual-0"\ninput = false\naudio = false\n'
         if args.native:
             state = work / "lumen/native"
             if launch("init", [args.native, "init", state], client).wait(timeout=10):
                 raise RuntimeError("native identity setup failed, check init.log")
-            settings += f'native_peer = "{CLIENT}"\nnative_bitrate = {args.kbps * 1000}\n'
-        config.write_text(settings)
+        config.write_text(host_config(bool(args.native), args.kbps))
         server = launch("host", [args.lumen, "--config", config], host)
         host_log = out / "host.log"
         wait_for(server, lambda: "lumen is ready" in host_log.read_text())
@@ -249,17 +312,26 @@ def quality(work, image, decodes, out):
     return dict(samples=count, **{k: avg[k]["mean"] for k in ("psnr_y", "float_ssim", "vmaf")})
 
 
+def parse_kbps(value):
+    if value == "auto":
+        return "auto"
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be positive or 'auto'")
+    return n
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=["steady", "starlink", "wifi"])
+    parser.add_argument("profile", choices=["steady", "starlink", "wifi", "replay"])
     parser.add_argument("--seconds", type=int, default=60)
-    parser.add_argument("--kbps", type=int, default=40000)
+    parser.add_argument("--kbps", type=parse_kbps, default=40000)
     parser.add_argument("--build", type=Path, default=BUILD)
     parser.add_argument("--lumen", type=Path, default=Path("target/release/lumen"))
     parser.add_argument("--native", type=Path, metavar="PATH", help="use the native receiver executable at PATH")
     args = parser.parse_args()
-    if os.getuid() == 0 or args.seconds < 1 or args.kbps < 1:
-        parser.error("run as your desktop user with positive seconds and kbps")
+    if os.getuid() == 0 or args.seconds < 1 or (args.kbps == "auto" and not args.native):
+        parser.error("run as your desktop user with positive seconds; --kbps auto requires --native")
     sp.run([VMAF, "--version"], check=True)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix=f"{args.profile}-{args.kbps}-", dir=RESULTS_DIR))

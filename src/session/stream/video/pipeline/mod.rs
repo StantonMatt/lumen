@@ -223,8 +223,14 @@ impl Encoding {
 		}
 	}
 
+	fn rate_ready(&self, now: Instant) -> MutexGuard<'_, AdaptiveRate> {
+		let mut rate = lock_rate(&self.adaptive);
+		rate.recover(now);
+		rate
+	}
+
 	fn repeat(&mut self, arm_refresh: bool) {
-		let bitrate = lock_rate(&self.adaptive).encoder_bps();
+		let bitrate = self.rate_ready(Instant::now()).encoder_bps();
 		self.set_bitrate(bitrate);
 		match self.encoder.repeat() {
 			Ok(future) => self.send(Instant::now(), future, arm_refresh),
@@ -248,7 +254,7 @@ impl capture::Handler for Encoding {
 	fn frame(&mut self, buffer: &Buffer) -> bool {
 		let now = Instant::now();
 		let bitrate = {
-			let rate = lock_rate(&self.adaptive);
+			let rate = self.rate_ready(now);
 			if self.in_flight >= QUEUE_CAPACITY
 				|| (!self.owes_frame
 					&& (self.in_flight >= MAX_FRAMES_IN_FLIGHT || rate.paced_backlog(self.in_flight, now)))
@@ -529,11 +535,15 @@ impl Native {
 			.ok_or(std::io::ErrorKind::Unsupported)?;
 		let now = Instant::now();
 		let (bytes, is_key) = (picture.wire_size(mtu), picture.base == 0);
+		let cwnd = self.connection.stats().path.cwnd;
 		let pace = {
 			let mut rate = lock_rate(rate);
+			if cwnd <= 8 * 1024 {
+				rate.note_probe_rtt(now);
+			}
 			let plan = rate.on_frame_packetized(bytes, is_key || picture.base != picture.id - 1, now);
-			let tight = is_key || rate.congested_burst(now);
-			let burst = if tight { 4_800 } else { 14_400 };
+			let tight = is_key || rate.congested_burst(now) || (picture.id <= 30 && cwnd < 256 * 1024);
+			let burst = if tight { 4_800 } else { 9_600 };
 			self.telemetry.sync_rate(rate.snapshot());
 			// Leave the startup IDR unpaced so artificial pacing cannot make QUIC BBR exit Startup early.
 			plan.filter(|_| picture.id > 1)
@@ -542,10 +552,14 @@ impl Native {
 		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));
 		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (45, 45, 220) };
 		let wait = (pace_ms + pad).clamp(lo, hi);
-		self.runtime.block_on(async {
+		let res = self.runtime.block_on(async {
 			let send = picture.send_paced(&self.connection, mtu, pace);
 			tokio::time::timeout(Duration::from_millis(wait), send).await?
-		})
+		});
+		if self.connection.stats().path.cwnd <= 8 * 1024 {
+			lock_rate(rate).note_probe_rtt(Instant::now());
+		}
+		res
 	}
 }
 

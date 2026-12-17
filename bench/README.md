@@ -143,7 +143,7 @@ install -Dm755 out/tools/vmaf ~/.local/share/lumen-tools/vmaf-3.0.0
 ```
 
 From the lumen root, each command measures 60 seconds after three seconds of
-unshaped warmup with propagation delay. Run them sequentially for a fair comparison.
+warmup before the bandwidth limit applies. Run them sequentially for a fair comparison.
 
 ```sh
 LUMEN_PROBE="$HOME/.cache/agent-scratch/lumen/bench/build/probe" python3 -m unittest discover -s bench
@@ -159,6 +159,7 @@ Build and run the native receiver with the same link profile and ceiling.
 ```sh
 cargo build --release -p lumen-protocol --example native
 python3 bench/link.py starlink --native target/release/examples/native --kbps 5000
+python3 bench/link.py replay --native target/release/examples/native --kbps auto
 ```
 
 The native receiver creates
@@ -178,15 +179,18 @@ output or existing server is used. Run logs have unique directories under
 identities are deleted on exit.
 
 All paths have MTU 1280 with segmentation and receive offloads disabled.
-Each direction has 16 ms of propagation and seeded 1–5 ms release slots.
+Except for replay, each direction has 16 ms of propagation and seeded 1–5 ms release slots.
 The host sends through a 4 KiB token bucket with a 128 KiB queue. These are
 synthetic stress scenarios. Real scheduling and packet counts vary.
 
-| Profile | Host capacity | Additional forward impairment |
+| Profile | Host capacity | Link conditions |
 | --- | --- | --- |
 | steady | 100 Mbps | None |
 | wifi | 100 Mbps | 120 ms release slots for 150 ms at 9, 29 and 49 seconds |
 | starlink | 20, 8 and 14 Mbps for 5 seconds each, repeating | Drop all traffic for 80 ms at 12 seconds in each cycle |
+| replay | 20, 8 and 14 Mbps for 5 seconds each, repeating | 22 ms base RTT, seeded paretonormal slot jitter with upper-tail RTT spikes, 0.16% random loss, and 80 ms handovers at 12 seconds in each cycle |
+
+For `--native`, `--kbps auto` omits `native_bitrate` so the host uses its default adaptive ceiling.
 
 `trace.json` records scheduled and applied changes and queue counters.
 `summary.json` gives host egress after shaping (including FEC, headers and
