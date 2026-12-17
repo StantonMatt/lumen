@@ -1137,6 +1137,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "lumen-protocol",
+ "opus",
+ "quinn",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "lumen-protocol"
 version = "0.1.0"
 dependencies = [

@@ -15,6 +15,7 @@ use quinn::rustls::{
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, ServerConfig, TransportConfig};
 use tokio::time::timeout;
 
+pub mod clipboard;
 pub mod pair;
 
 pub const SERVER_NAME: &str = "lumen.invalid";
@@ -94,6 +95,7 @@ fn transport() -> TransportConfig {
 	let mut bbr = quinn::congestion::BbrConfig::default();
 	bbr.initial_window(64 * 1024);
 	config
+		.max_idle_timeout(Some(Duration::from_secs(3).try_into().unwrap()))
 		.initial_mtu(1200)
 		.mtu_discovery_config(None)
 		.congestion_controller_factory(Arc::new(bbr))
@@ -226,7 +228,7 @@ pub async fn connect(
 	let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(Error::other)?));
 	// An idle desktop may produce no media for longer than QUIC's idle timeout.
 	let mut limits = transport();
-	limits.keep_alive_interval(Some(Duration::from_secs(5)));
+	limits.keep_alive_interval(Some(Duration::from_secs(1)));
 	config.transport_config(Arc::new(limits));
 	let endpoint = Endpoint::client((local, 0).into())?;
 	timeout(SETUP_TIMEOUT, async {

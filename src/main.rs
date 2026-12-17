@@ -3,6 +3,7 @@
 
 mod capture;
 mod clients;
+mod clipboard;
 mod config;
 mod crypto;
 mod enrollment;

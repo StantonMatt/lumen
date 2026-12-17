@@ -104,6 +104,8 @@ async fn sessions(
 				next = Some(replacement);
 				4
 			},
+			// Quinn can still yield buffered input after peer closure.
+			_ = connection.closed() => 0,
 			result = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle) => {
 				if let Err(error) = result && connection.close_reason().is_none() {
 					tracing::warn!("Native stream stopped: {error}");
@@ -159,10 +161,14 @@ async fn stream(
 		video_format: video::VideoFormat::Hevc,
 		..Default::default()
 	};
-	media::display(connection, width as u16, height as u16, config.audio.into()).await?;
+	// Clipboard and cursor shapes are available only during interactive sessions.
+	let flags = u8::from(config.audio) | if config.input { 2 | 4 } else { 0 };
+	media::display(connection, width as u16, height as u16, flags).await?;
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
+	let (cursor, shapes) = tokio::sync::watch::channel(None);
 	let destination = video::Native {
+		cursor: config.input.then_some(cursor),
 		sent: sent.clone(),
 		connection: connection.clone(),
 		decoded: decoded.clone(),
@@ -189,19 +195,36 @@ async fn stream(
 	} else {
 		None
 	};
+	let mut pointers = std::pin::pin!(send_cursors(connection, shapes));
+	let mut sync_pointer = config.input;
+	let mut clipboard = std::pin::pin!(crate::clipboard::sync(connection));
+	let mut sync_text = config.input;
 	let mut pointer = Pointer::default();
 	let mut floor = (Instant::now(), i32::MAX);
 	let mut input = std::pin::pin!(read_input(connection, None));
 	loop {
 		tokio::select! {
+			_ = &mut pointers, if sync_pointer => sync_pointer = false,
+			// Don't inspect new selections until the client has decoded a fresh picture.
+			result = &mut clipboard, if sync_text && decoded.load(Ordering::Relaxed) != 0 => {
+				sync_text = false;
+				if let Err(error) = result && connection.close_reason().is_none() {
+					tracing::warn!("Clipboard unavailable: {error}");
+				}
+			},
 			result = &mut input => {
 				let (stream, record) = result?;
 				input.set(read_input(connection, Some(stream)));
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
 					let arg = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
-					handler.native(record[4], arg(6), arg(8), arg(10));
-					if matches!(record[4], 2 | 5) && let Some((x, y)) = pointer.barrier(seq) {
+					if record[4] == 4 {
+						handler.native(1, arg(10), arg(12), 0);
+						handler.native(4, arg(6), arg(8), 0);
+					} else {
+						handler.native(record[4], arg(6), arg(8), arg(10));
+					}
+					if matches!(record[4], 2 | 4 | 5) && let Some((x, y)) = pointer.barrier(seq) {
 						handler.native(1, x, y, 0);
 					}
 				}
@@ -237,11 +260,32 @@ async fn stream(
 	}
 }
 
+async fn send_cursors(
+	conn: &Connection,
+	mut shapes: tokio::sync::watch::Receiver<Option<capture::Cursor>>,
+) -> io::Result<()> {
+	use tokio::io::AsyncWriteExt;
+	let mut output = conn.open_uni().await?;
+	while shapes.changed().await.is_ok() {
+		let current = shapes.borrow_and_update().clone();
+		if let Some(cursor) = current {
+			output.write_u32(8 + cursor.rgba.len() as u32).await?;
+			for field in [cursor.width, cursor.height, cursor.hotspot_x, cursor.hotspot_y] {
+				output.write_u16(field).await?;
+			}
+			output.write_all(&cursor.rgba).await?;
+		} else {
+			output.write_u32(0).await?;
+		}
+	}
+	Ok(())
+}
+
 // Keep a partially read record across datagrams. Deliver each transition before reading FIN.
 async fn read_input(
 	connection: &Connection,
 	stream: Option<quinn::RecvStream>,
-) -> io::Result<(quinn::RecvStream, [u8; 12])> {
+) -> io::Result<(quinn::RecvStream, [u8; 14])> {
 	let mut stream = match stream {
 		Some(stream) => stream,
 		None => {
@@ -254,15 +298,18 @@ async fn read_input(
 			stream
 		},
 	};
-	let mut record = [0; 12];
-	stream.read_exact(&mut record).await.map_err(Error::other)?;
+	let mut record = [0; 14];
+	stream.read_exact(&mut record[..12]).await.map_err(Error::other)?;
+	if record[4] == 4 {
+		stream.read_exact(&mut record[12..]).await.map_err(Error::other)?;
+	}
 	if record[5] != 0 || !(2..=6).contains(&record[4]) {
 		return Err(ErrorKind::InvalidData.into());
 	}
 	Ok((stream, record))
 }
 
-// A move can arrive before the reliable button transitions it follows. Hold
+// A move can arrive before the reliable click or scroll it follows. Hold
 // only the newest one and never turn a click into a drag by applying it early.
 #[derive(Default)]
 struct Pointer {
