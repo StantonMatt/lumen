@@ -10,6 +10,10 @@ pub struct Config {
 	pub name: String,
 	/// Address to listen on. `::` listens on IPv4 and IPv6.
 	pub address: String,
+	/// Exact client address on the tailnet. Absent keeps native sessions disabled.
+	pub native_peer: Option<std::net::IpAddr>,
+	/// Total native stream rate ceiling, in bits per second.
+	pub native_bitrate: usize,
 	/// HTTP port. The others follow from it as Moonlight expects: HTTPS -5, video +9,
 	/// control +10, audio +11, RTSP +21.
 	pub port: u16,
@@ -35,6 +39,8 @@ impl Default for Config {
 		Self {
 			name: "lumen".to_string(),
 			address: "0.0.0.0".to_string(),
+			native_peer: None,
+			native_bitrate: 5_000_000,
 			port: 49989,
 			rtsp_port: None,
 			output: "DP-4".to_string(),

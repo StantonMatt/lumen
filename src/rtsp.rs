@@ -587,7 +587,7 @@ pub(crate) const MAX_REFERENCES: u32 = 16;
 /// moonlight-common-c sends 0, "host's choice", when its decoder supports reference frame
 /// invalidation, and 1 otherwise. The encoder predicts from one; the rest let invalidation
 /// reach back to a frame before the loss.
-fn reference_frames(requested: u32, fps: u32) -> u32 {
+pub(crate) fn reference_frames(requested: u32, fps: u32) -> u32 {
 	match requested {
 		0 => (fps * INVALIDATION_WINDOW_MS)
 			.div_ceil(1000)

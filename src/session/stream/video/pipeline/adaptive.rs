@@ -75,6 +75,12 @@ impl AdaptiveRate {
 			&& (self.active_wire_bps >= self.min_wire() || self.window_wire_bytes * 8 >= self.min_wire() / 4)
 	}
 
+	// Forward delay and RTT can measure the same queue. Count it only once.
+	pub fn report_path(&mut self, rtt: u32, forward_queue: u32, now: Instant) {
+		let forward = self.min_rtt_ms.min(rtt).saturating_add(forward_queue);
+		self.report_rtt(Some(rtt.max(forward)), rtt, now);
+	}
+
 	pub fn report_rtt(&mut self, sample_ms: Option<u32>, smoothed_ms: u32, now: Instant) {
 		let base = smoothed_ms.max(1);
 		if now.duration_since(self.min_rtt_at) >= Duration::from_secs(30) {

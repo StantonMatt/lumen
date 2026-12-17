@@ -1,7 +1,7 @@
 # lumen bench
 
-Headless latency and resource measurement harness for Moonlight-compatible hosts
-(upstream Sunshine baseline and `lumen`).
+Headless latency and resource measurements for Sunshine and lumen, including
+lumen's native video transport.
 
 ## Components
 
@@ -146,13 +146,28 @@ From the lumen root, each command measures 60 seconds after three seconds of
 unshaped warmup with propagation delay. Run them sequentially for a fair comparison.
 
 ```sh
-python3 -m unittest discover -s bench
+LUMEN_PROBE="$HOME/.cache/agent-scratch/lumen/bench/build/probe" python3 -m unittest discover -s bench
 python3 bench/link.py steady
 python3 bench/link.py wifi
 for rate in 40000 20000 10000 8000 5000; do
   python3 bench/link.py starlink --kbps "$rate"
 done
 ```
+
+Build and run the native receiver with the same link profile and ceiling.
+
+```sh
+cargo build --release -p lumen-protocol --example native
+python3 bench/link.py starlink --native target/release/examples/native --kbps 5000
+```
+
+The native receiver creates
+temporary paired identities and feeds complete HEVC access units to the same
+decoder via `probe --native`. Each stdin record contains a big-endian u32 payload
+length, a big-endian u32 frame number and the Annex B payload. The decoder
+returns a single byte on stdout per frame (1 for a decoded frame, 0 otherwise).
+Native CSV receive time includes the pipe transfer. Host processing latency
+is unavailable and recorded as zero.
 
 The runner creates separate host, router and client network namespaces, private
 pairing state and an invisible 2560×1440 KWin with its own session bus. Desktop
@@ -176,9 +191,9 @@ synthetic stress scenarios. Real scheduling and packet counts vary.
 `trace.json` records scheduled and applied changes and queue counters.
 `summary.json` gives host egress after shaping (including FEC, headers and
 control, before simulated loss, without tunnel overhead), queue and router
-drops, and the following measurements from the pinned Moonlight library.
-The probe requests encrypted remote IPv4 HEVC, 1024-byte packets, reference
-invalidation and 60 fps. This measures Linux decode including readback.
+drops, transport and the following measurements. The Moonlight probe requests
+encrypted remote IPv4 HEVC, 1024-byte packets, reference invalidation and 60 fps.
+Both modes measure Linux decode including readback.
 Mac presentation and physical input latency need separate tests.
 
 - The source scrolls synthetic color text eight pixels per refresh. Each

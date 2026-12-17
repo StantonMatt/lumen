@@ -40,6 +40,7 @@ struct Sockets {
 }
 
 struct Session {
+	_desktop: tokio::sync::OwnedMutexGuard<()>,
 	id: u64,
 	context: SessionContext,
 	keys_rx: watch::Receiver<crate::session::SessionKeyData>,
@@ -61,6 +62,7 @@ struct Session {
 /// streaming until the client leaves.
 #[derive(Clone)]
 pub struct SessionManager {
+	pub(crate) desktop: Arc<tokio::sync::Mutex<()>>,
 	session: Arc<Mutex<Option<Session>>>,
 	config: Arc<Config>,
 	shutdown: ShutdownManager<ShutdownReason>,
@@ -72,6 +74,7 @@ impl SessionManager {
 	pub fn new(config: Arc<Config>, shutdown: ShutdownManager<ShutdownReason>) -> Self {
 		Self {
 			session: Default::default(),
+			desktop: Default::default(),
 			config,
 			shutdown,
 		}
@@ -100,6 +103,11 @@ impl SessionManager {
 		if guard.is_some() {
 			return Err("Another client is streaming.".to_string());
 		}
+		let desktop = self
+			.desktop
+			.clone()
+			.try_lock_owned()
+			.map_err(|_| "Another client is streaming.")?;
 		let config = &self.config;
 		let failed = |what: &str| format!("Failed to bind the {what} port; is another host using it?");
 		let sockets = Sockets {
@@ -111,6 +119,7 @@ impl SessionManager {
 		};
 		let (keys_tx, keys_rx) = watch::channel(context.keys.clone());
 		let session = Session {
+			_desktop: desktop,
 			id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
 			context,
 			keys_rx,
@@ -157,8 +166,7 @@ impl SessionManager {
 		let video = video::start(
 			self.config.output.clone(),
 			context,
-			session.keys_rx.clone(),
-			sockets.video,
+			video::Destination::Moonlight(session.keys_rx.clone(), sockets.video),
 			session.stop.clone(),
 		)
 		.inspect_err(|()| {
@@ -196,8 +204,12 @@ impl SessionManager {
 			None => return,
 		};
 		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
-		let _ = tokio::time::timeout(SESSION_SHUTDOWN_TIMEOUT, stop.wait_shutdown_complete()).await;
-		self.lock().take_if(|session| session.id == id);
+		if tokio::time::timeout(SESSION_SHUTDOWN_TIMEOUT, stop.wait_shutdown_complete())
+			.await
+			.is_ok()
+		{
+			self.lock().take_if(|session| session.id == id);
+		}
 	}
 
 	/// Tear the session down once it stops for any reason, and stop it when lumen shuts down or
@@ -225,6 +237,7 @@ impl SessionManager {
 			let streams = manager
 				.lock()
 				.as_ref()
+				.filter(|session| session.id == id)
 				.map(|session| (session.video.clone(), session.audio.clone()));
 			if let Some((video, audio)) = streams {
 				video.inspect(VideoStreamHandle::stop);
@@ -235,8 +248,29 @@ impl SessionManager {
 				.is_err()
 			{
 				tracing::error!("The session took over {SESSION_SHUTDOWN_TIMEOUT:?} to stop.");
+				// A timed-out capture still owns the desktop until its workers exit.
+				stop.wait_shutdown_complete().await;
 			}
 			manager.lock().take_if(|session| session.id == id);
 		});
 	}
+}
+
+#[tokio::test]
+async fn moonlight_cannot_launch_while_native_owns_the_desktop() {
+	let manager = SessionManager::new(Arc::new(Config::default()), ShutdownManager::new());
+	let _native = manager.desktop.try_lock().unwrap();
+	let context = SessionContext {
+		application_id: 1,
+		client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+		keys: crate::session::SessionKeyData {
+			remote_input_key: vec![0; 16],
+			remote_input_key_id: 0,
+		},
+	};
+	assert_eq!(
+		manager.launch(context).await.unwrap_err(),
+		"Another client is streaming."
+	);
+	assert!(manager.context().is_none());
 }

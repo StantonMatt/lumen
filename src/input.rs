@@ -1,13 +1,18 @@
-//! Keyboard and mouse input from the client's control stream, injected into KWin through
-//! `org_kde_kwin_fake_input` (parsing after Moonshine's `control/input`).
+//! Native and Moonlight keyboard and mouse input, injected through KWin's `org_kde_kwin_fake_input`.
+//! Moonlight parsing follows Moonshine's `control/input`.
 
 use wayland_client::{Connection, EventQueue, Proxy};
 use wayland_protocols_plasma::fake_input::client::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
 
 use crate::capture::{self, Wayland};
 
+mod focus;
+
 /// evdev codes.
+const KEY_LEFTCTRL: u32 = 29;
 const KEY_LEFTSHIFT: u32 = 42;
+const KEY_RIGHTSHIFT: u32 = 54;
+const KEY_RIGHTCTRL: u32 = 97;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
@@ -206,17 +211,46 @@ fn ascii_key(c: char) -> Option<(u32, bool)> {
 
 /// A position in a `width`x`height` view of the stream, in KWin's global coordinates, given the
 /// streamed output's `(x, y, width, height)` there. Kept inside the output.
-fn to_global(x: i16, y: i16, width: i16, height: i16, output: (i32, i32, i32, i32)) -> Option<(f64, f64)> {
+fn to_global(x: i32, y: i32, width: i32, height: i32, output: (i32, i32, i32, i32)) -> Option<(f64, f64)> {
 	if width <= 0 || height <= 0 {
 		return None;
 	}
 	let (ox, oy, ow, oh) = output;
 	// Wayland's fixed point has 1/256 precision; the right and bottom edges belong to the next output.
-	let map = |value: i16, extent: i16, origin: i32, size: i32| {
+	let map = |value: i32, extent: i32, origin: i32, size: i32| {
 		let fraction = (f64::from(value) / f64::from(extent)).clamp(0.0, 1.0);
 		f64::from(origin) + (fraction * f64::from(size)).min(f64::from(size) - 1.0 / 256.0)
 	};
 	Some((map(x, width, ox, ow), map(y, height, oy, oh)))
+}
+
+/// Physical keys on the Mac keyboard, including ISO, JIS, keypad and F13–F20.
+fn native_key(code: u16) -> bool {
+	matches!(code, 1..=69 | 71..=83 | 86..=89 | 96..=98 | 100 | 102..=111 | 117 | 121..=127 | 183..=190)
+}
+
+/// Send only missing keys, leaving held modifiers untouched. Reject conflicting modifiers.
+fn shortcut(held: &[u32], code: u16, shifted: u16, terminal: impl FnOnce() -> bool) -> Vec<u32> {
+	let shift = match (code, shifted) {
+		(30 | 44 | 45, 0) => false, // A, Z, X
+		(44, 1) => true,            // Shift-Z
+		(46 | 47, 0) => terminal(), // C, V
+		_ => return vec![],
+	};
+	let code = u32::from(code);
+	let shift_held = held.iter().any(|&k| matches!(k, KEY_LEFTSHIFT | KEY_RIGHTSHIFT));
+	if held.contains(&code) || held.iter().any(|k| matches!(k, 56 | 100 | 125 | 126)) || (shift_held && !shift) {
+		return vec![];
+	}
+	let mut chord = Vec::new();
+	if !held.iter().any(|&k| matches!(k, KEY_LEFTCTRL | KEY_RIGHTCTRL)) {
+		chord.push(KEY_LEFTCTRL);
+	}
+	if shift && !shift_held {
+		chord.push(KEY_LEFTSHIFT);
+	}
+	chord.push(code);
+	chord
 }
 
 /// Injects a client's input into KWin. Dropping it releases what the client still holds.
@@ -229,17 +263,28 @@ pub(crate) struct Injector {
 	output: usize,
 	keys: Vec<u32>,
 	buttons: Vec<u32>,
+	focus: Option<(EventQueue<focus::Focus>, focus::Focus)>,
 }
 
 impl Injector {
-	/// A fake input device on KWin for the client streaming `output`.
 	pub fn new(output: &str) -> Result<Self, String> {
+		Self::open(output, "Moonlight")
+	}
+
+	pub fn new_native(output: &str) -> Result<Self, String> {
+		let mut injector = Self::open(output, "native")?;
+		injector.focus = focus::subscribe(&injector.connection)?;
+		Ok(injector)
+	}
+
+	/// A fake input device on KWin for the client streaming `output`.
+	fn open(output: &str, client: &str) -> Result<Self, String> {
 		let (connection, queue, state, output) = capture::connect(output, true)?;
 		let device = state.fake_input.clone().ok_or(
 			"KWin did not offer org_kde_kwin_fake_input: add it to the lumen .desktop file from the README, then \
 			 log out and in",
 		)?;
-		device.authenticate("lumen".to_string(), "Input from a Moonlight client".to_string());
+		device.authenticate("lumen".to_string(), format!("Input from a {client} client"));
 		Ok(Self {
 			connection,
 			queue,
@@ -248,17 +293,62 @@ impl Injector {
 			output,
 			keys: Vec::new(),
 			buttons: Vec::new(),
+			focus: None,
 		})
 	}
 
-	/// Inject the event in an input message.
-	pub fn handle(&mut self, message: &[u8]) {
+	fn refresh(&mut self) {
 		// Keep up with output changes, and keep KWin's events from piling up unread.
 		if let Some(guard) = self.connection.prepare_read() {
 			let _ = guard.read();
 		}
 		let _ = self.queue.dispatch_pending(&mut self.state);
+		if let Some((queue, state)) = &mut self.focus {
+			let _ = queue.dispatch_pending(state);
+		}
+	}
 
+	/// Inject a native input record. A click carries its own position in case a motion datagram was lost.
+	pub fn native(&mut self, kind: u8, a: u16, b: u16, c: u16) {
+		self.refresh();
+		match (kind, a, b, c) {
+			(1, _, _, 0) | (2, _, _, 1..=3 | 0x101..=0x103) => {
+				let extent = i32::from(u16::MAX);
+				self.move_to(a.into(), b.into(), extent, extent);
+				if kind == 2 {
+					let code = [BTN_LEFT, BTN_MIDDLE, BTN_RIGHT][usize::from(c & 0xff) - 1];
+					self.button(code, c & 0x100 != 0);
+				}
+			},
+			(3, _, 0..=1, 0) if native_key(a) => self.key(a.into(), b == 1),
+			(4, _, _, 0) => {
+				if a != 0 {
+					self.scroll(a as i16, false);
+				}
+				if b != 0 {
+					self.scroll(b as i16, true);
+				}
+			},
+			(5, 0, 0, 0) => self.release_all(),
+			(6, _, _, 0) => {
+				let chord = shortcut(&self.keys, a, b, || {
+					self.focus.as_mut().is_some_and(|(queue, state)| state.terminal(queue))
+				});
+				for &key in &chord {
+					self.device.keyboard_key(key, 1);
+				}
+				for key in chord.into_iter().rev() {
+					self.device.keyboard_key(key, 0);
+				}
+			},
+			_ => {},
+		}
+		self.flush();
+	}
+
+	/// Inject the event in a Moonlight input message.
+	pub fn handle(&mut self, message: &[u8]) {
+		self.refresh();
 		let Some(event) = parse(message) else {
 			tracing::trace!("Ignored input message {message:02x?}");
 			return;
@@ -267,27 +357,11 @@ impl Injector {
 		match event {
 			Event::Key { code, pressed } => self.key(code, pressed),
 			Event::MoveTo { x, y, width, height } => {
-				let output = self.state.outputs.get(self.output).map(|o| o.logical);
-				if let Some((x, y)) = output.and_then(|output| to_global(x, y, width, height, output)) {
-					self.device.pointer_motion_absolute(x, y);
-				}
+				self.move_to(x.into(), y.into(), width.into(), height.into());
 			},
 			Event::Move { dx, dy } => self.device.pointer_motion(f64::from(dx), f64::from(dy)),
-			Event::Button { code, pressed } => {
-				if pressed != self.buttons.contains(&code) {
-					self.buttons.retain(|&b| b != code);
-					if pressed {
-						self.buttons.push(code);
-					}
-					self.device.button(code, pressed.into());
-				}
-			},
-			Event::Scroll { amount, horizontal } => {
-				let value = f64::from(amount) / 120.0 * SCROLL_UNITS_PER_DETENT;
-				// wl_pointer axes: 0 vertical (positive down), 1 horizontal (positive right).
-				self.device
-					.axis(horizontal.into(), if horizontal { value } else { -value });
-			},
+			Event::Button { code, pressed } => self.button(code, pressed),
+			Event::Scroll { amount, horizontal } => self.scroll(amount, horizontal),
 			Event::Text(text) => {
 				for c in text.chars() {
 					let Some((code, shift)) = ascii_key(c) else {
@@ -306,9 +380,37 @@ impl Injector {
 				}
 			},
 		}
+		self.flush();
+	}
+
+	fn flush(&self) {
 		if let Err(e) = self.connection.flush() {
 			tracing::warn!("Failed to send input to KWin: {e}");
 		}
+	}
+
+	fn move_to(&self, x: i32, y: i32, width: i32, height: i32) {
+		let output = self.state.outputs.get(self.output).map(|o| o.logical);
+		if let Some((x, y)) = output.and_then(|output| to_global(x, y, width, height, output)) {
+			self.device.pointer_motion_absolute(x, y);
+		}
+	}
+
+	fn button(&mut self, code: u32, pressed: bool) {
+		if pressed != self.buttons.contains(&code) {
+			self.buttons.retain(|&b| b != code);
+			if pressed {
+				self.buttons.push(code);
+			}
+			self.device.button(code, pressed.into());
+		}
+	}
+
+	fn scroll(&self, amount: i16, horizontal: bool) {
+		let value = f64::from(amount) / 120.0 * SCROLL_UNITS_PER_DETENT;
+		// wl_pointer axes: 0 vertical (positive down), 1 horizontal (positive right).
+		self.device
+			.axis(horizontal.into(), if horizontal { value } else { -value });
 	}
 
 	/// Press or release a key once: repeated presses (Moonlight's key repeat) are dropped.
@@ -322,16 +424,8 @@ impl Injector {
 		}
 		self.device.keyboard_key(code, pressed.into());
 	}
-}
 
-impl Drop for Injector {
-	fn drop(&mut self) {
-		for &code in &self.keys {
-			self.device.keyboard_key(code, 0);
-		}
-		for &code in &self.buttons {
-			self.device.button(code, 0);
-		}
+	fn release_all(&mut self) {
 		if !self.keys.is_empty() || !self.buttons.is_empty() {
 			tracing::info!(
 				"Released {} keys and {} buttons the client held.",
@@ -339,6 +433,20 @@ impl Drop for Injector {
 				self.buttons.len()
 			);
 		}
+		for code in self.keys.drain(..) {
+			self.device.keyboard_key(code, 0);
+		}
+		for code in self.buttons.drain(..) {
+			self.device.button(code, 0);
+		}
+	}
+}
+
+impl Drop for Injector {
+	fn drop(&mut self) {
+		self.release_all();
+		// A hangup can discard the last tap or release before KWin dispatches it.
+		let _ = self.queue.roundtrip(&mut self.state);
 		if self.device.version() >= 5 {
 			self.device.destroy();
 		}
@@ -448,6 +556,37 @@ mod tests {
 	}
 
 	#[test]
+	fn native_accepts_keyboard_keys_only() {
+		for code in [1, 42, 54, 86, 96, 97, 100, 117, 121, 125, 126, 127, 190] {
+			assert!(native_key(code));
+		}
+		for code in [0, 84, 99, 112, 113, 116, 142, 0x110, 0x130, u16::MAX] {
+			assert!(!native_key(code));
+		}
+	}
+
+	#[test]
+	fn native_shortcuts_respect_focus_and_held_keys() {
+		for key in [46, 47] {
+			assert_eq!(shortcut(&[], key, 0, || false), [29, key.into()]);
+			assert_eq!(shortcut(&[], key, 0, || true), [29, 42, key.into()]);
+			assert!(shortcut(&[], key, 1, || false).is_empty());
+		}
+		for key in [30, 44, 45] {
+			assert_eq!(shortcut(&[], key, 0, || true), [29, key.into()]);
+		}
+		assert_eq!(shortcut(&[], 44, 1, || false), [29, 42, 44]);
+		assert_eq!(shortcut(&[97, 54], 44, 1, || false), [44]);
+		assert_eq!(shortcut(&[29], 46, 0, || true), [42, 46]);
+		for held in [42, 46, 56, 126] {
+			assert!(shortcut(&[held], 46, 0, || false).is_empty());
+		}
+		for (code, shift) in [(30, 1), (44, 2), (48, 0), (116, 0)] {
+			assert!(shortcut(&[], code, shift, || true).is_empty());
+		}
+	}
+
+	#[test]
 	fn maps_positions_into_the_output() {
 		let lg = (0, 0, 2560, 1440);
 		let dell = (6000, 195, 1920, 1080);
@@ -457,6 +596,10 @@ mod tests {
 		// A client view of another size scales; the far edges stay on the output.
 		assert_eq!(to_global(640, 360, 1280, 720, dell), Some((6960.0, 735.0)));
 		let edge = 1.0 / 256.0;
+		assert_eq!(
+			to_global(65535, 65535, 65535, 65535, dell),
+			Some((7920.0 - edge, 1275.0 - edge))
+		);
 		assert_eq!(
 			to_global(1920, 1080, 1920, 1080, dell),
 			Some((7920.0 - edge, 1275.0 - edge))

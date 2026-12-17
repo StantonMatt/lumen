@@ -8,7 +8,7 @@ touch or pens yet.
 - `bench/` measures latency and resource use across hosts.
 - `protocol/` contains the experimental QUIC transport for a native client.
   Run `cargo test -p lumen-protocol --test transport` to exercise both ends on
-  loopback with temporary identities. The Moonlight host starts no QUIC listener.
+  loopback with temporary identities. The host starts no QUIC listener by default. See the isolated native benchmark in [bench](bench/README.md).
 
 ## Build
 
@@ -28,9 +28,12 @@ out and in:
 Type=Application
 Name=lumen
 Exec=/path/to/lumen/target/release/lumen
-X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input,org_kde_plasma_window_management
 NoDisplay=true
 ```
+
+The last permission lets the native host check the active app ID for terminal
+copy and paste. If unavailable, those shortcuts use the standard Control modifier.
 
 ## Run and pair
 

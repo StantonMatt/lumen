@@ -17,11 +17,11 @@ use async_shutdown::ShutdownManager;
 use pipewire as pw;
 use pixelforge::{DmaBufImage, EncodeFuture, PixelForgeError, VideoContext};
 
+use super::{Destination, Native};
 use crate::capture::{self, Buffer, Screencast};
-use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
-use crate::session::stream::video::gso_socket::{UdpGsoSocket, batch_wire_bytes};
+use crate::session::stream::video::gso_socket::batch_wire_bytes;
 use crate::session::stream::video::packetizer::{FrameType, Packetizer};
 
 use adaptive::AdaptiveRate;
@@ -42,7 +42,9 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages from control and the video sender to capture.
 pub(crate) enum Command {
 	/// Make the next frame a key frame.
-	Idr { client: bool },
+	Idr {
+		client: bool,
+	},
 	/// The client lost the frames `first..=last`.
 	Invalidate(u32, u32),
 	/// A send slot is available, even if KWin has no further damage.
@@ -51,6 +53,7 @@ pub(crate) enum Command {
 	Idle,
 	/// ENet peer RTT estimate and smoothed RTT in milliseconds.
 	Rtt(Option<u32>, u32),
+	Path(u32, u32),
 	/// End the stream.
 	Stop,
 }
@@ -84,6 +87,7 @@ struct Submitted {
 	/// When it was submitted to the encoder.
 	submitted_at: Instant,
 	arm_refresh: bool,
+	base: u32,
 	future: EncodeFuture,
 }
 
@@ -91,8 +95,7 @@ struct Submitted {
 pub(super) fn run(
 	output: &str,
 	ctx: VideoStreamContext,
-	keys_rx: SessionKeysReceiver,
-	socket: UdpGsoSocket,
+	destination: Destination,
 	commands_tx: pw::channel::Sender<Command>,
 	commands_rx: pw::channel::Receiver<Command>,
 	stop: &ShutdownManager<SessionShutdownReason>,
@@ -109,9 +112,8 @@ pub(super) fn run(
 	let sender = std::thread::Builder::new()
 		.name("video-send".to_string())
 		.spawn({
-			let packetizer = Packetizer::new(ctx.encrypt_video, keys_rx);
 			let (ctx, rate, stop) = (ctx.clone(), adaptive.clone(), stop.clone());
-			move || run_sender(frames_rx, socket, packetizer, ctx, commands_tx, rate, stop)
+			move || run_sender(frames_rx, destination, ctx, commands_tx, rate, stop)
 		})
 		.map_err(|e| format!("Failed to start the send thread: {e}"))?;
 
@@ -173,12 +175,17 @@ impl Encoding {
 	/// Only capture increments the count, so a free slot guarantees a non-blocking send.
 	fn send(&mut self, captured_at: Instant, future: EncodeFuture, arm_refresh: bool) {
 		self.in_flight += 1;
+		let base = match self.last_invalidation {
+			Some((lost, answer)) if answer == self.submitted_count => lost,
+			_ => self.submitted_count,
+		} as u32;
 		self.submitted_count += 1;
 		self.owes_frame = false;
 		let submitted = Submitted {
 			captured_at,
 			submitted_at: Instant::now(),
 			arm_refresh,
+			base,
 			future,
 		};
 		// Only a send thread that ended fails this, never a full queue.
@@ -264,6 +271,7 @@ impl capture::Handler for Encoding {
 				}
 				return true;
 			},
+			Command::Path(rtt, queue) => lock_rate(&self.adaptive).report_path(rtt, queue, Instant::now()),
 			Command::Rtt(sample, smoothed) => lock_rate(&self.adaptive).report_rtt(sample, smoothed, Instant::now()),
 			Command::Idr { client } => {
 				tracing::debug!("IDR frame requested");
@@ -318,14 +326,20 @@ fn block_on<F: Future>(future: F) -> F::Output {
 /// client asked), and sends it to the address of the client's video `PING`s.
 fn run_sender(
 	frames: mpsc::Receiver<Submitted>,
-	mut socket: UdpGsoSocket,
-	mut packetizer: Packetizer,
+	destination: Destination,
 	ctx: VideoStreamContext,
 	commands: pw::channel::Sender<Command>,
 	adaptive: Arc<Mutex<AdaptiveRate>>,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
-	packetizer.warm_up(ctx.fec_percentage, ctx.minimum_fec_packets);
+	let (mut moonlight, native) = match destination {
+		Destination::Moonlight(keys, socket) => {
+			let mut packetizer = Packetizer::new(ctx.encrypt_video, keys);
+			packetizer.warm_up(ctx.fec_percentage, ctx.minimum_fec_packets);
+			(Some((socket, packetizer)), None)
+		},
+		Destination::Native(sender) => (None, Some(sender)),
+	};
 	let mut frame_number = 0u32;
 	let mut sequence_number = 0u32;
 	let mut epoch = None;
@@ -336,12 +350,20 @@ fn run_sender(
 
 	let mut refresh = false;
 	loop {
-		// Only the idle refresh itself leaves the timer disarmed.
-		let frame = if refresh {
-			match frames.recv_timeout(Duration::from_millis(120)) {
+		// Allow the last picture to arrive and its ACK to return, even on long RTT paths.
+		let pending = native.as_ref().filter(|n| n.ack() < frame_number);
+		let frame = if refresh || pending.is_some() {
+			let idle = Duration::from_millis(120);
+			let wait = pending.map_or(idle, |n| idle.max(2 * n.connection.rtt()));
+			match frames.recv_timeout(wait) {
 				Ok(frame) => frame,
 				Err(mpsc::RecvTimeoutError::Timeout) => {
-					let _ = commands.send(Command::Idle);
+					let command = match pending.map(Native::ack) {
+						Some(ack) if ack < frame_number => Command::Invalidate(ack + 1, frame_number),
+						_ if refresh => Command::Idle,
+						_ => continue,
+					};
+					let _ = commands.send(command);
 					refresh = false;
 					continue;
 				},
@@ -368,54 +390,71 @@ fn run_sender(
 		};
 		let encoded_at = Instant::now();
 
-		// Clients take the RTP timestamp (90 kHz) as the frame's presentation time. A re-encoded
-		// frame is stamped when it is encoded, which can be later than a queued frame's capture.
-		let epoch = *epoch.get_or_insert(frame.captured_at);
-		let since_epoch = frame.captured_at.duration_since(epoch);
-		let rtp_ticks = ((since_epoch.as_micros() * 90_000 / 1_000_000) as u64).max(next_rtp_ticks);
-		next_rtp_ticks = rtp_ticks + 1;
 		frame_number += 1;
-		// Capture-to-packetization latency in 100µs units, clamped before the cast.
-		let latency_100us =
-			(encoded_at.duration_since(frame.captured_at).as_micros() / 100).min(u16::MAX as u128) as u16;
-		let frame_type = if packet.key_frame {
-			FrameType::Key
-		} else if packet.recovery_frame {
-			FrameType::Recovery
-		} else {
-			FrameType::Predicted
-		};
-		// Drop just this frame rather than tearing down the session: the client sees a gap (the
-		// frame number was already consumed) and requests an IDR, which recovers the stream.
-		let Ok(shards) = packetizer.packetize(
-			&packet.data,
-			frame_type,
-			ctx.packet_size,
-			ctx.minimum_fec_packets,
-			ctx.fec_percentage,
-			frame_number,
-			&mut sequence_number,
-			rtp_ticks as u32,
-			latency_100us,
-		) else {
-			tracing::warn!("Failed to packetize encoded frame");
-			continue;
-		};
-
-		let Some(client) = socket.client(CLIENT_TIMEOUT, || stop.is_shutdown_triggered()) else {
-			if !stop.is_shutdown_triggered() {
-				tracing::error!("The client sent no video PING within {CLIENT_TIMEOUT:?}.");
+		if let Some(sender) = &native {
+			let picture = lumen_protocol::media::Picture {
+				id: frame_number,
+				base: if packet.key_frame { 0 } else { frame.base },
+				data: &packet.data,
+				sent_ms: epoch.get_or_insert(encoded_at).elapsed().as_millis() as u32,
+			};
+			sender.sent.store(frame_number, std::sync::atomic::Ordering::Relaxed);
+			if let Err(error) = sender.transmit(picture, &adaptive)
+				&& error.kind() != std::io::ErrorKind::TimedOut
+			{
+				let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
+				break;
 			}
-			let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
-			break;
-		};
-		let wire = batch_wire_bytes(&shards, client);
-		let recovery = packet.key_frame || packet.recovery_frame;
-		let plan = lock_rate(&adaptive).on_frame_packetized(wire, recovery, Instant::now());
-		let failed_chunks = socket.send_paced(&shards, client, plan, &mut pace_clock, || stop.is_shutdown_triggered());
-		if failed_chunks > 0 && last_send_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-			tracing::warn!("GSO send failed for {failed_chunks} chunk(s), sent per-shard instead");
-			last_send_warn = Some(Instant::now());
+		} else if let Some((socket, packetizer)) = &mut moonlight {
+			// Clients take the RTP timestamp (90 kHz) as the frame's presentation time. A re-encoded
+			// frame is stamped when it is encoded, which can be later than a queued frame's capture.
+			let epoch = *epoch.get_or_insert(frame.captured_at);
+			let since_epoch = frame.captured_at.duration_since(epoch);
+			let rtp_ticks = ((since_epoch.as_micros() * 90_000 / 1_000_000) as u64).max(next_rtp_ticks);
+			next_rtp_ticks = rtp_ticks + 1;
+			// Capture-to-packetization latency in 100µs units, clamped before the cast.
+			let latency_100us =
+				(encoded_at.duration_since(frame.captured_at).as_micros() / 100).min(u16::MAX as u128) as u16;
+			let frame_type = if packet.key_frame {
+				FrameType::Key
+			} else if packet.recovery_frame {
+				FrameType::Recovery
+			} else {
+				FrameType::Predicted
+			};
+			// Drop just this frame rather than tearing down the session: the client sees a gap (the
+			// frame number was already consumed) and requests an IDR, which recovers the stream.
+			let Ok(shards) = packetizer.packetize(
+				&packet.data,
+				frame_type,
+				ctx.packet_size,
+				ctx.minimum_fec_packets,
+				ctx.fec_percentage,
+				frame_number,
+				&mut sequence_number,
+				rtp_ticks as u32,
+				latency_100us,
+			) else {
+				tracing::warn!("Failed to packetize encoded frame");
+				continue;
+			};
+
+			let Some(client) = socket.client(CLIENT_TIMEOUT, || stop.is_shutdown_triggered()) else {
+				if !stop.is_shutdown_triggered() {
+					tracing::error!("The client sent no video PING within {CLIENT_TIMEOUT:?}.");
+				}
+				let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
+				break;
+			};
+			let wire = batch_wire_bytes(&shards, client);
+			let recovery = packet.key_frame || packet.recovery_frame;
+			let plan = lock_rate(&adaptive).on_frame_packetized(wire, recovery, Instant::now());
+			let failed_chunks =
+				socket.send_paced(&shards, client, plan, &mut pace_clock, || stop.is_shutdown_triggered());
+			if failed_chunks > 0 && last_send_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+				tracing::warn!("GSO send failed for {failed_chunks} chunk(s), sent per-shard instead");
+				last_send_warn = Some(Instant::now());
+			}
 		}
 		let sent_at = Instant::now();
 		stats.record(
@@ -427,6 +466,28 @@ fn run_sender(
 		);
 	}
 	tracing::debug!("Video send thread stopped.");
+}
+
+impl Native {
+	fn ack(&self) -> u32 {
+		self.decoded.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	fn transmit(&self, picture: lumen_protocol::media::Picture<'_>, rate: &Mutex<AdaptiveRate>) -> std::io::Result<()> {
+		let mtu = self
+			.connection
+			.max_datagram_size()
+			.filter(|size| *size >= 600)
+			.ok_or(std::io::ErrorKind::Unsupported)?;
+		let bytes = picture.wire_size(mtu);
+		// Quinn owns packet pacing. Feed its sender cost back to the encoder and
+		// coalesce at capture instead of letting a stale picture hold the queue.
+		lock_rate(rate).on_frame_packetized(bytes, picture.base != picture.id - 1, Instant::now());
+		let wait = if picture.base == 0 { 500 } else { 45 };
+		self.runtime.block_on(async {
+			tokio::time::timeout(Duration::from_millis(wait), picture.send(&self.connection, mtu)).await?
+		})
+	}
 }
 
 /// Per-frame timings, summarized in the log every 5 seconds (at debug level).

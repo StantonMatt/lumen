@@ -1106,10 +1106,12 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "lumen-protocol",
  "opus",
  "pipewire",
  "pixelforge",
  "pixelforge-ash",
+ "quinn",
  "quinn-udp 0.6.1",
  "rcgen",
  "rsa",
@@ -1138,6 +1140,7 @@ dependencies = [
 name = "lumen-protocol"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "quinn",
  "rcgen",
  "tokio",

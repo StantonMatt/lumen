@@ -1,0 +1,280 @@
+//! A native session holds the same desktop reservation as Moonlight. The listener
+//! authenticates a single enrolled peer before any display access or input.
+use std::io::{self, Error, ErrorKind};
+use std::net::IpAddr;
+use std::sync::{
+	Arc,
+	atomic::{AtomicU32, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use async_shutdown::ShutdownManager;
+use lumen_protocol::{
+	Identity, Listener, Request,
+	media::{self, Feedback},
+};
+use quinn::{Connection, rustls::pki_types::PrivatePkcs8KeyDer};
+use tokio::sync::Mutex;
+
+use crate::session::{
+	manager::SessionShutdownReason,
+	stream::{audio, video},
+};
+use crate::{ShutdownReason, capture, config::Config, input::Injector};
+
+pub fn serve(
+	config: Arc<Config>,
+	peer: IpAddr,
+	desktop: Arc<Mutex<()>>,
+	shutdown: ShutdownManager<ShutdownReason>,
+) -> io::Result<()> {
+	let dir = crate::config::state_dir()
+		.map_err(|_| ErrorKind::NotFound)?
+		.join("native");
+	let identity = Identity {
+		certificate: std::fs::read(dir.join("host.der"))?.into(),
+		key: PrivatePkcs8KeyDer::from(std::fs::read(dir.join("host.key"))?).into(),
+	};
+	let local: IpAddr = config.address.parse().map_err(Error::other)?;
+	let listener = Listener::bind(
+		(local, 50011).into(),
+		&identity,
+		peer,
+		std::fs::read(dir.join("client.der"))?.into(),
+	)?;
+	let delay = shutdown.delay_shutdown_token().map_err(|_| ErrorKind::Interrupted)?;
+	tokio::spawn(async move {
+		let _delay = delay;
+		let mut waiting = std::pin::pin!(authorized(&listener));
+		let mut next = None;
+		loop {
+			let request = match next.take() {
+				Some(r) => r,
+				None => tokio::select! {
+					_ = shutdown.wait_shutdown_triggered() => break,
+					request = &mut waiting => request,
+				},
+			};
+			waiting.set(authorized(&listener));
+			let Ok(_owner) = desktop.try_lock() else {
+				request.busy();
+				continue;
+			};
+			let Ok(connection) = request.admit().await else {
+				continue;
+			};
+			tracing::info!("Native session launched");
+			let stop = ShutdownManager::new();
+			let mut video_handle = None;
+			let mut audio_handle = None;
+			let reason: u32 = tokio::select! {
+				_ = shutdown.wait_shutdown_triggered() => 0,
+				_ = stop.wait_shutdown_triggered() => 2,
+				// Keep this future across teardown if the old session ends mid-handshake.
+				replacement = &mut waiting => {
+					next = Some(replacement);
+					4
+				},
+				result = stream(&config, &connection, &stop, &mut video_handle, &mut audio_handle) => {
+					if let Err(error) = result && connection.close_reason().is_none() {
+						tracing::warn!("Native stream stopped: {error}");
+					}
+					2
+				},
+			};
+			connection.close(reason.into(), b"session ended");
+			let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
+			if let Some(video) = video_handle {
+				video.stop();
+			}
+			if let Some(audio) = audio_handle {
+				audio.stop();
+			}
+			stop.wait_shutdown_complete().await;
+			tracing::info!("Native session stopped");
+		}
+	});
+	Ok(())
+}
+
+async fn authorized(listener: &Listener) -> Request<'_> {
+	loop {
+		if let Ok(request) = listener.request().await {
+			return request;
+		}
+	}
+}
+
+async fn stream(
+	config: &Config,
+	connection: &Connection,
+	stop: &ShutdownManager<SessionShutdownReason>,
+	video_handle: &mut Option<video::VideoStreamHandle>,
+	audio_handle: &mut Option<audio::AudioStreamHandle>,
+) -> io::Result<()> {
+	let output = config.output.clone();
+	let (width, height, hz) = tokio::task::spawn_blocking(move || capture::output_mode(&output))
+		.await?
+		.map_err(Error::other)?;
+	let fps = hz.clamp(1, 60);
+	let ceiling = config.native_bitrate.clamp(500_000, 100_000_000);
+	let budget = ceiling - if config.audio { audio::BITRATE + 72_000 } else { 0 };
+	let context = video::VideoStreamContext {
+		width,
+		height,
+		fps,
+		max_reference_frames: crate::rtsp::reference_frames(0, fps),
+		configured_bitrate: budget,
+		bitrate: budget * 80 / 100,
+		video_format: video::VideoFormat::Hevc,
+		..Default::default()
+	};
+	media::display(connection, width as u16, height as u16, config.audio.into()).await?;
+	let decoded = Arc::new(AtomicU32::new(0));
+	let sent = Arc::new(AtomicU32::new(0));
+	let destination = video::Native {
+		sent: sent.clone(),
+		connection: connection.clone(),
+		decoded: decoded.clone(),
+		runtime: tokio::runtime::Handle::current(),
+	};
+	let video = video::start(
+		config.output.clone(),
+		context,
+		video::Destination::Native(destination),
+		stop.clone(),
+	)
+	.map_err(|_| Error::other("failed to start video"))?;
+	*video_handle = Some(video.clone());
+	if config.audio {
+		*audio_handle = audio::start_native(connection.clone(), stop.clone()).ok();
+	}
+	let mut injector = if config.input {
+		let output = config.output.clone();
+		Some(
+			tokio::task::spawn_blocking(move || Injector::new_native(&output))
+				.await?
+				.map_err(Error::other)?,
+		)
+	} else {
+		None
+	};
+	let mut pointer = Pointer::default();
+	let mut floor = (Instant::now(), i32::MAX);
+	let mut input = std::pin::pin!(read_input(connection, None));
+	loop {
+		tokio::select! {
+			result = &mut input => {
+				let (stream, record) = result?;
+				input.set(read_input(connection, Some(stream)));
+				if let Some(handler) = &mut injector {
+					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
+					let arg = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
+					handler.native(record[4], arg(6), arg(8), arg(10));
+					if matches!(record[4], 2 | 5) && let Some((x, y)) = pointer.barrier(seq) {
+						handler.native(1, x, y, 0);
+					}
+				}
+			},
+			packet = connection.read_datagram() => {
+				let packet = packet?;
+				if let Some(report) = Feedback::parse(&packet) {
+					if report.latest > sent.load(Ordering::Relaxed) || report.decoded > report.latest {
+						continue;
+					}
+					decoded.fetch_max(report.decoded, Ordering::Relaxed);
+					// Compare arrival offsets only within a short window. Clock offsets and routes can change.
+					if floor.0.elapsed() > Duration::from_secs(30) {
+						floor = (Instant::now(), report.delay_ms);
+					}
+					floor.1 = floor.1.min(report.delay_ms);
+					let queue = report.delay_ms.saturating_sub(floor.1) as u32;
+					video.report_path(connection.rtt().as_millis() as u32, queue);
+					if report.lost > 0 && report.lost <= report.latest {
+						video.invalidate_reference_frames(report.lost, report.latest);
+					}
+				} else if packet.len() == 13 && packet[0] == 0x90 && let Some(handler) = &mut injector {
+					let seq = u32::from_be_bytes(packet[1..5].try_into().unwrap());
+					let x = u16::from_be_bytes([packet[5], packet[6]]);
+					let y = u16::from_be_bytes([packet[7], packet[8]]);
+					let required = u32::from_be_bytes(packet[9..].try_into().unwrap());
+					if pointer.motion(seq, required, x, y) {
+						handler.native(1, x, y, 0);
+					}
+				}
+			}
+		}
+	}
+}
+
+// Keep a partially read record across datagrams. Deliver each transition before reading FIN.
+async fn read_input(
+	connection: &Connection,
+	stream: Option<quinn::RecvStream>,
+) -> io::Result<(quinn::RecvStream, [u8; 12])> {
+	let mut stream = match stream {
+		Some(stream) => stream,
+		None => {
+			let mut stream = connection.accept_uni().await?;
+			let mut kind = [0];
+			stream.read_exact(&mut kind).await.map_err(Error::other)?;
+			if kind != [b'I'] {
+				return Err(ErrorKind::InvalidData.into());
+			}
+			stream
+		},
+	};
+	let mut record = [0; 12];
+	stream.read_exact(&mut record).await.map_err(Error::other)?;
+	if record[5] != 0 || !(2..=6).contains(&record[4]) {
+		return Err(ErrorKind::InvalidData.into());
+	}
+	Ok((stream, record))
+}
+
+// A move can arrive before the reliable button transitions it follows. Hold
+// only the newest one and never turn a click into a drag by applying it early.
+#[derive(Default)]
+struct Pointer {
+	latest: u32,
+	applied: u32,
+	pending: Option<(u32, u16, u16)>,
+}
+
+impl Pointer {
+	fn motion(&mut self, seq: u32, required: u32, x: u16, y: u16) -> bool {
+		if seq.wrapping_sub(self.latest) as i32 <= 0 {
+			return false;
+		}
+		self.latest = seq;
+		self.pending = (required != self.applied).then_some((required, x, y));
+		self.pending.is_none()
+	}
+
+	fn barrier(&mut self, seq: u32) -> Option<(u16, u16)> {
+		self.applied = seq;
+		if seq.wrapping_sub(self.latest) as i32 > 0 {
+			self.latest = seq;
+			self.pending = None;
+		}
+		self.pending.take_if(|p| p.0 == seq).map(|(_, x, y)| (x, y))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn motion_waits_for_the_button_transition_it_follows() {
+		let mut cursor = Pointer::default();
+		assert!(cursor.motion(1, 0, 1, 1));
+		assert!(!cursor.motion(9, 8, 1, 2));
+		assert_eq!(cursor.barrier(7), None);
+		assert!(!cursor.motion(6, 0, 0, 0));
+		assert_eq!(cursor.barrier(8), Some((1, 2)));
+		assert!(cursor.motion(10, 8, 3, 4));
+		assert_eq!(cursor.barrier(12), None);
+		assert!(!cursor.motion(11, 8, 0, 0));
+	}
+}

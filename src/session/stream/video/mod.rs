@@ -1,3 +1,5 @@
+use std::sync::{Arc, atomic::AtomicU32};
+
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
 
@@ -163,10 +165,26 @@ impl VideoStreamHandle {
 		let _ = self.0.send(Command::Rtt(sample_ms, smoothed_ms));
 	}
 
+	pub fn report_path(&self, rtt: u32, forward_queue: u32) {
+		let _ = self.0.send(Command::Path(rtt, forward_queue));
+	}
+
 	/// End the stream.
 	pub fn stop(&self) {
 		let _ = self.0.send(Command::Stop);
 	}
+}
+
+pub(crate) struct Native {
+	pub connection: quinn::Connection,
+	pub decoded: Arc<AtomicU32>,
+	pub sent: Arc<AtomicU32>,
+	pub runtime: tokio::runtime::Handle,
+}
+
+pub(crate) enum Destination {
+	Moonlight(SessionKeysReceiver, UdpGsoSocket),
+	Native(Native),
 }
 
 /// Start capturing `output`, encoding and sending to the client on `socket`, on threads of their
@@ -174,15 +192,16 @@ impl VideoStreamHandle {
 pub(crate) fn start(
 	output: String,
 	context: VideoStreamContext,
-	keys_rx: SessionKeysReceiver,
-	socket: UdpGsoSocket,
+	destination: Destination,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Result<VideoStreamHandle, ()> {
-	if context.qos {
-		let _ = socket.set_tos_v4(160);
+	if let Destination::Moonlight(_, socket) = &destination {
+		if context.qos {
+			let _ = socket.set_tos_v4(160);
+		}
+		// Room for a keyframe burst, which is several times the average frame.
+		socket.grow_send_buffer(keyframe_burst_bytes(context.bitrate, context.fps));
 	}
-	// Room for a keyframe burst, which is several times the average frame.
-	socket.grow_send_buffer(keyframe_burst_bytes(context.bitrate, context.fps));
 
 	let (commands_tx, commands_rx) = pw::channel::channel();
 	let handle = VideoStreamHandle(commands_tx.clone());
@@ -193,7 +212,7 @@ pub(crate) fn start(
 		.name("video-capture".to_string())
 		.spawn(move || {
 			let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::VideoStopped);
-			if let Err(e) = pipeline::run(&output, context, keys_rx, socket, commands_tx, commands_rx, &stop) {
+			if let Err(e) = pipeline::run(&output, context, destination, commands_tx, commands_rx, &stop) {
 				tracing::error!("Video stream failed: {e}");
 			}
 			drop(delay);
