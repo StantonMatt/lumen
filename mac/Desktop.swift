@@ -26,6 +26,7 @@ func validAddress(_ value: String) -> Bool {
 struct Candidate {
     let name: String
     let token: String
+    let ip: String
 
     init?(_ token: String) {
         let parts = token.split(separator: "/", omittingEmptySubsequences: false)
@@ -37,6 +38,7 @@ struct Candidate {
               tailnetIP(String(parts[2])) else { return nil }
         self.name = String(name)
         self.token = token
+        ip = String(parts[2])
     }
 
     static func snapshot(_ text: String) -> [Candidate]? {
@@ -45,6 +47,29 @@ struct Candidate {
         let choices = rows.compactMap { Candidate(String($0)) }
         guard choices.count == rows.count, Set(choices.map(\.name)).count == rows.count else { return nil }
         return choices
+    }
+
+    // Read only a literal identity path. Never run host aliases, Match exec or proxies.
+    func sshArguments(_ config: String) -> [String] {
+        var args = ["-F", "none", "-T", "-x", "-a", "-oBatchMode=yes", "-oConnectTimeout=5",
+                    "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no", "-oClearAllForwardings=yes",
+                    "-oIdentityAgent=none", "-oIdentitiesOnly=yes", "-oPreferredAuthentications=publickey",
+                    "-oPubkeyAcceptedAlgorithms=-sk-*"]
+        var selected = false
+        for line in config.split(whereSeparator: \.isNewline) {
+            let fields = line.prefix { $0 != "#" }.split(whereSeparator: \.isWhitespace)
+            switch fields.first?.lowercased() {
+            case "host": selected = fields.dropFirst().contains { $0 == name || $0 == ip }
+            case "match", "include": selected = false
+            case "identityfile" where selected && fields.count == 2:
+                let key = fields[1]
+                if key.hasPrefix("~/.ssh/") && !key.contains("%") && !key.contains("$") {
+                    args += ["-i", String(key)]
+                }
+            default: break
+            }
+        }
+        return args + ["--", ip, #"exec "$HOME/.local/bin/lumen" pair --approve"#]
     }
 
     func paired(_ credentials: Data) -> Desktop {

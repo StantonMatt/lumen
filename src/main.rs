@@ -52,6 +52,7 @@ fn main() -> ExitCode {
 	let config_path = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
 		["pair"] => return enrollment::command(false),
 		["unpair"] => return enrollment::command(true),
+		["pair", "--approve"] => return enrollment::approve(),
 		["pair", pin] => return pair::send(pin),
 		[] => dirs::config_dir().unwrap_or_default().join("lumen/config.toml"),
 		["--config", path] => PathBuf::from(path),

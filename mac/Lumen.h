@@ -3,7 +3,8 @@
 #include <stddef.h>
 
 // All callbacks run serially off the UI thread. Copy bytes before returning.
-// Events 1 awaiting desktop approval (empty), 2 paired credentials (binary,
+// Events 1 awaiting approval (seq 1 if replacing, 32-byte TLS exporter for
+// SSH stdin only or empty for a local-only host), 2 paired credentials (binary,
 // save in Keychain then connect), 3 admitted (seq = width << 16 | height),
 // 4 HEVC Annex B access unit (seq = frame number), 5 interleaved stereo PCM
 // i16 48 kHz, 6 clipboard UTF-8, 7 disconnected/error (seq = reason below),
@@ -14,7 +15,8 @@
 // Return zero to accept video submission (4) or finish pairing (11).
 // After accepting 11, wait for 2 or 7 before stopping.
 // Reasons 1 no tailnet, 2 unreachable/session lost, 3 busy, 4 identity/revoked,
-// 5 declined, 6 expired, 7 display unavailable. Do not log credentials.
+// 5 declined, 6 expired, 7 display unavailable, 11 pairing in progress.
+// Never log the exporter or credentials.
 typedef int32_t (*LumenEvent)(void *, uint32_t, uint32_t, const uint8_t *, size_t);
 // Empty credentials discover once for an empty address or request pairing
 // for a selected token. Reconnect with credentials and that token (or a

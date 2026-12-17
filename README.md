@@ -77,7 +77,15 @@ With no saved desktop, Lumen looks for online Linux devices on your Tailscale
 account. It keeps looking if the desktop has not started yet. Click **Pair**
 for a single result or choose the desktop by name from the list. Check the
 Mac name on the desktop before clicking **Allow**. A request lasts two
-minutes. If you cannot use the notification, run `lumen pair` in an
+minutes. Finish or cancel the request before connecting with Moonlight.
+
+Away from the desktop, click **Approve from This Mac** after three seconds.
+Lumen uses existing SSH access to approve only this request. The desktop’s
+Tailscale IP must already have a trusted SSH host key. Lumen uses the same
+login name on both devices and a local key that works without a prompt.
+It can use an `IdentityFile` under `~/.ssh/` for a literal matching host in
+`~/.ssh/config`. It ignores proxies, agent forwarding and other SSH settings.
+If SSH is unavailable, click **Allow** on the desktop or run `lumen pair` in an
 interactive terminal on the desktop (including over SSH) and type `yes`
 only for the Mac you expect. End other Lumen streams before pairing.
 

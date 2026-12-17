@@ -10,7 +10,7 @@ final class Link {
     }
 
     enum Event {
-        case snapshot(String), awaitingApproval, committing, paired(Data), admitted(UInt32), frame(UInt32, CVPixelBuffer?)
+        case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32), frame(UInt32, CVPixelBuffer?)
         case submissionFailed, audio(Data), clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32)
     }
 
@@ -84,8 +84,8 @@ final class Link {
     private func event(_ kind: UInt32, _ seq: UInt32, _ bytes: UnsafeBufferPointer<UInt8>) -> Int32 {
         switch kind {
         case 1:
-            guard bytes.isEmpty else { post(.lost(2)); return -1 }
-            post(.awaitingApproval)
+            guard bytes.isEmpty || bytes.count == 32 else { post(.lost(2)); return -1 }
+            post(.awaitingApproval(Data(bytes), seq == 1))
         case 2: post(.paired(Data(bytes)))
         case 3:
             guard case .connect = request else { return -1 }

@@ -19,6 +19,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var audio: Audio?, clipboard: Clipboard?
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
+    private var proof: Data?
+    private var ssh: Process?
     private var overlay: NSView?, notice: NSView?
 
     static func main() {
@@ -147,15 +149,59 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return timer
     }
 
+    @objc func approve(_ button: NSButton) {
+        guard button.window === small, let link, case let .pair(candidate) = link.request,
+              let proof, ssh == nil else { return }
+        pending("Approving on \(candidate.name)…", detail: "Using this Mac’s existing SSH access.")
+        let process = Process(), input = Pipe(), errors = Pipe()
+        let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = candidate.sshArguments((try? String(contentsOf: config, encoding: .utf8)) ?? "")
+        process.environment = ["SSH_ASKPASS_REQUIRE": "never", "LC_ALL": "C"]
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errors
+        ssh = process
+        process.terminationHandler = { [weak self] child in
+            let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            DispatchQueue.main.async {
+                guard let self, self.ssh === child, self.proof != nil else { return }
+                self.watchdog?.invalidate()
+                self.ssh = nil
+                // Only the TLS handshake can report success.
+                self.remoteFailure(candidate, trust: message.contains("Host key verification failed"))
+            }
+        }
+        do {
+            try input.fileHandleForWriting.write(contentsOf: proof)
+            try input.fileHandleForWriting.close()
+            try process.run()
+            watchdog = after(12) { if process.isRunning { process.terminate() } }
+        } catch {
+            ssh = nil
+            remoteFailure(candidate, trust: false)
+        }
+    }
+
     private func receive(_ event: Link.Event, _ sender: Link) {
         switch event {
         case let .snapshot(text):
             guard case .discover = sender.request, let choices = Candidate.snapshot(text) else { failure(2); return }
             found(choices)
-        case .awaitingApproval:
+        case let .awaitingApproval(binding, replacing):
             guard case let .pair(candidate) = sender.request else { failure(5); return }
-            pending("Approve on \(candidate.name)", detail: "Choose Allow in the Lumen notification.")
+            pending("Approve on \(candidate.name)", detail: "Click Allow in the Lumen notification on your desktop.",
+                    cancel: binding.isEmpty)
+            if !binding.isEmpty {
+                buttons("Approve from This Mac", nil, candidate: candidate)
+                watchdog = after(3) {
+                    self.proof = binding
+                    self.remoteChoice(candidate, replacing: replacing)
+                }
+            }
         case .committing:
+            watchdog?.invalidate()
+            proof = nil
             pending("Pairing…", cancel: false)
         case .paired(let credentials):
             guard case let .pair(candidate) = sender.request else { failure(5); return }
@@ -259,6 +305,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func stop() {
+        if let ssh, ssh.isRunning { ssh.terminate() }
+        ssh = nil
+        proof = nil
         screen.input?.release()
         screen.input = nil
         screen.setCursor(Data())
@@ -333,7 +382,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let issue: (String, String)
         switch reason {
         case 1: issue = ("Tailscale unavailable", "Connect to Tailscale, then retry.")
-        case 3: issue = ("Another session is open", "")
+        case 3: issue = ("Another session is open", "End the other stream before connecting.")
+        case 11: issue = ("Pairing in progress", "Finish or cancel pairing in Lumen on the Mac, then try again.")
         case 4: issue = ("Desktop identity changed", "Pair again only if you expected this change.")
         case 5: issue = ("Pairing declined", "")
         case 6: issue = ("Pairing expired", "Make sure the desktop is unlocked, then retry.")

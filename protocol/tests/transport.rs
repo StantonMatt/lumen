@@ -30,8 +30,10 @@ async fn admission_media_and_revocation() {
 		let addr = listener.local_addr().unwrap();
 		let dial = || connect(ip, &client, addr, &host.certificate);
 
-		let (_, denied) = tokio::join!(async { listener.request().await.unwrap().busy() }, dial());
-		assert_eq!(denied.unwrap_err().kind(), ErrorKind::ResourceBusy);
+		for (pairing, reason) in [(false, ErrorKind::ResourceBusy), (true, ErrorKind::WouldBlock)] {
+			let (_, denied) = tokio::join!(async { listener.request().await.unwrap().busy(pairing) }, dial());
+			assert_eq!(denied.unwrap_err().kind(), reason);
+		}
 
 		let (sender, receiver) = tokio::join!(
 			async {

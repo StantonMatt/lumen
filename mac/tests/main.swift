@@ -31,6 +31,17 @@ for invalid in ["studio", "a/b", "/abc/100.70.0.1", "a//100.70.0.1", "a/b/127.0.
 let legacy = try JSONDecoder().decode(Desktop.self, from: Data(#"{"address":"Studio","credentials":"AQ=="}"#.utf8))
 check(legacy.valid && legacy.target == nil && legacy.credentials == Data([1]))
 let candidate = Candidate(token)!
+let ssh = candidate.sshArguments("""
+Host studio
+    HostName elsewhere
+    ProxyCommand unwanted
+    IdentityFile ~/.ssh/studio
+Match all
+    IdentityFile ~/.ssh/other
+""")
+check(ssh.suffix(3).prefix(2) == ["--", candidate.ip])
+check(ssh.contains("~/.ssh/studio") && !ssh.contains("~/.ssh/other") && !ssh.contains("elsewhere"))
+check(ssh.contains("-oStrictHostKeyChecking=yes") && ssh.contains("-oBatchMode=yes"))
 let paired = candidate.paired(legacy.credentials)
 let restored = try JSONDecoder().decode(Desktop.self, from: JSONEncoder().encode(paired))
 check(restored.valid && restored.target == token && restored.credentials == paired.credentials)

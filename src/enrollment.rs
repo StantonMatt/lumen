@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
@@ -14,9 +14,13 @@ use lumen_protocol::{Identity, Listener, pair, tailnet};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::{ShutdownReason, state::write_private};
+use crate::{
+	ShutdownReason,
+	session::manager::{Activity, Desktop},
+	state::write_private,
+};
 
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct Grant {
@@ -76,7 +80,7 @@ pub fn serve(
 	local: SocketAddr,
 	allowed: Option<IpAddr>,
 	state_dir: &Path,
-	desktop: Arc<Mutex<()>>,
+	desktop: Desktop,
 	shutdown: ShutdownManager<ShutdownReason>,
 ) -> io::Result<Registration> {
 	let listener = pair::bind(local)?;
@@ -167,11 +171,14 @@ async fn run(
 	control: UnixListener,
 	path: &Path,
 	pins: mpsc::Sender<Update>,
-	desktop: &Mutex<()>,
+	desktop: &Desktop,
 ) -> io::Result<()> {
 	let local = listener.local_addr()?.ip();
 	loop {
 		let (offer, mut waiting) = oneshot::channel();
+		let binding = OnceLock::new();
+		let (remote, approval) = oneshot::channel::<UnixStream>();
+		let mut remote = Some(remote);
 		let mut prompt = None;
 		let (started, mut active) = oneshot::channel();
 		let result = {
@@ -192,33 +199,41 @@ async fn run(
 				pair::request(
 					tcp,
 					host,
-					async || {
+					replacing,
+					async |proof| {
 						// Remote input must never be able to approve another device.
-						let Ok(permit) = desktop.try_lock() else {
-							return Ok(None);
-						};
-						reservation = Some(permit);
+						reservation = Some(
+							desktop
+								.reserve(Activity::Pairing)
+								.map_err(|_| ErrorKind::ResourceBusy)?,
+						);
+						let _ = binding.set(proof);
 						let (tx, rx) = oneshot::channel::<UnixStream>();
 						let _ = offer.send(tx);
-						let mut cli = tokio::select! {
+						let terminal = async {
+							let mut cli = rx.await.map_err(Error::other)?;
+							cli.write_u8(peer.name.len() as u8).await?;
+							cli.write_all(peer.name.as_bytes()).await?;
+							let yes = cli.read_u8().await? == b'Y';
+							Ok::<_, Error>(yes.then_some(cli))
+						};
+						let input = tokio::select! {
 							biased;
-							cli = rx => Some(cli.map_err(Error::other)?),
 							allow = crate::notice::approve(&peer.name, replacing) => {
 								if !allow { return Ok(None); }
 								None
 							}
-						};
-						let mut input = None;
-						if let Some(stream) = cli.take() {
-							let (mut read, write) = stream.into_split();
-							let out = prompt.insert(write);
-							out.write_u8(peer.name.len() as u8).await?;
-							out.write_all(peer.name.as_bytes()).await?;
-							if read.read_u8().await? != b'Y' {
-								return Ok(None);
-							}
-							input = Some(read);
+							cli = terminal => match cli? {
+								Some(cli) => Some(cli),
+								None => return Ok(None),
+							},
+							cli = approval => Some(cli.map_err(Error::other)?),
 						}
+						.map(|cli| {
+							let (read, write) = cli.into_split();
+							prompt = Some(write);
+							read
+						});
 						Ok(Some(async move {
 							if let Some(mut cli) = input {
 								let _ = cli.read_u8().await;
@@ -264,6 +279,7 @@ async fn run(
 							let _ = cli.write_u8(0).await;
 						},
 					},
+					Ok(Ok(b'A')) => forward_approval(cli, binding.get(), &mut remote).await,
 					Ok(Ok(b'U')) => {
 						let result = change(path, &pins, None).await;
 						if let Err(e) = &result {
@@ -279,6 +295,52 @@ async fn run(
 		if let Some(mut cli) = prompt {
 			let _ = cli.write_u8(if result.is_ok() { b'Y' } else { b'N' }).await;
 		}
+	}
+}
+
+// Check before consuming the one-shot sender. A delayed SSH command from a
+// previous attempt must leave the current request available for approval.
+async fn forward_approval(
+	mut cli: UnixStream,
+	pending: Option<&pair::Binding>,
+	remote: &mut Option<oneshot::Sender<UnixStream>>,
+) {
+	let mut proof = [0; 32];
+	let read = tokio::time::timeout(Duration::from_secs(1), cli.read_exact(&mut proof)).await;
+	if matches!(read, Ok(Ok(_)))
+		&& pending == Some(&proof)
+		&& let Some(tx) = remote.take()
+	{
+		let _ = tx.send(cli);
+	} else {
+		let _ = cli.write_u8(0).await;
+	}
+}
+
+/// The fixed SSH command carries only a single TLS exporter on stdin. Never
+/// wait for the next request or fall back to the interactive approval path.
+pub fn approve() -> ExitCode {
+	let attempt = || -> io::Result<()> {
+		let mut proof = [0; 33];
+		proof[0] = b'A';
+		let mut input = io::stdin().lock();
+		input.read_exact(&mut proof[1..])?;
+		if input.read(&mut [0])? != 0 {
+			return Err(ErrorKind::InvalidData.into());
+		}
+		let mut cli = std::os::unix::net::UnixStream::connect(socket_path()?)?;
+		cli.write_all(&proof)?;
+		let mut result = [0];
+		cli.read_exact(&mut result)?;
+		if result != [b'Y'] {
+			return Err(ErrorKind::PermissionDenied.into());
+		}
+		Ok(())
+	};
+	if attempt().is_ok() {
+		ExitCode::SUCCESS
+	} else {
+		ExitCode::FAILURE
 	}
 }
 
@@ -353,6 +415,27 @@ pub fn command(unpair: bool) -> ExitCode {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn only_the_current_ssh_approval_can_win_once() {
+		let (send, receive) = oneshot::channel();
+		let mut slot = Some(send);
+		let binding = [7; 32];
+		for (pending, proof, accepted) in [
+			(None, binding, false),
+			(Some(&binding), [8; 32], false),
+			(Some(&binding), binding, true),
+			(Some(&binding), binding, false),
+		] {
+			let (mut cli, server) = UnixStream::pair().unwrap();
+			cli.write_all(&proof).await.unwrap();
+			forward_approval(server, pending, &mut slot).await;
+			if !accepted {
+				assert_eq!(cli.read_u8().await.unwrap(), 0);
+			}
+		}
+		assert!(receive.await.is_ok());
+	}
 
 	#[tokio::test]
 	async fn legacy_pins_need_their_configured_peer_and_never_revive_after_unpair() {

@@ -41,6 +41,7 @@ const IDENTITY: u32 = 4;
 const DECLINED: u32 = 5;
 const EXPIRED: u32 = 6;
 const DISPLAY: u32 = 7;
+const PAIRING: u32 = 11;
 
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
 
@@ -350,6 +351,7 @@ fn close_reason(error: &ConnectionError) -> u32 {
 fn connect_error(error: io::Error) -> u32 {
 	match error.kind() {
 		ErrorKind::ResourceBusy => BUSY,
+		ErrorKind::WouldBlock => PAIRING,
 		ErrorKind::PermissionDenied => IDENTITY,
 		ErrorKind::AddrNotAvailable | ErrorKind::NetworkUnreachable => NO_TAILNET,
 		_ => match error.get_ref() {
@@ -374,9 +376,9 @@ async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u3
 	let mut pending = false;
 	let (identity, pin) = pair::enroll(
 		tcp,
-		|| {
+		|binding, replacing| {
 			pending = true;
-			sink.emit(1, 0, &[]);
+			sink.emit(1, replacing.into(), binding.as_slice().as_flattened());
 		},
 		async || {
 			verify().await?;
@@ -390,6 +392,7 @@ async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u3
 	.map_err(|e| match e.kind() {
 		ErrorKind::NetworkUnreachable => NO_TAILNET,
 		ErrorKind::PermissionDenied => DECLINED,
+		ErrorKind::ResourceBusy => BUSY,
 		ErrorKind::TimedOut if pending => EXPIRED,
 		_ => LOST,
 	})?;
