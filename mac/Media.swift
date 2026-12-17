@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreImage
 import CryptoKit
+import os
 import VideoToolbox
 
 // Convert one Annex B access unit into length-prefixed NALs. Keep parameter
@@ -81,6 +82,71 @@ final class Decoder {
             output(status == noErr ? image : nil)
         } == noErr
     }
+}
+
+// Bounded to tenths of a millisecond. Keep the overflow bin explicit.
+struct Timings {
+    private var bins = [Int](repeating: 0, count: 1001)
+    private(set) var count = 0
+
+    mutating func record(_ seconds: Double) {
+        bins[min(1000, max(0, Int((seconds * 10_000).rounded())))] += 1
+        count += 1
+    }
+
+    func ms(_ percentile: Int) -> String {
+        var rank = (count * percentile + 99) / 100
+        guard rank > 0 else { return "-" }
+        for (i, samples) in bins.enumerated() {
+            rank -= samples
+            if rank <= 0 { return i == 1000 ? "100+" : String(Double(i) / 10) }
+        }
+        return "-"
+    }
+
+    var percentiles: String { "\(ms(50))/\(ms(95))/\(ms(99))" }
+}
+
+struct VideoStats {
+    var start: Double?
+    var received = 0, lastID = 0, failed = 0, submitted = 0, skipped = 0
+    var decode = Timings(), toScreen = Timings(), interval = Timings(), active = Timings(), jitter = Timings()
+    private var previous: Double?
+    private(set) var late = 0, gaps = 0, reordered = 0
+
+    mutating func presented(_ time: Double, receivedAt: Double) {
+        guard time > 0 else { skipped += 1; return }
+        toScreen.record(time - receivedAt)
+        if time - receivedAt > 1.0 / 60 { late += 1 }
+        if let previous {
+            let delta = time - previous
+            guard delta >= 0 else { reordered += 1; return }
+            interval.record(delta)
+            // Damage-driven video stops on a static desktop. Count long gaps separately.
+            if delta < 0.1 {
+                active.record(delta)
+                jitter.record(abs(delta - 1.0 / 60))
+            } else { gaps += 1 }
+        }
+        previous = time
+    }
+
+    func summary(at end: Double) -> String? {
+        guard let start, end > start else { return nil }
+        func fps(_ n: Int) -> String { String(format: "%.2f", Double(n) / (end - start)) }
+        return "seconds=\(Int(end - start)) received=\(received) rx_fps=\(fps(received)) seq_gaps=\(lastID - received) " +
+            "presented=\(toScreen.count) presented_fps=\(fps(toScreen.count)) late_60hz=\(late) gaps_100ms=\(gaps) " +
+            "decode_failed=\(failed) decode_pending=\(received - failed - decode.count) unsubmitted=\(decode.count - submitted) " +
+            "metal_skipped=\(skipped) metal_pending=\(submitted - skipped - toScreen.count) reordered=\(reordered) " +
+            "ms_p50/p95/p99 decode=\(decode.percentiles) rx_to_screen=\(toScreen.percentiles) " +
+            "interval=\(interval.percentiles) interval_lt100=\(active.percentiles) jitter_lt100_p95=\(jitter.ms(95))"
+    }
+}
+
+struct VideoFrame {
+    let buffer: CVPixelBuffer
+    let receivedAt: Double
+    let stats: OSAllocatedUnfairLock<VideoStats>
 }
 
 func fitted(_ size: CGSize, in bounds: CGRect) -> CGRect {
@@ -200,8 +266,8 @@ final class Screen: NSView {
         }
     }
 
-    func drawFrame(_ buffer: CVPixelBuffer) -> Bool {
-        let image = metalImage(buffer)
+    func drawFrame(_ frame: VideoFrame) -> Bool {
+        let image = metalImage(frame.buffer)
         if video.drawableSize != image.extent.size {
             video.drawableSize = image.extent.size
             needsLayout = true
@@ -211,6 +277,10 @@ final class Screen: NSView {
             return false
         }
         context.render(image, to: drawable.texture, commandBuffer: command, bounds: image.extent, colorSpace: colorSpace)
+        frame.stats.withLock { $0.submitted += 1 }
+        drawable.addPresentedHandler { [stats = frame.stats, receivedAt = frame.receivedAt] drawable in
+            stats.withLock { $0.presented(drawable.presentedTime, receivedAt: receivedAt) }
+        }
         command.present(drawable)
         command.commit()
         return true

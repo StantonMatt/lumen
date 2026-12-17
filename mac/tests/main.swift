@@ -148,6 +148,24 @@ for invalid: [UInt8] in [[], [0,0,1], [0,0,1,2], [0,0,1,64,1], [1,2,3], [0,0,1,1
     check(parse(invalid) == nil)
 }
 
+do {
+    var stats = VideoStats()
+    check(stats.summary(at: 2) == nil)
+    stats.start = 1
+    check(stats.interval.ms(95) == "-")
+    stats.presented(1, receivedAt: 0.99)
+    stats.presented(0, receivedAt: 1.01)
+    stats.presented(1.0167, receivedAt: 1.01)
+    stats.presented(1.05, receivedAt: 1.02)
+    stats.presented(1.04, receivedAt: 1.035)
+    stats.presented(1.25, receivedAt: 1.03)
+    check(stats.toScreen.count == 5 && stats.skipped == 1 && stats.late == 2)
+    check(stats.gaps == 1 && stats.reordered == 1)
+    check(stats.interval.percentiles == "33.3/100+/100+")
+    check(stats.active.percentiles == "16.7/33.3/33.3" && stats.jitter.ms(95) == "16.6")
+    check(stats.toScreen.ms(99) == "100+")
+}
+
 // Core Image renders a plain Metal texture and a layer drawable with opposite row order.
 if let device = MTLCreateSystemDefaultDevice() {
     let corners: [UInt32] = [0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00]

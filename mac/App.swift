@@ -1,5 +1,4 @@
 import AppKit
-import CoreVideo
 
 @main
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -14,7 +13,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var streaming = false, loadFailed = false
     private var dimensions: UInt32 = 0
     private var lastFrame: UInt32?
-    private var deferredFrame: CVPixelBuffer?
+    private var deferredFrame: VideoFrame?
     private var interruption: UInt32 = 2
     private var audio: Audio?, clipboard: Clipboard?
     private var unavailable = Set<UInt32>()
