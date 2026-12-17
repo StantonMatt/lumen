@@ -1,4 +1,5 @@
-use std::sync::{Arc, atomic::AtomicU32};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
@@ -175,11 +176,53 @@ impl VideoStreamHandle {
 	}
 }
 
+/// Session-local counters shared by the capture, sender and logging tasks.
+#[derive(Default)]
+pub(crate) struct NativeTelemetry {
+	pub captured: AtomicU64,
+	pub coalesced: AtomicU64,
+	pub encoded: AtomicU64,
+	pub sent: AtomicU64,
+	pub keyframes: AtomicU64,
+	pub invalidations: AtomicU64,
+	pub timeouts: AtomicU64,
+	pub payload: AtomicU64,
+	pub target: AtomicU64,
+	pub peak_target: AtomicU64,
+	pub estimated_video: AtomicU64,
+	pub encoder: AtomicU64,
+	pub queue_ms: AtomicU64,
+}
+
+impl NativeTelemetry {
+	pub fn counts(&self) -> [u64; 8] {
+		[
+			&self.captured,
+			&self.coalesced,
+			&self.encoded,
+			&self.sent,
+			&self.keyframes,
+			&self.invalidations,
+			&self.timeouts,
+			&self.payload,
+		]
+		.map(|n| n.load(Ordering::Relaxed))
+	}
+
+	fn sync_rate(&self, (target, estimated, queue_ms): (u64, u64, u32)) {
+		self.target.store(target, Ordering::Relaxed);
+		self.peak_target.fetch_max(target, Ordering::Relaxed);
+		self.estimated_video.store(estimated, Ordering::Relaxed);
+		self.queue_ms.store(u64::from(queue_ms), Ordering::Relaxed);
+	}
+}
+
 pub(crate) struct Native {
 	pub cursor: Option<tokio::sync::watch::Sender<Option<crate::capture::Cursor>>>,
 	pub connection: quinn::Connection,
 	pub decoded: Arc<AtomicU32>,
 	pub sent: Arc<AtomicU32>,
+	pub telemetry: Arc<NativeTelemetry>,
 	pub runtime: tokio::runtime::Handle,
 }
 

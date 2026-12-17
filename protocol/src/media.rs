@@ -37,6 +37,11 @@ impl Picture<'_> {
 	}
 
 	pub async fn send(&self, conn: &Connection, mtu: usize) -> io::Result<()> {
+		self.send_paced(conn, mtu, None).await
+	}
+
+	/// Send a picture over QUIC datagrams, pacing bytes beyond `free_burst` at `pace_bps`.
+	pub async fn send_paced(&self, conn: &Connection, mtu: usize, pace: Option<(u64, usize)>) -> io::Result<()> {
 		let size = mtu
 			.checked_sub(HEADER)
 			.filter(|s| (512..=1200).contains(s))
@@ -44,7 +49,12 @@ impl Picture<'_> {
 		if self.data.is_empty() || self.data.len() > MAX_FRAME {
 			return Err(ErrorKind::InvalidInput.into());
 		}
-		let mut packet = BytesMut::with_capacity(self.data.len() + self.data.len().div_ceil(size) * HEADER);
+		let chunks = self.data.len().div_ceil(size);
+		let mut packet = BytesMut::with_capacity(self.data.len() + chunks * HEADER);
+		let (mut sent_wire, mut slice_wire, mut pace_at) = (0usize, 0usize, Instant::now());
+		let slice_limit = pace.map_or(usize::MAX, |(bps, _)| {
+			((bps / 8) * 3 / 1000).clamp(4_800, 12_000) as usize
+		});
 		for (index, chunk) in self.data.chunks(size).enumerate() {
 			packet.put_u8(VIDEO);
 			packet.put_u32(self.id);
@@ -57,6 +67,23 @@ impl Picture<'_> {
 			conn.send_datagram_wait(packet.split().freeze())
 				.await
 				.map_err(Error::other)?;
+			if let Some((bps, free_burst)) = pace.filter(|&(b, _)| b > 0 && index + 1 < chunks) {
+				let wire = chunk.len() + HEADER + 38 + 48;
+				sent_wire += wire;
+				if sent_wire <= free_burst {
+					pace_at = Instant::now();
+					continue;
+				}
+				slice_wire += wire;
+				if slice_wire >= slice_limit {
+					pace_at += Duration::from_secs_f64((slice_wire as f64 * 8.0) / bps as f64);
+					slice_wire = 0;
+					let wait = pace_at.saturating_duration_since(Instant::now());
+					if wait >= Duration::from_millis(1) {
+						tokio::time::sleep(wait).await;
+					}
+				}
+			}
 		}
 		Ok(())
 	}

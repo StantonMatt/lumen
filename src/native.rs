@@ -146,6 +146,8 @@ async fn sessions(
 			},
 		};
 		tracing::info!("Native session launched");
+		let started = Instant::now();
+		let telemetry = Arc::new(video::NativeTelemetry::default());
 		let stop = ShutdownManager::new();
 		let mut video_handle = None;
 		let mut audio_handle = None;
@@ -162,7 +164,8 @@ async fn sessions(
 			},
 			// Quinn can still yield buffered input after peer closure.
 			_ = connection.closed() => 0,
-			result = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle) => {
+			_ = log_rates(&connection, &telemetry), if tracing::enabled!(tracing::Level::DEBUG) => unreachable!(),
+			result = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle, telemetry.clone()) => {
 				if let Err(error) = result && connection.close_reason().is_none() {
 					tracing::warn!("Native stream stopped: {error}");
 				}
@@ -178,6 +181,7 @@ async fn sessions(
 			audio.stop();
 		}
 		stop.wait_shutdown_complete().await;
+		log_summary(&connection, &telemetry, started.elapsed());
 		tracing::info!("Native session stopped");
 		if reason == 3 {
 			return change;
@@ -202,12 +206,15 @@ async fn authorized<'a>(listener: &'a Listener, node: Option<&str>) -> Request<'
 	}
 }
 
+const CURSOR_BURST: Duration = Duration::from_millis(300);
+
 async fn stream(
 	config: &Config,
 	connection: &Connection,
 	stop: &ShutdownManager<SessionShutdownReason>,
 	video_handle: &mut Option<video::VideoStreamHandle>,
 	audio_handle: &mut Option<audio::AudioStreamHandle>,
+	telemetry: Arc<video::NativeTelemetry>,
 ) -> io::Result<()> {
 	let output = config.output.clone();
 	let (width, height, hz) = tokio::task::spawn_blocking(move || capture::output_mode(&output))
@@ -215,7 +222,8 @@ async fn stream(
 		.map_err(Error::other)?;
 	let fps = hz.clamp(1, 60);
 	let ceiling = config.native_bitrate.clamp(500_000, 100_000_000);
-	let budget = ceiling - if config.audio { audio::BITRATE + 72_000 } else { 0 };
+	let audio_bps = if config.audio { audio::BITRATE + 72_000 } else { 0 };
+	let budget = ceiling - audio_bps;
 	let context = video::VideoStreamContext {
 		width,
 		height,
@@ -237,6 +245,7 @@ async fn stream(
 		sent: sent.clone(),
 		connection: connection.clone(),
 		decoded: decoded.clone(),
+		telemetry,
 		runtime: tokio::runtime::Handle::current(),
 	};
 	let video = video::start(
@@ -266,7 +275,7 @@ async fn stream(
 	let mut clipboard = std::pin::pin!(crate::clipboard::sync(connection, applied));
 	let mut sync_text = config.input;
 	let mut pointer = Pointer::default();
-	let mut floor = (Instant::now(), i32::MAX);
+	let mut floor = (Instant::now(), i32::MAX, i32::MAX);
 	let mut last_path = (Instant::now(), 0, u32::MAX);
 	let mut input = std::pin::pin!(read_input(connection, None, &copies));
 	loop {
@@ -303,9 +312,11 @@ async fn stream(
 						continue;
 					}
 					decoded.fetch_max(report.decoded, Ordering::Relaxed);
-					// Compare arrival offsets only within a short window. Clock offsets and routes can change.
+					// Compare arrival offsets across two sliding 30s halves so rollover never pins a spike.
 					if floor.0.elapsed() > Duration::from_secs(30) {
-						floor = (Instant::now(), report.delay_ms);
+						floor = (Instant::now(), floor.2.min(report.delay_ms), report.delay_ms);
+					} else {
+						floor.2 = floor.2.min(report.delay_ms);
 					}
 					floor.1 = floor.1.min(report.delay_ms);
 					let queue = report.delay_ms.saturating_sub(floor.1) as u32;
@@ -331,27 +342,91 @@ async fn stream(
 	}
 }
 
+async fn log_rates(connection: &Connection, t: &video::NativeTelemetry) {
+	let mut timer = tokio::time::interval(Duration::from_secs(1));
+	timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	timer.reset();
+	let (mut last, mut prev, mut counts) = (Instant::now(), connection.stats(), [0; 8]);
+	loop {
+		timer.tick().await;
+		let (now, stats, frames) = (Instant::now(), connection.stats(), t.counts());
+		let seconds = now.duration_since(last).as_secs_f64().max(0.001);
+		let [cap, coal, enc, sent, idr, inv, timeouts, bytes] = std::array::from_fn(|i| frames[i] - counts[i]);
+		let sent_kbps = ((stats.udp_tx.bytes - prev.udp_tx.bytes) as f64 * 0.008 / seconds).round() as u64;
+		let path = stats.path;
+		let lost = path.lost_packets.saturating_sub(prev.path.lost_packets);
+		let cong = path.congestion_events.saturating_sub(prev.path.congestion_events);
+		(last, prev, counts) = (now, stats, frames);
+
+		// Quinn exposes BBR's pacing rate, not its raw bandwidth estimate.
+		let bbr = connection.congestion_state().metrics().pacing_rate.unwrap_or(0) / 1000;
+		let target = t.target.load(Ordering::Relaxed) / 1000;
+		let encoder = t.encoder.load(Ordering::Relaxed) / 1000;
+		let estimate = if sent > 0 {
+			t.estimated_video.load(Ordering::Relaxed) / 1000
+		} else {
+			0
+		};
+		let queue = t.queue_ms.load(Ordering::Relaxed);
+		let avg_kb = bytes as f64 / enc.max(1) as f64 / 1024.0;
+		tracing::debug!(
+			"Native 1s: target_kbps={target} enc_kbps={encoder} sent_kbps={sent_kbps} est_video_kbps={estimate} \
+             bbr_pacing_kbps={bbr} cwnd_kb={} rtt_ms={} min_rtt_ms={} qdelay_ms={queue} lost_pkts={lost} cong={cong} \
+             cap={cap} enc={enc} sent={sent} coal={coal} idr={idr} inv={inv} timeouts={timeouts} avg_kb={avg_kb:.1}",
+			path.cwnd / 1024,
+			path.rtt.as_millis(),
+			path.min_rtt.as_millis()
+		);
+	}
+}
+
+fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Duration) {
+	let seconds = elapsed.as_secs_f64().max(0.001);
+	let [cap, coal, enc, sent, idr, inv, timeouts, _] = t.counts();
+	let stats = connection.stats();
+	let path = stats.path;
+	let avg = (stats.udp_tx.bytes as f64 * 0.008 / seconds).round() as u64;
+	let peak = t.peak_target.load(Ordering::Relaxed) / 1000;
+	tracing::info!(
+		"Native session summary: duration_s={seconds:.1} cap={cap} enc={enc} sent={sent} coal={coal} idr={idr} \
+         inv={inv} timeouts={timeouts} avg_sent_kbps={avg} peak_target_kbps={peak} rtt_ms={} min_rtt_ms={} \
+         lost_pkts={} sent_pkts={} cong={}",
+		path.rtt.as_millis(),
+		path.min_rtt.as_millis(),
+		path.lost_packets,
+		path.sent_packets,
+		path.congestion_events
+	);
+}
+
+fn cursor_pace_wake(next_at: Instant, now: Instant) -> Option<Instant> {
+	next_at.checked_sub(CURSOR_BURST).filter(|&wake| wake > now)
+}
+
 async fn send_cursors(conn: &Connection, mut shapes: watch::Receiver<Option<capture::Cursor>>) -> io::Result<()> {
-	use tokio::io::AsyncWriteExt;
 	let mut output = conn.open_uni().await?;
 	let _ = output.set_priority(-1);
 	let mut next_at = Instant::now();
+	let mut header = [0u8; 12];
 	while shapes.changed().await.is_ok() {
-		// Coalesce animated bitmaps, but never wait to restore the local arrow.
-		if next_at > Instant::now() {
-			let _ = tokio::time::timeout_at(next_at.into(), shapes.wait_for(Option::is_none)).await;
+		// Allow a short burst of distinct shapes with no wait, while pacing sustained animation.
+		if let Some(wake) = cursor_pace_wake(next_at, Instant::now()) {
+			let _ = tokio::time::timeout_at(wake.into(), shapes.wait_for(Option::is_none)).await;
 		}
 		let current = shapes.borrow_and_update().clone();
 		if let Some(cursor) = current {
-			output.write_u32(8 + cursor.rgba.len() as u32).await?;
-			for field in [cursor.width, cursor.height, cursor.hotspot_x, cursor.hotspot_y] {
-				output.write_u16(field).await?;
-			}
+			header[..4].copy_from_slice(&(8 + cursor.rgba.len() as u32).to_be_bytes());
+			header[4..6].copy_from_slice(&cursor.width.to_be_bytes());
+			header[6..8].copy_from_slice(&cursor.height.to_be_bytes());
+			header[8..10].copy_from_slice(&cursor.hotspot_x.to_be_bytes());
+			header[10..12].copy_from_slice(&cursor.hotspot_y.to_be_bytes());
+			output.write_all(&header).await?;
 			output.write_all(&cursor.rgba).await?;
-			// Aim for 64 kB/s of animation, between one and ten updates a second.
-			next_at = Instant::now() + Duration::from_millis((cursor.rgba.len() as u64 / 64).clamp(100, 1000));
+			// Aim for 64 kB/s sustained animation (1-10 Hz); CURSOR_BURST covers discrete transitions.
+			let cost = Duration::from_millis((cursor.rgba.len() as u64 / 64).clamp(100, 1000));
+			next_at = next_at.max(Instant::now()) + cost;
 		} else {
-			output.write_u32(0).await?;
+			output.write_all(&0u32.to_be_bytes()).await?;
 			next_at = Instant::now();
 		}
 	}
@@ -459,5 +534,22 @@ mod tests {
 		assert!(cursor.motion(10, 8, 3, 4));
 		assert_eq!(cursor.barrier(12), None);
 		assert!(!cursor.motion(11, 8, 0, 0));
+	}
+
+	#[test]
+	fn cursor_burst_allows_discrete_changes_then_paces_sustained_animation() {
+		let t0 = Instant::now();
+		let cost = Duration::from_millis(144); // 48x48 RGBA at 64 kB/s
+		let mut next_at = t0;
+		// Three rapid discrete shape changes (30 ms apart) fire with zero delay.
+		for i in 0..3u64 {
+			let now = t0 + Duration::from_millis(i * 30);
+			assert_eq!(cursor_pace_wake(next_at, now), None);
+			next_at = next_at.max(now) + cost;
+		}
+		// Fourth rapid change exhausts burst and paces to preserve sustained 64 kB/s cap.
+		let fourth = t0 + Duration::from_millis(90);
+		let wake = cursor_pace_wake(next_at, fourth).expect("should pace after burst");
+		assert_eq!(wake.duration_since(fourth), Duration::from_millis(42));
 	}
 }

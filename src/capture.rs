@@ -392,6 +392,8 @@ impl Buffer {
 /// What a capture stream calls on its thread.
 pub trait Handler {
 	type Command;
+	/// Called for each valid captured frame; `coalesced` is true if it replaced an unsubmitted one.
+	fn captured(&mut self, _coalesced: bool) {}
 	/// Return true when done reading, or false to retry after the next command.
 	fn frame(&mut self, buffer: &Buffer) -> bool;
 	/// The stream no longer uses the buffer with this key.
@@ -636,6 +638,8 @@ pub fn run<H: Handler + 'static>(
 						update_cursor(data, tx, &mut hidden);
 					}
 					if let Some(buffer) = unsafe { dmabuf(raw, format) } {
+						let coalesced = c.pending.is_some();
+						c.handler.captured(coalesced);
 						c.release(stream);
 						c.pending = Some(buffer);
 						fresh = true;

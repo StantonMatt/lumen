@@ -12,7 +12,7 @@ pub struct Config {
 	pub address: String,
 	/// Optional additional restriction to one exact Tailscale client address.
 	pub native_peer: Option<std::net::IpAddr>,
-	/// Total native stream rate ceiling, in bits per second.
+	/// Total native stream rate ceiling in bits per second (default 20 Mbps).
 	pub native_bitrate: usize,
 	/// HTTP port. The others follow from it as Moonlight expects: HTTPS -5, video +9,
 	/// control +10, audio +11, RTSP +21.
@@ -40,7 +40,7 @@ impl Default for Config {
 			name: "lumen".to_string(),
 			address: "0.0.0.0".to_string(),
 			native_peer: None,
-			native_bitrate: 5_000_000,
+			native_bitrate: 20_000_000,
 			port: 49989,
 			rtsp_port: None,
 			output: String::new(),
