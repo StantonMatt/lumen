@@ -27,7 +27,7 @@ pub struct Identity {
 
 // The application supplies the exact local and paired addresses. Limit both to the
 // Tailscale ranges, or to loopback at both ends for headless tests.
-fn check_path(local: IpAddr, peer: IpAddr) -> io::Result<()> {
+pub fn check_path(local: IpAddr, peer: IpAddr) -> io::Result<()> {
 	let tailnet = |addr: IpAddr| match addr {
 		IpAddr::V4(ip) => matches!(ip.octets(), [100, 64..=127, ..]),
 		IpAddr::V6(ip) => matches!(ip.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
@@ -60,9 +60,12 @@ fn check_leaf(connection: &Connection, pin: &CertificateDer<'_>) -> io::Result<(
 
 fn transport() -> TransportConfig {
 	let mut config = TransportConfig::default();
+	let mut bbr = quinn::congestion::BbrConfig::default();
+	bbr.initial_window(64 * 1024);
 	config
 		.initial_mtu(1200)
 		.mtu_discovery_config(None)
+		.congestion_controller_factory(Arc::new(bbr))
 		.datagram_send_buffer_size(16 * 1024);
 	config
 }
@@ -126,7 +129,7 @@ impl Listener {
 
 	/// Stop new handshakes and close existing connections for this peer.
 	pub fn revoke(self) {
-		self.endpoint.close(0u32.into(), b"revoked");
+		self.endpoint.close(3u32.into(), b"revoked");
 	}
 }
 
@@ -203,3 +206,5 @@ pub async fn connect(
 	})
 	.await?
 }
+
+pub mod media;

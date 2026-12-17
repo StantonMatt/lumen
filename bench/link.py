@@ -1,4 +1,4 @@
-"""Isolated 1440p60 Moonlight link benchmark. See README for dependencies."""
+"""Isolated 1440p60 Moonlight or native link benchmark. See README for dependencies."""
 import argparse
 import csv
 import json
@@ -16,7 +16,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from run import BUILD, RESULTS_DIR, SCRATCH, pct
 
-HOST = "192.0.2.1"
+# Synthetic addresses inside the isolated namespaces, accepted by both transports.
+HOST, CLIENT = "100.64.0.1", "100.64.0.5"
 WARMUP = 3
 VMAF = Path.home() / ".local/share/lumen-tools/vmaf-3.0.0"
 
@@ -48,8 +49,8 @@ def network(stack):
         root("ip", "netns", "add", ns)
         stack.callback(root, "ip", "netns", "del", ns)
         root("ip", "-n", ns, "link", "set", "lo", "up")
-    for ns, name, peer, addr, gateway in [(host, "send0", "tohost", HOST, "192.0.2.2"),
-                                          (client, "recv0", "toclient", "192.0.2.5", "192.0.2.6")]:
+    for ns, name, peer, addr, gateway in [(host, "send0", "tohost", HOST, "100.64.0.2"),
+                                          (client, "recv0", "toclient", CLIENT, "100.64.0.6")]:
         root("ip", "-n", ns, "link", "add", name, "type", "veth", "peer", "name", peer, "netns", router)
         for space, dev, ip in [(ns, name, addr), (router, peer, gateway)]:
             root("ip", "-n", space, "addr", "add", ip + "/30", "dev", dev)
@@ -133,8 +134,9 @@ def stream(args, work, out):
             log = stack.enter_context((out / f"{name}.log").open("w"))
             prefix = ["sudo", "-n", "ip", "netns", "exec", ns, "setpriv", "--reuid", str(os.getuid()),
                       "--regid", str(os.getgid()), "--init-groups"] if ns else []
+            stdout = sp.PIPE if name == "probe" and not args.native else log
             proc = sp.Popen([*prefix, "env", "-i", *(f"{k}={v}" for k, v in env.items()), *cmd],
-                            start_new_session=True, stdout=sp.PIPE if name == "probe" else log, stderr=log)
+                            start_new_session=True, stdout=stdout, stderr=log)
             stack.callback(stop, proc)
             return proc
 
@@ -149,28 +151,40 @@ def stream(args, work, out):
                               "--no-global-shortcuts", "--no-kactivities"])
         wait_for(kwin, (work / "link").is_socket)
         config = work / "host.toml"
-        config.write_text(f'address = "{HOST}"\noutput = "Virtual-0"\ninput = false\naudio = false\n')
+        settings = f'address = "{HOST}"\noutput = "Virtual-0"\ninput = false\naudio = false\n'
+        if args.native:
+            state = work / "lumen/native"
+            if launch("init", [args.native, "init", state], client).wait(timeout=10):
+                raise RuntimeError("native identity setup failed, check init.log")
+            settings += f'native_peer = "{CLIENT}"\nnative_bitrate = {args.kbps * 1000}\n'
+        config.write_text(settings)
         server = launch("host", [args.lumen, "--config", config], host)
         host_log = out / "host.log"
         wait_for(server, lambda: "lumen is ready" in host_log.read_text())
         pattern = launch("pattern", [args.build / "pattern", "--output", "Virtual-0", "--page", work / "page",
                                      "--duration", str(args.seconds + 60), "--out", out / "pattern.csv"])
         wait_for(pattern, lambda: "READY" in (out / "pattern.log").read_text())
-        probe = launch("probe", [args.build / "probe", "--host", HOST, "--port", "49989",
-                                "--width", "2560", "--height", "1440", "--bitrate", str(args.kbps),
-                                "--state-dir", work / "client", "--duration", str(args.seconds + WARMUP + 1),
-                                "--out", out / "frames.csv", "--link-samples", work / "samples"], client)
-        wait_for(probe, lambda: "asks to pair" in host_log.read_text())
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(3)
-            sock.connect(str(work / "lumen.sock"))
-            sock.sendall(probe.stdout.readline().removeprefix(b"PIN: "))
-            if not sock.recv(128).startswith(b"ok "):
-                raise RuntimeError("pair failed")
+        duration = str(args.seconds + WARMUP + 1)
+        decoder, frames, samples = args.build / "probe", out / "frames.csv", work / "samples"
+        if args.native:
+            probe = launch("probe", [args.native, "probe", state, HOST, CLIENT, duration,
+                                     decoder, frames, samples], client)
+        else:
+            probe = launch("probe", [decoder, "--host", HOST, "--port", "49989",
+                                     "--width", "2560", "--height", "1440", "--bitrate", str(args.kbps),
+                                     "--state-dir", work / "client", "--duration", duration,
+                                     "--out", frames, "--link-samples", samples], client)
+            wait_for(probe, lambda: "asks to pair" in host_log.read_text())
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(3)
+                sock.connect(str(work / "lumen.sock"))
+                sock.sendall(probe.stdout.readline().removeprefix(b"PIN: "))
+                if not sock.recv(128).startswith(b"ok "):
+                    raise RuntimeError("pair failed")
         ready = wait_for(probe, lambda: re.search(r"start_ns=(\d+)", (out / "probe.log").read_text()))
         start = int(ready[1]) + WARMUP * 10**9
         trace = playback(net, args.profile, start / 1e9, args.seconds)
-        if probe.wait(timeout=15) or pattern.poll() is not None or server.poll() is not None:
+        if probe.poll() is not None or probe.wait(timeout=15) or pattern.poll() is not None or server.poll() is not None:
             raise RuntimeError("incomplete stream, check logs")
         return start, trace
 
@@ -242,6 +256,7 @@ def main():
     parser.add_argument("--kbps", type=int, default=40000)
     parser.add_argument("--build", type=Path, default=BUILD)
     parser.add_argument("--lumen", type=Path, default=Path("target/release/lumen"))
+    parser.add_argument("--native", type=Path, metavar="PATH", help="use the native receiver executable at PATH")
     args = parser.parse_args()
     if os.getuid() == 0 or args.seconds < 1 or args.kbps < 1:
         parser.error("run as your desktop user with positive seconds and kbps")
@@ -255,7 +270,8 @@ def main():
         (work / "page").write_bytes(image.tobytes("raw", "BGRX"))
         start, trace = stream(args, work, out)
         summary, decodes = metrics(out, start, args.seconds)
-        summary.update(profile=args.profile, kbps=args.kbps, seconds=args.seconds, start_ns=start,
+        summary.update(transport="native" if args.native else "moonlight",
+                       profile=args.profile, kbps=args.kbps, seconds=args.seconds, start_ns=start,
                        sent_mbps=trace["tbf"]["bytes"] * 8 / args.seconds / 1e6,
                        queue_drops=trace["tbf"]["drops"], loss_drops=trace["netem"]["drops"] - trace["warmup_drops"],
                        quality=quality(work, image, decodes, out))

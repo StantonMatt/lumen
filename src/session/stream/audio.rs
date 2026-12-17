@@ -1,11 +1,14 @@
-//! Audio: the default sink's monitor, captured through PipeWire, Opus-encoded and sent the way
-//! Moonlight expects (after Moonshine's `audio/encoder.rs`): RTP packets, AES-CBC encrypted if the
-//! client asks, with two Reed-Solomon parity packets after every four.
+//! Audio: the default sink's monitor, captured through PipeWire and Opus-encoded. Native clients
+//! receive sequenced QUIC datagrams. Moonlight expects RTP (after Moonshine's `audio/encoder.rs`),
+//! AES-CBC encrypted if requested, with two Reed-Solomon parity packets after every four.
 //!
 //! The capture stream follows whatever the default sink is and asks for no particular latency, so
 //! it never changes the graph's quantum; it gets the sink's buffers at that quantum.
 
+use std::cell::Cell;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
 use async_shutdown::ShutdownManager;
 use fec_rs::ReedSolomon;
@@ -20,6 +23,7 @@ use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
 
 const SAMPLE_RATE: u32 = 48_000;
+const NATIVE_PACKET_MS: u32 = 10;
 const CHANNELS: usize = 2;
 /// Moonlight's bitrate for stereo (Sunshine's and Moonshine's normal quality stereo).
 pub(crate) const BITRATE: usize = 96_000;
@@ -134,6 +138,74 @@ pub(crate) fn start(
 	client_ip: IpAddr,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Result<AudioStreamHandle, ()> {
+	spawn(stop, move |commands| {
+		if !matches!(context.packet_duration_ms, 5 | 10) {
+			return Err(format!(
+				"Unsupported audio packet duration {} ms",
+				context.packet_duration_ms
+			));
+		}
+		socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+		if context.qos {
+			let _ = socket2::SockRef::from(&socket).set_tos_v4(224);
+		}
+		let mut sender = Moonlight {
+			packetizer: Packetizer::new(context.packet_duration_ms),
+			context,
+			keys_rx,
+			socket,
+			client_ip: client_ip.to_canonical(),
+			client: None,
+		};
+		capture(commands, sender.context.packet_duration_ms, move |encoder, data| {
+			sender.process(encoder, data)
+		})
+	})
+}
+
+/// Send 10 ms of stereo Opus per datagram, without Moonlight's ping, RTP or FEC.
+pub(crate) fn start_native(
+	connection: quinn::Connection,
+	stop: ShutdownManager<SessionShutdownReason>,
+) -> Result<AudioStreamHandle, ()> {
+	let on_failure = connection.clone();
+	let on_thread_failure = connection.clone();
+	spawn(stop, move |commands| {
+		let mut sequence = 0;
+		capture(commands, NATIVE_PACKET_MS, move |encoder, data| {
+			encoder.encode(data, |opus| send_opus(&connection, &mut sequence, opus))
+		})
+		.inspect_err(|_| notify_failure(&on_thread_failure))
+	})
+	.inspect_err(|_| notify_failure(&on_failure))
+}
+
+fn notify_failure(connection: &quinn::Connection) {
+	let _ = try_send(connection, vec![0x81]);
+}
+
+fn send_opus(connection: &quinn::Connection, sequence: &mut u16, opus: &[u8]) -> Result<(), String> {
+	let mut packet = Vec::with_capacity(3 + opus.len());
+	packet.push(0x80);
+	packet.extend(sequence.to_be_bytes());
+	packet.extend(opus);
+	*sequence = sequence.wrapping_add(1);
+	try_send(connection, packet)
+}
+
+// Poll once: a full shared queue costs one audio packet, never queued video or capture time.
+fn try_send(connection: &quinn::Connection, packet: Vec<u8>) -> Result<(), String> {
+	let send = std::pin::pin!(connection.send_datagram_wait(packet.into()));
+	match send.poll(&mut Context::from_waker(Waker::noop())) {
+		Poll::Ready(Err(e)) => Err(format!("Failed to send audio: {e}")),
+		Poll::Pending | Poll::Ready(Ok(())) => Ok(()),
+	}
+}
+
+fn spawn(
+	stop: ShutdownManager<SessionShutdownReason>,
+	worker: impl FnOnce(pw::channel::Receiver<()>) -> Result<(), String> + Send + 'static,
+) -> Result<AudioStreamHandle, ()> {
 	let (commands_tx, commands_rx) = pw::channel::channel();
 	let delay = stop
 		.delay_shutdown_token()
@@ -141,7 +213,7 @@ pub(crate) fn start(
 	std::thread::Builder::new()
 		.name("audio".to_string())
 		.spawn(move || {
-			if let Err(e) = run(context, keys_rx, socket, client_ip, commands_rx) {
+			if let Err(e) = worker(commands_rx) {
 				tracing::error!("Audio stream failed: {e}");
 			}
 			drop(delay);
@@ -150,8 +222,7 @@ pub(crate) fn start(
 	Ok(AudioStreamHandle(commands_tx))
 }
 
-/// The capture stream's state, used on the PipeWire thread.
-struct Sender {
+struct Moonlight {
 	context: AudioStreamContext,
 	keys_rx: SessionKeysReceiver,
 	socket: UdpSocket,
@@ -159,16 +230,36 @@ struct Sender {
 	client_ip: IpAddr,
 	/// Where the client's latest ping came from. Audio waits for the first.
 	client: Option<SocketAddr>,
-	encoder: opus::Encoder,
 	packetizer: Packetizer,
+}
+
+struct Encoder {
+	encoder: opus::Encoder,
+	frame: usize,
 	/// Captured samples not encoded yet, interleaved.
 	samples: Vec<f32>,
 	/// Frames per buffer PipeWire delivered last, for logging changes.
 	quantum: usize,
 }
 
-impl Sender {
-	fn process(&mut self, data: &[u8]) {
+impl Encoder {
+	fn new(packet_duration_ms: u32) -> Result<Self, String> {
+		let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::LowDelay)
+			.map_err(|e| format!("Failed to create the Opus encoder: {e}"))?;
+		// Moonlight's FEC needs packets of one size.
+		encoder.set_vbr(false).map_err(|e| e.to_string())?;
+		encoder
+			.set_bitrate(opus::Bitrate::Bits(BITRATE as i32))
+			.map_err(|e| e.to_string())?;
+		Ok(Self {
+			encoder,
+			frame: (SAMPLE_RATE / 1000 * packet_duration_ms) as usize * CHANNELS,
+			samples: Vec::new(),
+			quantum: 0,
+		})
+	}
+
+	fn encode(&mut self, data: &[u8], mut send: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
 		let frames = data.len() / 4 / CHANNELS;
 		if frames != self.quantum {
 			self.quantum = frames;
@@ -177,24 +268,11 @@ impl Sender {
 				frames as f64 * 1000.0 / f64::from(SAMPLE_RATE)
 			);
 		}
-		let mut buffer = [0u8; 64];
-		for _ in 0..MAX_PINGS_PER_BUFFER {
-			match self.socket.recv_from(&mut buffer) {
-				Ok((_, address)) if address.ip().to_canonical() == self.client_ip => self.client = Some(address),
-				Ok((_, address)) => tracing::debug!("Ignoring an audio datagram from {address}"),
-				Err(_) => break,
-			}
-		}
-		let Some(client) = self.client else {
-			return;
-		};
 		self.samples
 			.extend(data.chunks_exact(4).map(|s| f32::from_le_bytes(s.try_into().unwrap())));
 
-		let frame = (SAMPLE_RATE / 1000 * self.context.packet_duration_ms) as usize * CHANNELS;
-		let keys = self.keys_rx.borrow();
+		let frame = self.frame;
 		let mut encoded = [0u8; 1400];
-		let mut packets = Vec::new();
 		let mut start = 0;
 		while self.samples.len() - start >= frame {
 			let pcm = &self.samples[start..start + frame];
@@ -206,68 +284,62 @@ impl Sender {
 					continue;
 				},
 			};
+			send(&encoded[..length])?;
+		}
+		self.samples.drain(..start);
+		Ok(())
+	}
+}
+
+impl Moonlight {
+	fn process(&mut self, encoder: &mut Encoder, data: &[u8]) -> Result<(), String> {
+		let mut buffer = [0u8; 64];
+		for _ in 0..MAX_PINGS_PER_BUFFER {
+			match self.socket.recv_from(&mut buffer) {
+				Ok((_, address)) if address.ip().to_canonical() == self.client_ip => self.client = Some(address),
+				Ok((_, address)) => tracing::debug!("Ignoring an audio datagram from {address}"),
+				Err(_) => break,
+			}
+		}
+		let Some(client) = self.client else {
+			return Ok(());
+		};
+		let keys = self.keys_rx.borrow();
+		let mut packets = Vec::new();
+		encoder.encode(data, |encoded| {
 			let payload = if self.context.encrypt {
 				// The IV is the key ID plus the packet's sequence number, big endian.
 				let mut iv = [0u8; 16];
 				let id = (keys.remote_input_key_id as u32).wrapping_add(u32::from(self.packetizer.sequence));
 				iv[..4].copy_from_slice(&id.to_be_bytes());
-				match encrypt_cbc(&encoded[..length], &keys.remote_input_key, &iv) {
+				match encrypt_cbc(encoded, &keys.remote_input_key, &iv) {
 					Ok(payload) => payload,
 					Err(e) => {
 						tracing::warn!("Failed to encrypt audio: {e}");
-						continue;
+						return Ok(());
 					},
 				}
 			} else {
-				encoded[..length].to_vec()
+				encoded.to_vec()
 			};
 			self.packetizer.push(payload, &mut packets);
-		}
-		self.samples.drain(..start);
+			Ok(())
+		})?;
 		for packet in packets {
 			if let Err(e) = self.socket.send_to(&packet, client) {
 				tracing::debug!("Failed to send audio: {e}");
 			}
 		}
+		Ok(())
 	}
 }
 
-fn run(
-	context: AudioStreamContext,
-	keys_rx: SessionKeysReceiver,
-	socket: UdpSocket,
-	client_ip: IpAddr,
+fn capture(
 	commands: pw::channel::Receiver<()>,
+	packet_duration_ms: u32,
+	mut process: impl FnMut(&mut Encoder, &[u8]) -> Result<(), String> + 'static,
 ) -> Result<(), String> {
-	if !matches!(context.packet_duration_ms, 5 | 10) {
-		return Err(format!(
-			"Unsupported audio packet duration {} ms",
-			context.packet_duration_ms
-		));
-	}
-	socket.set_nonblocking(true).map_err(|e| e.to_string())?;
-	if context.qos {
-		let _ = socket2::SockRef::from(&socket).set_tos_v4(224);
-	}
-	let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::LowDelay)
-		.map_err(|e| format!("Failed to create the Opus encoder: {e}"))?;
-	// Moonlight's FEC needs packets of one size.
-	encoder.set_vbr(false).map_err(|e| e.to_string())?;
-	encoder
-		.set_bitrate(opus::Bitrate::Bits(BITRATE as i32))
-		.map_err(|e| e.to_string())?;
-	let sender = Sender {
-		packetizer: Packetizer::new(context.packet_duration_ms),
-		context,
-		keys_rx,
-		socket,
-		client_ip: client_ip.to_canonical(),
-		client: None,
-		encoder,
-		samples: Vec::new(),
-		quantum: 0,
-	};
-
+	let encoder = Encoder::new(packet_duration_ms)?;
 	pw::init();
 	let error = |e: pw::Error| format!("PipeWire: {e}");
 	let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
@@ -286,19 +358,25 @@ fn run(
 		},
 	)
 	.map_err(error)?;
+	let failure = Rc::new(Cell::new(None));
+	let fail = {
+		let failure = failure.clone();
+		let main_loop = main_loop.clone();
+		move |error| {
+			failure.set(Some(error));
+			main_loop.quit();
+		}
+	};
 	let _listener = stream
-		.add_local_listener_with_user_data(sender)
+		.add_local_listener_with_user_data(encoder)
 		.state_changed({
-			let main_loop = main_loop.clone();
+			let fail = fail.clone();
 			move |_, _, _, state| match state {
-				pw::stream::StreamState::Error(e) => {
-					tracing::error!("PipeWire audio stream failed: {e}");
-					main_loop.quit();
-				},
+				pw::stream::StreamState::Error(e) => fail(format!("PipeWire: {e}")),
 				state => tracing::debug!("PipeWire audio stream: {state:?}"),
 			}
 		})
-		.process(|stream, sender| {
+		.process(move |stream, encoder| {
 			let Some(mut buffer) = stream.dequeue_buffer() else {
 				return;
 			};
@@ -306,8 +384,10 @@ fn run(
 				return;
 			};
 			let (offset, size) = (data.chunk().offset() as usize, data.chunk().size() as usize);
-			if let Some(bytes) = data.data().and_then(|bytes| bytes.get(offset..offset + size)) {
-				sender.process(bytes);
+			if let Some(bytes) = data.data().and_then(|bytes| bytes.get(offset..offset + size))
+				&& let Err(e) = process(encoder, bytes)
+			{
+				fail(e);
 			}
 		})
 		.register()
@@ -346,12 +426,63 @@ fn run(
 	});
 	main_loop.run();
 	let _ = stream.disconnect();
-	Ok(())
+	failure.take().map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn native_audio_skips_full_queue_without_evicting_video() {
+		use quinn::{
+			ClientConfig, Endpoint, ServerConfig, TransportConfig,
+			rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer},
+		};
+		use std::time::Duration;
+		use tokio::time::timeout;
+
+		let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+		let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+		let mut roots = RootCertStore::empty();
+		roots.add(identity.cert.der().clone()).unwrap();
+		let mut config = ServerConfig::with_single_cert(vec![identity.cert.into()], key.into()).unwrap();
+		let mut limits = TransportConfig::default();
+		limits.datagram_send_buffer_size(512);
+		config.transport_config(limits.into());
+		let local = "127.0.0.1:0".parse().unwrap();
+		let server = Endpoint::server(config, local).unwrap();
+		let mut client = Endpoint::client(local).unwrap();
+		client.set_default_client_config(ClientConfig::with_root_certificates(roots.into()).unwrap());
+		let dial = client.connect(server.local_addr().unwrap(), "localhost").unwrap();
+		let (sender, receiver) = tokio::join!(async { server.accept().await.unwrap().await.unwrap() }, dial);
+		let receiver = receiver.unwrap();
+		let receive = || timeout(Duration::from_secs(2), receiver.read_datagram());
+
+		let mut encoder = Encoder::new(NATIVE_PACKET_MS).unwrap();
+		let mut sequence = u16::MAX;
+		let mut process = |data: &[u8]| {
+			encoder
+				.encode(data, |opus| send_opus(&sender, &mut sequence, opus))
+				.unwrap()
+		};
+		let pcm = [0u8; 480 * 2 * 4];
+		// Fill the queue in one turn of the single-threaded runtime.
+		let video = vec![42; sender.datagram_send_buffer_space()];
+		sender.send_datagram_wait(video.clone().into()).await.unwrap();
+		process(&pcm);
+		assert_eq!(receive().await.unwrap().unwrap(), video);
+
+		let mut decoder = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+		for n in 0..2 {
+			process(&pcm[..128]);
+			process(&pcm[128..]);
+			let packet = receive().await.unwrap().unwrap();
+			assert_eq!(&packet[..3], &[0x80, 0, n]);
+			assert_eq!(packet.len(), 3 + 120);
+			assert_eq!(decoder.decode_float(&packet[3..], &mut [0.0; 960], false).unwrap(), 480);
+		}
+	}
 
 	#[test]
 	fn packets_follow_moonlights_fec_layout() {

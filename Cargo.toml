@@ -23,6 +23,8 @@ opus = "0.3.1"
 pipewire = { version = "0.10.1", features = ["v0_3_33"] }
 # Pinned: newer releases have regressed on NVIDIA before.
 pixelforge = { version = "=0.15.0", features = ["dmabuf"] }
+lumen-protocol = { path = "protocol" }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-udp = "0.6.1"
 rcgen = "0.14.8"
 rsa = "0.9.10"

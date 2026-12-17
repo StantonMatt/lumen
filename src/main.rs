@@ -7,6 +7,7 @@ mod config;
 mod crypto;
 mod gpu;
 mod input;
+mod native;
 mod pair;
 mod rtsp;
 mod session;
@@ -113,6 +114,10 @@ async fn run(config: Arc<Config>) -> Result<(), ()> {
 		session_manager.clone(),
 		shutdown.clone(),
 	)?;
+	if let Some(peer) = config.native_peer {
+		native::serve(config.clone(), peer, session_manager.desktop.clone(), shutdown.clone())
+			.map_err(|e| tracing::error!("Native listener failed: {e}"))?;
+	}
 	let _rtsp = RtspServer::new(config.clone(), session_manager, shutdown.clone());
 	pair::serve(client_manager, shutdown.clone()).map_err(|e| tracing::error!("Failed to listen for PINs: {e}"))?;
 	tracing::info!(

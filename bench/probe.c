@@ -447,27 +447,23 @@ static void dr_cleanup(void) {
     g_dec.pkt_cap = 0;
 }
 
-static int dr_submit(PDECODE_UNIT du) {
-    uint64_t rx_ns = monotonic_ns();
-    g_dec.frames_rx++;
-
-    size_t need = (size_t)du->fullLength + AV_INPUT_BUFFER_PADDING_SIZE;
+static bool reserve_packet(size_t length) {
+    size_t need = length + AV_INPUT_BUFFER_PADDING_SIZE;
     if (need > g_dec.pkt_cap) {
         uint8_t *p = realloc(g_dec.pkt_buf, need);
-        if (!p) return DR_NEED_IDR;
+        if (!p) return false;
         g_dec.pkt_buf = p;
         g_dec.pkt_cap = need;
     }
-    size_t off = 0;
-    for (PLENTRY e = du->bufferList; e; e = e->next) {
-        memcpy(g_dec.pkt_buf + off, e->data, (size_t)e->length);
-        off += (size_t)e->length;
-    }
-    memset(g_dec.pkt_buf + off, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    return true;
+}
 
+static int decode_packet(int length, uint32_t number, int type, unsigned host_latency, uint64_t rx_ns) {
+    g_dec.frames_rx++;
+    memset(g_dec.pkt_buf + length, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     av_packet_unref(g_dec.pkt);
     g_dec.pkt->data = g_dec.pkt_buf;
-    g_dec.pkt->size = (int)off;
+    g_dec.pkt->size = length;
 
     if (avcodec_send_packet(g_dec.dec, g_dec.pkt) < 0) return DR_NEED_IDR;
 
@@ -501,9 +497,9 @@ static int dr_submit(PDECODE_UNIT du) {
     if (ok) g_dec.bc_ok++; else g_dec.bc_fail++;
 
     if (g_dec.csv) {
-        fprintf(g_dec.csv, "%d,%d,%d,%llu,%u,%llu,%d,%u,%llu\n",
-                du->frameNumber, du->frameType, du->fullLength,
-                (unsigned long long)rx_ns, (unsigned)du->frameHostProcessingLatency,
+        if (type < 0) type = !!(g_dec.frame->flags & AV_FRAME_FLAG_KEY);
+        fprintf(g_dec.csv, "%u,%d,%d,%llu,%u,%llu,%d,%u,%llu\n",
+                number, type, length, (unsigned long long)rx_ns, host_latency,
                 (unsigned long long)dec_ns, ok, seq, (unsigned long long)bc_ns);
     }
     // Offline scoring uses the barcode to reconstruct this scrolling text crop.
@@ -520,6 +516,58 @@ static int dr_submit(PDECODE_UNIT du) {
     }
     av_frame_unref(g_dec.frame);
     return DR_OK;
+}
+
+static int dr_submit(PDECODE_UNIT du) {
+    uint64_t rx_ns = monotonic_ns();
+    if (!reserve_packet(du->fullLength)) return DR_NEED_IDR;
+    size_t off = 0;
+    for (PLENTRY e = du->bufferList; e; e = e->next) {
+        memcpy(g_dec.pkt_buf + off, e->data, (size_t)e->length);
+        off += (size_t)e->length;
+    }
+    return decode_packet((int)off, du->frameNumber, du->frameType, du->frameHostProcessingLatency, rx_ns);
+}
+
+static bool open_csv(const char *path) {
+    if (!path) return true;
+    g_dec.csv = fopen(path, "w");
+    if (!g_dec.csv) { perror("fopen out"); return false; }
+    setvbuf(g_dec.csv, NULL, _IOLBF, 0);
+    fprintf(g_dec.csv, "frame_num,frame_type,bytes,rx_done_ns,host_proc_0p1ms,"
+            "decode_done_ns,bc_ok,bc_seq,bc_commit_ns\n");
+    return true;
+}
+
+/* Native receiver pipe: big-endian length and frame number, then one Annex B AU. */
+static int native_probe(int width, int height, int fps) {
+    if (dr_setup(VIDEO_FORMAT_H265, width, height, fps, NULL, 0)) return 1;
+    fprintf(stderr, "start_ns=%llu\n", (unsigned long long)monotonic_ns());
+    int status = 0;
+    for (;;) {
+        uint32_t header[2];
+        size_t n = fread(header, 1, sizeof(header), stdin);
+        if (!n && feof(stdin)) break;
+        uint32_t length = n == sizeof(header) ? ntohl(header[0]) : 0;
+        if (!length || length > 16 * 1024 * 1024 || !reserve_packet(length) ||
+            fread(g_dec.pkt_buf, 1, length, stdin) != length) {
+            fprintf(stderr, "invalid or incomplete native frame\n");
+            status = 1;
+            break;
+        }
+        // Moonlight accepts EAGAIN, but the native receiver needs a decoded frame.
+        uint64_t before = g_dec.frames_dec;
+        decode_packet(length, ntohl(header[1]), -1, 0, monotonic_ns());
+        if (putchar(g_dec.frames_dec != before) == EOF || fflush(stdout)) {
+            status = 1;
+            break;
+        }
+    }
+    if (!g_dec.frames_dec) status = 1;
+    dr_cleanup();
+    if (g_dec.csv && fclose(g_dec.csv)) status = 1;
+    if (g_dec.samples && fclose(g_dec.samples)) status = 1;
+    return status;
 }
 
 /* Audio: decode with libopus; count packets, losses (PLC calls), errors and arrival gaps. */
@@ -609,7 +657,7 @@ int main(int argc, char **argv) {
     const char *home = getenv("HOME");
     snprintf(state_dir, sizeof(state_dir), "%s/.cache/agent-scratch/lumen/bench/probe-state",
              home ? home : "/tmp");
-    bool pair_only = false, encrypt_audio = false, input = false;
+    bool pair_only = false, encrypt_audio = false, input = false, native = false;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
@@ -628,6 +676,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--src-width") && i + 1 < argc) g_dec.src_w = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--src-height") && i + 1 < argc) g_dec.src_h = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sw-decode")) g_dec.want_sw = true;
+        else if (!strcmp(argv[i], "--native")) native = true;
         else if (!strcmp(argv[i], "--pair-only")) pair_only = true;
         else if (!strcmp(argv[i], "--encrypt-audio")) encrypt_audio = true;
         else if (!strcmp(argv[i], "--input-test")) input = true;
@@ -640,7 +689,7 @@ int main(int argc, char **argv) {
                     "[--height 1080] [--fps 60] [--bitrate 20000] [--codec h264|hevc|av1] "
                     "[--duration 60] [--out file.csv] [--state-dir dir] [--pin 1234] "
                     "[--app Desktop] [--sw-decode] [--pair-only] [--encrypt-audio] "
-                    "[--input-test] [--link-samples file]\n", argv[0]);
+                    "[--input-test] [--link-samples file] [--native]\n", argv[0]);
             return 2;
         }
     }
@@ -650,6 +699,11 @@ int main(int argc, char **argv) {
     else if (!strcasecmp(codec, "hevc") || !strcasecmp(codec, "h265")) video_fmt = VIDEO_FORMAT_H265;
     else if (!strcasecmp(codec, "av1")) video_fmt = VIDEO_FORMAT_AV1_MAIN8;
     else { fprintf(stderr, "unknown codec: %s\n", codec); return 2; }
+
+    if (native) {
+        if (video_fmt != VIDEO_FORMAT_H265 || !open_csv(out_path)) return 1;
+        return native_probe(width, height, fps);
+    }
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -733,14 +787,7 @@ int main(int argc, char **argv) {
     }
     free(launch);
 
-    if (out_path) {
-        g_dec.csv = fopen(out_path, "w");
-        if (!g_dec.csv) { perror("fopen out"); return 1; }
-        setvbuf(g_dec.csv, NULL, _IOLBF, 0);
-        fprintf(g_dec.csv,
-                "frame_num,frame_type,bytes,rx_done_ns,host_proc_0p1ms,"
-                "decode_done_ns,bc_ok,bc_seq,bc_commit_ns\n");
-    }
+    if (!open_csv(out_path)) return 1;
 
     SERVER_INFORMATION si;
     LiInitializeServerInformation(&si);
