@@ -12,7 +12,8 @@ lumen's native video transport.
   `keyboard_interactivity=none`, empty input region) anchored top-left on a named
   Wayland output (default `DP-4`). Records `wp_presentation` timestamps
   (`CLOCK_MONOTONIC`) when available, falling back to commit time. Supports
-  `continuous` (every monitor refresh) and `sparse` (random 200-500 ms updates).
+  `continuous` (every monitor refresh), `sparse` (random 200-500 ms updates
+  or 900 ms holds with a window) and `text` (unscaled page jumps every 900 ms).
 - `probe.c`: headless Moonlight test client built on upstream `moonlight-common-c`
   (pinned commit in `Makefile`). Performs GameStream v7 PIN pairing (prints
   `PIN: XXXX` on stdout), launches `"Desktop"` with `localAudioPlayMode=1`,
@@ -212,3 +213,8 @@ Mac presentation and physical input latency need separate tests.
   range Rec.709 luma, with neutral chroma. Report mean per-sample PSNR-Y,
   float SSIM, VMAF and sample count. A tiny sample cannot establish quality.
   This comparison excludes chroma fidelity and missing updates.
+
+## Release comparison
+
+See the [native media scorecard](scorecard.md) for the five automatic-rate
+profiles, the matched scrolling controls and the pull request gate.

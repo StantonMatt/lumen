@@ -32,44 +32,50 @@ def netem_args(spec, loss, seed):
     return [*args, "seed", str(seed)]
 
 
-def replay_events(seconds):
+def replay_events(seconds, loss=None):
+    if loss is None:
+        loss = REPLAY_LOSS
     # (offset_s, mbps, fwd_spec, rev_spec, forward_loss_pct)
     # Slot specs give the distribution, two slot parameters and one-way delay in ms.
     norm_f, norm_r = ("dist", 13, 8, 11), ("dist", 12, 7, 11)
     elev_f, elev_r = ("dist", 15, 9, 11), ("dist", 13, 7, 16)
     low_f, low_r = ("dist", 8, 5, 11), ("dist", 8, 5, 11)
-    yield 0, 20, norm_f, norm_r, REPLAY_LOSS
+    yield 0, 20, norm_f, norm_r, loss
     for t in range(0, seconds, 15):
         cycle = t // 15
         steps = [
-            (2.0, 20, elev_f, elev_r, REPLAY_LOSS),
-            (5.0, 8, norm_f, norm_r, REPLAY_LOSS),
-            (8.0, 8, low_f, low_r, REPLAY_LOSS),
-            (10.0, 14, norm_f, norm_r, REPLAY_LOSS),
+            (2.0, 20, elev_f, elev_r, loss),
+            (5.0, 8, norm_f, norm_r, loss),
+            (8.0, 8, low_f, low_r, loss),
+            (10.0, 14, norm_f, norm_r, loss),
             (12.0, 14, norm_f, norm_r, 100),
-            (12.08, 14, norm_f, norm_r, REPLAY_LOSS),
-            (15.0, 20, norm_f, norm_r, REPLAY_LOSS),
+            (12.08, 14, norm_f, norm_r, loss),
+            (15.0, 20, norm_f, norm_r, loss),
         ]
         if cycle % 2 == 1:
             steps.extend([
-                (3.0, 20, ("slot", 35, 45, 11), ("dist", 12, 7, 44), REPLAY_LOSS),
-                (3.15, 20, elev_f, ("dist", 12, 7, 44), REPLAY_LOSS),
-                (3.65, 20, elev_f, elev_r, REPLAY_LOSS),
+                (3.0, 20, ("slot", 35, 45, 11), ("dist", 12, 7, 44), loss),
+                (3.15, 20, elev_f, ("dist", 12, 7, 44), loss),
+                (3.65, 20, elev_f, elev_r, loss),
             ])
         if cycle % 4 == 1:
             steps.extend([
-                (13.5, 14, ("slot", 45, 55, 11), ("dist", 12, 7, 70), REPLAY_LOSS),
-                (13.65, 14, norm_f, ("dist", 12, 7, 70), REPLAY_LOSS),
-                (14.15, 14, norm_f, norm_r, REPLAY_LOSS),
+                (13.5, 14, ("slot", 45, 55, 11), ("dist", 12, 7, 70), loss),
+                (13.65, 14, norm_f, ("dist", 12, 7, 70), loss),
+                (14.15, 14, norm_f, norm_r, loss),
             ])
-        for offset, rate, fwd, rev, loss in sorted(steps):
+        for offset, rate, fwd, rev, pct_loss in sorted(steps):
             if t + offset < seconds:
-                yield t + offset, rate, fwd, rev, loss
+                yield t + offset, rate, fwd, rev, pct_loss
 
 
 def events(profile, seconds):
     # (offset in seconds, host Mbit/s, forward slot minimum ms, forward loss %)
-    yield 0, 20 if profile == "starlink" else 100, 1, 0
+    if profile == "slow":
+        for at, rate, slot, loss in events("starlink", seconds):
+            yield at, {20: 6, 8: 2, 14: 4}[rate], slot, loss
+        return
+    yield 0, {"starlink": 20, "wan25": 25}.get(profile, 100), 1, 0
     if profile == "starlink":
         for t in range(0, seconds, 15):
             for offset, rate, slot, loss in [(5, 8, 1, 0), (10, 14, 1, 0),
@@ -87,7 +93,13 @@ def root(*args):
     return sp.check_output(["sudo", "-n", *args], text=True, timeout=10)
 
 
-def network(stack, profile="steady"):
+def slot_spec(profile, slot=1):
+    if profile == "lan":
+        return ("slot", 1, 1, 1)
+    return ("slot", slot, max(5, slot), 19 if profile == "wan25" else 16)
+
+
+def network(stack, profile="steady", replay_loss=None):
     # A separate router keeps propagation delay out of the bottleneck queue.
     host, router, client = [f"lumen-{os.getpid()}-{x}" for x in "hrc"]
     for ns in host, router, client:
@@ -105,23 +117,23 @@ def network(stack, profile="steady"):
         root("ip", "-n", ns, "route", "add", "default", "via", gateway)
     root("ip", "netns", "exec", router, "sysctl", "-qw", "net.ipv4.ip_forward=1")
     # Jitter the release slots. Per-packet delay jitter reorders bursts.
-    plain = ("slot", 1, 5, 16)
+    plain = slot_spec(profile)
     replay = profile == "replay"
     for dev, spec, seed, loss in [("tohost", ("dist", 12, 7, 11), 17, None),
-                                  ("toclient", ("dist", 12, 8, 11), 23, REPLAY_LOSS)]:
+                                  ("toclient", ("dist", 12, 8, 11), 23, REPLAY_LOSS if replay_loss is None else replay_loss)]:
         root("tc", "-n", router, "qdisc", "add", "dev", dev, "root", "handle", "2:",
              *netem_args(spec if replay else plain, loss if replay else None, seed))
     return host, router, client
 
 
-def playback(net, profile, start, seconds):
+def playback(net, profile, start, seconds, replay_loss=None):
     host, router, _ = net
     trace = []
     rate = None
     time.sleep(max(0, start - 0.05 - time.monotonic()))
     before = json.loads(root("tc", "-n", router, "-s", "-j", "qdisc", "show", "dev", "toclient"))[0]
-    schedule = replay_events(seconds) if profile == "replay" else (
-        (offset, mbps, ("slot", slot, max(5, slot), 16), None, loss)
+    schedule = replay_events(seconds, replay_loss) if profile == "replay" else (
+        (offset, mbps, slot_spec(profile, slot), None, loss)
         for offset, mbps, slot, loss in events(profile, seconds))
     reverse = None
     for step, (offset, mbps, fwd, rev, loss) in enumerate(schedule):
@@ -186,14 +198,17 @@ def host_config(native, kbps):
     return settings
 
 
-def stream(args, work, out):
+def stream(args, work, out, *, pattern_args=(), replay_loss=None, sample_all=False):
     with ExitStack() as stack:
-        net = network(stack, args.profile)
+        net = network(stack, args.profile, replay_loss)
         host, _, client = net
         env = {k: str(work) for k in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME",
                                       "XDG_DATA_HOME", "XDG_CACHE_HOME")}
         env.update(LANG="C.UTF-8", PATH="/usr/bin:/bin", HOME=str(Path.home()), WAYLAND_DISPLAY="link",
                    PIPEWIRE_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"])
+
+        if sample_all:
+            env["LUMEN_SAMPLE_ALL"] = "1"
 
         def launch(name, cmd, ns=None):
             log = stack.enter_context((out / f"{name}.log").open("w"))
@@ -225,7 +240,7 @@ def stream(args, work, out):
         host_log = out / "host.log"
         wait_for(server, lambda: "lumen is ready" in host_log.read_text())
         pattern = launch("pattern", [args.build / "pattern", "--output", "Virtual-0", "--page", work / "page",
-                                     "--duration", str(args.seconds + 60), "--out", out / "pattern.csv"])
+                                     "--duration", str(args.seconds + 60), "--out", out / "pattern.csv", *pattern_args])
         wait_for(pattern, lambda: "READY" in (out / "pattern.log").read_text())
         duration = str(args.seconds + WARMUP + 1)
         decoder, frames, samples = args.build / "probe", out / "frames.csv", work / "samples"
@@ -246,18 +261,18 @@ def stream(args, work, out):
                     raise RuntimeError("pair failed")
         ready = wait_for(probe, lambda: re.search(r"start_ns=(\d+)", (out / "probe.log").read_text()))
         start = int(ready[1]) + WARMUP * 10**9
-        trace = playback(net, args.profile, start / 1e9, args.seconds)
+        trace = playback(net, args.profile, start / 1e9, args.seconds, replay_loss)
         if probe.poll() is not None or probe.wait(timeout=15) or pattern.poll() is not None or server.poll() is not None:
             raise RuntimeError("incomplete stream, check logs")
         return start, trace
 
 
-def metrics(out, start, seconds):
+def metrics(out, start, seconds, *, sparse=False):
     end = start + seconds * 10**9
     with (out / "pattern.csv").open() as f:
         commits = {int(r["seq"]): int(r["commit_ns"]) for r in csv.DictReader(f)}
     source = sum(start <= ns < end for ns in commits.values())
-    if source < seconds * 50:
+    if source < seconds * (1 if sparse else 50):
         raise RuntimeError(f"source too slow: {source / seconds:.1f} fps")
     decodes = {}
     frames = invalid = 0
@@ -282,30 +297,49 @@ def metrics(out, start, seconds):
                  stalled_pct=sum(stalls) / (seconds * 10)), decodes)
 
 
-def quality(work, image, decodes, out):
-    # Match by source sequence, not arrival order. Neutral chroma isolates luma.
+def page_reference(image, step):
     luma = image.convert("L", (0.2126, 0.7152, 0.0722, 0)).point(lambda y: 16 + y * 219 / 255)
     strip = Image.new("L", (1280, 2880))
     for y in (0, 1440):
         strip.paste(luma.crop((0, 0, 1280, 1440)), (0, y))
-    ref, test = work / "ref.yuv", work / "test.yuv"
-    uv = b"\x80" * (1280 * 512 // 2)
-    count = 0
-    with (work / "samples").open("rb") as samples, ref.open("wb") as a, test.open("wb") as b:
-        while key := samples.read(4):
+
+    def crop(seq):
+        y = (928 + seq * step) % 1440
+        return strip.crop((0, y, 1280, y + 512)).tobytes()
+
+    return crop
+
+
+def quality(work, image, decodes, out):
+    return score_samples(work, page_reference(image, 8), samples(work, decodes), out)
+
+
+def samples(work, decodes):
+    with (work / "samples").open("rb") as stream:
+        while key := stream.read(4):
             seq = int.from_bytes(key, "little")
-            sample = samples.read(1280 * 512)
+            sample = stream.read(1280 * 512)
             if len(sample) != 1280 * 512:
                 raise ValueError("truncated sample")
             if seq in decodes:
-                y = (928 + seq * 8) % 1440
-                a.write(strip.crop((0, y, 1280, y + 512)).tobytes() + uv)
-                b.write(sample + uv)
-                count += 1
+                yield seq, sample
+
+
+def score_samples(work, reference, pairs, out, *, still=False):
+    # Neutral chroma isolates luma.
+    ref, test = work / "ref.yuv", work / "test.yuv"
+    uv = b"\x80" * (1280 * 512 // 2)
+    count = 0
+    with ref.open("wb") as a, test.open("wb") as b:
+        for seq, sample in pairs:
+            a.write(reference(seq) + uv)
+            b.write(sample + uv)
+            count += 1
     if not count:
         return dict(samples=0)
     scores = out / "scores.json"
-    sp.run([VMAF, "-q", "-r", ref, "-d", test, "-w", "1280", "-h", "512", "-p", "420", "-b", "8",
+    model = ["--model", "version=vmaf_v0.6.1:motion.motion_force_zero=true"] if still else []
+    sp.run([VMAF, *model, "-q", "-r", ref, "-d", test, "-w", "1280", "-h", "512", "-p", "420", "-b", "8",
             "--threads", "4", "--feature", "psnr", "--feature", "float_ssim", "--json", "-o", scores],
            check=True, timeout=120)
     avg = json.loads(scores.read_text())["pooled_metrics"]
