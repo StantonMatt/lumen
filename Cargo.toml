@@ -14,6 +14,7 @@ aws-lc-rs = "1.17.0"
 cbc = "0.2.1"
 dirs = "6.0.0"
 fec-rs = "0.1.0"
+futures-util = "0.3"
 hex = "0.4.3"
 http-body-util = "0.1.3"
 hyper = { version = "1.10.1", features = ["server", "http1"] }
@@ -47,6 +48,7 @@ wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
 x509-parser = "0.18.1"
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 
 # Building the FEC encoder cache at the start of a stream takes about 30 s without optimizations.
 [profile.dev.package.fec-rs]

@@ -12,6 +12,7 @@ use async_shutdown::ShutdownManager;
 use lumen_protocol::{
 	Listener, Request,
 	media::{self, Feedback},
+	tailnet::{self, PORT},
 };
 use quinn::Connection;
 use tokio::sync::{Mutex, watch};
@@ -22,48 +23,100 @@ use crate::session::{
 };
 use crate::{ShutdownReason, capture, config::Config, input::Injector};
 
-pub fn serve(
-	config: Arc<Config>,
-	peer: IpAddr,
-	desktop: Arc<Mutex<()>>,
-	shutdown: ShutdownManager<ShutdownReason>,
-) -> io::Result<()> {
-	let dir = crate::config::state_dir().map_err(|_| ErrorKind::NotFound)?;
-	let mut local: IpAddr = config.address.parse().map_err(Error::other)?;
-	if local.is_unspecified() {
-		// Select the tailnet interface without sending a packet or narrowing Moonlight's bind address.
-		let any = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-		let route = std::net::UdpSocket::bind(any)?;
-		route.connect((peer, 50011))?;
-		local = route.local_addr()?.ip();
-	}
-	let local = (local, 50011).into();
-	let (identity, pin, mut pins) = crate::enrollment::serve(local, peer, &dir, shutdown.clone())?;
-	let mut listener = Listener::bind(local, &identity, peer, pin)?;
-	let delay = shutdown.delay_shutdown_token().map_err(|_| ErrorKind::Interrupted)?;
+pub fn serve(config: Arc<Config>, desktop: Arc<Mutex<()>>, shutdown: ShutdownManager<ShutdownReason>) {
+	let Ok(delay) = shutdown.delay_shutdown_token() else {
+		return;
+	};
 	tokio::spawn(async move {
 		let _delay = delay;
-		while let Some((pin, applied)) = sessions(&listener, &config, &desktop, &shutdown, &mut pins).await {
-			let result = listener.set_pin(&identity, pin);
-			if let Err(error) = &result {
-				tracing::error!("Native pairing could not be enabled: {error}");
+		let Ok(dir) = crate::config::state_dir() else { return };
+		let Ok(bind) = config.address.parse::<IpAddr>() else {
+			return;
+		};
+		if !bind.is_unspecified() && (bind.is_loopback() || lumen_protocol::check_path(bind, bind).is_err()) {
+			return;
+		}
+		if [
+			config.port,
+			config.https_port(),
+			config.rtsp_port(),
+			config.video_port(),
+			config.control_port(),
+			config.audio_port(),
+		]
+		.contains(&PORT)
+		{
+			tracing::warn!("Native service disabled because Moonlight uses port {PORT}");
+			return;
+		}
+		let mut reported = false;
+		// Plasma may finish login before Tailscale is ready. Don't block Moonlight.
+		loop {
+			let start = async {
+				let local = if bind.is_unspecified() {
+					let v6 = config.native_peer.is_some_and(|ip| ip.is_ipv6());
+					tailnet::Network::read()
+						.await?
+						.local
+						.into_iter()
+						.find(|ip| ip.is_ipv6() == v6)
+						.ok_or(ErrorKind::AddrNotAvailable)?
+				} else {
+					bind
+				};
+				let server = crate::enrollment::serve(
+					(local, PORT).into(),
+					config.native_peer,
+					&dir,
+					desktop.clone(),
+					shutdown.clone(),
+				)?;
+				Ok::<_, Error>((local, server))
+			};
+			let server = tokio::select! {
+				_ = shutdown.wait_shutdown_triggered() => return,
+				result = start => result,
+			};
+			match server {
+				Ok((local, (identity, mut listener, mut node, mut pins))) => {
+					reported = false;
+					while let Some((grant, applied)) =
+						sessions(&listener, node.as_deref(), &config, &desktop, &shutdown, &mut pins).await
+					{
+						node = grant.as_ref().map(|g| g.node.clone());
+						let peer = grant.as_ref().map_or(local, |g| g.ip);
+						let result = listener.set_pin(&identity, peer, grant.map(|g| g.certificate.into()));
+						if let Err(error) = &result {
+							tracing::error!("Native pairing could not be enabled: {error}");
+						}
+						let _ = applied.send(result);
+					}
+				},
+				Err(error) if !reported => {
+					tracing::warn!("Native listener unavailable, retrying: {error}");
+					reported = true;
+				},
+				Err(_) => {},
 			}
-			let _ = applied.send(result);
+			tokio::select! {
+				_ = shutdown.wait_shutdown_triggered() => return,
+				_ = tokio::time::sleep(Duration::from_secs(5)) => {},
+			}
 		}
 	});
-	Ok(())
 }
 
 // A new pin cancels pending admission and drains the old stream before the
 // listener accepts the new peer.
 async fn sessions(
 	listener: &Listener,
+	node: Option<&str>,
 	config: &Config,
 	desktop: &Mutex<()>,
 	shutdown: &ShutdownManager<ShutdownReason>,
 	pins: &mut tokio::sync::mpsc::Receiver<crate::enrollment::Update>,
 ) -> Option<crate::enrollment::Update> {
-	let mut waiting = std::pin::pin!(authorized(listener));
+	let mut waiting = std::pin::pin!(authorized(listener, node));
 	let mut next = None;
 	loop {
 		let request = match next.take() {
@@ -75,7 +128,7 @@ async fn sessions(
 				request = &mut waiting => request,
 			},
 		};
-		waiting.set(authorized(listener));
+		waiting.set(authorized(listener, node));
 		let Ok(_owner) = desktop.try_lock() else {
 			request.busy();
 			continue;
@@ -129,9 +182,18 @@ async fn sessions(
 	}
 }
 
-async fn authorized(listener: &Listener) -> Request<'_> {
+async fn authorized<'a>(listener: &'a Listener, node: Option<&str>) -> Request<'a> {
 	loop {
 		if let Ok(request) = listener.request().await {
+			if let Some(id) = node {
+				let Ok(local) = listener.local_addr() else { continue };
+				let Ok(peer) = tailnet::identify(local.ip(), request.address(), "udp").await else {
+					continue;
+				};
+				if peer.id != id {
+					continue;
+				}
+			}
 			return request;
 		}
 	}

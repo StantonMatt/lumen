@@ -2,7 +2,7 @@
 use std::{
 	ffi::{CStr, c_char, c_void},
 	io::{self, ErrorKind},
-	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+	net::SocketAddr,
 	ptr, slice,
 	sync::{
 		Arc, OnceLock,
@@ -14,9 +14,10 @@ use std::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
-	Identity, check_path, connect,
+	Identity, connect,
 	media::{Event, Receiver},
 	pair,
+	tailnet::{self, Device, Network, PORT},
 };
 use quinn::{
 	Connection, ConnectionError,
@@ -24,10 +25,10 @@ use quinn::{
 };
 use tokio::{
 	io::AsyncReadExt,
-	net::lookup_host,
 	runtime::Builder,
 	select,
 	sync::{mpsc, watch},
+	task::JoinSet,
 	time::{sleep, timeout},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -97,11 +98,6 @@ impl Peer {
 	}
 }
 
-enum Commands {
-	Confirm(mpsc::Sender<()>),
-	Live(Controls),
-}
-
 struct Controls {
 	seq: AtomicU32,
 	required: AtomicU32,
@@ -113,7 +109,7 @@ struct Controls {
 }
 
 pub struct Session {
-	commands: Arc<OnceLock<Commands>>,
+	commands: Arc<OnceLock<Controls>>,
 	cancel: watch::Sender<bool>,
 	worker: thread::JoinHandle<()>,
 }
@@ -136,7 +132,7 @@ pub unsafe extern "C" fn lumen_start(
 	let Ok(address) = unsafe { CStr::from_ptr(address) }.to_str() else {
 		return ptr::null_mut();
 	};
-	if address.is_empty() || address.len() > 254 {
+	if (address.is_empty() && length != 0) || address.len() > 254 {
 		return ptr::null_mut();
 	}
 	let address = address.to_owned();
@@ -157,11 +153,20 @@ pub unsafe extern "C" fn lumen_start(
 			let mut active = None;
 			let attempt = async {
 				let peer = credentials?;
-				let (local, host) = route(&address).await?;
+				let net = Network::read().await.map_err(|_| NO_TAILNET)?;
+				if address.is_empty() {
+					return discover(net, &sink).await;
+				}
+				let device = destination(&net, &address, peer.is_some()).await.ok_or(LOST)?;
+				let host = SocketAddr::new(device.ip, PORT);
 				let Some(peer) = peer else {
-					return enroll(local, host, &outbox, &sink).await;
+					return enroll(device, host, &sink).await;
 				};
-				let conn = active.insert(connect(local, &peer.0, host, &peer.1).await.map_err(connect_error)?);
+				let conn = active.insert(
+					connect(device.local, &peer.0, host, &peer.1)
+						.await
+						.map_err(connect_error)?,
+				);
 				drop(peer);
 				let reason = match stream(conn, &outbox, &sink).await {
 					Err(e) if e.kind() == ErrorKind::InvalidData => DISPLAY,
@@ -183,7 +188,7 @@ pub unsafe extern "C" fn lumen_start(
 			}
 			result
 		});
-		runtime.shutdown_background(); // A cancelled DNS lookup may still be in getaddrinfo.
+		runtime.shutdown_background();
 		if let Err(reason) = result {
 			sink.emit(7, reason, &[]);
 		}
@@ -217,13 +222,7 @@ pub unsafe extern "C" fn lumen_send(
 	if *session.cancel.borrow() || (length != 0 && (kind != 7 || length > MAX_TEXT || data.is_null())) {
 		return -1;
 	}
-	let tx = match session.commands.get() {
-		Some(Commands::Confirm(confirm)) if (kind, a, b, c) == (9, 1, 0, 0) => {
-			return if confirm.try_send(()).is_ok() { 0 } else { -1 };
-		},
-		Some(Commands::Live(controls)) => controls,
-		_ => return -1,
-	};
+	let Some(tx) = session.commands.get() else { return -1 };
 	let sent = match (kind, a, b, c) {
 		(1, 0..=65535, 0..=65535, 0) => {
 			let mut packet = BytesMut::with_capacity(13);
@@ -289,33 +288,48 @@ pub unsafe extern "C" fn lumen_stop(session: *mut Session) {
 	}
 }
 
-async fn route(address: &str) -> Result<(IpAddr, SocketAddr), u32> {
-	let addresses = timeout(Duration::from_secs(5), lookup_host((address, 50011)))
+async fn destination<'a>(net: &'a Network, address: &str, saved: bool) -> Option<&'a Device> {
+	let legacy = saved && !address.contains('/');
+	let selected = net
+		.peers
+		.iter()
+		.filter(|d| d.matches(address, legacy))
+		.min_by_key(|d| d.ip.is_ipv6());
+	if selected.is_some() || !legacy {
+		return selected;
+	}
+	// A saved hostname may be an alias. Only the pinned session may use DNS,
+	// and the resolved address must still belong to an eligible Tailscale peer.
+	let mut addrs = timeout(Duration::from_secs(3), tokio::net::lookup_host((address, PORT)))
 		.await
-		.map_err(|_| LOST)?
-		.map_err(|_| LOST)?;
-	let mut hosts: Vec<_> = addresses.collect();
-	hosts.sort_by_key(SocketAddr::is_ipv6);
-	for host in hosts {
-		if host.ip().is_loopback() || check_path(host.ip(), host.ip()).is_err() {
-			continue;
+		.ok()?
+		.ok()?;
+	addrs.find_map(|addr| net.peers.iter().find(|d| d.ip == addr.ip()))
+}
+
+async fn discover(net: Network, sink: &Sink) -> Result<(), u32> {
+	let mut found = Vec::new();
+	let mut peers = net.peers.into_iter().filter(|p| p.linux);
+	let mut probes = JoinSet::new();
+	loop {
+		for device in peers.by_ref().take(8 - probes.len()) {
+			probes.spawn(async move {
+				pair::probe(device.local, (device.ip, PORT).into())
+					.await
+					.ok()
+					.map(|_| device)
+			});
 		}
-		let any: IpAddr = if host.is_ipv4() {
-			Ipv4Addr::UNSPECIFIED.into()
-		} else {
-			Ipv6Addr::UNSPECIFIED.into()
-		};
-		let Ok(socket) = UdpSocket::bind((any, 0)) else {
-			continue;
-		};
-		let Ok(local) = socket.connect(host).and_then(|_| socket.local_addr()) else {
-			continue;
-		};
-		if check_path(local.ip(), host.ip()).is_ok() {
-			return Ok((local.ip(), host));
+		let Some(result) = probes.join_next().await else { break };
+		if let Ok(Some(device)) = result {
+			found.push(device);
 		}
 	}
-	Err(NO_TAILNET)
+	found.sort_by_key(|d| (d.name.clone(), d.ip.is_ipv6()));
+	found.dedup_by(|a, b| a.id == b.id);
+	let tokens = found.iter().map(Device::token).collect::<Vec<_>>().join("\n");
+	sink.emit(10, 0, tokens.as_bytes());
+	Ok(())
 }
 
 fn close_reason(error: &ConnectionError) -> u32 {
@@ -346,24 +360,44 @@ fn connect_error(error: io::Error) -> u32 {
 	}
 }
 
-async fn enroll(local: IpAddr, host: SocketAddr, commands: &OnceLock<Commands>, sink: &Sink) -> Result<(), u32> {
-	let (identity, pin) = pair::enroll(local, host, |code| {
-		let (confirm, mut accepted) = mpsc::channel(1);
-		let _ = commands.set(Commands::Confirm(confirm));
-		sink.emit(1, 0, code.as_bytes());
-		async move { accepted.recv().await.is_some() }
-	})
+async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u32> {
+	let tcp = pair::dial(device.local, host).await.map_err(|_| LOST)?;
+	let remote = tcp.peer_addr().map_err(|_| LOST)?;
+	let local = tcp.local_addr().map_err(|_| LOST)?.ip();
+	let verify = async || {
+		if tailnet::identify(local, remote, "tcp").await.as_ref().ok() != Some(device) {
+			return Err(io::Error::from(ErrorKind::NetworkUnreachable));
+		}
+		Ok(())
+	};
+	verify().await.map_err(|_: io::Error| NO_TAILNET)?;
+	let mut pending = false;
+	let (identity, pin) = pair::enroll(
+		tcp,
+		|| {
+			pending = true;
+			sink.emit(1, 0, &[]);
+		},
+		async || {
+			verify().await?;
+			if sink.emit(11, 0, &[]) != 0 {
+				return Err(ErrorKind::ConnectionAborted.into());
+			}
+			Ok(())
+		},
+	)
 	.await
 	.map_err(|e| match e.kind() {
+		ErrorKind::NetworkUnreachable => NO_TAILNET,
 		ErrorKind::PermissionDenied => DECLINED,
-		ErrorKind::TimedOut if commands.get().is_some() => EXPIRED,
+		ErrorKind::TimedOut if pending => EXPIRED,
 		_ => LOST,
 	})?;
 	sink.emit(2, 0, &Peer(identity, pin).encode());
 	Ok(())
 }
 
-async fn stream(conn: &Connection, commands: &OnceLock<Commands>, sink: &Sink) -> io::Result<()> {
+async fn stream(conn: &Connection, commands: &OnceLock<Controls>, sink: &Sink) -> io::Result<()> {
 	let (receiver, width, height, flags) = Receiver::start(conn).await?;
 	let mut input = conn.open_uni().await?;
 	input.set_priority(1).map_err(io::Error::other)?;
@@ -375,7 +409,7 @@ async fn stream(conn: &Connection, commands: &OnceLock<Commands>, sink: &Sink) -
 	if flags & 2 == 0 {
 		text.close();
 	}
-	let _ = commands.set(Commands::Live(Controls {
+	let _ = commands.set(Controls {
 		seq: AtomicU32::new(1),
 		required: AtomicU32::new(0),
 		copies: AtomicU16::new(0),
@@ -383,7 +417,7 @@ async fn stream(conn: &Connection, commands: &OnceLock<Commands>, sink: &Sink) -
 		ordered,
 		decoded,
 		clipboard,
-	}));
+	});
 	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[]);
 	let stopped = input.stopped();
 	let keys = async {
@@ -543,7 +577,7 @@ mod tests {
 		assert!(Peer::parse(&blob).is_none());
 	}
 
-	fn handle(commands: Commands) -> (*mut Session, watch::Receiver<bool>) {
+	fn handle(commands: Controls) -> (*mut Session, watch::Receiver<bool>) {
 		let (cancel, stopped) = watch::channel(false);
 		let session = Session {
 			commands: Arc::new(OnceLock::from(commands)),
@@ -554,25 +588,12 @@ mod tests {
 	}
 
 	#[test]
-	fn confirmation_requires_an_explicit_match() {
-		let (confirm, mut received) = mpsc::channel(1);
-		let (session, _stop) = handle(Commands::Confirm(confirm));
-		let send = |kind, value| unsafe { lumen_send(session, kind, value, 0, 0, ptr::null(), 0) };
-		assert_eq!(send(1, 1), -1);
-		assert_eq!(send(9, 0), -1);
-		assert!(received.try_recv().is_err());
-		assert_eq!(send(9, 1), 0);
-		received.try_recv().unwrap();
-		unsafe { lumen_stop(session) };
-	}
-
-	#[test]
 	fn congestion_replaces_motion_and_closes_on_lost_release() {
 		let (motion, position) = watch::channel(Bytes::new());
 		let (ordered, mut keys) = mpsc::channel(1);
 		let (clipboard, _text) = mpsc::channel(1);
 		let (decoded, mut feedback) = mpsc::channel(1);
-		let (session, stop) = handle(Commands::Live(Controls {
+		let (session, stop) = handle(Controls {
 			seq: AtomicU32::new(1),
 			required: AtomicU32::new(0),
 			copies: AtomicU16::new(0),
@@ -580,7 +601,7 @@ mod tests {
 			ordered,
 			clipboard,
 			decoded,
-		}));
+		});
 		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
 		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
 		assert_eq!(copy(&[0xff]), -1);

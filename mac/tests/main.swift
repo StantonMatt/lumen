@@ -16,16 +16,26 @@ for address in ["Studio", "display-1.example.", "a.b.c"] { check(validAddress(ad
 for address in ["", ".abc", "a..b", "-abc", "abc-", "a\0b", "a b", "192.0.2.4", "::1",
                 "localhost:4000", String(repeating: "a", count: 64)] { check(!validAddress(address)) }
 
-let now = ContinuousClock.now
-var comparison = Comparison.waiting
-check(!comparison.approve() && !comparison.canSave())
-check(!comparison.show("1234") && !comparison.show("12 456"))
-check(comparison.show("000123", at: now))
-check(!comparison.show("654321") && !comparison.canSave())
-check(comparison.approve(at: now + .seconds(119)) && !comparison.approve())
-check(comparison.canSave(at: now + .seconds(119)) && !comparison.canSave(at: now + .seconds(120)))
-comparison = .waiting
-check(comparison.show("123456", at: now) && !comparison.approve(at: now + .seconds(121)))
+let token = "studio/Ab1/100.64.0.7"
+let longName = String(repeating: "w", count: 63)
+let other = "\(longName)/Z9/fd7a:115c:a1e0::2"
+check(Candidate.snapshot("")?.isEmpty == true)
+check(Candidate.snapshot(token)?.first?.token == token)
+let choices = Candidate.snapshot("\(token)\n\(other)")
+check(choices?.map(\.name) == ["studio", longName] && choices?.last?.token == other)
+for invalid in ["studio", "a/b", "/abc/100.70.0.1", "a//100.70.0.1", "a/b/127.0.0.1",
+                "a\0b/id/100.64.0.1", "w" + other, token + "\n", token + "\nstudio/Ab2/100.64.0.8"] {
+    check(Candidate.snapshot(invalid) == nil)
+}
+
+let legacy = try JSONDecoder().decode(Desktop.self, from: Data(#"{"address":"Studio","credentials":"AQ=="}"#.utf8))
+check(legacy.valid && legacy.target == nil && legacy.credentials == Data([1]))
+let candidate = Candidate(token)!
+let paired = candidate.paired(legacy.credentials)
+let restored = try JSONDecoder().decode(Desktop.self, from: JSONEncoder().encode(paired))
+check(restored.valid && restored.target == token && restored.credentials == paired.credentials)
+check(!Desktop(address: "other", credentials: paired.credentials, target: token).valid)
+check(!Desktop(address: "studio", credentials: Data(), target: token).valid)
 
 check(Clipboard.permits([.string]))
 check(Clipboard.permits([.string, .html]))

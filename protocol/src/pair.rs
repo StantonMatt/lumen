@@ -1,16 +1,12 @@
-//! One-shot enrollment over TCP. Public DER is untrusted until mutual TLS and
-//! comparison on both screens. No media, input or session admission lives here.
+//! Pairing over an independently verified Tailscale connection. The TLS handshake
+//! proves possession of both exchanged keys before the host requests consent.
 
 use std::io::{self, Error, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use aws_lc_rs::{digest, rand};
-use quinn::rustls::{
-	ConnectionCommon, SideData,
-	pki_types::{CertificateDer, PrivatePkcs8KeyDer},
-};
+use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
@@ -18,7 +14,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::{Identity, SERVER_NAME, SETUP_TIMEOUT, check_path, check_pin};
 
-const ALPN: &[u8] = b"lumen-pair/1";
+const ALPN: &[u8] = b"lumen-pair/2";
 const WINDOW: Duration = Duration::from_secs(120);
 const MAX_CERT: usize = 4096;
 const PENDING: u8 = 1;
@@ -52,26 +48,6 @@ async fn exchange(tcp: &mut TcpStream, identity: &Identity) -> io::Result<Certif
 	Ok(der.into())
 }
 
-// TLS 1.3's exporter transcript ends at server Finished. Include the client's
-// certificate too. Commit the client nonce before TLS and reveal it inside TLS
-// so a relay cannot search offline for a handshake with a chosen short code.
-fn comparison(
-	tls: &ConnectionCommon<impl SideData>,
-	host: &CertificateDer<'_>,
-	client: &CertificateDer<'_>,
-	host_nonce: &[u8; 32],
-	client_nonce: &[u8; 32],
-) -> io::Result<String> {
-	if tls.alpn_protocol() != Some(ALPN) {
-		return Err(ErrorKind::InvalidData.into());
-	}
-	let context = [host_nonce.as_slice(), client_nonce, host.as_ref(), client.as_ref()].concat();
-	let bytes = tls
-		.export_keying_material([0; 8], b"EXPORTER-Lumen-comparison-v1", Some(&context))
-		.map_err(Error::other)?;
-	Ok(format!("{:06}", u64::from_be_bytes(bytes) % 1_000_000))
-}
-
 async fn send(stream: &mut (impl AsyncWrite + Unpin), message: &[u8]) -> io::Result<()> {
 	stream.write_all(message).await?;
 	stream.flush().await
@@ -99,218 +75,246 @@ async fn within_window<T>(run: impl AsyncFnOnce(SystemTime) -> io::Result<T>) ->
 	}
 }
 
-/// Display all six digits and return true only on explicit local confirmation.
-/// Drop this future to cancel. Only replace the saved desktop on success.
-pub async fn enroll<F: Future<Output = bool>>(
-	local: IpAddr,
-	host: SocketAddr,
-	show_code: impl FnOnce(String) -> F,
-) -> io::Result<(Identity, CertificateDer<'static>)> {
+const PROBE: &[u8; 7] = b"LUMEN?2";
+const PRESENT: &[u8; 7] = b"LUMEN!2";
+const ENROLL: &[u8; 7] = b"LUMEN+2";
+
+pub async fn dial(local: IpAddr, host: SocketAddr) -> io::Result<TcpStream> {
 	check_path(local, host.ip())?;
-	within_window(async |until| {
+	let socket = super::tailnet::socket((local, 0).into(), socket2::Type::STREAM)?;
+	let socket = TcpSocket::from_std_stream(socket.into());
+	timeout(SETUP_TIMEOUT, socket.connect(host)).await?
+}
+
+pub async fn probe(local: IpAddr, host: SocketAddr) -> io::Result<()> {
+	timeout(Duration::from_secs(2), async {
+		let mut tcp = dial(local, host).await?;
+		tcp.write_all(PROBE).await?;
+		let mut reply = [0; 7];
+		tcp.read_exact(&mut reply).await?;
+		if &reply != PRESENT {
+			return Err(ErrorKind::InvalidData.into());
+		}
+		Ok(())
+	})
+	.await?
+}
+
+/// Only a user-selected destination reaches this point. Recheck attribution
+/// before ACK. Once acknowledged, wait for the durable result even if the
+/// two-minute approval window closes.
+pub async fn enroll(
+	mut tcp: TcpStream,
+	pending: impl FnOnce(),
+	confirm: impl AsyncFnOnce() -> io::Result<()>,
+) -> io::Result<(Identity, CertificateDer<'static>)> {
+	let (mut tls, identity, pin) = within_window(async |until| {
 		let identity = generate_identity()?;
-		let (mut tls, pin, code) = timeout(SETUP_TIMEOUT, async {
-			let socket = if local.is_ipv4() {
-				TcpSocket::new_v4()?
-			} else {
-				TcpSocket::new_v6()?
-			};
-			socket.bind((local, 0).into())?;
-			let mut tcp = socket.connect(host).await?;
-			let mut nonce = [0; 32];
-			rand::fill(&mut nonce).map_err(Error::other)?;
-			tcp.write_all(digest::digest(&digest::SHA256, &nonce).as_ref()).await?;
+		let (mut tls, pin) = timeout(SETUP_TIMEOUT, async {
+			tcp.write_all(ENROLL).await?;
 			let pin = exchange(&mut tcp, &identity).await?;
 			let connector = TlsConnector::from(Arc::new(identity.client_tls(&pin, ALPN)?));
 			let mut tls = connector.connect(SERVER_NAME.try_into().unwrap(), tcp).await?;
 			check_pin(tls.get_ref().1.peer_certificates().and_then(|c| c.first()), &pin)?;
-			let mut host_nonce = [0; 32];
-			tls.read_exact(&mut host_nonce).await?;
-			let code = comparison(tls.get_ref().1, &pin, &identity.certificate, &host_nonce, &nonce)?;
-			send(&mut tls, &nonce).await?;
-			if tls.read_u8().await? != PENDING {
+			if tls.get_ref().1.alpn_protocol() != Some(ALPN) || tls.read_u8().await? != PENDING {
 				return Err(ErrorKind::InvalidData.into());
 			}
-			Ok::<_, Error>((tls, pin, code))
+			Ok::<_, Error>((tls, pin))
 		})
 		.await??;
-		live(until)?;
-		let confirm = show_code(code);
-		tokio::pin!(confirm);
-		let (mut client, mut desktop) = (false, false);
-		while !client || !desktop {
-			tokio::select! {
-				response = tls.read_u8() => match response? {
-					APPROVED if !desktop => desktop = true,
-					DECLINED => return Err(ErrorKind::PermissionDenied.into()),
-					_ => return Err(ErrorKind::InvalidData.into()),
-				},
-				matched = &mut confirm, if !client => {
-					if !matched {
-						send(&mut tls, &[DECLINED]).await?;
-						return Err(ErrorKind::PermissionDenied.into());
-					}
-					client = true;
-				},
-			}
+		pending();
+		match tls.read_u8().await? {
+			APPROVED => confirm().await?,
+			DECLINED => return Err(ErrorKind::PermissionDenied.into()),
+			_ => return Err(ErrorKind::InvalidData.into()),
 		}
 		live(until)?;
+		Ok((tls, identity, pin))
+	})
+	.await?;
+	timeout(SETUP_TIMEOUT * 2, async {
 		send(&mut tls, &[ACK]).await?;
 		if tls.read_u8().await? != SAVED {
 			return Err(ErrorKind::InvalidData.into());
 		}
-		live(until)?;
 		Ok((identity, pin))
 	})
 	.await
+	.map_err(|_| ErrorKind::ConnectionAborted)?
 }
 
-pub struct Listener {
-	tcp: TcpListener,
-	peer: IpAddr,
+pub fn bind(local: SocketAddr) -> io::Result<TcpListener> {
+	check_path(local.ip(), local.ip())?;
+	let tcp = super::tailnet::socket(local, socket2::Type::STREAM)?;
+	tcp.listen(8)?;
+	TcpListener::from_std(tcp.into())
 }
 
-impl Listener {
-	pub fn bind(local: SocketAddr, peer: IpAddr) -> io::Result<Self> {
-		check_path(local.ip(), peer)?;
-		let tcp = std::net::TcpListener::bind(local)?;
-		tcp.set_nonblocking(true)?;
-		Ok(Self {
-			tcp: TcpListener::from_std(tcp)?,
-			peer,
+/// Discovery has a distinct, non-interactive response. Never prompt on a probe.
+pub async fn enrolling(tcp: &mut TcpStream) -> io::Result<bool> {
+	let mut op = [0; 7];
+	timeout(SETUP_TIMEOUT, tcp.read_exact(&mut op)).await??;
+	match &op {
+		PROBE => {
+			tcp.write_all(PRESENT).await?;
+			Ok(false)
+		},
+		ENROLL => Ok(true),
+		_ => Err(ErrorKind::InvalidData.into()),
+	}
+}
+
+/// Called after peer attribution. A withdrawn CLI approval cancels the exchange.
+pub async fn request<F: Future<Output = ()>>(
+	mut tcp: TcpStream,
+	identity: &Identity,
+	approve: impl AsyncFnOnce() -> io::Result<Option<F>>,
+	verify: impl AsyncFnOnce() -> io::Result<()>,
+	commit: impl AsyncFnOnce(Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
+	let (mut tls, pin) = within_window(async |until| {
+		let (mut tls, pin) = timeout(SETUP_TIMEOUT, async {
+			let pin = exchange(&mut tcp, identity).await?;
+			let acceptor = TlsAcceptor::from(Arc::new(identity.server_tls(&pin, ALPN)?));
+			let mut tls = acceptor.accept(tcp).await?;
+			check_pin(tls.get_ref().1.peer_certificates().and_then(|c| c.first()), &pin)?;
+			if tls.get_ref().1.alpn_protocol() != Some(ALPN) {
+				return Err(ErrorKind::InvalidData.into());
+			}
+			send(&mut tls, &[PENDING]).await?;
+			Ok::<_, Error>((tls, pin))
 		})
-	}
-
-	pub fn local_addr(&self) -> io::Result<SocketAddr> {
-		self.tcp.local_addr()
-	}
-
-	/// Accept one attempt. Approval must come from a separate, local channel.
-	/// Return None for a refusal or a future that completes if local approval is
-	/// withdrawn before the client's acknowledgement.
-	pub async fn request<F: Future<Output = ()>, C: Future<Output = io::Result<()>>>(
-		&self,
-		identity: &Identity,
-		approve: impl AsyncFnOnce(String) -> io::Result<Option<F>>,
-		commit: impl FnOnce(CertificateDer<'static>) -> C,
-	) -> io::Result<()> {
-		let (mut tcp, addr) = self.tcp.accept().await?;
-		if addr.ip() != self.peer {
+		.await??;
+		let accepted = tokio::select! {
+			biased;
+			_ = tls.read_u8() => return Err(ErrorKind::ConnectionAborted.into()),
+			answer = approve() => answer.unwrap_or(None),
+		};
+		let Some(cancelled) = accepted else {
+			send(&mut tls, &[DECLINED]).await?;
 			return Err(ErrorKind::PermissionDenied.into());
-		}
-		within_window(async |until| {
-			let (mut tls, pin, code) = timeout(SETUP_TIMEOUT, async {
-				let mut commitment = [0; 32];
-				tcp.read_exact(&mut commitment).await?;
-				let pin = exchange(&mut tcp, identity).await?;
-				let acceptor = TlsAcceptor::from(Arc::new(identity.server_tls(&pin, ALPN)?));
-				let mut tls = acceptor.accept(tcp).await?;
-				check_pin(tls.get_ref().1.peer_certificates().and_then(|c| c.first()), &pin)?;
-				let mut host_nonce = [0; 32];
-				rand::fill(&mut host_nonce).map_err(Error::other)?;
-				send(&mut tls, &host_nonce).await?;
-				let mut nonce = [0; 32];
-				tls.read_exact(&mut nonce).await?;
-				if digest::digest(&digest::SHA256, &nonce).as_ref() != commitment {
-					return Err(ErrorKind::InvalidData.into());
-				}
-				let code = comparison(tls.get_ref().1, &identity.certificate, &pin, &host_nonce, &nonce)?;
-				send(&mut tls, &[PENDING]).await?;
-				Ok::<_, Error>((tls, pin, code))
-			})
-			.await??;
-			live(until)?;
-			let accepted = tokio::select! {
-				biased;
-				_ = tls.read_u8() => return Err(ErrorKind::ConnectionAborted.into()),
-				answer = approve(code) => answer.unwrap_or(None),
-			};
-			let Some(cancelled) = accepted else {
-				send(&mut tls, &[DECLINED]).await?;
-				return Err(ErrorKind::PermissionDenied.into());
-			};
+		};
+		let confirm = async {
 			live(until)?;
 			send(&mut tls, &[APPROVED]).await?;
+			if timeout(SETUP_TIMEOUT, tls.read_u8()).await?? != ACK {
+				return Err(ErrorKind::InvalidData.into());
+			}
 			tokio::select! {
 				biased;
-				_ = cancelled => {
-					send(&mut tls, &[DECLINED]).await?;
-					return Err(ErrorKind::PermissionDenied.into());
-				},
-				ack = tls.read_u8() => if ack? != ACK {
-					return Err(ErrorKind::InvalidData.into());
-				},
+				_ = tls.read_u8() => Err(ErrorKind::ConnectionAborted.into()),
+				result = verify() => result,
 			}
-			live(until)?;
-			commit(pin).await?;
-			send(&mut tls, &[SAVED]).await
-		})
-		.await
-	}
+		};
+		tokio::select! {
+			biased;
+			_ = cancelled => return Err(ErrorKind::ConnectionAborted.into()),
+			result = confirm => result?,
+		}
+		live(until)?;
+		Ok((tls, pin))
+	})
+	.await?;
+	commit(pin.to_vec()).await?;
+	send(&mut tls, &[SAVED]).await
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::net::{Ipv4Addr, Ipv6Addr};
+	use std::net::Ipv4Addr;
 
 	#[tokio::test]
-	async fn cancel_or_expire_after_desktop_approval_never_commits() {
+	async fn probe_and_old_clients_cannot_prompt() {
+		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+		let listener = bind((ip, 0).into()).unwrap();
+		let addr = listener.local_addr().unwrap();
+		let receive = async || {
+			let (mut tcp, _) = listener.accept().await.unwrap();
+			enrolling(&mut tcp).await
+		};
+		let (found, enroll) = tokio::join!(probe(ip, addr), receive());
+		assert!(found.is_ok() && !enroll.unwrap());
+		let mut old = dial(ip, addr).await.unwrap();
+		old.write_all(&[0; 32]).await.unwrap();
+		assert!(receive().await.is_err());
+	}
+
+	#[tokio::test]
+	async fn commit_requires_approval_and_live_acknowledgement() {
 		let host = generate_identity().unwrap();
-		for expire in [false, true] {
-			let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
-			let listener = Listener::bind((ip, 0).into(), ip).unwrap();
-			let addr = listener.local_addr().unwrap();
-			let (shown, cancel) = tokio::sync::oneshot::channel();
-			let request = listener.request(
-				&host,
-				async |_| Ok(Some(std::future::pending())),
-				|_| async { panic!("unexpected pin") },
-			);
-			let client = async {
-				let attempt = enroll(ip, addr, |_| async {
-					shown.send(()).unwrap();
-					std::future::pending().await
-				});
-				tokio::pin!(attempt);
-				tokio::select! {
-					_ = cancel => {},
-					_ = &mut attempt => panic!("comparison must wait for client approval"),
-				}
-				if expire {
-					tokio::time::pause();
-					tokio::time::advance(WINDOW).await;
-					assert!(matches!(attempt.await, Err(e) if e.kind() == ErrorKind::TimedOut));
-				}
+		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+		for (allow, confirmed) in [(false, true), (true, false), (true, true)] {
+			let listener = bind((ip, 0).into()).unwrap();
+			let client = dial(ip, listener.local_addr().unwrap()).await.unwrap();
+			let mut pin = None;
+			let server = async {
+				let (mut tcp, _) = listener.accept().await.unwrap();
+				assert!(enrolling(&mut tcp).await.unwrap());
+				request(
+					tcp,
+					&host,
+					async || Ok(allow.then(std::future::pending)),
+					async || Ok(()),
+					async |cert| {
+						pin = Some(cert);
+						Ok(())
+					},
+				)
+				.await
 			};
-			let (result, ()) = tokio::join!(request, client);
-			assert!(result.is_err());
+			let attempt = enroll(
+				client,
+				|| {},
+				async || {
+					if confirmed {
+						Ok(())
+					} else {
+						Err(ErrorKind::PermissionDenied.into())
+					}
+				},
+			);
+			let (done, result) = tokio::join!(server, attempt);
+			if allow && confirmed {
+				done.unwrap();
+				let (client, saved) = result.unwrap();
+				assert_eq!(saved, host.certificate);
+				assert_eq!(pin, Some(client.certificate.to_vec()));
+			} else {
+				assert!(result.is_err() && done.is_err() && pin.is_none());
+			}
 		}
 	}
 
 	#[tokio::test]
-	async fn unknown_sources_and_oversized_der_never_reach_comparison() {
+	async fn disconnect_during_final_attribution_never_commits() {
 		let host = generate_identity().unwrap();
 		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-		assert!(Listener::bind((Ipv4Addr::UNSPECIFIED, 0).into(), ip).is_err());
-		for peer in [ip, "127.0.0.2".parse().unwrap()] {
-			let listener = Listener::bind((ip, 0).into(), peer).unwrap();
-			let mut tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-			tcp.write_all(&[0; 32]).await.unwrap();
-			tcp.write_u16(u16::MAX).await.unwrap();
-			let result = listener
-				.request::<std::future::Pending<()>, _>(
-					&host,
-					async |_| panic!("unexpected prompt"),
-					|_| async { panic!("unexpected pin") },
-				)
-				.await;
-			let expected = if peer == ip {
-				ErrorKind::InvalidData
-			} else {
-				ErrorKind::PermissionDenied
-			};
-			assert_eq!(result.unwrap_err().kind(), expected);
-		}
+		let listener = bind((ip, 0).into()).unwrap();
+		let client = dial(ip, listener.local_addr().unwrap()).await.unwrap();
+		let (tx, rx) = tokio::sync::oneshot::channel();
+		let server = async {
+			let (mut tcp, _) = listener.accept().await.unwrap();
+			assert!(enrolling(&mut tcp).await.unwrap());
+			request(
+				tcp,
+				&host,
+				async || Ok(Some(std::future::pending())),
+				async || {
+					tx.send(()).unwrap();
+					std::future::pending().await
+				},
+				async |_| panic!("committed after disconnect"),
+			)
+			.await
+		};
+		let disconnect = async {
+			tokio::select! {
+				_ = enroll(client, || {}, async || Ok(())) => panic!("unexpected result"),
+				_ = rx => {},
+			}
+		};
+		let (result, ()) = tokio::join!(server, disconnect);
+		assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
 	}
 }

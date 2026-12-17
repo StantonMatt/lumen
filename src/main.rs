@@ -10,6 +10,7 @@ mod enrollment;
 mod gpu;
 mod input;
 mod native;
+mod notice;
 mod pair;
 mod rtsp;
 mod session;
@@ -32,7 +33,7 @@ use crate::session::manager::SessionManager;
 use crate::webserver::Webserver;
 
 const USAGE: &str = "Usage: lumen [--config <path>]   run the host (default config: ~/.config/lumen/config.toml)
-       lumen pair                 approve a Mac after comparing the codes
+       lumen pair                 approve a waiting Mac from a terminal
        lumen unpair               revoke the paired Mac
        lumen pair <PIN>           give the running host the PIN a pairing client shows";
 
@@ -145,10 +146,7 @@ async fn run(config: Arc<Config>) -> Result<(), ()> {
 		session_manager.clone(),
 		shutdown.clone(),
 	)?;
-	if let Some(peer) = config.native_peer {
-		native::serve(config.clone(), peer, session_manager.desktop.clone(), shutdown.clone())
-			.map_err(|e| tracing::error!("Native listener failed: {e}"))?;
-	}
+	native::serve(config.clone(), session_manager.desktop.clone(), shutdown.clone());
 	let _rtsp = RtspServer::new(config.clone(), session_manager, shutdown.clone());
 	pair::serve(client_manager, shutdown.clone()).map_err(|e| tracing::error!("Failed to listen for PINs: {e}"))?;
 	tracing::info!(

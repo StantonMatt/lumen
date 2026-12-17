@@ -3,18 +3,23 @@
 #include <stddef.h>
 
 // All callbacks run serially off the UI thread. Copy bytes before returning.
-// Events 1 comparison code (six UTF-8 digits), 2 paired credentials (binary,
-// save in Keychain then show Connect), 3 admitted (seq = width << 16 | height),
+// Events 1 awaiting desktop approval (empty), 2 paired credentials (binary,
+// save in Keychain then connect), 3 admitted (seq = width << 16 | height),
 // 4 HEVC Annex B access unit (seq = frame number), 5 interleaved stereo PCM
 // i16 48 kHz, 6 clipboard UTF-8, 7 disconnected/error (seq = reason below),
 // 8 unavailable feature (seq 1 audio, 2 clipboard), 9 cursor (four BE u16s
 // width, height, hotspot x, hotspot y followed by premultiplied RGBA8,
-// empty restores arrow). Only 4 uses the return value,
-// zero on decoder submission, nonzero for immediate failure.
+// empty restores arrow), 10 discovery snapshot (UTF-8 name/id/ip tokens
+// separated by newlines, empty if none), 11 committing the approved pairing.
+// Return zero to accept video submission (4) or finish pairing (11).
+// After accepting 11, wait for 2 or 7 before stopping.
 // Reasons 1 no tailnet, 2 unreachable/session lost, 3 busy, 4 identity/revoked,
 // 5 declined, 6 expired, 7 display unavailable. Do not log credentials.
 typedef int32_t (*LumenEvent)(void *, uint32_t, uint32_t, const uint8_t *, size_t);
-// Empty credentials request pairing. Address and credentials are copied.
+// Empty credentials discover once for an empty address or request pairing
+// for a selected token. Reconnect with credentials and that token (or a
+// legacy address). Stop every handle, including after snapshot or success.
+// Address and credentials are copied.
 // Returns NULL on invalid arguments. Stop from outside the event callback.
 void *lumen_start(const char *address, const uint8_t *credentials, size_t length, LumenEvent event, void *context);
 // kind 1 pointer (a,b = normalized x,y 0..65535), 2 button (a,b = x,y,
@@ -23,7 +28,6 @@ void *lumen_start(const char *address, const uint8_t *credentials, size_t length
 // positive up/right, c = (int32_t)((uint32_t)x << 16 | (uint32_t)y)), 5 release all, 6 shortcut (a evdev C/X/V/A/Z, b = shift),
 // 7 clipboard (UTF-8 data up to 64 KiB), 8 decoded (a = frame number,
 // b 0 success or 1 decoder error). Empty data for other kinds.
-// 9 confirm that both comparison codes match (a = 1, other fields zero).
 // Serialize kinds 1-7 on one thread.
 // If kind 7 fails, skip its paste shortcut. Only accepted copies count.
 // Nonblocking. Returns zero on success, negative if disconnected or invalid.
