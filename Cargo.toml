@@ -44,7 +44,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.8"
 uuid = { version = "1.23.3", features = ["v4"] }
 wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
 x509-parser = "0.18.1"
 
@@ -53,4 +53,4 @@ x509-parser = "0.18.1"
 opt-level = 3
 
 [workspace]
-members = ["protocol"]
+members = ["protocol", "client"]

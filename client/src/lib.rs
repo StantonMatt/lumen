@@ -1,0 +1,603 @@
+//! One worker and one set of queues per Lumen.h session. The caller owns reconnects.
+use std::{
+	ffi::{CStr, c_char, c_void},
+	io::{self, ErrorKind},
+	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+	ptr, slice,
+	sync::{
+		Arc, OnceLock,
+		atomic::{AtomicU32, Ordering},
+	},
+	thread,
+	time::Duration,
+};
+
+use bytes::{BufMut, Bytes, BytesMut};
+use lumen_protocol::{
+	Identity, check_path, connect,
+	media::{Event, Receiver},
+	pair,
+};
+use quinn::{
+	Connection, ConnectionError,
+	rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+};
+use tokio::{
+	io::AsyncReadExt,
+	net::lookup_host,
+	runtime::Builder,
+	select,
+	sync::{mpsc, watch},
+	time::{sleep, timeout},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+use lumen_protocol::clipboard::{self, LIMIT as MAX_TEXT};
+const NO_TAILNET: u32 = 1;
+const LOST: u32 = 2;
+const BUSY: u32 = 3;
+const IDENTITY: u32 = 4;
+const DECLINED: u32 = 5;
+const EXPIRED: u32 = 6;
+const DISPLAY: u32 = 7;
+
+type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
+
+struct Sink {
+	callback: Callback,
+	context: *mut c_void,
+}
+
+// SAFETY: lumen_start transfers exclusive callback use to the worker until lumen_stop joins it.
+unsafe impl Send for Sink {}
+
+impl Sink {
+	fn emit(&self, kind: u32, seq: u32, data: &[u8]) -> i32 {
+		unsafe { (self.callback)(self.context, kind, seq, data.as_ptr(), data.len()) }
+	}
+}
+
+struct Peer(Identity, CertificateDer<'static>);
+
+impl Drop for Peer {
+	fn drop(&mut self) {
+		self.0.key.zeroize();
+	}
+}
+
+impl Peer {
+	fn encode(&self) -> Zeroizing<Vec<u8>> {
+		let fields: [&[u8]; 3] = [&self.0.certificate, self.0.key.secret_der(), &self.1];
+		let mut out = Zeroizing::new(Vec::with_capacity(fields.iter().map(|field| 4 + field.len()).sum()));
+		for field in fields {
+			out.put_u32(field.len() as u32);
+			out.extend_from_slice(field);
+		}
+		out
+	}
+
+	fn parse(mut data: &[u8]) -> Option<Self> {
+		let mut field = || {
+			let (size, rest) = data.split_at_checked(4)?;
+			let len = u32::from_be_bytes(size.try_into().ok()?) as usize;
+			let (value, tail) = rest.split_at_checked(len)?;
+			data = tail;
+			(!value.is_empty()).then_some(value)
+		};
+		let (cert, key, pin) = (field()?, field()?, field()?);
+		data.is_empty().then(|| {
+			Self(
+				Identity {
+					certificate: cert.to_vec().into(),
+					key: PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+				},
+				pin.to_vec().into(),
+			)
+		})
+	}
+}
+
+enum Commands {
+	Confirm(mpsc::Sender<()>),
+	Live(Controls),
+}
+
+struct Controls {
+	seq: AtomicU32,
+	required: AtomicU32,
+	motion: watch::Sender<Bytes>,
+	ordered: mpsc::Sender<Bytes>,
+	clipboard: mpsc::Sender<Vec<u8>>,
+	decoded: mpsc::Sender<(u32, bool)>,
+}
+
+pub struct Session {
+	commands: Arc<OnceLock<Commands>>,
+	cancel: watch::Sender<bool>,
+	worker: thread::JoinHandle<()>,
+}
+
+/// # Safety
+/// Provide a NUL-terminated address and readable credentials for the given length.
+/// The callback and context must stay valid for worker use until lumen_stop returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_start(
+	address: *const c_char,
+	credentials: *const u8,
+	length: usize,
+	event: Option<Callback>,
+	context: *mut c_void,
+) -> *mut Session {
+	let Some(callback) = event else { return ptr::null_mut() };
+	if address.is_null() || length > 3 * (4 + 65536) || (length != 0 && credentials.is_null()) {
+		return ptr::null_mut();
+	}
+	let Ok(address) = unsafe { CStr::from_ptr(address) }.to_str() else {
+		return ptr::null_mut();
+	};
+	if address.is_empty() || address.len() > 254 {
+		return ptr::null_mut();
+	}
+	let address = address.to_owned();
+	let credentials = (length != 0)
+		.then(|| Peer::parse(unsafe { slice::from_raw_parts(credentials, length) }).ok_or(IDENTITY))
+		.transpose();
+	let sink = Sink { callback, context };
+	let commands = Arc::new(OnceLock::new());
+	let outbox = commands.clone();
+	// Either change stops the worker. Only a queue failure needs a disconnect event.
+	let (cancel, mut stop) = watch::channel(false);
+	let worker = thread::Builder::new().spawn(move || {
+		let Ok(runtime) = Builder::new_current_thread().enable_all().build() else {
+			sink.emit(7, LOST, &[]);
+			return;
+		};
+		let result = runtime.block_on(async {
+			let mut active = None;
+			let attempt = async {
+				let peer = credentials?;
+				let (local, host) = route(&address).await?;
+				let Some(peer) = peer else {
+					return enroll(local, host, &outbox, &sink).await;
+				};
+				let conn = active.insert(connect(local, &peer.0, host, &peer.1).await.map_err(connect_error)?);
+				drop(peer);
+				let reason = match stream(conn, &outbox, &sink).await {
+					Err(e) if e.kind() == ErrorKind::InvalidData => DISPLAY,
+					_ => LOST,
+				};
+				Err(conn.close_reason().as_ref().map_or(reason, close_reason))
+			};
+			let result = select! {
+				biased;
+				_ = stop.changed() => if *stop.borrow() { Err(LOST) } else { Ok(()) },
+				result = attempt => result,
+			};
+			if let Some(conn) = active {
+				conn.close(0u32.into(), b"");
+			}
+			// Also allow Quinn to close an attempt cancelled between open and ready.
+			if length != 0 {
+				sleep(Duration::from_millis(5)).await;
+			}
+			result
+		});
+		runtime.shutdown_background(); // A cancelled DNS lookup may still be in getaddrinfo.
+		if let Err(reason) = result {
+			sink.emit(7, reason, &[]);
+		}
+	});
+	match worker {
+		Ok(worker) => Box::into_raw(Box::new(Session {
+			commands,
+			cancel,
+			worker,
+		})),
+		Err(_) => ptr::null_mut(),
+	}
+}
+
+/// # Safety
+/// Use a live handle, never concurrently with lumen_stop. Nonempty data must be readable.
+/// Serialize input events (kinds 1–6) on one thread to preserve their order.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_send(
+	session: *mut Session,
+	kind: u32,
+	a: i32,
+	b: i32,
+	c: i32,
+	data: *const u8,
+	length: usize,
+) -> i32 {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return -1;
+	};
+	if *session.cancel.borrow() || (length != 0 && (kind != 7 || length > MAX_TEXT || data.is_null())) {
+		return -1;
+	}
+	let tx = match session.commands.get() {
+		Some(Commands::Confirm(confirm)) if (kind, a, b, c) == (9, 1, 0, 0) => {
+			return if confirm.try_send(()).is_ok() { 0 } else { -1 };
+		},
+		Some(Commands::Live(controls)) => controls,
+		_ => return -1,
+	};
+	let sent = match (kind, a, b, c) {
+		(1, 0..=65535, 0..=65535, 0) => {
+			let mut packet = BytesMut::with_capacity(13);
+			packet.put_u8(0x90);
+			packet.put_u32(tx.seq.fetch_add(1, Ordering::Relaxed));
+			packet.put_u16(a as u16);
+			packet.put_u16(b as u16);
+			packet.put_u32(tx.required.load(Ordering::Relaxed));
+			tx.motion.send(packet.freeze()).is_ok()
+		},
+		(2, 0..=65535, 0..=65535, 1..=3 | 0x101..=0x103)
+		| (3, 1..=65535, 0 | 1, 0)
+		| (4, -32768..=32767, -32768..=32767, _)
+		| (5, 0, 0, 0)
+		| (6, 30 | 44..=47, 0, 0)
+		| (6, 44, 1, 0) => {
+			let seq = tx.seq.fetch_add(1, Ordering::Relaxed);
+			// A faster motion datagram must wait for preceding clicks and scrolls on the stream.
+			if matches!(kind, 2 | 4 | 5) {
+				tx.required.store(seq, Ordering::Relaxed);
+			}
+			let mut packet = BytesMut::with_capacity(14);
+			packet.put_u32(seq);
+			packet.put_slice(&[kind as u8, 0]);
+			packet.put_u16(a as u16);
+			packet.put_u16(b as u16);
+			if kind == 4 {
+				packet.put_i32(c);
+			} else {
+				packet.put_u16(c as u16);
+			}
+			tx.ordered.try_send(packet.freeze()).is_ok()
+		},
+		(7, 0, 0, 0) if length != 0 => {
+			let text = unsafe { slice::from_raw_parts(data, length) };
+			!text.contains(&0) && str::from_utf8(text).is_ok() && tx.clipboard.try_send(text.to_vec()).is_ok()
+		},
+		(8, _, 0 | 1, 0) => tx.decoded.try_send((a as u32, b == 0)).is_ok(),
+		_ => return -1,
+	};
+	if !sent && matches!(kind, 2..=6 | 8) {
+		// Never silently lose a release or decoder feedback under congestion.
+		let _ = session.cancel.send(true);
+	}
+	if sent { 0 } else { -1 }
+}
+
+/// # Safety
+/// Consume a live handle exactly once outside its callback, after the last send.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_stop(session: *mut Session) {
+	if !session.is_null() {
+		let session = unsafe { Box::from_raw(session) };
+		let _ = session.cancel.send(false);
+		let _ = session.worker.join();
+	}
+}
+
+async fn route(address: &str) -> Result<(IpAddr, SocketAddr), u32> {
+	let addresses = timeout(Duration::from_secs(5), lookup_host((address, 50011)))
+		.await
+		.map_err(|_| LOST)?
+		.map_err(|_| LOST)?;
+	let mut hosts: Vec<_> = addresses.collect();
+	hosts.sort_by_key(SocketAddr::is_ipv6);
+	for host in hosts {
+		if (!cfg!(test) && host.ip().is_loopback()) || check_path(host.ip(), host.ip()).is_err() {
+			continue;
+		}
+		let any: IpAddr = if host.is_ipv4() {
+			Ipv4Addr::UNSPECIFIED.into()
+		} else {
+			Ipv6Addr::UNSPECIFIED.into()
+		};
+		let Ok(socket) = UdpSocket::bind((any, 0)) else {
+			continue;
+		};
+		let Ok(local) = socket.connect(host).and_then(|_| socket.local_addr()) else {
+			continue;
+		};
+		if check_path(local.ip(), host.ip()).is_ok() {
+			return Ok((local.ip(), host));
+		}
+	}
+	Err(NO_TAILNET)
+}
+
+fn close_reason(error: &ConnectionError) -> u32 {
+	match error {
+		ConnectionError::ApplicationClosed(close) => match close.error_code.into_inner() {
+			1 | 4 => BUSY,
+			2 => DISPLAY,
+			3 => IDENTITY,
+			_ => LOST,
+		},
+		// QUIC maps TLS alerts to the 0x100 range.
+		ConnectionError::TransportError(error) if (0x100..0x200).contains(&u64::from(error.code)) => IDENTITY,
+		ConnectionError::ConnectionClosed(close) if (0x100..0x200).contains(&u64::from(close.error_code)) => IDENTITY,
+		_ => LOST,
+	}
+}
+
+fn connect_error(error: io::Error) -> u32 {
+	match error.kind() {
+		ErrorKind::ResourceBusy => BUSY,
+		ErrorKind::PermissionDenied => IDENTITY,
+		ErrorKind::AddrNotAvailable | ErrorKind::NetworkUnreachable => NO_TAILNET,
+		_ => match error.get_ref() {
+			Some(cause) if cause.is::<quinn::rustls::Error>() => IDENTITY,
+			Some(cause) => cause.downcast_ref().map_or(LOST, close_reason),
+			None => LOST,
+		},
+	}
+}
+
+async fn enroll(local: IpAddr, host: SocketAddr, commands: &OnceLock<Commands>, sink: &Sink) -> Result<(), u32> {
+	let (identity, pin) = pair::enroll(local, host, |code| {
+		let (confirm, mut accepted) = mpsc::channel(1);
+		let _ = commands.set(Commands::Confirm(confirm));
+		sink.emit(1, 0, code.as_bytes());
+		async move { accepted.recv().await.is_some() }
+	})
+	.await
+	.map_err(|e| match e.kind() {
+		ErrorKind::PermissionDenied => DECLINED,
+		ErrorKind::TimedOut if commands.get().is_some() => EXPIRED,
+		_ => LOST,
+	})?;
+	sink.emit(2, 0, &Peer(identity, pin).encode());
+	Ok(())
+}
+
+async fn stream(conn: &Connection, commands: &OnceLock<Commands>, sink: &Sink) -> io::Result<()> {
+	let (receiver, width, height, flags) = Receiver::start(conn).await?;
+	let mut input = conn.open_uni().await?;
+	input.set_priority(1).map_err(io::Error::other)?;
+	input.write_all(b"I").await?;
+	let (ordered, mut records) = mpsc::channel(128);
+	let (motion, mut moves) = watch::channel(Bytes::new());
+	let (decoded, feedback) = mpsc::channel(32);
+	let (clipboard, mut text) = mpsc::channel(2);
+	if flags & 2 == 0 {
+		text.close();
+	}
+	let _ = commands.set(Commands::Live(Controls {
+		seq: AtomicU32::new(1),
+		required: AtomicU32::new(0),
+		motion,
+		ordered,
+		decoded,
+		clipboard,
+	}));
+	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[]);
+	let stopped = input.stopped();
+	let keys = async {
+		while let Some(packet) = records.recv().await {
+			timeout(Duration::from_secs(1), input.write_all(&packet)).await??;
+		}
+		Ok(())
+	};
+	let pointer = async {
+		while moves.changed().await.is_ok() {
+			let packet = moves.borrow_and_update().clone();
+			if let Ok(Err(_)) = timeout(Duration::from_millis(10), conn.send_datagram_wait(packet)).await {
+				break;
+			}
+		}
+	};
+	let sync = async {
+		if flags & 2 != 0 {
+			let _ = sync_text(conn, text, sink).await;
+		}
+		if conn.close_reason().is_none() {
+			sink.emit(8, 2, &[]);
+		}
+		std::future::pending::<()>().await
+	};
+	select! {
+		biased;
+		_ = conn.closed() => Ok(()),
+		_ = stopped => Ok(()),
+		result = keys => result,
+		_ = pointer => Ok(()),
+		_ = sync => Ok(()),
+		_ = async {
+			if flags & 4 != 0 {
+				let _ = cursors(conn, sink).await;
+				sink.emit(9, 0, &[]);
+			}
+			std::future::pending::<()>().await
+		} => unreachable!(),
+		result = play(receiver, feedback, flags, sink) => result,
+	}
+}
+
+async fn play(
+	mut receiver: Receiver,
+	mut feedback: mpsc::Receiver<(u32, bool)>,
+	flags: u8,
+	sink: &Sink,
+) -> io::Result<()> {
+	let mut audio = if flags & 1 == 0 {
+		None
+	} else {
+		opus::Decoder::new(48000, opus::Channels::Stereo).ok()
+	};
+	if audio.is_none() {
+		sink.emit(8, 1, &[]);
+	}
+	let mut last = None;
+	loop {
+		let frame = select! {
+			Some((id, success)) = feedback.recv() => {
+				receiver.decoded(id, success);
+				continue;
+			},
+			frame = receiver.next() => frame?,
+		};
+		match frame {
+			Event::Video { id, data } => {
+				if sink.emit(4, id, &data) != 0 {
+					receiver.decoded(id, false);
+				}
+			},
+			Event::Audio { seq, data } => {
+				let Some(decoder) = audio.as_mut() else { continue };
+				if last.is_some_and(|prev| seq.wrapping_sub(prev) as i16 <= 0) {
+					continue;
+				}
+				last = Some(seq);
+				let mut pcm = [0i16; 960];
+				if matches!(decoder.decode(&data, &mut pcm, false), Ok(480)) {
+					// The C ABI takes native-endian interleaved i16 samples as bytes.
+					let bytes = unsafe { slice::from_raw_parts(pcm.as_ptr().cast(), size_of_val(&pcm)) };
+					sink.emit(5, u32::from(seq), bytes);
+				} else {
+					audio = None;
+					sink.emit(8, 1, &[]);
+				}
+			},
+			Event::AudioUnavailable => {
+				if audio.take().is_some() {
+					sink.emit(8, 1, &[]);
+				}
+			},
+		}
+	}
+}
+
+// Cursor shapes are independent of both the video stream and input. An empty
+// shape restores the local arrow when the remote pointer leaves the display.
+async fn cursors(conn: &Connection, sink: &Sink) -> io::Result<()> {
+	let mut input = conn.accept_uni().await?;
+	loop {
+		let len = input.read_u32().await? as usize;
+		if len > 8 + 256 * 256 * 4 {
+			return Err(ErrorKind::InvalidData.into());
+		}
+		let mut shape = vec![0; len];
+		AsyncReadExt::read_exact(&mut input, &mut shape).await?;
+		sink.emit(9, 0, &shape);
+	}
+}
+
+async fn sync_text(conn: &Connection, mut text: mpsc::Receiver<Vec<u8>>, sink: &Sink) -> io::Result<()> {
+	let (mut output, mut input) = conn.open_bi().await?;
+	output.write_all(b"C").await?;
+	let stopped = output.stopped();
+	let send = async {
+		while let Some(value) = text.recv().await {
+			clipboard::write(&mut output, &value).await?;
+		}
+		Ok(())
+	};
+	let receive = async {
+		loop {
+			let text = clipboard::read(&mut input).await?;
+			if conn.close_reason().is_some() {
+				return Ok(());
+			}
+			sink.emit(6, 0, text.as_bytes());
+			tokio::task::yield_now().await; // Let input run between buffered copies.
+		}
+	};
+	select! {
+		_ = stopped => Ok(()),
+		result = send => result,
+		result = receive => result,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use pair::generate_identity;
+
+	#[test]
+	fn keychain_blob_requires_all_three_fields() {
+		let peer = Peer(generate_identity().unwrap(), generate_identity().unwrap().certificate);
+		let mut blob = peer.encode();
+		let parsed = Peer::parse(&blob).unwrap();
+		assert!(parsed.0.key == peer.0.key && parsed.0.certificate == peer.0.certificate && parsed.1 == peer.1);
+		for len in 0..blob.len() {
+			assert!(Peer::parse(&blob[..len]).is_none());
+		}
+		blob.push(0);
+		assert!(Peer::parse(&blob).is_none());
+	}
+
+	fn handle(commands: Commands) -> (*mut Session, watch::Receiver<bool>) {
+		let (cancel, stopped) = watch::channel(false);
+		let session = Session {
+			commands: Arc::new(OnceLock::from(commands)),
+			cancel,
+			worker: thread::spawn(|| ()),
+		};
+		(Box::into_raw(Box::new(session)), stopped)
+	}
+
+	#[test]
+	fn confirmation_requires_an_explicit_match() {
+		let (confirm, mut received) = mpsc::channel(1);
+		let (session, _stop) = handle(Commands::Confirm(confirm));
+		let send = |kind, value| unsafe { lumen_send(session, kind, value, 0, 0, ptr::null(), 0) };
+		assert_eq!(send(1, 1), -1);
+		assert_eq!(send(9, 0), -1);
+		assert!(received.try_recv().is_err());
+		assert_eq!(send(9, 1), 0);
+		received.try_recv().unwrap();
+		unsafe { lumen_stop(session) };
+	}
+
+	#[test]
+	fn congestion_replaces_motion_and_closes_on_lost_release() {
+		let (motion, position) = watch::channel(Bytes::new());
+		let (ordered, mut keys) = mpsc::channel(1);
+		let (clipboard, _text) = mpsc::channel(1);
+		let (decoded, mut feedback) = mpsc::channel(1);
+		let (session, stop) = handle(Commands::Live(Controls {
+			seq: AtomicU32::new(1),
+			required: AtomicU32::new(0),
+			motion,
+			ordered,
+			clipboard,
+			decoded,
+		}));
+		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
+		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
+		assert_eq!(copy(&[0xff]), -1);
+		assert_eq!(copy(b"ok"), 0);
+		assert_eq!(copy(b"slow"), -1);
+		for x in 1..=512 {
+			assert_eq!(send(1, x, 9, 0), 0);
+		}
+		assert_eq!(position.borrow().as_ref(), &[0x90, 0, 0, 2, 0, 2, 0, 0, 9, 0, 0, 0, 0]);
+		for (kind, x, y, button, required) in [(2, 512, 9, 0x101, 513u32), (2, 512, 9, 1, 515), (5, 0, 0, 0, 517)] {
+			assert_eq!(send(kind, x, y, button), 0);
+			let record = keys.try_recv().unwrap();
+			assert_eq!(&record[..4], &required.to_be_bytes());
+			assert_eq!(send(1, 2, 3, 0), 0);
+			assert_eq!(&position.borrow()[9..], &required.to_be_bytes());
+		}
+		assert_eq!(send(4, -120, 120, 0x12345678), 0);
+		assert_eq!(send(1, 200, 50, 0), 0);
+		assert_eq!(&position.borrow()[9..], &519u32.to_be_bytes());
+		assert_eq!(send(8, -1, 1, 0), 0);
+		assert_eq!(feedback.try_recv().unwrap(), (u32::MAX, false));
+		assert!(!*stop.borrow());
+		assert_eq!(send(5, 0, 0, 0), -1);
+		assert!(*stop.borrow());
+		assert_eq!(
+			&keys.try_recv().unwrap()[6..],
+			&[0xff, 0x88, 0, 120, 0x12, 0x34, 0x56, 0x78]
+		);
+		assert_eq!(send(3, 30, 1, 0), -1);
+		unsafe { lumen_stop(session) };
+	}
+}

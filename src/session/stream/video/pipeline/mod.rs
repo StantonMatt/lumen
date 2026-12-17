@@ -108,6 +108,10 @@ pub(super) fn run(
 		ctx.fps,
 		Instant::now(),
 	)));
+	let cursor = match &destination {
+		Destination::Native(native) => native.cursor.clone(),
+		Destination::Moonlight(..) => None,
+	};
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
 	let sender = std::thread::Builder::new()
 		.name("video-send".to_string())
@@ -120,7 +124,7 @@ pub(super) fn run(
 	let context = crate::gpu::video_context(encoder::codec(ctx.video_format))?;
 	let encoder = StreamEncoder::new(&context, &ctx)?;
 	let modifiers = encoder.modifiers()?;
-	let screencast = Screencast::start(output)?;
+	let screencast = Screencast::start(output, cursor)?;
 	if screencast.size != (ctx.width, ctx.height) {
 		return Err(format!(
 			"{output} is {}x{}, the client asked for {}x{}; lumen cannot scale yet",

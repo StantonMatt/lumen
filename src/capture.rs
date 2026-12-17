@@ -7,7 +7,6 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::io::Cursor;
 use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::time::Instant;
@@ -18,7 +17,9 @@ use spa::param::ParamType;
 use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use spa::param::video::{VideoFormat, VideoInfoRaw};
 use spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value, serialize::PodSerializer};
+use spa::sys;
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
+use tokio::sync::watch;
 use wayland_client::protocol::{wl_output, wl_registry};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
@@ -26,10 +27,81 @@ use wayland_protocols_plasma::fake_input::client::org_kde_kwin_fake_input::OrgKd
 use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_stream_unstable_v1::{
 	self as stream_v1, ZkdeScreencastStreamUnstableV1,
 };
-use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_unstable_v1::ZkdeScreencastUnstableV1;
+use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_unstable_v1::{
+	Pointer, ZkdeScreencastUnstableV1,
+};
 
-/// `zkde_screencast_unstable_v1.pointer.embedded`: the cursor is drawn into the frames.
-const POINTER_EMBEDDED: u32 = 2;
+/// KWin supplies tightly packed premultiplied RGBA8 and a hotspot in output pixels.
+#[derive(Clone, PartialEq)]
+pub struct Cursor {
+	pub width: u16,
+	pub height: u16,
+	pub hotspot_x: u16,
+	pub hotspot_y: u16,
+	pub rgba: Vec<u8>,
+}
+
+type CursorSender = watch::Sender<Option<Cursor>>;
+const MAX_CURSOR: u32 = 256;
+const CURSOR_BYTES: usize =
+	size_of::<sys::spa_meta_cursor>() + size_of::<sys::spa_meta_bitmap>() + (MAX_CURSOR * MAX_CURSOR * 4) as usize;
+
+fn cursor_bitmap(data: &[u8], cursor: sys::spa_meta_cursor) -> Option<Cursor> {
+	let offset = cursor.bitmap_offset as usize;
+	let data = data.get(offset..)?;
+	if offset < size_of::<sys::spa_meta_cursor>() || data.len() < size_of::<sys::spa_meta_bitmap>() {
+		return None;
+	}
+	// SAFETY: the complete, integer-only SPA header fits, even at an unaligned offset.
+	let bitmap = unsafe { data.as_ptr().cast::<sys::spa_meta_bitmap>().read_unaligned() };
+	let sys::spa_rectangle { width, height } = bitmap.size;
+	if bitmap.format != sys::SPA_VIDEO_FORMAT_RGBA
+		|| (bitmap.offset as usize) < size_of::<sys::spa_meta_bitmap>()
+		|| width > MAX_CURSOR
+		|| height > MAX_CURSOR
+		|| cursor.hotspot.x as u32 >= width
+		|| cursor.hotspot.y as u32 >= height
+		|| bitmap.stride < (width * 4) as i32
+	{
+		return None;
+	}
+	let mut rows = data.get(bitmap.offset as usize..)?.chunks_exact(bitmap.stride as usize);
+	let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+	for _ in 0..height {
+		rgba.extend_from_slice(&rows.next()?[..width as usize * 4]);
+	}
+	Some(Cursor {
+		width: width as u16,
+		height: height as u16,
+		hotspot_x: cursor.hotspot.x as u16,
+		hotspot_y: cursor.hotspot.y as u16,
+		rgba,
+	})
+}
+
+fn update_cursor(data: &[u8], tx: &CursorSender, hidden: &mut Option<Cursor>) {
+	if data.len() < size_of::<sys::spa_meta_cursor>() {
+		return;
+	}
+	// SAFETY: the complete integer-only cursor header fits.
+	let cursor = unsafe { data.as_ptr().cast::<sys::spa_meta_cursor>().read_unaligned() };
+	// KWin sets id to zero outside the output and can reuse the same shape on return.
+	if cursor.id == 0 {
+		if tx.borrow().is_some() {
+			*hidden = tx.send_replace(None);
+		}
+	} else if cursor.bitmap_offset == 0 {
+		if hidden.is_some() {
+			tx.send_replace(hidden.take());
+		}
+	} else {
+		*hidden = None;
+		let next = cursor_bitmap(data, cursor);
+		if *tx.borrow() != next {
+			tx.send_replace(next);
+		}
+	}
+}
 
 /// DRM fourccs of the formats offered to KWin (BGRx and BGRA in memory).
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
@@ -207,6 +279,7 @@ pub fn output_mode(name: &str) -> Result<(u32, u32, u32), String> {
 
 /// A KWin screencast of one output. Dropping it ends the screencast.
 pub struct Screencast {
+	cursor: Option<CursorSender>,
 	connection: Connection,
 	stream: ZkdeScreencastStreamUnstableV1,
 	/// The PipeWire node with the output's frames.
@@ -216,14 +289,20 @@ pub struct Screencast {
 }
 
 impl Screencast {
-	pub fn start(output: &str) -> Result<Self, String> {
+	/// A sender requests shape and visibility changes only. Without it, KWin embeds the pointer.
+	pub fn start(output: &str, cursor: Option<CursorSender>) -> Result<Self, String> {
 		let (connection, mut queue, mut state, index) = connect(output, false)?;
 		let screencast = state.screencast.clone().ok_or(
 			"KWin did not offer zkde_screencast_unstable_v1: add the lumen .desktop file from the README, then log \
 			 out and in (or set KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 for KWin)",
 		)?;
 		let Output { wl_output, size, .. } = state.outputs[index].clone();
-		let stream = screencast.stream_output(&wl_output, POINTER_EMBEDDED, &queue.handle(), ());
+		let pointer = if cursor.is_some() {
+			Pointer::Metadata
+		} else {
+			Pointer::Embedded
+		};
+		let stream = screencast.stream_output(&wl_output, pointer as u32, &queue.handle(), ());
 		while state.node.is_none() {
 			queue
 				.blocking_dispatch(&mut state)
@@ -231,6 +310,7 @@ impl Screencast {
 		}
 		let node = state.node.take().expect("checked above")?;
 		Ok(Self {
+			cursor,
 			connection,
 			stream,
 			node,
@@ -306,7 +386,7 @@ impl<H: Handler> Capture<H> {
 }
 
 fn serialize(object: Object) -> Vec<u8> {
-	PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(object))
+	PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
 		.expect("serializing to memory does not fail")
 		.0
 		.into_inner()
@@ -414,6 +494,7 @@ pub fn run<H: Handler + 'static>(
 		.param_changed({
 			let (main_loop, failure, capture) = (main_loop.clone(), failure.clone(), capture.clone());
 			let size = screencast.size;
+			let metadata = screencast.cursor.is_some();
 			move |stream, format, id, param| {
 				if id != ParamType::Format.as_raw() {
 					return;
@@ -460,7 +541,19 @@ pub fn run<H: Handler + 'static>(
 						Value::Int(1 << spa::buffer::DataType::DmaBuf.as_raw()),
 					)],
 				});
-				let mut params = [Pod::from_bytes(&buffers).expect("serialized above")];
+				let mut params = vec![Pod::from_bytes(&buffers).expect("serialized above")];
+				let cursor;
+				if metadata {
+					cursor = serialize(Object {
+						type_: SpaTypes::ObjectParamMeta.as_raw(),
+						id: ParamType::Meta.as_raw(),
+						properties: vec![
+							Property::new(sys::SPA_PARAM_META_type, Value::Id(Id(sys::SPA_META_Cursor))),
+							Property::new(sys::SPA_PARAM_META_size, Value::Int(CURSOR_BYTES as i32)),
+						],
+					});
+					params.push(Pod::from_bytes(&cursor).expect("serialized above"));
+				}
 				if let Err(e) = stream.update_params(&mut params) {
 					tracing::warn!("Failed to set the PipeWire buffer parameters: {e}");
 				}
@@ -477,23 +570,40 @@ pub fn run<H: Handler + 'static>(
 			}
 		})
 		.process({
+			let cursor = screencast.cursor.clone();
+			let mut hidden = None;
 			let capture = capture.clone();
 			move |stream, format| {
 				let mut c = capture.borrow_mut();
+				let mut fresh = false;
 				loop {
 					// SAFETY: each buffer is returned once to this stream, or removed by it.
 					let raw = unsafe { stream.dequeue_raw_buffer() };
 					if raw.is_null() {
 						break;
 					}
+					// Read metadata before dmabuf discards cursor-only chunks marked CORRUPTED by KWin.
+					if let Some(tx) = &cursor
+						&& let Some(b) = unsafe { (*raw).buffer.as_ref() }
+						&& let Some(m) = unsafe { sys::spa_buffer_find_meta(b, sys::SPA_META_Cursor).as_ref() }
+						&& !m.data.is_null()
+						&& m.size as usize <= CURSOR_BYTES
+					{
+						// SAFETY: PipeWire owns m.size bytes until this buffer is returned.
+						let data = unsafe { std::slice::from_raw_parts(m.data.cast(), m.size as usize) };
+						update_cursor(data, tx, &mut hidden);
+					}
 					if let Some(buffer) = unsafe { dmabuf(raw, format) } {
 						c.release(stream);
 						c.pending = Some(buffer);
+						fresh = true;
 					} else {
 						unsafe { stream.queue_raw_buffer(raw) };
 					}
 				}
-				c.submit(stream);
+				if fresh || cursor.is_none() {
+					c.submit(stream);
+				}
 			}
 		})
 		.register()
@@ -567,7 +677,7 @@ unsafe fn dmabuf(buffer: *mut pw::sys::pw_buffer, format: &VideoInfoRaw) -> Opti
 	}
 	let datas = unsafe { std::slice::from_raw_parts(spa_buffer.datas, spa_buffer.n_datas as usize) };
 	let first = &datas[0];
-	let mut planes = Vec::with_capacity(datas.len());
+	let mut planes = Vec::new();
 	for data in datas {
 		let Some(chunk) = (unsafe { data.chunk.as_ref() }) else {
 			skip("no chunk");
@@ -601,4 +711,43 @@ unsafe fn dmabuf(buffer: *mut pw::sys::pw_buffer, format: &VideoInfoRaw) -> Opti
 		modifier: format.modifier(),
 		planes,
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn cursor_updates() {
+		let (tx, mut rx) = watch::channel(None);
+		let mut hidden = None;
+		let mut send = |header: [u32; 12]| {
+			let mut data: Vec<_> = header.into_iter().flat_map(u32::to_ne_bytes).collect();
+			data.extend([1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0]);
+			update_cursor(&data, &tx, &mut hidden);
+		};
+		let shape = [1, 0, 10, 20, 0, 1, 28, sys::SPA_VIDEO_FORMAT_RGBA, 1, 2, 8, 20];
+		send(shape);
+		let saved = rx.borrow_and_update().clone().unwrap();
+		assert_eq!(saved.rgba, [1, 2, 3, 4, 5, 6, 7, 8]);
+		let mut motion = shape;
+		motion[2] += 1;
+		motion[6] = 0;
+		send(motion);
+		send(shape);
+		assert!(!rx.has_changed().unwrap());
+		send([0; 12]);
+		assert!(rx.borrow_and_update().is_none());
+		send(motion);
+		assert!(rx.borrow_and_update().as_ref() == Some(&saved));
+		let cursor = [(4, u32::MAX), (5, 2), (6, 27), (6, u32::MAX)];
+		let bitmap = [(7, 0), (8, 0), (9, 257), (10, 3), (10, u32::MAX), (11, 19), (11, 21)];
+		for (index, value) in cursor.into_iter().chain(bitmap) {
+			let mut bad = shape;
+			bad[index] = value;
+			send(bad);
+			assert!(rx.borrow().is_none());
+			send(shape);
+		}
+	}
 }

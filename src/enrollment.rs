@@ -176,10 +176,23 @@ fn invoke(unpair: bool) -> io::Result<()> {
 	if !unpair && !interactive {
 		return Err(Error::other("Run lumen pair in an interactive terminal"));
 	}
-	let mut cli = std::os::unix::net::UnixStream::connect(socket_path()?)?;
-	cli.write_all(if unpair { b"U" } else { b"P" })?;
+	let path = socket_path()?;
 	let mut reply = [0];
-	cli.read_exact(&mut reply)?;
+	let deadline = std::time::Instant::now() + Duration::from_secs(120);
+	let mut waiting = false;
+	let mut cli = loop {
+		let mut cli = std::os::unix::net::UnixStream::connect(&path)?;
+		cli.write_all(if unpair { b"U" } else { b"P" })?;
+		cli.read_exact(&mut reply)?;
+		if unpair || reply[0] != b'-' || std::time::Instant::now() >= deadline {
+			break cli;
+		}
+		if !waiting {
+			eprintln!("Waiting for a Mac to start pairing…");
+			waiting = true;
+		}
+		std::thread::sleep(Duration::from_millis(500));
+	};
 	if !unpair && reply[0].is_ascii_digit() {
 		let mut code = [reply[0]; 6];
 		cli.read_exact(&mut code[1..])?;

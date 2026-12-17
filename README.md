@@ -5,6 +5,8 @@ Wayland desktop with an NVIDIA GPU. The Linux host supports stock Moonlight
 and an experimental native client.
 
 - `bench/` measures latency and resource use across hosts.
+- `client/` builds the Rust client library with `cargo build --release -p lumen-client`.
+  Its C interface is in [Lumen.h](mac/Lumen.h).
 - `protocol/` contains the experimental QUIC transport for a native client.
   Run `cargo test -p lumen-protocol --test transport` to exercise both ends on
   loopback with temporary identities. The host starts no QUIC listener by default. See the isolated native benchmark in [bench](bench/README.md).
@@ -85,8 +87,9 @@ and UDP 50011 for streaming on the tailnet. The native listener uses the local
 Tailscale address on the route to that peer. A specific `address` must belong
 to the same address family. Keep the tailnet connected when starting the host.
 
-Start pairing on the Mac. In a terminal on the desktop, run
-`target/release/lumen pair`. Compare all six digits. If they match, type
+Start pairing on the Mac and run `target/release/lumen pair` in a terminal
+on the desktop. Either can go first. The command waits up to two minutes
+for a request, even if no Mac is paired. Compare all six digits. If they match, type
 `yes` on the desktop and choose **Codes Match** on the Mac within two
 minutes. Reject a mismatch on either device. The code verifies this
 connection only. The host stores the approved certificate under
@@ -99,3 +102,18 @@ any active native stream or pending request.
 If either device fails to save after approval, unpair and try again. These
 commands leave Moonlight’s PIN pairings alone. Only one desktop session can
 run at a time. The same authenticated Mac can replace its own connection.
+
+The native host streams the selected monitor at its current resolution and
+up to 60 Hz. `native_bitrate` is the target for video and audio in bits per second
+(default 5000000). The host reduces the encoder rate as queues build, then
+probes for capacity while the screen changes. An acknowledged last frame
+allows a static desktop to stay quiet. Interactive native sessions use KWin
+cursor shapes for a local pointer. An empty image restores the arrow.
+Setting `input = false` disables native input, clipboard
+sync and cursor metadata. Moonlight keeps its embedded cursor.
+
+Clipboard sync covers newly copied plain text up to 64 KiB in each direction.
+The host ignores the selection already present at connection, files and
+password-manager entries marked confidential. Unmarked sensitive text can
+still cross devices. Disconnect before copying anything you want to keep on
+one side.

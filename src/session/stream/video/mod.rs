@@ -176,6 +176,7 @@ impl VideoStreamHandle {
 }
 
 pub(crate) struct Native {
+	pub cursor: Option<tokio::sync::watch::Sender<Option<crate::capture::Cursor>>>,
 	pub connection: quinn::Connection,
 	pub decoded: Arc<AtomicU32>,
 	pub sent: Arc<AtomicU32>,
