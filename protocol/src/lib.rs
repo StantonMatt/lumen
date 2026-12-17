@@ -209,8 +209,9 @@ impl Request<'_> {
 		Ok(self.connection)
 	}
 
-	pub fn busy(self) {
-		self.connection.close(BUSY.into(), b"busy");
+	pub fn busy(self, pairing: bool) {
+		self.connection
+			.close(BUSY.into(), if pairing { b"pairing" } else { b"busy" });
 	}
 }
 
@@ -223,7 +224,12 @@ async fn send(connection: &Connection, message: &[u8]) -> io::Result<()> {
 async fn expect(connection: &Connection, message: &[u8]) -> io::Result<()> {
 	let mut stream = match connection.accept_uni().await {
 		Err(ConnectionError::ApplicationClosed(close)) if close.error_code == BUSY.into() => {
-			return Err(ErrorKind::ResourceBusy.into());
+			let kind = if close.reason == b"pairing"[..] {
+				ErrorKind::WouldBlock
+			} else {
+				ErrorKind::ResourceBusy
+			};
+			return Err(kind.into());
 		},
 		result => result?,
 	};

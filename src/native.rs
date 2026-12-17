@@ -15,15 +15,15 @@ use lumen_protocol::{
 	tailnet::{self, PORT},
 };
 use quinn::Connection;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 
 use crate::session::{
-	manager::SessionShutdownReason,
+	manager::{Activity, Desktop, SessionShutdownReason},
 	stream::{audio, video},
 };
 use crate::{ShutdownReason, capture, config::Config, input::Injector};
 
-pub fn serve(config: Arc<Config>, desktop: Arc<Mutex<()>>, shutdown: ShutdownManager<ShutdownReason>) {
+pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<ShutdownReason>) {
 	let Ok(delay) = shutdown.delay_shutdown_token() else {
 		return;
 	};
@@ -112,7 +112,7 @@ async fn sessions(
 	listener: &Listener,
 	node: Option<&str>,
 	config: &Config,
-	desktop: &Mutex<()>,
+	desktop: &Desktop,
 	shutdown: &ShutdownManager<ShutdownReason>,
 	pins: &mut tokio::sync::mpsc::Receiver<crate::enrollment::Update>,
 ) -> Option<crate::enrollment::Update> {
@@ -129,9 +129,12 @@ async fn sessions(
 			},
 		};
 		waiting.set(authorized(listener, node));
-		let Ok(_owner) = desktop.try_lock() else {
-			request.busy();
-			continue;
+		let _owner = match desktop.reserve(Activity::Streaming) {
+			Ok(owner) => owner,
+			Err(busy) => {
+				request.busy(busy == Activity::Pairing);
+				continue;
+			},
 		};
 		let connection = tokio::select! {
 			biased;

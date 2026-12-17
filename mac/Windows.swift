@@ -144,6 +144,10 @@ extension App {
                 primary.keyEquivalent = "\r"
             }
             bar.addArrangedSubview(primary)
+            if action == nil {
+                bar.detachesHiddenViews = false
+                primary.isHidden = true
+            }
         }
         for case let button as NSButton in bar.arrangedSubviews {
             button.controlSize = .large
@@ -245,6 +249,41 @@ extension App {
         small.contentView?.addSubview(spinner)
         heading(title, detail: detail)
         if cancel { buttons(nil) }
+    }
+
+    func remoteChoice(_ candidate: Candidate, replacing: Bool) {
+        clear()
+        let title = label("Approve pairing with \(candidate.name)", y: 144)
+        if title.frame.height <= 24 {
+            title.frame.origin.y = 121
+            let icon = NSImageView(image: mark(display: true))
+            icon.frame = NSRect(x: 181, y: 151, width: 48, height: 36)
+            small.contentView?.addSubview(icon)
+        }
+        let top = title.frame.minY - 22
+        label("Click Allow on the desktop or use this Mac’s SSH access.",
+              y: top, size: 12, color: .secondaryLabelColor)
+        let scope = replacing ? "This Mac will replace the paired Mac and gain control, audio and clipboard access."
+                              : "This Mac can view and control the desktop, hear audio and sync clipboard text."
+        let line = label(scope, y: top - 37, size: 12, color: replacing ? .systemRed : .secondaryLabelColor)
+        line.usesSingleLineMode = false
+        line.cell?.wraps = true
+        line.frame.size.height = 33
+        buttons("Approve from This Mac", #selector(approve(_:)), candidate: candidate)
+    }
+
+    func remoteFailure(_ candidate: Candidate, trust: Bool) {
+        clear()
+        if trust {
+            label("Can’t verify \(candidate.name) over SSH", y: 135)
+            label("You can still approve on the desktop.", y: 87, size: 12, color: .secondaryLabelColor)
+            buttons(nil)
+        } else {
+            label("Remote approval unavailable", y: 146)
+            label("Click Allow on the desktop or run lumen pair there.", y: 108, size: 12, color: .secondaryLabelColor)
+            label("To use Moonlight, cancel pairing first.", y: 82, size: 12, color: .secondaryLabelColor)
+            buttons("Try Again", #selector(approve(_:)), candidate: candidate)
+        }
     }
 
     func banner(_ text: String, dim: Bool) -> NSView {

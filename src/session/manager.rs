@@ -39,8 +39,38 @@ struct Sockets {
 	audio: std::net::UdpSocket,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Activity {
+	Streaming,
+	Pairing,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Desktop {
+	current: Arc<Mutex<Option<Activity>>>,
+}
+
+pub(crate) struct Reservation(Desktop);
+
+impl Desktop {
+	pub fn reserve(&self, activity: Activity) -> Result<Reservation, Activity> {
+		let mut current = self.current.lock().unwrap();
+		if let Some(owner) = *current {
+			return Err(owner);
+		}
+		*current = Some(activity);
+		Ok(Reservation(self.clone()))
+	}
+}
+
+impl Drop for Reservation {
+	fn drop(&mut self) {
+		*self.0.current.lock().unwrap() = None;
+	}
+}
+
 struct Session {
-	_desktop: tokio::sync::OwnedMutexGuard<()>,
+	_desktop: Reservation,
 	id: u64,
 	context: SessionContext,
 	keys_rx: watch::Receiver<crate::session::SessionKeyData>,
@@ -62,7 +92,7 @@ struct Session {
 /// streaming until the client leaves.
 #[derive(Clone)]
 pub struct SessionManager {
-	pub(crate) desktop: Arc<tokio::sync::Mutex<()>>,
+	pub(crate) desktop: Desktop,
 	session: Arc<Mutex<Option<Session>>>,
 	config: Arc<Config>,
 	shutdown: ShutdownManager<ShutdownReason>,
@@ -101,13 +131,12 @@ impl SessionManager {
 		}
 		let mut guard = self.lock();
 		if guard.is_some() {
-			return Err("Another client is streaming.".to_string());
+			return Err("Another client is streaming. End that session, then retry.".to_string());
 		}
-		let desktop = self
-			.desktop
-			.clone()
-			.try_lock_owned()
-			.map_err(|_| "Another client is streaming.")?;
+		let desktop = self.desktop.reserve(Activity::Streaming).map_err(|owner| match owner {
+			Activity::Pairing => "Lumen is pairing a Mac. Finish or cancel pairing in Lumen, then retry.",
+			Activity::Streaming => "Another client is streaming. End that session, then retry.",
+		})?;
 		let config = &self.config;
 		let failed = |what: &str| format!("Failed to bind the {what} port; is another host using it?");
 		let sockets = Sockets {
@@ -259,7 +288,7 @@ impl SessionManager {
 #[tokio::test]
 async fn moonlight_cannot_launch_while_native_owns_the_desktop() {
 	let manager = SessionManager::new(Arc::new(Config::default()), ShutdownManager::new());
-	let _native = manager.desktop.try_lock().unwrap();
+	let native = manager.desktop.reserve(Activity::Streaming).unwrap();
 	let context = SessionContext {
 		application_id: 1,
 		client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
@@ -269,8 +298,11 @@ async fn moonlight_cannot_launch_while_native_owns_the_desktop() {
 		},
 	};
 	assert_eq!(
-		manager.launch(context).await.unwrap_err(),
-		"Another client is streaming."
+		manager.launch(context.clone()).await.unwrap_err(),
+		"Another client is streaming. End that session, then retry."
 	);
+	drop(native);
+	let _approval = manager.desktop.reserve(Activity::Pairing).unwrap();
+	assert!(manager.launch(context).await.unwrap_err().contains("pairing"));
 	assert!(manager.context().is_none());
 }
