@@ -2,16 +2,17 @@
 
 lumen streams one monitor, desktop audio, keyboard and mouse from a KDE Plasma
 Wayland desktop with an NVIDIA GPU. The Linux host supports stock Moonlight
-and an experimental native client.
+and a native macOS client.
 
 - `bench/` measures latency and resource use across hosts.
+- [`mac/`](#build-on-macos) contains the Mac app.
 - `client/` builds the Rust client library with `cargo build --release -p lumen-client`.
   Its C interface is in [Lumen.h](mac/Lumen.h).
 - `protocol/` contains the experimental QUIC transport for a native client.
   Run `cargo test -p lumen-protocol --test transport` to exercise both ends on
   loopback with temporary identities. The host starts no QUIC listener by default. See the isolated native benchmark in [bench](bench/README.md).
 
-## Build
+## Build on Linux
 
 ```bash
 sudo apt-get install libpipewire-0.3-dev libspa-0.2-dev libclang-dev libopus-dev
@@ -99,7 +100,7 @@ connection. Protect that directory and keep its private key on the host.
 Pairing a new Mac replaces the old pairing. While the host is running, use
 `target/release/lumen unpair` to revoke access immediately. This also ends
 any active native stream or pending request.
-If either device fails to save after approval, unpair and try again. These
+If either device fails to save after approval, choose **Pair Again…** on the Mac. These
 commands leave Moonlight’s PIN pairings alone. Only one desktop session can
 run at a time. The same authenticated Mac can replace its own connection.
 
@@ -112,8 +113,37 @@ cursor shapes for a local pointer. An empty image restores the arrow.
 Setting `input = false` disables native input, clipboard
 sync and cursor metadata. Moonlight keeps its embedded cursor.
 
-Clipboard sync covers newly copied plain text up to 64 KiB in each direction.
-The host ignores the selection already present at connection, files and
-password-manager entries marked confidential. Unmarked sensitive text can
-still cross devices. Disconnect before copying anything you want to keep on
-one side.
+## Build on macOS
+
+The client uses a Rust static library, AppKit, VideoToolbox hardware HEVC
+decode, Metal and stereo Opus. On Apple silicon with macOS 26 or newer,
+install Xcode, Rust, pkg-config and Opus, then run these commands in the
+repository.
+
+```sh
+./mac/build.sh test
+./mac/build.sh
+open target/release/Lumen.app
+```
+
+The build signs locally. Set `SIGN_IDENTITY` to a valid development signing
+identity for consistent Keychain access across builds. Enter the desktop’s
+Tailscale name or address on the Mac, pair once, then choose **Connect**.
+To replace the pairing, choose **••• → Pair Again…** on the saved desktop.
+The previous Keychain record stays in place until both sides approve and the
+Mac saves the replacement. Cancelling, declining or letting the request
+expire keeps the old record. If the app shows **Desktop unreachable**, check
+both devices’ connections first. A timeout cannot prove that access was revoked.
+
+**Forget Desktop** removes the local Keychain entry. Revoke access separately
+on the host.
+
+The entire monitor fits in the window. Use Control-Command-F for full screen,
+Command-W to disconnect and Command-Q to quit. Command-C, X, V, A, Z and
+Shift-Command-Z map to Linux Control shortcuts. Copy and paste in a recognized
+standalone terminal add Shift. Embedded terminals use their editor’s mapping.
+
+New plain-text copies up to 64 KiB sync in both directions while connected,
+including in the background. The app skips pre-existing copies, files and
+items marked confidential. Unmarked sensitive text can still cross devices.
+Disconnect before copying anything you want to keep on one side.

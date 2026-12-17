@@ -1,0 +1,174 @@
+import AppKit
+import AVFoundation
+import VideoToolbox
+import CoreImage
+
+var checks = 0
+func check(_ value: Bool, line: UInt = #line) {
+    guard value else {
+        FileHandle.standardError.write(Data("Failed at line \(line)\n".utf8))
+        exit(1)
+    }
+    checks += 1
+}
+
+for address in ["Studio", "display-1.example.", "a.b.c"] { check(validAddress(address)) }
+for address in ["", ".abc", "a..b", "-abc", "abc-", "a\0b", "a b", "192.0.2.4", "::1",
+                "localhost:4000", String(repeating: "a", count: 64)] { check(!validAddress(address)) }
+
+let now = ContinuousClock.now
+var comparison = Comparison.waiting
+check(!comparison.approve() && !comparison.canSave())
+check(!comparison.show("1234") && !comparison.show("12 456"))
+check(comparison.show("000123", at: now))
+check(!comparison.show("654321") && !comparison.canSave())
+check(comparison.approve(at: now + .seconds(119)) && !comparison.approve())
+check(comparison.canSave(at: now + .seconds(119)) && !comparison.canSave(at: now + .seconds(120)))
+comparison = .waiting
+check(comparison.show("123456", at: now) && !comparison.approve(at: now + .seconds(121)))
+
+check(Clipboard.permits([.string]))
+check(Clipboard.permits([.string, .html]))
+check(Clipboard.permits([.string, .html, .init("com.apple.webarchive"), .init("com.apple.WebKit.pasteboardSmartPaste")]))
+check(Clipboard.permits([.string, .rtf, .init("com.apple.flat-rtfd"), .init("com.apple.traditional-mac-plain-text")]))
+check(Clipboard.permits([.string, .html, .init("org.chromium.source-url")]))
+check(!Clipboard.permits([.rtf]))
+for type in [NSPasteboard.PasteboardType.fileURL, .init("NSFilenamesPboardType"), .init("org.lumen.remote"),
+             .init("org.nspasteboard.ConcealedType"), .init("org.nspasteboard.TransientType"), .init("unknown")] {
+    check(!Clipboard.permits([.string, .html, .init("com.apple.webarchive"), type]))
+}
+let text = String(repeating: "ñ", count: 32768)
+check(Clipboard.valid(text))
+for invalid in ["", "a\u{0}", text + "x"] { check(!Clipboard.valid(invalid)) }
+
+do {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    check(board.setString("previous", forType: .string))
+    let clipboard = Clipboard(board: board)
+    var sent = [Data]()
+    func record(_ data: Data) -> Bool { sent.append(data); return true }
+    check(clipboard.poll(record) && sent.isEmpty)
+    board.clearContents()
+    check(board.setString("recent", forType: .string))
+    let remote = Data("remote".utf8)
+    check(clipboard.receive(remote) && board.string(forType: .string) == "recent")
+    check(clipboard.poll(record) && sent == [Data("recent".utf8)])
+    check(clipboard.receive(remote) && board.string(forType: .string) == "remote")
+    check(clipboard.poll(record) && sent.count == 1)
+}
+
+let cursors = Cursors()
+let shape = Data([0,2,0,1,0,1,0,0, 255,0,0,255, 0,0,0,0])
+let imageCursor = cursors.shape(shape)
+check(imageCursor.hotSpot == NSPoint(x: 1, y: 0))
+check(cursors.shape(shape) === imageCursor)
+let scaled = cursors.shape(shape, scale: 2)
+check(scaled.hotSpot == NSPoint(x: 2, y: 0) && scaled.image.size == NSSize(width: 4, height: 2))
+check(cursors.shape(shape.dropLast()) === NSCursor.arrow)
+check(cursors.shape(Data()) === NSCursor.arrow)
+
+let rect = fitted(CGSize(width: 2560, height: 1440), in: CGRect(x: 0, y: 0, width: 1600, height: 1200))
+check(rect == CGRect(x: 0, y: 150, width: 1600, height: 900))
+var events = [[Int32]]()
+let input = Input { events.append([Int32($0), $1, $2, $3]) }
+input.mouse(.leftMouseDown, button: 0, at: .zero, in: rect)
+input.mouse(.leftMouseDragged, button: 0, at: CGPoint(x: 100,y: 200), in: rect)
+check(events.isEmpty)
+input.mouse(.rightMouseDown, button: 1, at: CGPoint(x: 800, y: 600), in: rect)
+input.mouse(.rightMouseDragged, button: 1, at: CGPoint(x: -50, y: 1200), in: rect)
+input.mouse(.rightMouseUp, button: 1, at: CGPoint(x: 1800, y: 0), in: rect)
+check(events == [[2,32768,32768,259], [1,0,0,0], [2,65535,65535,3]])
+input.mouse(.scrollWheel, button: 0, at: CGPoint(x: 700,y: 500), in: rect, scroll: CGSize(width: 1,height: 1))
+check(events.count == 4 && events.last == [4,120,-120,28672 << 16 | 40049])
+
+events.removeAll()
+func key(_ type: NSEvent.EventType, _ code: UInt16, _ flags: NSEvent.ModifierFlags = []) {
+    check(input.key(type, code, flags, repeatKey: false))
+}
+key(.flagsChanged, 55, .command)
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 800, y: 600), in: rect, flags: .command)
+check(events == [[1,32768,32768,0]])
+events.removeAll()
+key(.keyDown, 8, .command)
+key(.keyUp, 8, .command)
+key(.flagsChanged, 56, [.command,.shift])
+key(.keyDown, 6, [.command,.shift])
+check(events == [[6,46,0,0], [6,44,1,0]])
+key(.flagsChanged, 56, .command)
+for code: UInt16 in [12,13,48,49] { check(!input.key(.keyDown, code, .command, repeatKey: false)) }
+check(!input.key(.keyDown, 3, [.command,.control], repeatKey: false))
+key(.keyDown, 5, .command)
+check(events.suffix(2) == [[3,125,1,0], [3,34,1,0]])
+input.release()
+key(.keyUp, 5)
+check(events.last == [5,0,0,0])
+key(.keyDown, 53)
+check(events.last == [3,1,1,0])
+input.release()
+events.removeAll()
+key(.keyDown, 0, .shift)
+key(.keyUp, 0, .shift)
+key(.flagsChanged, 60)
+check(events == [[3,42,1,0], [3,30,1,0], [3,30,0,0], [3,42,0,0]])
+
+check(Audio.pcm(Data([1,2,3])) == nil)
+let pcm = Audio.pcm(Data([0,128,255,127,0,64,0,192]))
+check(pcm?.frameLength == 2 && pcm?.format.sampleRate == 48000)
+check(pcm?.floatChannelData?[0][0] == -1 && pcm?.floatChannelData?[1][0] == Float(32767)/32768)
+check(pcm?.floatChannelData?[0][1] == 0.5 && pcm?.floatChannelData?[1][1] == -0.5)
+
+func parse(_ bytes: [UInt8]) -> AccessUnit? { bytes.withUnsafeBufferPointer { AccessUnit($0) } }
+let unit = parse([0,0,0,1,64,1,7,0,0,1,38,1,9,0,0,3,1])
+check(unit?.sets[32] == Data([64,1,7]))
+check(unit?.sample == Data([0,0,0,7,38,1,9,0,0,3,1]))
+for invalid: [UInt8] in [[], [0,0,1], [0,0,1,2], [0,0,1,64,1], [1,2,3], [0,0,1,128,1]] {
+    check(parse(invalid) == nil)
+}
+
+// A red first row and blue last row must stay in that order in the drawable.
+if let device = MTLCreateSystemDefaultDevice() {
+    var pixels: CVPixelBuffer?
+    check(CVPixelBufferCreate(nil, 1, 2, kCVPixelFormatType_32BGRA, nil, &pixels) == kCVReturnSuccess)
+    let buffer = pixels!
+    CVPixelBufferLockBaseAddress(buffer, [])
+    let address = CVPixelBufferGetBaseAddress(buffer)!
+    address.storeBytes(of: UInt32(0xffff0000), as: UInt32.self)
+    address.storeBytes(of: UInt32(0xff0000ff), toByteOffset: CVPixelBufferGetBytesPerRow(buffer), as: UInt32.self)
+    CVPixelBufferUnlockBaseAddress(buffer, [])
+    let queue = device.makeCommandQueue()!
+    let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 2, mipmapped: false)
+    descriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
+    descriptor.storageMode = .shared
+    let target = device.makeTexture(descriptor: descriptor)!
+    let command = queue.makeCommandBuffer()!
+    let image = metalImage(buffer)
+    CIContext(mtlCommandQueue: queue).render(image, to: target, commandBuffer: command,
+        bounds: image.extent, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+    command.commit()
+    command.waitUntilCompleted()
+    check(command.status == .completed)
+    var rows = [UInt32](repeating: 0, count: 2)
+    target.getBytes(&rows, bytesPerRow: 4, from: MTLRegionMake2D(0,0,1,2), mipmapLevel: 0)
+    check(rows == [0xffff0000,0xff0000ff])
+} else {
+    print("No Metal device available. Skipping the offscreen orientation check.")
+}
+
+// Optional single-frame 2560x1440 Annex B fixture for headless hardware decode.
+if CommandLine.arguments.count == 2 {
+    let fixture = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+    let decoder = Decoder()
+    decoder.dimensions = 2560 << 16 | 1440
+    let ready = DispatchSemaphore(value: 0)
+    let submitted = try fixture.withUnsafeBytes { bytes in
+        try decoder.submit(bytes.bindMemory(to: UInt8.self)) { image in
+            if let image, CVPixelBufferGetWidth(image) == 2560, CVPixelBufferGetHeight(image) == 1440 {
+                ready.signal()
+            }
+        }
+    }
+    check(submitted && ready.wait(timeout: .now() + 5) == .success)
+}
+print("\(checks) checks passed")
