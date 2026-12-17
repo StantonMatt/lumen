@@ -16,21 +16,24 @@ pub(super) struct AdaptiveRate {
 	min_rtt_ms: u32,
 	next_min_rtt_ms: u32,
 	min_rtt_at: Instant,
+	last_path_at: Instant,
 	queue_delay_ms: u32,
-	high_delay_since: Option<Instant>,
-	last_cut_at: Option<Instant>,
-	last_cut_congested: bool,
-	ceiling: Option<(u64, Instant)>,
+	high_delay: Option<(Instant, u32)>,
+	last_cut: Option<(Instant, u64)>,
+	loss_burst: (Instant, u32),
+	ceiling: Option<u64>,
 	clean_probes: u32,
 	window_start: Instant,
 	window_active: (u64, u32, u32), // (nonrec_wire_bytes, frames, clipped)
-	window_qdelay: (u32, u32, u32), // (start, min, peak)
+	window_qdelay: (u32, u32),      // (start, min)
 	window_wire_bytes: u64,
 	active_wire_bps: u64,
 	delivery_wire_bps: u64,
+	filling_target: bool,
 	wire_per_enc: f64,
 	pace_until: Instant,
 	drain_until: Instant,
+	probe_rtt_until: Instant,
 }
 
 impl AdaptiveRate {
@@ -47,39 +50,38 @@ impl AdaptiveRate {
 			min_rtt_ms: u32::MAX,
 			next_min_rtt_ms: u32::MAX,
 			min_rtt_at: now,
+			last_path_at: now,
 			queue_delay_ms: 0,
-			high_delay_since: None,
-			last_cut_at: None,
-			last_cut_congested: false,
+			high_delay: None,
+			last_cut: None,
+			loss_burst: (now, 0),
 			ceiling: None,
 			clean_probes: 0,
 			window_start: now,
 			window_active: (0, 0, 0),
-			window_qdelay: (0, 0, 0),
+			window_qdelay: (0, 0),
 			window_wire_bytes: 0,
 			active_wire_bps: 0,
 			delivery_wire_bps: 0,
+			filling_target: false,
 			wire_per_enc: (max_wire_bps as f64 / f64::from(max_video_bps)).clamp(0.85, 2.0),
 			pace_until: now,
 			drain_until: now,
+			probe_rtt_until: now,
 		}
 	}
 
 	pub fn new_native(max_wire: usize, max_video: usize, fps: u32, now: Instant) -> Self {
 		let mut rate = Self::new(max_wire, max_video, fps, now);
 		rate.native = true;
-		rate.initial_wire_bps = rate.max_wire_bps.min(5_000_000);
+		rate.initial_wire_bps = rate.max_wire_bps.min(5_500_000);
 		rate.target_wire_bps = rate.initial_wire_bps;
 		rate
 	}
 
 	fn min_wire(&self) -> u64 {
-		let floor = if self.native {
-			500_000
-		} else {
-			(self.max_wire_bps / 20).clamp(500_000, 1_500_000)
-		};
-		floor.min(self.max_wire_bps)
+		let m = (self.max_wire_bps / 20).clamp(500_000, 1_500_000);
+		if self.native { 500_000 } else { m }.min(self.max_wire_bps)
 	}
 
 	pub fn snapshot(&self) -> (u64, u64, u32) {
@@ -98,6 +100,46 @@ impl AdaptiveRate {
 		bps.clamp((self.min_wire() * 2 / 3).clamp(250_000.min(cap), cap), cap) as u32
 	}
 
+	fn fresh_qdelay(&self, now: Instant) -> u32 {
+		if now.duration_since(self.last_path_at) < 2 * MEASURE_WINDOW {
+			self.queue_delay_ms
+		} else {
+			0
+		}
+	}
+
+	/// A small QUIC window can stall local sends during BBR ProbeRTT or loss recovery.
+	pub fn note_probe_rtt(&mut self, now: Instant) {
+		if now >= self.probe_rtt_until {
+			self.high_delay = None;
+		}
+		self.probe_rtt_until = now + Duration::from_millis(220);
+	}
+
+	/// Time-based recovery back to the resting rate when idle or app-limited.
+	pub fn recover(&mut self, now: Instant) {
+		let Some((cut_at, base)) = self.last_cut.filter(|_| self.native) else {
+			return;
+		};
+		let (goal, elapsed) = (self.initial_wire_bps, now.duration_since(cut_at));
+		if self.target_wire_bps >= goal
+			|| elapsed <= Duration::from_millis(500)
+			|| (self.active(now) && self.active_wire_bps >= u64::from(self.encoder_bps()) / 2)
+			|| self.fresh_qdelay(now) >= 25
+		{
+			return;
+		}
+		let p = ((elapsed.as_secs_f64() - 0.5) / 1.3).min(1.0);
+		let next = base + ((goal - base) as f64 * p * p) as u64;
+		if next > self.target_wire_bps {
+			self.target_wire_bps = next;
+			if next == goal {
+				(self.ceiling, self.last_cut) = (None, None);
+				tracing::debug!(target: "lumen::native", "Adaptive recover (time): {} -> {} kbps after {} ms", base / 1000, goal / 1000, elapsed.as_millis());
+			}
+		}
+	}
+
 	/// Per-frame encoder target; native streams lower quality transiently under pressure instead of coalescing.
 	pub fn frame_encoder_bps(&self, in_flight: usize, now: Instant) -> u32 {
 		let base = u64::from(self.encoder_bps());
@@ -109,7 +151,7 @@ impl AdaptiveRate {
 			65
 		} else if debt > self.frame_interval * 3 / 2 {
 			(self.frame_interval.as_secs_f64() / debt.as_secs_f64() * 100.0).clamp(60.0, 85.0) as u64
-		} else if in_flight >= 2 || self.queue_delay_ms >= 25 {
+		} else if in_flight >= 2 || self.fresh_qdelay(now) >= 25 {
 			80
 		} else {
 			100
@@ -120,7 +162,7 @@ impl AdaptiveRate {
 	pub fn paced_backlog(&self, in_flight: usize, now: Instant) -> bool {
 		if self.native {
 			return in_flight >= 2
-				&& (self.queue_delay_ms >= 35
+				&& (self.fresh_qdelay(now) >= 40
 					|| now < self.drain_until
 					|| self.pace_until > now + self.frame_interval * 3);
 		}
@@ -129,19 +171,20 @@ impl AdaptiveRate {
 	}
 
 	pub fn congested_burst(&self, now: Instant) -> bool {
-		self.queue_delay_ms >= 20 || now < self.drain_until
+		self.fresh_qdelay(now) >= 18 || now < self.drain_until.max(self.probe_rtt_until)
 	}
 
 	// Sparse updates can restart the measurement window without filling the link.
 	fn active(&self, now: Instant) -> bool {
+		let floor = if self.native { 200_000 } else { self.min_wire() };
 		now.duration_since(self.window_start) <= 2 * MEASURE_WINDOW
-			&& (self.active_wire_bps >= self.min_wire() || self.window_wire_bytes * 8 >= self.min_wire() / 4)
+			&& (self.active_wire_bps >= floor || self.window_wire_bytes * 8 >= floor / 4)
 	}
 
-	// Forward delay and RTT can measure the same queue. Count it only once.
+	// Native forward queue isolates uplink congestion from reverse-path RTT jitter.
 	pub fn report_path(&mut self, rtt: u32, forward_queue: u32, now: Instant) {
-		let forward = self.min_rtt_ms.min(rtt).saturating_add(forward_queue);
-		self.report_rtt(Some(rtt.max(forward)), rtt, now);
+		self.report_rtt(Some(forward_queue), rtt, now);
+		self.recover(now);
 	}
 
 	pub fn report_rtt(&mut self, sample_ms: Option<u32>, smoothed_ms: u32, now: Instant) {
@@ -152,169 +195,164 @@ impl AdaptiveRate {
 			self.next_min_rtt_ms = self.next_min_rtt_ms.min(base);
 		}
 		self.min_rtt_ms = self.min_rtt_ms.min(base);
-		let prev_delay = self.queue_delay_ms;
-		self.queue_delay_ms = sample_ms.unwrap_or(base).saturating_sub(self.min_rtt_ms);
-		self.window_qdelay.1 = self.window_qdelay.1.min(self.queue_delay_ms);
-		self.window_qdelay.2 = self.window_qdelay.2.max(self.queue_delay_ms);
+		self.last_path_at = now;
+		let (prev, raw) = (self.queue_delay_ms, sample_ms.unwrap_or(base));
+		let q = match (self.native, now >= self.probe_rtt_until) {
+			(true, true) => raw,
+			(true, false) => base.saturating_sub(self.min_rtt_ms),
+			(false, _) => raw.saturating_sub(self.min_rtt_ms),
+		};
+		self.queue_delay_ms = q;
+		self.window_qdelay.1 = self.window_qdelay.1.min(q);
+		let (floor, hold_ms, grow_q, grow_ms) = match (self.native, self.filling_target) {
+			(false, _) => (25, 180, 0, 0),
+			(true, true) => (25, 200, 30, 15),
+			(true, false) => (35, 240, 50, 60),
+		};
 		// A stale ENet average is not a second observation of high delay.
-		if sample_ms.is_some() && self.queue_delay_ms >= 25 && self.active(now) {
-			let since = *self.high_delay_since.get_or_insert(now);
-			let elapsed = now.duration_since(since);
-			// ENet RTT alone is too noisy for the early cut.
+		if sample_ms.is_some() && q >= floor && self.active(now) {
+			let (since, start) = *self.high_delay.get_or_insert((now, q));
+			let held = now.duration_since(since);
 			let growing = self.native
-				&& self.queue_delay_ms >= 45
-				&& self.queue_delay_ms > prev_delay
-				&& elapsed >= Duration::from_millis(60);
-			if elapsed >= Duration::from_millis(180) || growing {
-				let factor = match self.queue_delay_ms {
-					60.. => 0.50,
-					_ if growing => 0.55,
-					_ => 0.72,
+				&& held >= Duration::from_millis(grow_ms)
+				&& ((q >= grow_q && q >= start + 10 && q > prev) || (self.filling_target && q >= 55 && q >= start));
+			let draining = self.native && q + 10 < start;
+			if (held >= Duration::from_millis(hold_ms) && !draining) || growing {
+				let (factor, reason) = match (self.native, growing) {
+					(false, _) => (if q >= 60 { 0.50 } else { 0.72 }, "sustained-rtt"),
+					(true, true) => (0.50, "growing-queue"),
+					_ => (if q >= 60 { 0.50 } else { 0.72 }, "sustained-queue"),
 				};
-				self.apply_cut(factor, true, now, "sustained-rtt");
+				self.apply_cut(factor, true, now, reason);
 			}
 		} else {
-			self.high_delay_since = None;
+			self.high_delay = None;
 		}
 	}
 
 	pub fn report_frame_loss(&mut self, now: Instant) {
-		if !self.active(now) {
+		if !self.active(now) || (self.native && now < self.probe_rtt_until && self.fresh_qdelay(now) < 35) {
 			return;
 		}
-		let (factor, congested) = match self.queue_delay_ms {
-			60.. => (0.45, true),
-			15.. => (0.55, true),
-			_ if self.native => (0.85, false),
-			_ => (0.82, false),
+		let (factor, congested, reason) = if self.native {
+			if now.duration_since(self.loss_burst.0) > Duration::from_millis(500) {
+				self.loss_burst = (now, 0);
+			}
+			self.loss_burst.1 += 1;
+			let held = self
+				.high_delay
+				.is_some_and(|(s, _)| now.duration_since(s) >= Duration::from_millis(100));
+			match (self.fresh_qdelay(now), held, self.loss_burst.1) {
+				(60.., _, _) => (0.50, true, "loss-high-queue"),
+				(35.., true, _) => (0.65, true, "loss-sustained-queue"),
+				(_, _, 5..) => (0.85, false, "loss-cluster"),
+				_ => return,
+			}
+		} else {
+			match self.queue_delay_ms {
+				60.. => (0.45, true, "frame-loss"),
+				15.. => (0.55, true, "frame-loss"),
+				_ => (0.82, false, "frame-loss"),
+			}
 		};
-		self.apply_cut(factor, congested, now, "frame-loss");
+		self.apply_cut(factor, congested, now, reason);
 	}
 
 	fn measure(&mut self, elapsed: Duration, now: Instant) {
 		let bits = self.window_wire_bytes as f64 * 8.0;
 		let measured = (bits / elapsed.as_secs_f64()) as u64;
-		let active = elapsed <= 2 * MEASURE_WINDOW && measured >= self.min_wire();
+		let active = elapsed <= 2 * MEASURE_WINDOW && measured >= if self.native { 200_000 } else { self.min_wire() };
 		self.active_wire_bps = match (active, self.active_wire_bps) {
 			(false, _) => 0,
 			(true, 0) => measured,
 			(true, prev) => (prev + measured) / 2,
 		};
 		let encoder = u64::from(self.encoder_bps());
-		let quiet = self.last_cut_at.is_none_or(|t| now.duration_since(t) >= MEASURE_WINDOW);
-		if measured > encoder / 3 && quiet && (!self.native || self.pace_until <= now + self.frame_interval) {
+		let since_cut = self.last_cut.map(|(t, _)| now.duration_since(t));
+		if measured > encoder / 3
+			&& since_cut.is_none_or(|d| d >= MEASURE_WINDOW)
+			&& (!self.native || self.pace_until <= now + self.frame_interval)
+		{
 			// An easy frame can undershoot CBR. Don't treat that as a reduction in packet overhead.
-			let floor = if self.native {
-				self.max_wire_bps as f64 / f64::from(self.max_video_bps)
-			} else {
-				0.85
-			};
-			let ratio = (measured as f64 / encoder as f64).clamp(floor.min(2.0), 2.0);
+			let native_floor = (self.max_wire_bps as f64 / f64::from(self.max_video_bps)).min(2.0);
+			let ratio = (measured as f64 / encoder as f64).clamp(if self.native { native_floor } else { 0.85 }, 2.0);
 			self.wire_per_enc = self.wire_per_enc * 0.75 + ratio * 0.25;
 		}
 		let target = self.target_wire_bps;
-		let cooldown = if self.native && !self.last_cut_congested {
-			500
-		} else {
-			750
-		};
-		let probe_cooldown_elapsed = self
-			.last_cut_at
-			.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(cooldown));
+		let probe_ok = since_cut.is_none_or(|d| d >= Duration::from_millis(if self.native { 500 } else { 750 }));
 		if !self.native {
-			if target < self.max_wire_bps
-				&& probe_cooldown_elapsed
-				&& self.high_delay_since.is_none()
-				&& self.queue_delay_ms < 15
-				&& measured >= target * 78 / 100
-			{
-				self.target_wire_bps = (target + (target / 40).max(200_000)).min(self.max_wire_bps);
-				tracing::debug!(
-					"Adaptive probe: {} kbps (measured {})",
-					self.target_wire_bps / 1000,
-					measured / 1000
-				);
+			let can_probe = target < self.max_wire_bps && probe_ok && self.high_delay.is_none();
+			if can_probe && self.queue_delay_ms < 15 && measured >= target * 78 / 100 {
+				let next = (target + (target / 40).max(200_000)).min(self.max_wire_bps);
+				self.target_wire_bps = next;
+				tracing::debug!("Adaptive probe: {} kbps (measured {})", next / 1000, measured / 1000);
 			}
 			return;
 		}
-
-		let (start, min, peak) = self.window_qdelay;
-		let queue = self.queue_delay_ms;
-		let growth = f64::from(queue.saturating_sub(start)) / 1000.0;
-		self.delivery_wire_bps = if active {
-			(bits / (elapsed.as_secs_f64() + growth)) as u64
+		let ((start, min), queue) = (self.window_qdelay, self.fresh_qdelay(now));
+		let den = elapsed.as_secs_f64() + f64::from(queue.saturating_sub(start)) / 1000.0;
+		self.delivery_wire_bps = if active { (bits / den) as u64 } else { 0 };
+		// Count active frames separately so pauses don't dilute demand.
+		let (bytes, frames, clipped) = self.window_active;
+		let active_s = f64::from(frames) * self.frame_interval.as_secs_f64();
+		let frame_bps = if frames >= 6 {
+			(bytes as f64 * 8.0 / active_s) as u64
 		} else {
 			0
 		};
 		let initial = self.initial_wire_bps;
-		// Trim a standing or rising queue before the larger congestion cut kicks in.
-		if active
-			&& probe_cooldown_elapsed
-			&& target > initial
-			&& ((min >= 10 && peak >= 14) || (queue >= 15 && peak >= 18 && queue > start))
-		{
+		let demand_pct = if target <= initial { 108 } else { 86 };
+		let limited = frames >= 6 && clipped * 5 >= frames * 2 && frame_bps >= encoder * demand_pct / 100;
+		self.filling_target = active && measured >= target / 2;
+		// Trim a standing or rising queue whenever actively filling the link.
+		if self.filling_target && probe_ok && (min >= 15 || (min >= 12 && queue >= 26 && queue >= start + 12)) {
 			let anchor = target.min(self.delivery_wire_bps.max(self.min_wire()));
 			self.target_wire_bps = (anchor * 88 / 100).max(self.min_wire());
-			self.ceiling = (anchor > initial).then_some((anchor, now));
-			(self.last_cut_at, self.last_cut_congested, self.clean_probes) = (Some(now), true, 0);
-			tracing::debug!("Adaptive trim: {} kbps (min {min} ms)", self.target_wire_bps / 1000);
+			(self.ceiling, self.last_cut, self.clean_probes) = (Some(anchor), Some((now, self.target_wire_bps)), 0);
+			tracing::debug!(target: "lumen::native", "Adaptive trim (standing-queue): {} kbps (min {min} ms)", self.target_wire_bps / 1000);
 			return;
 		}
-		if queue >= 10 || peak >= 15 {
+		self.recover(now);
+		let target = self.target_wire_bps;
+		if (target >= initial && min >= 10) || queue >= 25 {
 			self.clean_probes = 0;
 			return;
 		}
-		if target >= self.max_wire_bps || !probe_cooldown_elapsed || self.high_delay_since.is_some() {
-			return;
-		}
-
-		// Count active frames separately so a pause between short animations doesn't
-		// dilute their demand. Require repeated near-budget frames before going above the initial rate.
-		let (bytes, frames, clipped) = self.window_active;
-		let frame_bps = if frames >= 6 {
-			(bytes as f64 * 8.0 / (f64::from(frames) * self.frame_interval.as_secs_f64())) as u64
-		} else {
-			0
-		};
-		let demand = measured.max(frame_bps);
-		let threshold = if target <= initial { 108 } else { 86 };
-		let limited = frames >= 6 && clipped * 5 >= frames * 2 && frame_bps >= encoder * threshold / 100;
-		if !(limited || (target < initial && active && demand >= encoder / 2)) {
+		let want_up = limited || (target < initial && active && measured.max(frame_bps) >= encoder / 2);
+		if target >= self.max_wire_bps || !probe_ok || self.high_delay.is_some() || !want_up {
 			return;
 		}
 		self.clean_probes = self.clean_probes.saturating_add(1);
-		let cap = self
-			.ceiling
-			.filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(6))
-			.map(|(bps, _)| bps);
-		let clean = queue < 6 && peak < 10;
-		let near = cap.is_some_and(|bps| target > initial && target >= bps * 88 / 100);
-		if (target == initial && self.clean_probes < 2) || (near && (!clean || !self.clean_probes.is_multiple_of(2))) {
+		let clean = min < 6 && queue < 20;
+		if clean && self.ceiling.is_some_and(|bps| target >= bps) {
+			self.ceiling = None;
+		}
+		let near = self.ceiling.is_some_and(|bps| target >= bps * 88 / 100);
+		if (target == initial && self.clean_probes < 2)
+			|| (near && ((!clean && target >= initial) || !self.clean_probes.is_multiple_of(2)))
+		{
 			return;
 		}
-		let fast = clean
-			&& cap.is_none_or(|bps| target < bps * 70 / 100)
-			&& (!self.last_cut_congested || limited)
-			&& self.clean_probes >= if self.last_cut_congested { 4 } else { 2 };
-		let step = if fast {
-			(target / 8).max(250_000)
-		} else {
-			(target / 40).max(100_000)
+		let capped = self.ceiling.is_some() && target >= initial;
+		let far = self.ceiling.is_none_or(|bps| target < bps * 75 / 100);
+		let fast = limited && clean && far && self.clean_probes >= if capped { 4 } else { 2 };
+		let step = match (fast, limited && clean) {
+			(true, _) => (target / 8).max(300_000),
+			(false, true) => (target / 14).max(200_000),
+			_ => (target / 40).max(100_000),
 		};
-		let limit = if limited { self.max_wire_bps } else { initial };
-		self.target_wire_bps = (target + step).min(limit);
-		if !limited && self.target_wire_bps == initial {
-			self.clean_probes = 0;
-		}
-		tracing::debug!(
-			"Adaptive probe: {} kbps (demand {})",
-			self.target_wire_bps / 1000,
-			demand / 1000
-		);
+		self.target_wire_bps = (target + step).min(if target < initial || !limited {
+			initial
+		} else {
+			self.max_wire_bps
+		});
+		let mode = if fast { "fast" } else { "cautious" };
+		tracing::debug!(target: "lumen::native", "Adaptive probe ({mode}): {} kbps (demand {}, min {min} ms)", self.target_wire_bps / 1000, measured.max(frame_bps) / 1000);
 	}
 
 	/// Account for packetized bytes and return the pacing rate and earliest send time.
 	pub fn on_frame_packetized(&mut self, wire_bytes: usize, recovery: bool, now: Instant) -> Option<(u64, Instant)> {
+		self.recover(now);
 		self.window_wire_bytes += wire_bytes as u64;
 		if self.native && !recovery {
 			let budget = (f64::from(self.encoder_bps()) * self.frame_interval.as_secs_f64() / 8.0) as u64;
@@ -327,21 +365,21 @@ impl AdaptiveRate {
 		if elapsed >= MEASURE_WINDOW {
 			self.measure(elapsed, now);
 			(self.window_start, self.window_active, self.window_wire_bytes) = (now, (0, 0, 0), 0);
-			self.window_qdelay = (self.queue_delay_ms, self.queue_delay_ms, self.queue_delay_ms);
+			self.window_qdelay = (self.queue_delay_ms, self.queue_delay_ms);
 		}
 		if !self.native && !recovery && self.target_wire_bps >= self.max_wire_bps {
 			return None;
 		}
+		let (d_ms, d_q) = if self.native { (280, 25) } else { (200, 40) };
 		let draining = self
-			.last_cut_at
-			.is_some_and(|t| now.duration_since(t) < Duration::from_millis(200))
-			&& self.queue_delay_ms >= 40;
-		let pct = if draining {
-			90
-		} else if recovery || self.queue_delay_ms >= 15 {
-			100
-		} else {
-			118
+			.last_cut
+			.is_some_and(|(t, _)| now.duration_since(t) < Duration::from_millis(d_ms))
+			&& self.queue_delay_ms >= d_q;
+		let pct = match (draining, self.native, recovery || self.queue_delay_ms >= 15) {
+			(true, true, _) => 65,
+			(true, false, _) => 90,
+			(false, _, true) => 100,
+			(false, _, false) => 118,
 		};
 		let bps = (self.target_wire_bps.saturating_mul(pct) / 100).max(self.min_wire());
 		let earliest = self.drain_until.max(now);
@@ -351,37 +389,40 @@ impl AdaptiveRate {
 	}
 
 	fn apply_cut(&mut self, factor: f64, congested: bool, now: Instant, reason: &'static str) {
-		let cooldown = Duration::from_millis((u64::from(self.min_rtt_ms.min(80)) * 3).clamp(140, 240));
-		if self.last_cut_at.is_some_and(|t| now.duration_since(t) < cooldown) {
+		let (rtt3, q) = (u64::from(self.min_rtt_ms.min(80)) * 3, self.queue_delay_ms);
+		let (rate, cd_ms, drain_ms) = if self.native {
+			let drain = (q.saturating_mul(3) / 4).min(80);
+			(self.delivery_wire_bps, (rtt3 + 100).clamp(220, 320), drain)
+		} else {
+			(self.active_wire_bps, rtt3.clamp(140, 240), (q / 2).min(50))
+		};
+		if self
+			.last_cut
+			.is_some_and(|(t, _)| now.duration_since(t) < Duration::from_millis(cd_ms))
+		{
 			return;
 		}
 		let min_w = self.min_wire();
-		let rate = if self.native {
-			self.delivery_wire_bps
-		} else {
-			self.active_wire_bps
-		};
 		let mut anchor = self.target_wire_bps;
-		if congested && rate >= min_w {
+		let fresh = now.duration_since(self.window_start) <= 2 * MEASURE_WINDOW;
+		if congested && rate >= min_w && (!self.native || (self.filling_target && fresh)) {
 			anchor = anchor.min(rate);
 		}
 		self.target_wire_bps = ((anchor as f64 * factor) as u64).clamp(min_w, self.max_wire_bps);
-		(self.last_cut_at, self.high_delay_since) = (Some(now), None);
-		(self.last_cut_congested, self.clean_probes) = (congested, 0);
-		if self.native && congested && anchor > self.initial_wire_bps {
-			self.ceiling = Some((anchor, now));
+		(self.last_cut, self.high_delay, self.clean_probes, self.loss_burst.1) =
+			(Some((now, self.target_wire_bps)), None, 0, 0);
+		if self.native && congested && self.filling_target {
+			self.ceiling = Some(anchor);
 		}
-		if self.queue_delay_ms >= 30 {
-			self.drain_until = self
-				.drain_until
-				.max(now + Duration::from_millis(u64::from((self.queue_delay_ms / 2).min(50))));
+		if q >= 30 || (self.native && q >= 25) {
+			self.drain_until = self.drain_until.max(now + Duration::from_millis(u64::from(drain_ms)));
 		}
-		let (w, e, q) = (
-			self.target_wire_bps / 1000,
-			self.encoder_bps() / 1000,
-			self.queue_delay_ms,
-		);
-		tracing::debug!("Adaptive cut ({reason}): {w} kbps (enc {e}, qdelay {q} ms)");
+		let (w, e) = (self.target_wire_bps / 1000, self.encoder_bps() / 1000);
+		if self.native {
+			tracing::debug!(target: "lumen::native", "Adaptive cut ({reason}): {w} kbps (enc {e}, qdelay {q} ms, anchor {}, fill={})", anchor / 1000, self.filling_target);
+		} else {
+			tracing::debug!("Adaptive cut ({reason}): {w} kbps (enc {e}, qdelay {q} ms)");
+		}
 	}
 }
 
@@ -486,45 +527,73 @@ mod tests {
 		let t0 = Instant::now();
 		let mut s = AdaptiveRate::new_native(20_000_000, 16_000_000, 60, t0);
 		s.report_path(38, 0, t0);
-		// Sparse updates and 60 Hz app-limited scroll must hold at 5M/4M with no wire_per_enc drift.
+		// Sparse updates and 60 Hz app-limited scroll must hold at 5.5M/4.4M with no wire_per_enc drift.
 		let mut t = t0;
 		for _ in 0..20 {
 			t += Duration::from_millis(100);
 			s.on_frame_packetized(2_000, false, t);
 		}
-		assert_eq!(s.snapshot(), (5_000_000, 0, 0));
+		assert_eq!(s.snapshot(), (5_500_000, 0, 0));
 		for _ in 0..120 {
 			t += Duration::from_millis(16);
-			s.on_frame_packetized(6_500, false, t);
+			s.on_frame_packetized(7_000, false, t);
 		}
-		assert_eq!((s.snapshot().0, s.encoder_bps()), (5_000_000, 4_000_000));
-		// After congestion cut, app-limited scroll recovers back to 5M baseline and stops there.
-		s.report_path(38, 50, t + Duration::from_millis(10));
-		s.report_path(38, 70, t + Duration::from_millis(80));
-		assert!(s.snapshot().0 < 5_000_000);
-		t += Duration::from_millis(900);
+		assert_eq!((s.snapshot().0, s.encoder_bps()), (5_500_000, 4_400_000));
+		// Isolated losses + ~15-24 ms jitter + app-limited delivery never anchor or collapse target.
+		for _ in 0..3 {
+			for _ in 0..20 {
+				t += Duration::from_millis(16);
+				s.on_frame_packetized(2_500, false, t);
+			}
+			s.report_path(53, 22, t);
+			s.report_frame_loss(t + Duration::from_millis(10));
+		}
+		assert_eq!(s.snapshot().0, 5_500_000);
+		// Real growing congestion cuts (without anchoring to app-limited delivery), then recovers after ~1.8s idle.
+		s.report_path(38, 40, t + Duration::from_millis(20));
+		s.report_path(38, 65, t + Duration::from_millis(90));
+		assert!(s.snapshot().0 < 5_500_000 && s.snapshot().0 >= 2_500_000);
+		t += Duration::from_millis(2_000);
+		s.recover(t);
+		assert_eq!((s.snapshot().0, s.frame_encoder_bps(0, t)), (5_500_000, 4_400_000));
+		// Explicit lower cap still wins over the 5.5M default resting rate.
+		assert_eq!(
+			AdaptiveRate::new_native(5_000_000, 4_000_000, 60, t0).snapshot().0,
+			5_000_000
+		);
+		// Bursty clipping demand across 350 ms pauses breaks above 5.5M and ramps while keeping cadence open.
 		s.report_path(38, 0, t);
-		for _ in 0..700 {
-			t += Duration::from_millis(16);
-			s.on_frame_packetized((s.encoder_bps() as usize / 8 / 60 * 70 / 100).max(1_500), false, t);
-		}
-		assert_eq!(s.snapshot().0, 5_000_000);
-		// Bursty clipping demand across 350 ms pauses breaks above 5M and ramps while keeping cadence open.
-		for _ in 0..12 {
+		for _ in 0..14 {
 			t += Duration::from_millis(350);
 			for _ in 0..18 {
 				t += Duration::from_millis(16);
-				s.on_frame_packetized((s.encoder_bps() as usize / 8 / 60 * 115 / 100).max(10_000), false, t);
+				s.on_frame_packetized((s.encoder_bps() as usize / 8 / 60 * 115 / 100).max(11_000), false, t);
 			}
 		}
-		assert!(s.snapshot().0 > 12_000_000, "target={}", s.snapshot().0);
-		assert!(s.snapshot().1 >= 5_000_000);
-		// Persistent standing queue trims gently and keeps probing cautious near the ceiling.
+		assert!(s.snapshot().0 > 14_000_000, "target={}", s.snapshot().0);
+		assert!(s.snapshot().1 >= 5_500_000);
+		// Sustained full-budget frames must not accumulate pacing debt on a clear path.
+		t += Duration::from_millis(200);
+		for _ in 0..60 {
+			t += s.frame_interval;
+			s.report_path(38, 0, t);
+			assert_eq!(s.frame_encoder_bps(0, t), s.encoder_bps());
+			s.on_frame_packetized(s.snapshot().0 as usize / 8 / 60, false, t);
+		}
+		// Local QUIC BBR ProbeRTT stalls tighten burst pacing without triggering false queue or loss cuts.
+		let pre_probe_rtt = s.snapshot().0;
+		s.note_probe_rtt(t);
+		assert!(s.congested_burst(t + Duration::from_millis(50)));
+		s.report_path(38, 220, t + Duration::from_millis(60));
+		s.report_frame_loss(t + Duration::from_millis(70));
+		assert_eq!(s.snapshot().0, pre_probe_rtt);
+		t += Duration::from_millis(250);
+		// Persistent standing queue trims gently while filling and keeps probing cautious near the ceiling.
 		let before_trim = s.snapshot().0;
 		for _ in 0..34 {
 			t += Duration::from_millis(16);
 			s.report_path(38, 18, t);
-			s.on_frame_packetized(30_000, false, t);
+			s.on_frame_packetized(35_000, false, t);
 		}
 		assert!(s.snapshot().0 < before_trim && s.snapshot().0 > before_trim / 2);
 		// Oversized burst lowers per-frame quality instead of coalescing at in_flight=1.
@@ -532,9 +601,29 @@ mod tests {
 		assert!(s.frame_encoder_bps(1, t + Duration::from_millis(2)) < s.encoder_bps());
 		assert!(!s.paced_backlog(1, t + Duration::from_millis(2)));
 		// Sustained congestion cuts and enables backlog gating down to the 500 kbps floor.
-		s.report_path(38, 50, t + Duration::from_millis(300));
+		s.report_path(38, 45, t + Duration::from_millis(300));
 		s.report_path(38, 70, t + Duration::from_millis(370));
 		assert!(s.paced_backlog(2, t + Duration::from_millis(375)));
 		assert_eq!(s.min_wire(), 500_000);
+	}
+
+	#[test]
+	fn light_traffic_after_a_cut_recovers_despite_jitter() {
+		let mut t = Instant::now();
+		let mut rate = AdaptiveRate::new_native(20_000_000, 16_000_000, 60, t);
+		for _ in 0..17 {
+			t += Duration::from_millis(16);
+			rate.on_frame_packetized(11_000, false, t);
+		}
+		rate.report_path(60, 30, t);
+		t += Duration::from_millis(20);
+		rate.report_path(80, 50, t);
+		assert_eq!(rate.snapshot().0, 2_750_000);
+		for _ in 0..125 {
+			t += Duration::from_millis(16);
+			rate.report_path(37, 12, t);
+			rate.on_frame_packetized(800, false, t);
+		}
+		assert_eq!(rate.snapshot().0, 5_500_000);
 	}
 }

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from link import metrics
+from link import REPLAY_LOSS, events, host_config, metrics, netem_args, parse_kbps, replay_events
 
 
 @unittest.skipUnless(os.getenv("LUMEN_PROBE"), "set LUMEN_PROBE to the built bench probe")
@@ -61,3 +61,20 @@ class LinkMetrics(unittest.TestCase):
                 self.assertEqual(result["stalls_per_min"], stalls * 60)
                 self.assertEqual(result["longest_gap_ms"], longest)
                 self.assertEqual(result["stalled_pct"], pct)
+
+    def test_replay_profile_and_auto_kbps(self):
+        evs = list(replay_events(60))
+        self.assertEqual(evs, list(replay_events(60)))
+        self.assertEqual([e[0] for e in evs], sorted(e[0] for e in evs))
+        self.assertTrue(all(0 <= e[0] < 60 for e in evs))
+        self.assertEqual({e[1] for e in evs}, {20, 8, 14})
+        self.assertTrue(any(e[0] == 12.0 and e[4] == 100 for e in evs))
+        self.assertTrue(any(e[0] == 12.08 and e[4] == REPLAY_LOSS for e in evs))
+        self.assertTrue(any(e[2][0] == "dist" and e[2][3] == 11 for e in evs))
+        self.assertTrue(any(e[3][3] >= 44 for e in evs))
+        self.assertIn("paretonormal", netem_args(evs[0][2], REPLAY_LOSS, 23))
+        self.assertEqual(list(events("steady", 10)), [(0, 100, 1, 0)])
+        self.assertEqual(parse_kbps("auto"), "auto")
+        self.assertEqual(parse_kbps("5000"), 5000)
+        self.assertNotIn("native_bitrate", host_config(True, "auto"))
+        self.assertIn("native_bitrate = 5000000", host_config(True, 5000))

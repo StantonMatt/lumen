@@ -115,15 +115,17 @@ request. Moonlight pairings are separate. The host permits one stream across
 both clients. A paired Mac can replace its own stale connection.
 
 The native host streams the selected monitor at its current resolution and
-up to 60 Hz. It starts with a video budget of up to 5 Mbps, raises it during
-demanding motion and backs off when packets begin to queue. The combined
-audio and video target defaults to a ceiling of 20 Mbps. To override it,
+up to 60 Hz. The video budget starts at up to 5.5 Mbps, rises during
+demanding motion and backs off when packets queue. After congestion clears,
+even an idle desktop can return to its starting budget before the next frame.
+The combined audio and video target defaults to a ceiling of 20 Mbps. To override it,
 set `native_bitrate` in bits per second. After motion stops, the host refines
 large changes and waits for the Mac to acknowledge the last frame.
 
 Each session ends with a summary in the host log. For one-second samples of
 bitrate, BBR pacing, round-trip time, loss and frame counts, start the host
-with `LUMEN_LOG=info,lumen::native=debug`.
+with `LUMEN_LOG=info,lumen::native=debug`. This also logs why the host cuts,
+trims, probes or restores the native video budget.
 
 The Mac draws the pointer locally using cursor shapes from KWin.
 An empty image restores the arrow.
