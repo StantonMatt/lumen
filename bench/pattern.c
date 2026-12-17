@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -53,9 +54,9 @@ static bool g_configured = false;
 static struct shm_buf g_bufs[NUM_BUFS];
 static FILE *g_csv = NULL;
 static uint32_t g_seq = 0;
-static bool g_continuous = true;
+static bool g_continuous = true, g_text;
 static bool g_frame_pending = false;
-static uint32_t *g_page;
+static uint32_t *g_page, *g_window;
 static int g_width = BC_WIDTH, g_height = BC_HEIGHT;
 
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
@@ -211,6 +212,54 @@ static bool use_presentation(void) {
     return g_pres && g_pres_clk_seen && g_pres_clk_id == CLOCK_MONOTONIC;
 }
 
+// A 22-frame minimize followed by its reverse. The crop for each phase uses
+// the same fixed-point scaling and blend as the window that KWin sees.
+static void animate(uint32_t *dst, unsigned phase) {
+    double u = (phase < 22 ? phase : 43 - phase) / 21.0;
+    double t = u * u * (3 - 2 * u);
+    int left = lrint(60 + 80 * t), top = lrint(40 + 1320 * t);
+    int width = lrint(2440 - 2260 * t), height = lrint(1340 - 1280 * t);
+    unsigned dx = (2560u << 16) / width, dy = (1440u << 16) / height;
+    unsigned a = lrint(255 * (1 - 0.8 * t));
+    memcpy(dst, g_page, 2560 * 1440 * 4);
+    for (int y = 0; y < height; y++) {
+        const uint32_t *src = g_window + ((y * dy) >> 16) * 2560;
+        uint32_t *row = dst + (top + y) * 2560 + left;
+        for (int x = 0; x < width; x++) {
+            uint32_t fg = src[(x * dx) >> 16], bg = row[x];
+            if (a == 255) {
+                row[x] = fg;
+                continue;
+            }
+            unsigned rb = (bg & 0xff00ff) * (255 - a) + (fg & 0xff00ff) * a;
+            unsigned g = (bg & 0xff00) * (255 - a) + (fg & 0xff00) * a;
+            row[x] = 0xff000000 | ((rb >> 8) & 0xff00ff) | ((g >> 8) & 0xff00);
+        }
+    }
+}
+
+static bool write_reference(const char *path) {
+    FILE *file = fopen(path, "wb");
+    if (!file) return false;
+    uint32_t *frame = malloc(2560 * 1440 * 4);
+    if (!frame) { fclose(file); return false; }
+    for (int i = 0; i < 22; i++) {
+        animate(frame, i);
+        for (int y = 928; y < 1440; y++) {
+            uint8_t row[1280];
+            for (int x = 0; x < 1280; x++) {
+                uint32_t p = frame[y * 2560 + x];
+                double luma = 0.2126 * ((p >> 16) & 255) + 0.7152 * ((p >> 8) & 255) + 0.0722 * (p & 255);
+                row[x] = lrint(16 + luma * (219.0 / 255));
+            }
+            fwrite(row, sizeof(row), 1, file);
+        }
+    }
+    free(frame);
+    bool ok = !ferror(file);
+    return fclose(file) == 0 && ok;
+}
+
 static void commit_frame(void) {
     struct shm_buf *b = NULL;
     for (int i = 0; i < NUM_BUFS; i++) {
@@ -219,8 +268,10 @@ static void commit_frame(void) {
     if (!b) return; // wait for release instead of overwriting a compositor-owned buffer
 
     uint32_t seq = ++g_seq;
-    if (g_page) {
-        size_t offset = (seq * 8 % g_height) * g_width;
+    if (g_window) {
+        animate(b->pixels, (seq - 1) % 44);
+    } else if (g_page) {
+        size_t offset = (seq * (g_text ? 613 : 8) % g_height) * g_width;
         size_t tail = g_width * g_height - offset;
         memcpy(b->pixels, g_page + offset, tail * 4);
         memcpy(b->pixels + tail, g_page, offset * 4);
@@ -256,7 +307,7 @@ static void commit_frame(void) {
 int main(int argc, char **argv) {
     const char *output_name = "DP-4";
     const char *mode = "continuous";
-    const char *csv_path = NULL;
+    const char *csv_path = NULL, *reference = NULL;
     double duration_s = 0.0;
     uint64_t rng = 0;
 
@@ -266,27 +317,38 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) csv_path = argv[++i];
         else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) duration_s = atof(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) rng = strtoull(argv[++i], NULL, 0);
-        else if (strcmp(argv[i], "--page") == 0 && i + 1 < argc) {
+        else if ((!strcmp(argv[i], "--page") && i + 1 < argc) ||
+                 (!strcmp(argv[i], "--window") && i + 2 < argc)) {
+            bool window = !strcmp(argv[i], "--window");
             g_width = 2560;
             g_height = 1440;
             FILE *file = fopen(argv[++i], "rb");
             size_t size = g_width * g_height * 4;
-            g_page = malloc(size);
-            if (!file || !g_page || fread(g_page, 1, size, file) != size) {
+            uint32_t *pixels = malloc(size);
+            if (!file || !pixels || fread(pixels, 1, size, file) != size) {
                 fprintf(stderr, "expected a 2560x1440 XRGB8888 page\n");
                 return 1;
             }
             fclose(file);
+            if (window) {
+                g_window = pixels;
+                reference = argv[++i];
+            } else g_page = pixels;
         } else {
-            fprintf(stderr, "Usage: %s [--output DP-4] [--mode continuous|sparse] [--out file.csv] [--duration sec] [--seed N] [--page file]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--output DP-4] [--mode continuous|sparse|text] [--out file.csv] [--duration sec] [--seed N] [--page file [--window file references]]\n", argv[0]);
             return 2;
         }
     }
 
     if (strcmp(mode, "continuous") == 0) g_continuous = true;
     else if (strcmp(mode, "sparse") == 0) g_continuous = false;
+    else if (strcmp(mode, "text") == 0 && g_page && !g_window) {
+        g_text = true;
+        g_continuous = false;
+    }
     else { fprintf(stderr, "invalid --mode: %s\n", mode); return 2; }
 
+    if (g_window && (!g_page || !write_reference(reference))) return 1;
     if (!rng) rng = monotonic_ns() ^ (uint64_t)getpid();
 
     signal(SIGINT, on_sig);
@@ -362,7 +424,7 @@ int main(int argc, char **argv) {
 
     commit_frame();
     if (!g_continuous) {
-        uint64_t delay_ms = 200 + (xorshift64(&rng) % 301);
+        uint64_t delay_ms = g_window || g_text ? 900 : 200 + (xorshift64(&rng) % 301);
         next_sparse_ns = monotonic_ns() + delay_ms * 1000000ULL;
     }
 
@@ -401,7 +463,7 @@ int main(int argc, char **argv) {
         if (end_ns && now >= end_ns) break;
         if (!g_continuous && now >= next_sparse_ns) {
             commit_frame();
-            uint64_t delay_ms = 200 + (xorshift64(&rng) % 301);
+            uint64_t delay_ms = g_window || g_text ? 900 : 200 + (xorshift64(&rng) % 301);
             next_sparse_ns = now + delay_ms * 1000000ULL;
         }
     }
@@ -416,5 +478,6 @@ int main(int argc, char **argv) {
     }
     wl_display_disconnect(dpy);
     free(g_page);
+    free(g_window);
     return 0;
 }

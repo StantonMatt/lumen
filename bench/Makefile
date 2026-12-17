@@ -66,7 +66,7 @@ $(PROTO_DIR)/xdg-shell-protocol.c: $(XDG_XML)
 $(BUILD)/pattern: pattern.c barcode.h $(PROTO_H) $(PROTO_C)
 	@mkdir -p "$(BUILD)"
 	$(CC) $(CFLAGS) -I. -I"$(PROTO_DIR)" pattern.c $(PROTO_C) \
-	  $$(pkg-config --cflags --libs wayland-client) -o $@
+	  $$(pkg-config --cflags --libs wayland-client) -lm -o $@
 
 $(BUILD)/probe: probe.c barcode.h $(BUILD)/mcc/libmoonlight-common-c.a
 	@mkdir -p "$(BUILD)"

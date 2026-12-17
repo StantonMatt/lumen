@@ -74,6 +74,8 @@ class LinkMetrics(unittest.TestCase):
         self.assertTrue(any(e[3][3] >= 44 for e in evs))
         self.assertIn("paretonormal", netem_args(evs[0][2], REPLAY_LOSS, 23))
         self.assertEqual(list(events("steady", 10)), [(0, 100, 1, 0)])
+        self.assertEqual({e[-1] for e in replay_events(60, 3.0)}, {3.0, 100})
+        self.assertEqual({e[1] for e in events("slow", 30)}, {2, 4, 6})
         self.assertEqual(parse_kbps("auto"), "auto")
         self.assertEqual(parse_kbps("5000"), 5000)
         self.assertNotIn("native_bitrate", host_config(True, "auto"))

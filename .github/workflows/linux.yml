@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - run: |
           sudo apt-get update
           sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libclang-dev libopus-dev python3-pil
@@ -19,3 +22,16 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
       - run: /usr/bin/python3 -m unittest discover -s bench
+      - name: Compare the measured build with the base branch
+        if: always() && github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git cat-file -e "$BASE^{commit}"
+          args=()
+          if git cat-file -e "$BASE:bench/media.json" 2>/dev/null; then
+            git show "$BASE:bench/media.json" > "$RUNNER_TEMP/base.json"
+            args=(--base "$RUNNER_TEMP/base.json")
+          fi
+          python3 bench/scorecard.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

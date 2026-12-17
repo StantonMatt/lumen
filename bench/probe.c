@@ -472,6 +472,10 @@ static int decode_packet(int length, uint32_t number, int type, unsigned host_la
     if (rc < 0) return DR_NEED_IDR;
 
     AVFrame *f = g_dec.frame;
+    if (g_dec.samples && g_dec.use_cuda && f->format != AV_PIX_FMT_CUDA) {
+        fprintf(stderr, "decoder fell back to software during sampling\n");
+        exit(1);
+    }
     if (f->format == AV_PIX_FMT_CUDA) {
         av_frame_unref(g_dec.sw_frame);
         if (av_hwframe_transfer_data(g_dec.sw_frame, f, 0) < 0) {
@@ -503,7 +507,7 @@ static int decode_packet(int length, uint32_t number, int type, unsigned host_la
                 (unsigned long long)dec_ns, ok, seq, (unsigned long long)bc_ns);
     }
     // Offline scoring uses the barcode to reconstruct this scrolling text crop.
-    if (g_dec.samples && ok && dec_ns >= g_dec.next_sample) {
+    if (g_dec.samples && ok && (dec_ns >= g_dec.next_sample || getenv("LUMEN_SAMPLE_ALL"))) {
         g_dec.next_sample = dec_ns + 250000000;
         if (luma_mode || f->width != 2560 || f->height != 1440 ||
             fwrite(&seq, sizeof(seq), 1, g_dec.samples) != 1) {
