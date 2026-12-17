@@ -297,7 +297,7 @@ async fn route(address: &str) -> Result<(IpAddr, SocketAddr), u32> {
 	let mut hosts: Vec<_> = addresses.collect();
 	hosts.sort_by_key(SocketAddr::is_ipv6);
 	for host in hosts {
-		if (!cfg!(test) && host.ip().is_loopback()) || check_path(host.ip(), host.ip()).is_err() {
+		if host.ip().is_loopback() || check_path(host.ip(), host.ip()).is_err() {
 			continue;
 		}
 		let any: IpAddr = if host.is_ipv4() {
@@ -444,6 +444,7 @@ async fn play(
 	let mut last = None;
 	loop {
 		let frame = select! {
+			biased;
 			Some((id, success)) = feedback.recv() => {
 				receiver.decoded(id, success);
 				continue;
@@ -452,7 +453,7 @@ async fn play(
 		};
 		match frame {
 			Event::Video { id, data } => {
-				if sink.emit(4, id, &data) != 0 {
+				if sink.emit(4, id, data) != 0 {
 					receiver.decoded(id, false);
 				}
 			},
@@ -485,12 +486,13 @@ async fn play(
 // shape restores the local arrow when the remote pointer leaves the display.
 async fn cursors(conn: &Connection, sink: &Sink) -> io::Result<()> {
 	let mut input = conn.accept_uni().await?;
+	let mut shape = Vec::new();
 	loop {
 		let len = input.read_u32().await? as usize;
 		if len > 8 + 256 * 256 * 4 {
 			return Err(ErrorKind::InvalidData.into());
 		}
-		let mut shape = vec![0; len];
+		shape.resize(len, 0);
 		AsyncReadExt::read_exact(&mut input, &mut shape).await?;
 		sink.emit(9, 0, &shape);
 	}

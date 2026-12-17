@@ -17,7 +17,7 @@ mod state;
 mod tls;
 mod webserver;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -60,11 +60,27 @@ fn main() -> ExitCode {
 		},
 	};
 
-	// lavapipe, the CPU Vulkan driver, cannot encode video, and loading it maps all of LLVM into
-	// the process for as long as the Vulkan instance lives (see `gpu`).
+	// Unused Mesa drivers can keep LLVM mapped for the lifetime of the Vulkan instance.
+	// NVIDIA also loads EGL during device discovery, even for headless encoding.
+	let module = |name| Path::new("/sys/module").join(name).is_dir();
+	let nvidia = module("nvidia");
 	if std::env::var_os("VK_LOADER_DRIVERS_DISABLE").is_none() {
+		let disable = if !nvidia || module("amdgpu") || module("radeon") || module("asahi") {
+			"*lvp*"
+		} else {
+			"*lvp*,*radeon*,*asahi*"
+		};
 		// SAFETY: no other thread runs yet.
-		unsafe { std::env::set_var("VK_LOADER_DRIVERS_DISABLE", "*lvp*") };
+		unsafe { std::env::set_var("VK_LOADER_DRIVERS_DISABLE", disable) };
+	}
+	let nvidia_egl = Path::new("/usr/share/glvnd/egl_vendor.d/10_nvidia.json");
+	if nvidia
+		&& nvidia_egl.is_file()
+		&& std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none()
+		&& std::env::var_os("__EGL_VENDOR_LIBRARY_DIRS").is_none()
+	{
+		// SAFETY: no other thread runs yet.
+		unsafe { std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", nvidia_egl) };
 	}
 	tracing_subscriber::fmt()
 		.with_env_filter(EnvFilter::try_from_env("LUMEN_LOG").unwrap_or_else(|_| EnvFilter::new("info")))

@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 		if let Event::Video { id, data } = event? {
 			input.write_u32(data.len() as u32).await?;
 			input.write_u32(id).await?;
-			input.write_all(&data).await?;
+			input.write_all(data).await?;
 			receiver.decoded(id, output.read_u8().await? == 1);
 		}
 	}
