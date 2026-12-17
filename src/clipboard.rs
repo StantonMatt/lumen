@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, unix::AsyncFd};
 use tokio::net::unix::pipe;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 use wayland_client::backend::WaylandError;
@@ -105,21 +105,27 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Clipboard {
 	}
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for Clipboard {
+type Applied = watch::Sender<u16>;
+
+impl Dispatch<wl_callback::WlCallback, Option<Applied>> for Clipboard {
 	fn event(
 		state: &mut Self,
 		_: &wl_callback::WlCallback,
 		_: wl_callback::Event,
-		_: &(),
+		applied: &Option<Applied>,
 		conn: &Connection,
 		qh: &QueueHandle<Self>,
 	) {
-		// A second sync brackets the initial selection even on compositors that omit an empty one.
-		if state.device.is_some() {
+		if let Some(applied) = applied {
+			// KWin has processed set_selection on this connection before the input
+			// connection may issue the corresponding paste.
+			applied.send_modify(|n| *n = n.wrapping_add(1));
+		} else if state.device.is_some() {
 			state.ready = true;
 		} else if let (Some(manager), Some(seat)) = (&state.manager, &state.seat) {
 			state.device = Some(manager.get_data_device(seat, qh, ()));
-			conn.display().sync(qh, ());
+			// A second sync brackets the initial selection even on compositors that omit an empty one.
+			conn.display().sync(qh, None);
 		} else {
 			state.finished = true;
 		}
@@ -184,7 +190,7 @@ impl Dispatch<Source, Arc<String>> for Clipboard {
 	}
 }
 
-pub(crate) async fn sync(conn: &quinn::Connection) -> io::Result<()> {
+pub(crate) async fn sync(conn: &quinn::Connection, applied: Applied) -> io::Result<()> {
 	let (mut output, mut input) = conn.accept_bi().await?;
 	if input.read_u8().await? != b'C' {
 		return Err(ErrorKind::InvalidData.into());
@@ -208,18 +214,22 @@ pub(crate) async fn sync(conn: &quinn::Connection) -> io::Result<()> {
 	tokio::select! {
 		res = send => res,
 		res = receive => res,
-		res = run(incoming, outgoing) => res.map_err(io::Error::other),
+		res = run(incoming, outgoing, applied) => res.map_err(io::Error::other),
 	}
 }
 
 /// Use fresh bounded channels. Drop this future and both channels on disconnect.
-async fn run(mut from_client: mpsc::Receiver<String>, to_client: mpsc::Sender<String>) -> Result<(), String> {
+async fn run(
+	mut from_client: mpsc::Receiver<String>,
+	to_client: mpsc::Sender<String>,
+	applied: Applied,
+) -> Result<(), String> {
 	let conn = Connection::connect_to_env().map_err(|_| "cannot connect to Wayland")?;
 	let fd = AsyncFd::new(conn.as_fd()).map_err(|_| "cannot watch Wayland")?;
 	let mut queue = conn.new_event_queue::<Clipboard>();
 	let qh = queue.handle();
 	conn.display().get_registry(&qh, ());
-	conn.display().sync(&qh, ());
+	conn.display().sync(&qh, None);
 	let mut state = Clipboard::default();
 	let deadline = Instant::now() + TIMEOUT;
 	loop {
@@ -255,6 +265,7 @@ async fn run(mut from_client: mpsc::Receiver<String>, to_client: mpsc::Sender<St
 						source.offer(mime.into());
 					}
 					state.device.as_ref().unwrap().set_selection(Some(&source));
+					conn.display().sync(&qh, Some(applied.clone()));
 				}
 			},
 			Some(Ok(Some(text))) = state.read.join_next() => {

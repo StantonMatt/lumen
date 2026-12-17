@@ -14,7 +14,7 @@ use lumen_protocol::{
 	media::{self, Feedback},
 };
 use quinn::Connection;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::session::{
 	manager::SessionShutdownReason,
@@ -166,7 +166,7 @@ async fn stream(
 	media::display(connection, width as u16, height as u16, flags).await?;
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
-	let (cursor, shapes) = tokio::sync::watch::channel(None);
+	let (cursor, shapes) = watch::channel(None);
 	let destination = video::Native {
 		cursor: config.input.then_some(cursor),
 		sent: sent.clone(),
@@ -197,11 +197,12 @@ async fn stream(
 	};
 	let mut pointers = std::pin::pin!(send_cursors(connection, shapes));
 	let mut sync_pointer = config.input;
-	let mut clipboard = std::pin::pin!(crate::clipboard::sync(connection));
+	let (applied, copies) = watch::channel(0);
+	let mut clipboard = std::pin::pin!(crate::clipboard::sync(connection, applied));
 	let mut sync_text = config.input;
 	let mut pointer = Pointer::default();
 	let mut floor = (Instant::now(), i32::MAX);
-	let mut input = std::pin::pin!(read_input(connection, None));
+	let mut input = std::pin::pin!(read_input(connection, None, &copies));
 	loop {
 		tokio::select! {
 			_ = &mut pointers, if sync_pointer => sync_pointer = false,
@@ -214,7 +215,7 @@ async fn stream(
 			},
 			result = &mut input => {
 				let (stream, record) = result?;
-				input.set(read_input(connection, Some(stream)));
+				input.set(read_input(connection, Some(stream), &copies));
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
 					let arg = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
@@ -260,10 +261,7 @@ async fn stream(
 	}
 }
 
-async fn send_cursors(
-	conn: &Connection,
-	mut shapes: tokio::sync::watch::Receiver<Option<capture::Cursor>>,
-) -> io::Result<()> {
+async fn send_cursors(conn: &Connection, mut shapes: watch::Receiver<Option<capture::Cursor>>) -> io::Result<()> {
 	use tokio::io::AsyncWriteExt;
 	let mut output = conn.open_uni().await?;
 	while shapes.changed().await.is_ok() {
@@ -285,6 +283,7 @@ async fn send_cursors(
 async fn read_input(
 	connection: &Connection,
 	stream: Option<quinn::RecvStream>,
+	copies: &watch::Receiver<u16>,
 ) -> io::Result<(quinn::RecvStream, [u8; 14])> {
 	let mut stream = match stream {
 		Some(stream) => stream,
@@ -306,7 +305,19 @@ async fn read_input(
 	if record[5] != 0 || !(2..=6).contains(&record[4]) {
 		return Err(ErrorKind::InvalidData.into());
 	}
+	if record[4] == 6 && record[6..8] == 47u16.to_be_bytes() {
+		let required = u16::from_be_bytes([record[10], record[11]]);
+		if !ready_to_paste(copies.clone(), required).await {
+			record[4] = 0; // Skip a stale paste, never substitute an older clipboard.
+		}
+		record[10..12].fill(0);
+	}
 	Ok((stream, record))
+}
+
+async fn ready_to_paste(mut copies: watch::Receiver<u16>, required: u16) -> bool {
+	let applied = copies.wait_for(|count| count.wrapping_sub(required) as i16 >= 0);
+	matches!(tokio::time::timeout(Duration::from_secs(2), applied).await, Ok(Ok(n)) if *n == required)
 }
 
 // A move can arrive before the reliable click or scroll it follows. Hold
@@ -341,6 +352,22 @@ impl Pointer {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn paste_waits_for_its_own_selection() {
+		let (applied, copies) = watch::channel(u16::MAX);
+		let mut pending = std::pin::pin!(ready_to_paste(copies.clone(), 0));
+		tokio::select! {
+			biased;
+			_ = &mut pending => panic!("paste passed the pending copy"),
+			_ = std::future::ready(()) => {}
+		}
+		applied.send(0).unwrap();
+		assert!(pending.await);
+		assert!(!ready_to_paste(copies.clone(), u16::MAX).await);
+		drop(applied);
+		assert!(!ready_to_paste(copies, 1).await);
+	}
 
 	#[test]
 	fn motion_waits_for_the_button_transition_it_follows() {

@@ -24,7 +24,8 @@ void *lumen_start(const char *address, const uint8_t *credentials, size_t length
 // 7 clipboard (UTF-8 data up to 64 KiB), 8 decoded (a = frame number,
 // b 0 success or 1 decoder error). Empty data for other kinds.
 // 9 confirm that both comparison codes match (a = 1, other fields zero).
-// Serialize kinds 1-6 on one thread.
+// Serialize kinds 1-7 on one thread.
+// If kind 7 fails, skip its paste shortcut. Only accepted copies count.
 // Nonblocking. Returns zero on success, negative if disconnected or invalid.
 int32_t lumen_send(void *session, uint32_t kind, int32_t a, int32_t b, int32_t c, const uint8_t *data, size_t length);
 // Cancels and joins. No further callbacks after return. Do not race with send.
