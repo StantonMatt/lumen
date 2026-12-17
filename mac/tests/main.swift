@@ -137,33 +137,48 @@ for invalid: [UInt8] in [[], [0,0,1], [0,0,1,2], [0,0,1,64,1], [1,2,3], [0,0,1,1
     check(parse(invalid) == nil)
 }
 
-// A red first row and blue last row must stay in that order in the drawable.
+// Core Image renders a plain Metal texture and a layer drawable with opposite row order.
 if let device = MTLCreateSystemDefaultDevice() {
+    let corners: [UInt32] = [0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00]
     var pixels: CVPixelBuffer?
-    check(CVPixelBufferCreate(nil, 1, 2, kCVPixelFormatType_32BGRA, nil, &pixels) == kCVReturnSuccess)
+    check(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &pixels) == kCVReturnSuccess)
     let buffer = pixels!
-    CVPixelBufferLockBaseAddress(buffer, [])
+    check(CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess)
     let address = CVPixelBufferGetBaseAddress(buffer)!
-    address.storeBytes(of: UInt32(0xffff0000), as: UInt32.self)
-    address.storeBytes(of: UInt32(0xff0000ff), toByteOffset: CVPixelBufferGetBytesPerRow(buffer), as: UInt32.self)
+    for (i, color) in corners.enumerated() {
+        let offset = (i / 2) * CVPixelBufferGetBytesPerRow(buffer) + (i % 2) * 4
+        address.storeBytes(of: color, toByteOffset: offset, as: UInt32.self)
+    }
     CVPixelBufferUnlockBaseAddress(buffer, [])
+
+    let layer = CAMetalLayer()
+    layer.device = device
+    layer.framebufferOnly = false
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    layer.colorspace = colorSpace
+    let image = metalImage(buffer)
+    layer.drawableSize = image.extent.size
+    let drawable = layer.nextDrawable()!
     let queue = device.makeCommandQueue()!
-    let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 2, mipmapped: false)
-    descriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
+    let command = queue.makeCommandBuffer()!
+    let context = CIContext(mtlCommandQueue: queue, options: [.cacheIntermediates: false])
+    context.render(image, to: drawable.texture, commandBuffer: command,
+                   bounds: image.extent, colorSpace: colorSpace)
+
+    let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 2, height: 2, mipmapped: false)
     descriptor.storageMode = .shared
     let target = device.makeTexture(descriptor: descriptor)!
-    let command = queue.makeCommandBuffer()!
-    let image = metalImage(buffer)
-    CIContext(mtlCommandQueue: queue).render(image, to: target, commandBuffer: command,
-        bounds: image.extent, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+    let blit = command.makeBlitCommandEncoder()!
+    blit.copy(from: drawable.texture, to: target)
+    blit.endEncoding()
     command.commit()
     command.waitUntilCompleted()
     check(command.status == .completed)
-    var rows = [UInt32](repeating: 0, count: 2)
-    target.getBytes(&rows, bytesPerRow: 4, from: MTLRegionMake2D(0,0,1,2), mipmapLevel: 0)
-    check(rows == [0xffff0000,0xff0000ff])
+    var actual = [UInt32](repeating: 0, count: 4)
+    target.getBytes(&actual, bytesPerRow: 8, from: MTLRegionMake2D(0,0,2,2), mipmapLevel: 0)
+    check(actual == corners)
 } else {
-    print("No Metal device available. Skipping the offscreen orientation check.")
+    print("No Metal device available. Skipping the drawable orientation check.")
 }
 
 // Optional single-frame 2560x1440 Annex B fixture for headless hardware decode.
