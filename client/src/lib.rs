@@ -6,7 +6,7 @@ use std::{
 	ptr, slice,
 	sync::{
 		Arc, OnceLock,
-		atomic::{AtomicU32, Ordering},
+		atomic::{AtomicU16, AtomicU32, Ordering},
 	},
 	thread,
 	time::Duration,
@@ -108,6 +108,7 @@ struct Controls {
 	motion: watch::Sender<Bytes>,
 	ordered: mpsc::Sender<Bytes>,
 	clipboard: mpsc::Sender<Vec<u8>>,
+	copies: AtomicU16,
 	decoded: mpsc::Sender<(u32, bool)>,
 }
 
@@ -199,7 +200,7 @@ pub unsafe extern "C" fn lumen_start(
 
 /// # Safety
 /// Use a live handle, never concurrently with lumen_stop. Nonempty data must be readable.
-/// Serialize input events (kinds 1–6) on one thread to preserve their order.
+/// Serialize input and clipboard events (kinds 1–7) on one thread to preserve their order.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_send(
 	session: *mut Session,
@@ -251,6 +252,9 @@ pub unsafe extern "C" fn lumen_send(
 			packet.put_u16(b as u16);
 			if kind == 4 {
 				packet.put_i32(c);
+			} else if kind == 6 && a == 47 {
+				// A paste can overtake text on the separate clipboard stream.
+				packet.put_u16(tx.copies.load(Ordering::Relaxed));
 			} else {
 				packet.put_u16(c as u16);
 			}
@@ -258,7 +262,11 @@ pub unsafe extern "C" fn lumen_send(
 		},
 		(7, 0, 0, 0) if length != 0 => {
 			let text = unsafe { slice::from_raw_parts(data, length) };
-			!text.contains(&0) && str::from_utf8(text).is_ok() && tx.clipboard.try_send(text.to_vec()).is_ok()
+			if text.contains(&0) || str::from_utf8(text).is_err() || tx.clipboard.try_send(text.to_vec()).is_err() {
+				return -1;
+			}
+			tx.copies.fetch_add(1, Ordering::Relaxed);
+			true
 		},
 		(8, _, 0 | 1, 0) => tx.decoded.try_send((a as u32, b == 0)).is_ok(),
 		_ => return -1,
@@ -370,6 +378,7 @@ async fn stream(conn: &Connection, commands: &OnceLock<Commands>, sink: &Sink) -
 	let _ = commands.set(Commands::Live(Controls {
 		seq: AtomicU32::new(1),
 		required: AtomicU32::new(0),
+		copies: AtomicU16::new(0),
 		motion,
 		ordered,
 		decoded,
@@ -564,6 +573,7 @@ mod tests {
 		let (session, stop) = handle(Commands::Live(Controls {
 			seq: AtomicU32::new(1),
 			required: AtomicU32::new(0),
+			copies: AtomicU16::new(0),
 			motion,
 			ordered,
 			clipboard,
@@ -588,15 +598,17 @@ mod tests {
 		assert_eq!(send(4, -120, 120, 0x12345678), 0);
 		assert_eq!(send(1, 200, 50, 0), 0);
 		assert_eq!(&position.borrow()[9..], &519u32.to_be_bytes());
+		assert_eq!(
+			&keys.try_recv().unwrap()[6..],
+			&[0xff, 0x88, 0, 120, 0x12, 0x34, 0x56, 0x78]
+		);
+		assert_eq!(send(6, 47, 0, 0), 0);
 		assert_eq!(send(8, -1, 1, 0), 0);
 		assert_eq!(feedback.try_recv().unwrap(), (u32::MAX, false));
 		assert!(!*stop.borrow());
 		assert_eq!(send(5, 0, 0, 0), -1);
 		assert!(*stop.borrow());
-		assert_eq!(
-			&keys.try_recv().unwrap()[6..],
-			&[0xff, 0x88, 0, 120, 0x12, 0x34, 0x56, 0x78]
-		);
+		assert_eq!(&keys.try_recv().unwrap()[10..], &[0, 1]); // Only the accepted copy counts.
 		assert_eq!(send(3, 30, 1, 0), -1);
 		unsafe { lumen_stop(session) };
 	}
