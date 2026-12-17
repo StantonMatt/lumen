@@ -1,0 +1,22 @@
+name: Mac
+on:
+  pull_request:
+    paths:
+      - mac/**
+      - client/**
+      - protocol/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/mac.yml
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+      - run: brew install pkg-config opus
+      - run: ./mac/build.sh
+      - run: ./mac/build.sh test
