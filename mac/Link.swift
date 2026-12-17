@@ -1,4 +1,6 @@
 import Foundation
+import os
+import QuartzCore
 import VideoToolbox
 import Synchronization
 
@@ -10,7 +12,7 @@ final class Link {
     }
 
     enum Event {
-        case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32), frame(UInt32, CVPixelBuffer?)
+        case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32), frame(UInt32, VideoFrame?)
         case submissionFailed, audio(Data), clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32)
     }
 
@@ -25,7 +27,8 @@ final class Link {
     }
     private let disconnected = Atomic(false)
     private let frameLock = NSLock()
-    private var pending: (UInt32, CVPixelBuffer)?
+    private var pending: (UInt32, VideoFrame)?
+    private let stats = OSAllocatedUnfairLock(initialState: VideoStats())
     private let receive: (Link, Event) -> Void
 
     init?(_ request: Request, receive: @escaping (Link, Event) -> Void) {
@@ -62,12 +65,17 @@ final class Link {
     }
 
     // Keep a single drawable candidate if the main thread is busy.
-    private func decoded(_ id: UInt32, _ image: CVPixelBuffer?) {
-        guard let image else { post(.frame(id, nil)); return }
+    private func decoded(_ id: UInt32, _ image: CVPixelBuffer?, receivedAt: Double) {
+        guard let image else {
+            stats.withLock { $0.failed += 1 }
+            post(.frame(id, nil))
+            return
+        }
+        stats.withLock { $0.decode.record(CACurrentMediaTime() - receivedAt) }
         let schedule = frameLock.withLock {
             if let pending, Int32(bitPattern: id &- pending.0) <= 0 { return false }
             let empty = pending == nil
-            pending = (id, image)
+            pending = (id, VideoFrame(buffer: image, receivedAt: receivedAt, stats: stats))
             return empty
         }
         guard schedule else { return }
@@ -90,10 +98,19 @@ final class Link {
         case 3:
             guard case .connect = request else { return -1 }
             decoder.dimensions = seq
+            stats.withLock { $0.start = CACurrentMediaTime() }
             post(.admitted(seq))
         case 4:
-            let ok = try? decoder.submit(bytes) { [weak self] image in self?.decoded(seq, image) }
-            if ok != true { post(.submissionFailed); return -1 }
+            let receivedAt = CACurrentMediaTime()
+            stats.withLock { $0.received += 1; $0.lastID = Int(seq) }
+            let ok = try? decoder.submit(bytes) { [weak self] image in
+                self?.decoded(seq, image, receivedAt: receivedAt)
+            }
+            if ok != true {
+                stats.withLock { $0.failed += 1 }
+                post(.submissionFailed)
+                return -1
+            }
         case 5: post(.audio(Data(bytes)))
         case 6: post(.clipboard(Data(bytes)))
         case 7:
@@ -119,7 +136,12 @@ final class Link {
     }
 
     func stop() {
-        if let handle { lumen_stop(handle) }
-        handle = nil
+        guard let handle else { return }
+        lumen_stop(handle)
+        self.handle = nil
+        let snapshot = stats.withLock { $0 }
+        if let summary = snapshot.summary(at: CACurrentMediaTime()) {
+            Logger(subsystem: "org.lumen.client", category: "video").notice("Native session summary: \(summary, privacy: .public)")
+        }
     }
 }
