@@ -76,6 +76,10 @@ impl StreamEncoder {
 		}
 	}
 
+	pub fn current_bitrate(&self) -> u32 {
+		self.current_bitrate
+	}
+
 	/// The DRM format modifiers the encoder can import, the ones it reads with no copy first.
 	pub fn modifiers(&self) -> Result<Vec<u64>, String> {
 		let format = self.encoder.dmabuf_format().map_err(|e| e.to_string())?;
