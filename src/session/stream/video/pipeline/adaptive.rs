@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 const MEASURE_WINDOW: Duration = Duration::from_millis(250);
 
-/// Capture reports ENet timing and losses. The sender counts packetized frames,
+/// Capture reports ENet RTT or native forward delay, plus losses. The sender counts packetized frames,
 /// including parity and headers, to estimate the wire cost per encoder bit.
 pub(super) struct AdaptiveRate {
 	max_wire_bps: u64,
@@ -14,6 +14,7 @@ pub(super) struct AdaptiveRate {
 	min_rtt_ms: u32,
 	next_min_rtt_ms: u32,
 	min_rtt_at: Instant,
+	forward_delay: bool,
 	queue_delay_ms: u32,
 	high_delay_since: Option<Instant>,
 	last_cut_at: Option<Instant>,
@@ -37,6 +38,7 @@ impl AdaptiveRate {
 			min_rtt_ms: u32::MAX,
 			next_min_rtt_ms: u32::MAX,
 			min_rtt_at: now,
+			forward_delay: false,
 			queue_delay_ms: 0,
 			high_delay_since: None,
 			last_cut_at: None,
@@ -77,6 +79,8 @@ impl AdaptiveRate {
 
 	// Forward delay and RTT can measure the same queue. Count it only once.
 	pub fn report_path(&mut self, rtt: u32, forward_queue: u32, now: Instant) {
+		// Only native feedback includes forward delay. ENet RTT alone is too noisy for the early cut.
+		self.forward_delay = true;
 		let forward = self.min_rtt_ms.min(rtt).saturating_add(forward_queue);
 		self.report_rtt(Some(rtt.max(forward)), rtt, now);
 	}
@@ -89,12 +93,22 @@ impl AdaptiveRate {
 			self.next_min_rtt_ms = self.next_min_rtt_ms.min(base);
 		}
 		self.min_rtt_ms = self.min_rtt_ms.min(base);
+		let prev_delay = self.queue_delay_ms;
 		self.queue_delay_ms = sample_ms.unwrap_or(base).saturating_sub(self.min_rtt_ms);
 		// A stale ENet average is not a second observation of high delay.
 		if sample_ms.is_some() && self.queue_delay_ms >= 25 && self.active(now) {
 			let since = *self.high_delay_since.get_or_insert(now);
-			if now.duration_since(since) >= Duration::from_millis(180) {
-				let factor = if self.queue_delay_ms >= 60 { 0.50 } else { 0.72 };
+			let elapsed = now.duration_since(since);
+			let growing = self.forward_delay
+				&& self.queue_delay_ms >= 45
+				&& self.queue_delay_ms > prev_delay
+				&& elapsed >= Duration::from_millis(60);
+			if elapsed >= Duration::from_millis(180) || growing {
+				let factor = match self.queue_delay_ms {
+					60.. => 0.50,
+					_ if growing => 0.55,
+					_ => 0.72,
+				};
 				self.apply_cut(factor, true, now, "sustained-rtt");
 			}
 		} else {
@@ -134,16 +148,21 @@ impl AdaptiveRate {
 				let ratio = (measured as f64 / f64::from(enc.max(1))).clamp(0.85, 2.0);
 				self.wire_per_enc = self.wire_per_enc * 0.75 + ratio * 0.25;
 			}
+			let (probe_delay, min_step) = if self.forward_delay {
+				(10, 100_000)
+			} else {
+				(15, 200_000)
+			};
 			let probe_cooldown_elapsed = self
 				.last_cut_at
 				.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(750));
 			if self.target_wire_bps < self.max_wire_bps
 				&& probe_cooldown_elapsed
 				&& self.high_delay_since.is_none()
-				&& self.queue_delay_ms < 15
+				&& self.queue_delay_ms < probe_delay
 				&& measured >= self.target_wire_bps * 78 / 100
 			{
-				let step = (self.target_wire_bps / 40).max(200_000);
+				let step = (self.target_wire_bps / 40).max(min_step);
 				self.target_wire_bps = (self.target_wire_bps + step).min(self.max_wire_bps);
 				let (w, m) = (self.target_wire_bps / 1000, measured / 1000);
 				tracing::debug!("Adaptive probe: {w} kbps (measured {m})");
@@ -267,5 +286,26 @@ mod tests {
 		assert!(s.encoder_bps() > after_loss && s.encoder_bps() <= 31_500_000);
 		assert!(s.on_frame_packetized(60_000, true, t).is_some());
 		assert!(s.paced_backlog(1, t + Duration::from_millis(5)));
+	}
+
+	#[test]
+	fn early_cut_requires_native_feedback_and_a_rising_queue() {
+		let t0 = Instant::now();
+		for native in [false, true] {
+			let mut s = AdaptiveRate::new(20_000_000, 16_000_000, 60, t0);
+			s.report_rtt(Some(36), 36, t0);
+			for i in 1..=20 {
+				s.on_frame_packetized(40_000, false, t0 + Duration::from_millis(i * 16));
+			}
+			for (ms, dt) in [(160, 400), (130, 460), (105, 520), (36, 560), (80, 600), (92, 660)] {
+				let now = t0 + Duration::from_millis(dt);
+				if native {
+					s.report_path(36, ms - 36, now);
+				} else {
+					s.report_rtt(Some(ms), 40, now);
+				}
+				assert_eq!(s.encoder_bps() < 16_000_000, native && dt == 660);
+			}
+		}
 	}
 }

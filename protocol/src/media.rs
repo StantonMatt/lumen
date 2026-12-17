@@ -44,8 +44,8 @@ impl Picture<'_> {
 		if self.data.is_empty() || self.data.len() > MAX_FRAME {
 			return Err(ErrorKind::InvalidInput.into());
 		}
+		let mut packet = BytesMut::with_capacity(self.data.len() + self.data.len().div_ceil(size) * HEADER);
 		for (index, chunk) in self.data.chunks(size).enumerate() {
-			let mut packet = BytesMut::with_capacity(HEADER + chunk.len());
 			packet.put_u8(VIDEO);
 			packet.put_u32(self.id);
 			packet.put_u32(self.base);
@@ -54,7 +54,9 @@ impl Picture<'_> {
 			packet.put_u16(size as u16);
 			packet.put_u16(index as u16);
 			packet.extend_from_slice(chunk);
-			conn.send_datagram_wait(packet.freeze()).await.map_err(Error::other)?;
+			conn.send_datagram_wait(packet.split().freeze())
+				.await
+				.map_err(Error::other)?;
 		}
 		Ok(())
 	}
@@ -94,6 +96,7 @@ impl Feedback {
 	}
 }
 
+#[derive(Default)]
 struct Assembly {
 	chunk: usize,
 	seen: Vec<bool>,
@@ -103,7 +106,7 @@ struct Assembly {
 
 #[derive(Default)]
 struct Video {
-	current: Option<Assembly>,
+	current: Assembly,
 	submitted: u32,
 	status: Feedback,
 }
@@ -111,7 +114,7 @@ struct Video {
 impl Video {
 	// Each new id supersedes the previous incomplete picture. Within an access
 	// unit, accept out-of-order chunks and count every chunk only once.
-	fn push(&mut self, mut packet: Bytes, now_ms: u32) -> Option<Event> {
+	fn push(&mut self, mut packet: Bytes, now_ms: u32) -> Option<u32> {
 		if packet.len() < HEADER - 1 {
 			return None;
 		}
@@ -134,7 +137,7 @@ impl Video {
 			return None;
 		}
 		if id > self.status.latest {
-			self.current = None;
+			self.current.left = 0;
 			self.status.latest = id;
 			self.status.delay_ms = now_ms.wrapping_sub(sent) as i32;
 			if base > self.submitted || (self.status.lost != 0 && base >= self.status.lost) {
@@ -143,15 +146,15 @@ impl Video {
 				}
 				return None;
 			}
-			self.current = Some(Assembly {
-				chunk,
-				seen: vec![false; length.div_ceil(chunk)],
-				left: length,
-				data: vec![0; length],
-			});
+			self.current.chunk = chunk;
+			self.current.seen.clear();
+			self.current.seen.resize(length.div_ceil(chunk), false);
+			self.current.left = length;
+			self.current.data.resize(length, 0);
 		}
-		let current = self.current.as_mut()?;
-		if current.data.len() != length
+		let current = &mut self.current;
+		if current.left == 0
+			|| current.data.len() != length
 			|| current.chunk != chunk
 			|| current.seen[index]
 			|| (self.status.lost == 1 && base != 0)
@@ -166,16 +169,13 @@ impl Video {
 		}
 		self.submitted = id;
 		self.status.lost = 0;
-		Some(Event::Video {
-			id,
-			data: self.current.take()?.data,
-		})
+		Some(id)
 	}
 }
 
-pub enum Event {
-	Video { id: u32, data: Vec<u8> },
-	Audio { seq: u16, data: Vec<u8> },
+pub enum Event<'a> {
+	Video { id: u32, data: &'a [u8] },
+	Audio { seq: u16, data: Bytes },
 	AudioUnavailable,
 }
 
@@ -211,7 +211,7 @@ impl Receiver {
 		))
 	}
 
-	pub async fn next(&mut self) -> io::Result<Event> {
+	pub async fn next(&mut self) -> io::Result<Event<'_>> {
 		loop {
 			let mut packet = self.conn.read_datagram().await?;
 			if packet.is_empty() {
@@ -220,17 +220,20 @@ impl Receiver {
 			match packet.get_u8() {
 				VIDEO => {
 					let prev = self.video.status.latest;
-					if let Some(frame) = self.video.push(packet, self.epoch.elapsed().as_millis() as u32) {
-						return Ok(frame);
+					if let Some(id) = self.video.push(packet, self.epoch.elapsed().as_millis() as u32) {
+						return Ok(Event::Video {
+							id,
+							data: &self.video.current.data,
+						});
 					}
-					if self.video.status.latest != prev && self.video.current.is_none() && self.video.status.lost != 0 {
+					if self.video.status.latest != prev && self.video.current.left == 0 && self.video.status.lost != 0 {
 						self.video.status.send(&self.conn);
 					}
 				},
 				0x80 if packet.len() > 2 => {
 					return Ok(Event::Audio {
 						seq: packet.get_u16(),
-						data: packet.to_vec(),
+						data: packet,
 					});
 				},
 				0x81 => return Ok(Event::AudioUnavailable),
@@ -274,9 +277,8 @@ mod tests {
 		for index in [1, 1, 2] {
 			assert!(video.push(fragment(1, 0, index), 40).is_none());
 		}
-		let Some(Event::Video { id: 1, data }) = video.push(fragment(1, 0, 0), 42) else {
-			panic!()
-		};
+		assert_eq!(video.push(fragment(1, 0, 0), 42), Some(1));
+		let data = &video.current.data;
 		assert_eq!((data.len(), data[512]), (513, 1));
 		assert_eq!(video.status.delay_ms, 10);
 		assert!(video.push(fragment(2, 1, 0), 43).is_none());
@@ -284,10 +286,7 @@ mod tests {
 		assert_eq!(video.status.lost, 2);
 		assert!(video.push(fragment(2, 1, 1), 45).is_none());
 		assert!(video.push(fragment(4, 1, 0), 46).is_none());
-		assert!(matches!(
-			video.push(fragment(4, 1, 1), 47),
-			Some(Event::Video { id: 4, .. })
-		));
+		assert_eq!(video.push(fragment(4, 1, 1), 47), Some(4));
 		assert_eq!(video.status.lost, 0);
 
 		// A previous picture can fail asynchronously during reassembly.
@@ -295,5 +294,16 @@ mod tests {
 		video.status.lost = 1;
 		assert!(video.push(fragment(5, 4, 1), 49).is_none());
 		assert_eq!(video.status.lost, 1);
+
+		// Reassembly reuses buffers across varying frame sizes without leaking bytes.
+		let mut small = BytesMut::new();
+		for n in [6u32, 0, 30, 10] {
+			small.put_u32(n);
+		}
+		small.put_u16(512);
+		small.put_u16(0);
+		small.extend_from_slice(&[7u8; 10]);
+		assert_eq!(video.push(small.freeze(), 50), Some(6));
+		assert_eq!(video.current.data, [7u8; 10]);
 	}
 }

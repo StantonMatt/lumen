@@ -202,6 +202,7 @@ async fn stream(
 	let mut sync_text = config.input;
 	let mut pointer = Pointer::default();
 	let mut floor = (Instant::now(), i32::MAX);
+	let mut last_path = (Instant::now(), 0, u32::MAX);
 	let mut input = std::pin::pin!(read_input(connection, None, &copies));
 	loop {
 		tokio::select! {
@@ -243,7 +244,11 @@ async fn stream(
 					}
 					floor.1 = floor.1.min(report.delay_ms);
 					let queue = report.delay_ms.saturating_sub(floor.1) as u32;
-					video.report_path(connection.rtt().as_millis() as u32, queue);
+					let rtt = connection.rtt().as_millis() as u32;
+					if queue.max(last_path.2) >= 10 || rtt != last_path.1 || last_path.0.elapsed() >= Duration::from_millis(100) {
+						last_path = (Instant::now(), rtt, queue);
+						video.report_path(rtt, queue);
+					}
 					if report.lost > 0 && report.lost <= report.latest {
 						video.invalidate_reference_frames(report.lost, report.latest);
 					}
@@ -264,7 +269,13 @@ async fn stream(
 async fn send_cursors(conn: &Connection, mut shapes: watch::Receiver<Option<capture::Cursor>>) -> io::Result<()> {
 	use tokio::io::AsyncWriteExt;
 	let mut output = conn.open_uni().await?;
+	let _ = output.set_priority(-1);
+	let mut next_at = Instant::now();
 	while shapes.changed().await.is_ok() {
+		// Coalesce animated bitmaps, but never wait to restore the local arrow.
+		if next_at > Instant::now() {
+			let _ = tokio::time::timeout_at(next_at.into(), shapes.wait_for(Option::is_none)).await;
+		}
 		let current = shapes.borrow_and_update().clone();
 		if let Some(cursor) = current {
 			output.write_u32(8 + cursor.rgba.len() as u32).await?;
@@ -272,8 +283,11 @@ async fn send_cursors(conn: &Connection, mut shapes: watch::Receiver<Option<capt
 				output.write_u16(field).await?;
 			}
 			output.write_all(&cursor.rgba).await?;
+			// Aim for 64 kB/s of animation, between one and ten updates a second.
+			next_at = Instant::now() + Duration::from_millis((cursor.rgba.len() as u64 / 64).clamp(100, 1000));
 		} else {
 			output.write_u32(0).await?;
+			next_at = Instant::now();
 		}
 	}
 	Ok(())

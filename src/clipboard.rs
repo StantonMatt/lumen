@@ -233,9 +233,6 @@ async fn run(
 	let mut state = Clipboard::default();
 	let deadline = Instant::now() + TIMEOUT;
 	loop {
-		if from_client.is_closed() || to_client.is_closed() {
-			return Ok(());
-		}
 		queue
 			.dispatch_pending(&mut state)
 			.map_err(|_| "Wayland dispatch failed")?;
@@ -246,7 +243,6 @@ async fn run(
 		let Some(guard) = queue.prepare_read() else { continue };
 		tokio::select! {
 			biased;
-			_ = to_client.closed() => return Ok(()),
 			_ = sleep_until(deadline), if !state.ready => return Err("Wayland clipboard timed out".into()),
 			result = fd.readable() => {
 				let mut ready = result.map_err(|_| "Wayland poll failed")?;
@@ -258,15 +254,13 @@ async fn run(
 			},
 			next = from_client.recv(), if state.ready => {
 				let Some(text) = next else { return Ok(()) };
-				if !from_client.is_closed() {
-					state.read = JoinSet::new();
-					let source = state.manager.as_ref().unwrap().create_data_source(&qh, Arc::new(text));
-					for mime in [UTF8, PLAIN, OUR_COPY] {
-						source.offer(mime.into());
-					}
-					state.device.as_ref().unwrap().set_selection(Some(&source));
-					conn.display().sync(&qh, Some(applied.clone()));
+				state.read = JoinSet::new();
+				let source = state.manager.as_ref().unwrap().create_data_source(&qh, Arc::new(text));
+				for mime in [UTF8, PLAIN, OUR_COPY] {
+					source.offer(mime.into());
 				}
+				state.device.as_ref().unwrap().set_selection(Some(&source));
+				conn.display().sync(&qh, Some(applied.clone()));
 			},
 			Some(Ok(Some(text))) = state.read.join_next() => {
 				// Both ends mark their own writes. Equal text can be a deliberate

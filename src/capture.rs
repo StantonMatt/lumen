@@ -649,8 +649,11 @@ pub fn run<H: Handler + 'static>(
 		}
 	});
 	let _commands = commands.attach(main_loop.loop_(), move |command| {
-		queued.borrow_mut().push_back(command);
-		let _ = wake_tx.send(());
+		let mut queue = queued.borrow_mut();
+		queue.push_back(command);
+		if queue.len() == 1 {
+			let _ = wake_tx.send(());
+		}
 	});
 	main_loop.run();
 	let failure = failure.take();

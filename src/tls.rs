@@ -89,22 +89,7 @@ impl LenientClientCertVerifier {
 		Ok(())
 	}
 
-	/// Extract public key from certificate using x509-parser.
-	///
-	/// This bypasses WebPki's certificate parsing which rejects X.509 v2 certificates.
-	fn extract_public_key(cert_der: &[u8]) -> Result<Vec<u8>, Error> {
-		let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
-			tracing::debug!("Failed to parse certificate for public key extraction: {}", e);
-			Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-		})?;
-
-		let public_key_bytes = cert.public_key().subject_public_key.data.to_vec();
-		Ok(public_key_bytes)
-	}
-
-	/// Verify a signature manually using aws-lc-rs, bypassing WebPki.
-	///
-	/// This supports RSA PKCS1, RSA PSS, ECDSA, and Ed25519 signatures.
+	/// Verify a signature manually using aws-lc-rs, bypassing WebPki's X.509 v2 rejection.
 	fn verify_signature_manual(
 		&self,
 		message: &[u8],
@@ -112,114 +97,38 @@ impl LenientClientCertVerifier {
 		dss: &DigitallySignedStruct,
 		tls13: bool,
 	) -> Result<HandshakeSignatureValid, Error> {
-		let public_key_bytes = Self::extract_public_key(cert_der)?;
-
-		match dss.scheme {
-			// RSA PKCS1 signatures
-			SignatureScheme::RSA_PKCS1_SHA256 => {
-				let public_key = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &public_key_bytes);
-				self.verify_with_scheme(public_key, message, dss, "RSA_PKCS1_SHA256")
-			},
-			SignatureScheme::RSA_PKCS1_SHA384 => {
-				let public_key = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA384, &public_key_bytes);
-				self.verify_with_scheme(public_key, message, dss, "RSA_PKCS1_SHA384")
-			},
-			SignatureScheme::RSA_PKCS1_SHA512 => {
-				let public_key = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA512, &public_key_bytes);
-				self.verify_with_scheme(public_key, message, dss, "RSA_PKCS1_SHA512")
-			},
-
-			// RSA PSS signatures
-			SignatureScheme::RSA_PSS_SHA256 => {
-				let public_key = UnparsedPublicKey::new(&RSA_PSS_2048_8192_SHA256, &public_key_bytes);
-				self.verify_with_scheme(public_key, message, dss, "RSA_PSS_SHA256")
-			},
-			SignatureScheme::RSA_PSS_SHA384 => {
-				let public_key = UnparsedPublicKey::new(&RSA_PSS_2048_8192_SHA384, &public_key_bytes);
-				self.verify_with_scheme(public_key, message, dss, "RSA_PSS_SHA384")
-			},
-			SignatureScheme::RSA_PSS_SHA512 => {
-				let public_key = UnparsedPublicKey::new(&RSA_PSS_2048_8192_SHA512, &public_key_bytes);
-				self.verify_with_scheme(public_key, message, dss, "RSA_PSS_SHA512")
-			},
-
-			// ECDSA signatures (ASN.1 DER-encoded)
-			SignatureScheme::ECDSA_NISTP256_SHA256 => {
-				let public_key =
-					UnparsedPublicKey::new(&aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1, &public_key_bytes);
-				self.verify_with_scheme(public_key, message, dss, "ECDSA_NISTP256_SHA256")
-			},
-			SignatureScheme::ECDSA_NISTP384_SHA384 => {
-				let public_key =
-					UnparsedPublicKey::new(&aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1, &public_key_bytes);
-				self.verify_with_scheme(public_key, message, dss, "ECDSA_NISTP384_SHA384")
-			},
-			// ECDSA P-521 is not supported by aws-lc-rs
-			SignatureScheme::ECDSA_NISTP521_SHA512 => {
-				tracing::warn!("ECDSA P-521 is not supported by aws-lc-rs");
-				Err(Error::InvalidCertificate(
-					rustls::CertificateError::UnsupportedSignatureAlgorithmContext {
-						signature_algorithm_id: vec![],
-						supported_algorithms: vec![],
-					},
-				))
-			},
-
-			// Ed25519 signatures
-			SignatureScheme::ED25519 => {
-				let public_key = UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, &public_key_bytes);
-				self.verify_with_scheme(public_key, message, dss, "ED25519")
-			},
-
-			// Unsupported signature scheme
+		let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
+			tracing::debug!("Failed to parse certificate for public key extraction: {e}");
+			Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+		})?;
+		let alg: &dyn aws_lc_rs::signature::VerificationAlgorithm = match dss.scheme {
+			SignatureScheme::RSA_PKCS1_SHA256 => &RSA_PKCS1_2048_8192_SHA256,
+			SignatureScheme::RSA_PKCS1_SHA384 => &RSA_PKCS1_2048_8192_SHA384,
+			SignatureScheme::RSA_PKCS1_SHA512 => &RSA_PKCS1_2048_8192_SHA512,
+			SignatureScheme::RSA_PSS_SHA256 => &RSA_PSS_2048_8192_SHA256,
+			SignatureScheme::RSA_PSS_SHA384 => &RSA_PSS_2048_8192_SHA384,
+			SignatureScheme::RSA_PSS_SHA512 => &RSA_PSS_2048_8192_SHA512,
+			SignatureScheme::ECDSA_NISTP256_SHA256 => &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
+			SignatureScheme::ECDSA_NISTP384_SHA384 => &aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1,
+			SignatureScheme::ED25519 => &aws_lc_rs::signature::ED25519,
 			scheme => {
 				let version = if tls13 { "TLS 1.3" } else { "TLS 1.2" };
-				tracing::warn!("Unsupported signature scheme for {}: {:?}", version, scheme);
-				Err(Error::InvalidCertificate(
+				tracing::warn!("Unsupported signature scheme for {version}: {scheme:?}");
+				return Err(Error::InvalidCertificate(
 					rustls::CertificateError::UnsupportedSignatureAlgorithmContext {
 						signature_algorithm_id: vec![],
 						supported_algorithms: vec![],
 					},
-				))
+				));
 			},
-		}
-	}
-
-	/// Helper to verify a signature with a given public key and scheme name.
-	fn verify_with_scheme<B: AsRef<[u8]>>(
-		&self,
-		public_key: UnparsedPublicKey<B>,
-		message: &[u8],
-		dss: &DigitallySignedStruct,
-		scheme_name: &str,
-	) -> Result<HandshakeSignatureValid, Error> {
-		public_key
+		};
+		UnparsedPublicKey::new(alg, &*cert.public_key().subject_public_key.data)
 			.verify(message, dss.signature())
 			.map(|_| HandshakeSignatureValid::assertion())
 			.map_err(|e| {
-				tracing::warn!("{} signature verification failed: {:?}", scheme_name, e);
+				tracing::warn!("{:?} signature verification failed: {e:?}", dss.scheme);
 				Error::InvalidCertificate(rustls::CertificateError::BadSignature)
 			})
-	}
-
-	/// Verify TLS 1.2 signature manually using aws-lc-rs, bypassing WebPki.
-	fn verify_tls12_signature_manual(
-		&self,
-		message: &[u8],
-		cert_der: &[u8],
-		dss: &DigitallySignedStruct,
-	) -> Result<HandshakeSignatureValid, Error> {
-		self.verify_signature_manual(message, cert_der, dss, false)
-	}
-
-	/// Verify TLS 1.3 signature manually using aws-lc-rs, bypassing WebPki.
-	fn verify_tls13_signature_manual(
-		&self,
-		message: &[u8],
-		cert_der: &[u8],
-		dss: &DigitallySignedStruct,
-	) -> Result<HandshakeSignatureValid, Error> {
-		self.verify_signature_manual(message, cert_der, dss, true)
 	}
 }
 
@@ -258,8 +167,7 @@ impl ClientCertVerifier for LenientClientCertVerifier {
 		cert: &CertificateDer<'_>,
 		dss: &DigitallySignedStruct,
 	) -> Result<HandshakeSignatureValid, Error> {
-		// Use manual verification to bypass WebPki's X.509 v2 certificate rejection
-		self.verify_tls12_signature_manual(message, cert.as_ref(), dss)
+		self.verify_signature_manual(message, cert.as_ref(), dss, false)
 	}
 
 	fn verify_tls13_signature(
@@ -268,8 +176,7 @@ impl ClientCertVerifier for LenientClientCertVerifier {
 		cert: &CertificateDer<'_>,
 		dss: &DigitallySignedStruct,
 	) -> Result<HandshakeSignatureValid, Error> {
-		// Use manual verification to bypass WebPki's X.509 v2 certificate rejection
-		self.verify_tls13_signature_manual(message, cert.as_ref(), dss)
+		self.verify_signature_manual(message, cert.as_ref(), dss, true)
 	}
 
 	fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
