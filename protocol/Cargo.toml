@@ -6,10 +6,12 @@ license = "BSD-2-Clause"
 publish = false
 
 [dependencies]
+aws-lc-rs = "1.17.0"
 bytes = "1"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-tokio = { version = "1.52.3", features = ["time"] }
+tokio = { version = "1.52.3", features = ["io-util", "macros", "net", "time"] }
+tokio-rustls = { version = "0.26.4", default-features = false }
+rcgen = "0.14.8"
 
 [dev-dependencies]
-rcgen = "0.14.8"
-tokio = { version = "1.52.3", features = ["macros", "rt", "io-util", "process"] }
+tokio = { version = "1.52.3", features = ["rt", "test-util", "process"] }

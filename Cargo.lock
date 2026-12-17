@@ -1140,10 +1140,12 @@ dependencies = [
 name = "lumen-protocol"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "quinn",
  "rcgen",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

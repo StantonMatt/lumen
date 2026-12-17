@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use lumen_protocol::{
-	Identity, Listener, Request,
+	Listener, Request,
 	media::{self, Feedback},
 };
-use quinn::{Connection, rustls::pki_types::PrivatePkcs8KeyDer};
+use quinn::Connection;
 use tokio::sync::Mutex;
 
 use crate::session::{
@@ -28,73 +28,103 @@ pub fn serve(
 	desktop: Arc<Mutex<()>>,
 	shutdown: ShutdownManager<ShutdownReason>,
 ) -> io::Result<()> {
-	let dir = crate::config::state_dir()
-		.map_err(|_| ErrorKind::NotFound)?
-		.join("native");
-	let identity = Identity {
-		certificate: std::fs::read(dir.join("host.der"))?.into(),
-		key: PrivatePkcs8KeyDer::from(std::fs::read(dir.join("host.key"))?).into(),
-	};
-	let local: IpAddr = config.address.parse().map_err(Error::other)?;
-	let listener = Listener::bind(
-		(local, 50011).into(),
-		&identity,
-		peer,
-		std::fs::read(dir.join("client.der"))?.into(),
-	)?;
+	let dir = crate::config::state_dir().map_err(|_| ErrorKind::NotFound)?;
+	let mut local: IpAddr = config.address.parse().map_err(Error::other)?;
+	if local.is_unspecified() {
+		// Select the tailnet interface without sending a packet or narrowing Moonlight's bind address.
+		let any = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+		let route = std::net::UdpSocket::bind(any)?;
+		route.connect((peer, 50011))?;
+		local = route.local_addr()?.ip();
+	}
+	let local = (local, 50011).into();
+	let (identity, pin, mut pins) = crate::enrollment::serve(local, peer, &dir, shutdown.clone())?;
+	let mut listener = Listener::bind(local, &identity, peer, pin)?;
 	let delay = shutdown.delay_shutdown_token().map_err(|_| ErrorKind::Interrupted)?;
 	tokio::spawn(async move {
 		let _delay = delay;
-		let mut waiting = std::pin::pin!(authorized(&listener));
-		let mut next = None;
-		loop {
-			let request = match next.take() {
-				Some(r) => r,
-				None => tokio::select! {
-					_ = shutdown.wait_shutdown_triggered() => break,
-					request = &mut waiting => request,
-				},
-			};
-			waiting.set(authorized(&listener));
-			let Ok(_owner) = desktop.try_lock() else {
-				request.busy();
-				continue;
-			};
-			let Ok(connection) = request.admit().await else {
-				continue;
-			};
-			tracing::info!("Native session launched");
-			let stop = ShutdownManager::new();
-			let mut video_handle = None;
-			let mut audio_handle = None;
-			let reason: u32 = tokio::select! {
-				_ = shutdown.wait_shutdown_triggered() => 0,
-				_ = stop.wait_shutdown_triggered() => 2,
-				// Keep this future across teardown if the old session ends mid-handshake.
-				replacement = &mut waiting => {
-					next = Some(replacement);
-					4
-				},
-				result = stream(&config, &connection, &stop, &mut video_handle, &mut audio_handle) => {
-					if let Err(error) = result && connection.close_reason().is_none() {
-						tracing::warn!("Native stream stopped: {error}");
-					}
-					2
-				},
-			};
-			connection.close(reason.into(), b"session ended");
-			let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
-			if let Some(video) = video_handle {
-				video.stop();
+		while let Some((pin, applied)) = sessions(&listener, &config, &desktop, &shutdown, &mut pins).await {
+			let result = listener.set_pin(&identity, pin);
+			if let Err(error) = &result {
+				tracing::error!("Native pairing could not be enabled: {error}");
 			}
-			if let Some(audio) = audio_handle {
-				audio.stop();
-			}
-			stop.wait_shutdown_complete().await;
-			tracing::info!("Native session stopped");
+			let _ = applied.send(result);
 		}
 	});
 	Ok(())
+}
+
+// A new pin cancels pending admission and drains the old stream before the
+// listener accepts the new peer.
+async fn sessions(
+	listener: &Listener,
+	config: &Config,
+	desktop: &Mutex<()>,
+	shutdown: &ShutdownManager<ShutdownReason>,
+	pins: &mut tokio::sync::mpsc::Receiver<crate::enrollment::Update>,
+) -> Option<crate::enrollment::Update> {
+	let mut waiting = std::pin::pin!(authorized(listener));
+	let mut next = None;
+	loop {
+		let request = match next.take() {
+			Some(request) => request,
+			None => tokio::select! {
+				biased;
+				_ = shutdown.wait_shutdown_triggered() => return None,
+				update = pins.recv() => return update,
+				request = &mut waiting => request,
+			},
+		};
+		waiting.set(authorized(listener));
+		let Ok(_owner) = desktop.try_lock() else {
+			request.busy();
+			continue;
+		};
+		let connection = tokio::select! {
+			biased;
+			_ = shutdown.wait_shutdown_triggered() => return None,
+			update = pins.recv() => return update,
+			res = request.admit() => match res {
+				Ok(connection) => connection,
+				Err(_) => continue,
+			},
+		};
+		tracing::info!("Native session launched");
+		let stop = ShutdownManager::new();
+		let mut video_handle = None;
+		let mut audio_handle = None;
+		let mut change = None;
+		let reason: u32 = tokio::select! {
+			biased;
+			_ = shutdown.wait_shutdown_triggered() => 0,
+			update = pins.recv() => { change = update; 3 },
+			_ = stop.wait_shutdown_triggered() => 2,
+			// Keep this future across teardown if the old session ends mid-handshake.
+			replacement = &mut waiting => {
+				next = Some(replacement);
+				4
+			},
+			result = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle) => {
+				if let Err(error) = result && connection.close_reason().is_none() {
+					tracing::warn!("Native stream stopped: {error}");
+				}
+				2
+			},
+		};
+		connection.close(reason.into(), b"session ended");
+		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
+		if let Some(video) = video_handle {
+			video.stop();
+		}
+		if let Some(audio) = audio_handle {
+			audio.stop();
+		}
+		stop.wait_shutdown_complete().await;
+		tracing::info!("Native session stopped");
+		if reason == 3 {
+			return change;
+		}
+	}
 }
 
 async fn authorized(listener: &Listener) -> Request<'_> {

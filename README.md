@@ -1,9 +1,8 @@
 # lumen
 
-Working name. A minimal, Linux-only host for stock Moonlight clients: streams a
-live KDE Plasma (Wayland) desktop from an NVIDIA GPU with as little code and
-overhead as possible: one monitor's video, desktop audio, keyboard and mouse. No gamepads,
-touch or pens yet.
+lumen streams one monitor, desktop audio, keyboard and mouse from a KDE Plasma
+Wayland desktop with an NVIDIA GPU. The Linux host supports stock Moonlight
+and an experimental native client.
 
 - `bench/` measures latency and resource use across hosts.
 - `protocol/` contains the experimental QUIC transport for a native client.
@@ -35,7 +34,7 @@ NoDisplay=true
 The last permission lets the native host check the active app ID for terminal
 copy and paste. If unavailable, those shortcuts use the standard Control modifier.
 
-## Run and pair
+## Run the host and pair Moonlight
 
 ```bash
 target/release/lumen            # settings: ~/.config/lumen/config.toml (optional)
@@ -76,3 +75,27 @@ lumen asks PipeWire for no particular latency, so it never changes the graph's q
 capture runs at the quantum the sink already has (it logs it; 5.3 ms at 256 frames, 21.3 ms at
 PipeWire's default of 1024). Text Moonlight pastes is typed on a US layout; other characters are
 skipped. A client's held keys and buttons are released when its session ends.
+
+## Pair the native client
+
+Native sessions are off by default. To allow one Mac, set `native_peer` in
+`config.toml` to that Mac’s exact Tailscale IPv4 address as a quoted string.
+Restart the idle host. Allow only that peer to reach TCP 50011 for pairing
+and UDP 50011 for streaming on the tailnet. The native listener uses the local
+Tailscale address on the route to that peer. A specific `address` must belong
+to the same address family. Keep the tailnet connected when starting the host.
+
+Start pairing on the Mac. In a terminal on the desktop, run
+`target/release/lumen pair`. Compare all six digits. If they match, type
+`yes` on the desktop and choose **Codes Match** on the Mac within two
+minutes. Reject a mismatch on either device. The code verifies this
+connection only. The host stores the approved certificate under
+`~/.local/state/lumen/native/` and requires a matching certificate on every
+connection. Protect that directory and keep its private key on the host.
+
+Pairing a new Mac replaces the old pairing. While the host is running, use
+`target/release/lumen unpair` to revoke access immediately. This also ends
+any active native stream or pending request.
+If either device fails to save after approval, unpair and try again. These
+commands leave Moonlight’s PIN pairings alone. Only one desktop session can
+run at a time. The same authenticated Mac can replace its own connection.
