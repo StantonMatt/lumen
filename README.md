@@ -5,7 +5,10 @@ live KDE Plasma (Wayland) desktop from an NVIDIA GPU with as little code and
 overhead as possible: one monitor's video, desktop audio, keyboard and mouse. No gamepads,
 touch or pens yet.
 
-- `bench/`: latency and resource measurement harness used to compare hosts.
+- `bench/` measures latency and resource use across hosts.
+- `protocol/` contains the experimental QUIC transport for a native client.
+  Run `cargo test -p lumen-protocol --test transport` to exercise both ends on
+  loopback with temporary identities. The Moonlight host starts no QUIC listener.
 
 ## Build
 
