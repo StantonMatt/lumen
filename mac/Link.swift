@@ -54,8 +54,8 @@ final class Link {
         DispatchQueue.main.async { [weak self] in
             guard let self, handle != nil, !disconnected.load(ordering: .acquiring) else { return }
             let frame = frameLock.withLock {
-                defer { pending = nil }
-                return pending
+                defer { self.pending = nil }
+                return self.pending
             }
             if let (seq, buffer) = frame { receive(self, .frame(seq, buffer)) }
         }
