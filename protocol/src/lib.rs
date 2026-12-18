@@ -96,7 +96,7 @@ impl Identity {
 fn transport() -> TransportConfig {
 	let mut config = TransportConfig::default();
 	config
-		.max_idle_timeout(Some(Duration::from_secs(3).try_into().unwrap()))
+		.max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()))
 		.initial_mtu(1200)
 		.mtu_discovery_config(None)
 		.datagram_send_buffer_size(16 * 1024);

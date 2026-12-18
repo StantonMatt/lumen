@@ -37,10 +37,10 @@ WORKLOADS = {"anim-cont": METRICS[:6] + ("motion_vmaf",), "static": ("static_vma
 JOBS = [(p, w) for p in PROFILES for w in ("anim-cont", "static", "text")] + [(p, "scroll") for p in SCROLL]
 
 
-def fingerprint(repo=Path(".")):
+def fingerprint(repo=Path("."), *, sources=SOURCES):
     digest = hashlib.sha256()
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others",
-                                     "--exclude-standard", "--", *SOURCES], cwd=repo).split(b"\0")
+                                     "--exclude-standard", "--", *sources], cwd=repo).split(b"\0")
     for name in sorted(filter(None, files)):
         path = repo / name.decode()
         if path.exists():
@@ -244,6 +244,25 @@ def evaluate(card, prior):
     check_build(card["build"])
     scores, scroll, goals = card["scores"], card["scroll"], set(card["goals"])
     changed = prior is not None and card != prior
+    if "idle_smoke" in card:
+        # Only the ten-second QUIC timeout build can carry the previous matrix.
+        # The full fingerprint above also covers this reporting code.
+        scope = fingerprint(sources=[s for s in SOURCES if s != "bench/scorecard.py"])
+        if scope != "16ad797793a0aa3849996405f171487b4faef39f42c5cec344e1d041371a6b5f":
+            raise ValueError("idle timeout smoke cannot qualify other media changes")
+        original = card.copy()
+        smoke = original.pop("idle_smoke")
+        original["build"] = smoke["matrix_build"]
+        if changed and original != prior:
+            raise ValueError("idle timeout release must preserve the entire previous card")
+        motion = smoke["motion"]
+        check_run(motion, "replay-1.2", "anim-cont", card["build"])
+        if motion["queue_drops"] or smoke["audio"] != card["audio"]["replay-1.2"]:
+            raise ValueError("idle timeout smoke failed")
+        print("## QUIC idle timeout · replay-1.2 smoke only")
+        print(f"Linux {motion['updates_per_s']:.2f} updates/s, zero queue drops, unchanged synthetic audio.")
+        print("The full matrix below is from the previous release.")
+        changed = False
     failures = set()
     if changed:
         check_build(card["base"], prior["build"]["source"])

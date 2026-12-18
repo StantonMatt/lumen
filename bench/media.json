@@ -1,11 +1,11 @@
 {
   "build": {
-    "source": "c5253737a522e61f112536e2c9ae6cc604c29afd9ccd9f1c0cc5fe5014db8ecc",
-    "lumen": "445c8ff693e7008af15da16afe942900e6221c7253414ef7751327f73fbc7235",
-    "native": "7c023d275f7785382e3e8cdc51b905039fce61e4aed2751fcea22da48e7ed976",
-    "audio": "25b2e337382cb402dd950382a6737dbd9a2f260dd6d6f2cf75d8a9e55d31ee2f",
     "pattern": "8605bbb1a8a44743689925f7d9f3ca809033cf1e098c9437ab2e5a1f27e9992e",
-    "probe": "de499e4b9d7aecde2981709aced0d03f8fe5eccc233add746d63e68805a0b596"
+    "probe": "de499e4b9d7aecde2981709aced0d03f8fe5eccc233add746d63e68805a0b596",
+    "lumen": "953332db1ddfa848089b267cddc4f3ed5c6f71233d7c2750750a313f1f649fe6",
+    "native": "348aafa747755e13e7543de47d8ce0c56bef6b7fa63a12c23c83a5f3a37b86ca",
+    "audio": "b1d1085b7dff9c8da12b8be447c42a28feeb4539f8f82f4db2b4421e6fe3f9b6",
+    "source": "f93be660f63e097b62cfb4192cdc2661b2c668807e19a6fd50e82feb9fcaac2e"
   },
   "base": {
     "source": "a24aec435ceff5b8ff7dab3b842679e5af26a2180f03155c6016b5ad4864acea",
@@ -1206,5 +1206,61 @@
       ]
     ]
   },
-  "collection_source": "46acef32dd282c89ce62bbaeae4c7e0ae331b4b88bb4233de1e5e19227f70e4b"
+  "collection_source": "46acef32dd282c89ce62bbaeae4c7e0ae331b4b88bb4233de1e5e19227f70e4b",
+  "idle_smoke": {
+    "matrix_build": {
+      "source": "c5253737a522e61f112536e2c9ae6cc604c29afd9ccd9f1c0cc5fe5014db8ecc",
+      "lumen": "445c8ff693e7008af15da16afe942900e6221c7253414ef7751327f73fbc7235",
+      "native": "7c023d275f7785382e3e8cdc51b905039fce61e4aed2751fcea22da48e7ed976",
+      "audio": "25b2e337382cb402dd950382a6737dbd9a2f260dd6d6f2cf75d8a9e55d31ee2f",
+      "pattern": "8605bbb1a8a44743689925f7d9f3ca809033cf1e098c9437ab2e5a1f27e9992e",
+      "probe": "de499e4b9d7aecde2981709aced0d03f8fe5eccc233add746d63e68805a0b596"
+    },
+    "motion": {
+      "source": 3591,
+      "decoded": 2274,
+      "unmatched": 0,
+      "updates": 2274,
+      "updates_per_s": 37.9,
+      "latency_ms": {
+        "50": 44.044978,
+        "95": 67.290637,
+        "99": 84.891946
+      },
+      "stalls_per_min": 63.0,
+      "longest_gap_ms": 370.326523,
+      "stalled_pct": 14.751385765000002,
+      "queue_drops": 0,
+      "start_ns": 581208833712189,
+      "seconds": 60,
+      "profile": "replay-1.2",
+      "kbps": "auto",
+      "workload": "anim-cont",
+      "quality": {
+        "samples": 216,
+        "psnr_y": 26.337365,
+        "float_ssim": 0.810304,
+        "vmaf": 64.914646
+      },
+      "build": {
+        "pattern": "8605bbb1a8a44743689925f7d9f3ca809033cf1e098c9437ab2e5a1f27e9992e",
+        "probe": "de499e4b9d7aecde2981709aced0d03f8fe5eccc233add746d63e68805a0b596",
+        "lumen": "953332db1ddfa848089b267cddc4f3ed5c6f71233d7c2750750a313f1f649fe6",
+        "native": "348aafa747755e13e7543de47d8ce0c56bef6b7fa63a12c23c83a5f3a37b86ca",
+        "audio": "b1d1085b7dff9c8da12b8be447c42a28feeb4539f8f82f4db2b4421e6fe3f9b6",
+        "source": "f93be660f63e097b62cfb4192cdc2661b2c668807e19a6fd50e82feb9fcaac2e"
+      }
+    },
+    "audio": {
+      "seconds": 120,
+      "underruns": 8,
+      "concealed": 44,
+      "missing": 0,
+      "glitches": 0,
+      "repairs": 159,
+      "network_lost": 203,
+      "steady_underruns": 0,
+      "steady_glitches": 0
+    }
+  }
 }

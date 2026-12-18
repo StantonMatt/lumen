@@ -6,6 +6,17 @@ hardware comparison on trusted machines for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
+## Ten-second QUIC idle timeout
+
+This change affects gaps longer than the old three-second timeout. The
+longest scripted outage is 80 ms. For this release only, `idle_smoke`
+records the 1.2% Linux motion and synthetic audio checks. Its `matrix_build`
+identifies the earlier full measurement. The top-level `build` identifies
+the smoke build for the next comparison. CI checks both the full fingerprint
+and a separate digest of the exact smoke sources excluding the reporter
+itself. It rejects any change to the earlier matrix. The next full card
+replaces this temporary record.
+
 ## Release rule
 
 Compare every metric on every profile separately. The report shows median
