@@ -37,10 +37,10 @@ WORKLOADS = {"anim-cont": METRICS[:6] + ("motion_vmaf",), "static": ("static_vma
 JOBS = [(p, w) for p in PROFILES for w in ("anim-cont", "static", "text")] + [(p, "scroll") for p in SCROLL]
 
 
-def fingerprint(repo=Path("."), *, sources=SOURCES):
+def fingerprint(repo=Path(".")):
     digest = hashlib.sha256()
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others",
-                                     "--exclude-standard", "--", *sources], cwd=repo).split(b"\0")
+                                     "--exclude-standard", "--", *SOURCES], cwd=repo).split(b"\0")
     for name in sorted(filter(None, files)):
         path = repo / name.decode()
         if path.exists():
@@ -121,6 +121,10 @@ def presentation(updates, output, duration):
                 p50_ms=percentile(latencies, 50), p95_ms=percentile(latencies, 95))
 
 
+def latency_tails(profile):
+    return {f"over_{ms}ms_pct": (key, ms) for key, ms in SCROLL_LIMITS[profile].items() if key.endswith("_ms")}
+
+
 def read_video(folder, profile, workload, build):
     run = read_run(folder, profile, workload, build)
     quality = run["quality"]
@@ -128,8 +132,18 @@ def read_video(folder, profile, workload, build):
         row = presentation(frames(folder, run), (folder / "present.txt").read_text(), run["seconds"])
         row["motion_vmaf"] = quality["vmaf"]
     elif workload == "scroll":
+        from link import metrics
+        stats, decoded = metrics(folder, run["start_ns"], run["seconds"], scroll=True)
+        if (not decoded or stats["unmatched"] or len(decoded) != run["updates"]
+                or {str(k): v for k, v in stats["latency_ms"].items()} != run["latency_ms"]):
+            raise ValueError(f"scroll latency disagrees with trace in {folder}")
+        with (folder / "pattern.csv").open() as f:
+            commits = {int(r["seq"]): int(r["commit_ns"]) for r in csv.DictReader(f)}
+        delays = [ns - commits[seq] for seq, ns in decoded.items()]
         row = dict(updates_s=run["updates_per_s"], freeze_pct=run["stalled_pct"], vmaf=quality["vmaf"],
                    **{f"p{p}_ms": run["latency_ms"][p] for p in ("50", "95", "99")})
+        for tail, (_, ms) in latency_tails(profile).items():
+            row[tail] = 100 * sum(t > ms * 1_000_000 for t in delays) / len(delays)
     elif workload == "static":
         row = dict(static_vmaf=quality["vmaf"])
     else:
@@ -147,9 +161,14 @@ def rates(sound):
     return row
 
 
-def ambiguous(workload, pairs):
-    return any(paired([(a[k], b[k]) for a, b in pairs[:3]], k, scheduling=True)[2] == 2
-               for k in WORKLOADS[workload])
+def ambiguous(profile, workload, pairs):
+    first = pairs[:3]
+    metrics = list(WORKLOADS[workload])
+    if workload == "scroll":
+        for tail, (key, limit) in latency_tails(profile).items():
+            if all(median(row[key] for row in arm) > limit for arm in zip(*first)):
+                metrics.append(tail)
+    return any(paired([(a[k], b[k]) for a, b in first], k, scheduling=True)[2] == 2 for k in metrics)
 
 
 def matrices(runs, audio, arm, *, initial=False):
@@ -160,14 +179,17 @@ def matrices(runs, audio, arm, *, initial=False):
     for p, w in JOBS:
         key = f"{p}/{w}"
         pairs = runs[key]
-        expected = 1 if initial else 3 + (len(pairs) >= 3 and ambiguous(w, pairs))
+        expected = 1 if initial else 3 + (len(pairs) >= 3 and ambiguous(p, w, pairs))
         if len(pairs) != expected:
             raise ValueError(f"{key} requires exactly {expected} pairs")
+        fields = {*WORKLOADS[w], "queue_drops"}
+        if w == "scroll" and not initial:
+            fields.update(latency_tails(p))
         for pair in pairs:
             if len(pair) != (1 if initial else 2):
                 raise ValueError(f"incomplete {key} pair")
             for sample in pair:
-                if set(sample) != {*WORKLOADS[w], "queue_drops"} or type(sample["queue_drops"]) is not int:
+                if set(sample) != fields or type(sample["queue_drops"]) is not int:
                     raise ValueError(f"invalid {key} row")
                 validate_values(sample)
         row = scroll.setdefault(p, {}) if w == "scroll" else scores[p]
@@ -225,9 +247,8 @@ def targets(p, w, row):
     if row["queue_drops"]:
         yield "queue", "queue_drops"
     if w == "scroll":
-        for k, ceiling in SCROLL_LIMITS[p].items():
-            if row[k] > ceiling:
-                yield "scroll", k
+        if "freeze_pct" in SCROLL_LIMITS[p] and row["freeze_pct"] > SCROLL_LIMITS[p]["freeze_pct"]:
+            yield "scroll", "freeze_pct"
     elif w == "anim-cont" and p in FEC_LIMITS:
         max_freeze, min_fps = FEC_LIMITS[p]
         if row["freeze_pct"] > max_freeze:
@@ -240,29 +261,31 @@ def targets(p, w, row):
             yield "text", "500 ms deadline"
 
 
+def scroll_latency(profile, pairs):
+    for tail, (key, limit) in latency_tails(profile).items():
+        before, after = (median(row[key] for row in arm) for arm in zip(*pairs))
+        print(f"\n{profile} {key} · median {before:g} → {after:g} ms · limit {limit} ms")
+        print("\n|Pair|Base ms|Candidate ms|Base above limit (%)|Candidate above limit (%)|")
+        print("|---|---:|---:|---:|---:|")
+        for i, (a, b) in enumerate(pairs, 1):
+            print(f"|{i}|{a[key]}|{b[key]}|{a[tail]}|{b[tail]}|")
+        if after <= limit:
+            continue
+        if before <= limit:
+            yield f"{profile} scroll median {key}"
+        else:
+            # The paired comparison below always checks the percentile itself.
+            _, band, worse = paired([(a[tail], b[tail]) for a, b in pairs], tail)
+            print(f"\nBoth medians exceed the limit. The noise band for the share above it is {band:g} percentage "
+                  f"points. {worse} pairs exceeded the band in the wrong direction.")
+            if worse >= 3:
+                yield f"{profile} scroll {tail}"
+
+
 def evaluate(card, prior):
     check_build(card["build"])
     scores, scroll, goals = card["scores"], card["scroll"], set(card["goals"])
     changed = prior is not None and card != prior
-    if "idle_smoke" in card:
-        # Only the ten-second QUIC timeout build can carry the previous matrix.
-        # The full fingerprint above also covers this reporting code.
-        scope = fingerprint(sources=[s for s in SOURCES if s != "bench/scorecard.py"])
-        if scope != "16ad797793a0aa3849996405f171487b4faef39f42c5cec344e1d041371a6b5f":
-            raise ValueError("idle timeout smoke cannot qualify other media changes")
-        original = card.copy()
-        smoke = original.pop("idle_smoke")
-        original["build"] = smoke["matrix_build"]
-        if changed and original != prior:
-            raise ValueError("idle timeout release must preserve the entire previous card")
-        motion = smoke["motion"]
-        check_run(motion, "replay-1.2", "anim-cont", card["build"])
-        if motion["queue_drops"] or smoke["audio"] != card["audio"]["replay-1.2"]:
-            raise ValueError("idle timeout smoke failed")
-        print("## QUIC idle timeout · replay-1.2 smoke only")
-        print(f"Linux {motion['updates_per_s']:.2f} updates/s, zero queue drops, unchanged synthetic audio.")
-        print("The full matrix below is from the previous release.")
-        changed = False
     failures = set()
     if changed:
         check_build(card["base"], prior["build"]["source"])
@@ -291,10 +314,13 @@ def evaluate(card, prior):
     print(" · ".join(f"{scores[p]['concealed_or_missing_min'] - scores[p]['missing_min']:.3f}" for p in PROFILES))
     print("\n## Matched 5 Mbps scrolling to Linux NVDEC")
     compare(scroll, base_scroll if changed else None, SCROLL, SCROLL_METRICS)
+    if "runs" in card:
+        for p in SCROLL:
+            failures.update(scroll_latency(p, card["runs"][f"{p}/scroll"]))
     print(Path("bench/reference.md").read_text())
     print("## Release limits")
     print("Qualified areas", ", ".join(sorted(goals)) or "none yet")
-    print("Scroll p99 limits in ms are 50 steady, 55 Starlink and 160 slow. Every canonical trial must have zero queue drops.")
+    print("Scroll latency uses matched medians. Every canonical trial must have zero queue drops.")
     print("Report stress trials separately. Large gains may ship with targets open if all required limits and comparisons pass.")
     print("\nMotion limits include all scheduled outages. Each run must meet both limits once FEC qualifies.")
     for p, (freeze, fps) in FEC_LIMITS.items():
@@ -322,6 +348,8 @@ def evaluate(card, prior):
         print("|---|---|---|---:|---:|---|")
         for key, pairs in runs.items():
             for k in pairs[0][0]:
+                if k.startswith("over_"):
+                    continue  # Conditional comparison in scroll_latency.
                 delta, band, worse = paired([(a[k], b[k]) for a, b in pairs], k)
                 if k == "queue_drops":
                     result = "absolute limit"

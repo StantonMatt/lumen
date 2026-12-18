@@ -267,7 +267,7 @@ def stream(args, work, out, *, pattern_args=(), replay_loss=None, sample_all=Fal
         return start, trace
 
 
-def metrics(out, start, seconds, *, sparse=False):
+def metrics(out, start, seconds, *, sparse=False, scroll=False):
     end = start + seconds * 10**9
     with (out / "pattern.csv").open() as f:
         commits = {int(r["seq"]): int(r["commit_ns"]) for r in csv.DictReader(f)}
@@ -282,7 +282,11 @@ def metrics(out, start, seconds, *, sparse=False):
             if not start <= ns < end:
                 continue
             frames += 1
-            tag = seq * 900_000_000 if sparse else commits.get(seq, 0)
+            tag = commits.get(seq, 0)
+            if sparse:
+                tag = seq * 900_000_000
+            elif scroll:
+                tag = seq * 10**9 // 60
             if r["bc_ok"] != "1" or seq not in commits or tag // 1000 != int(r["bc_commit_ns"]) // 1000:
                 invalid += 1
                 continue
@@ -312,7 +316,8 @@ def page_reference(image, step):
 
 
 def quality(work, image, decodes, out):
-    return score_samples(work, page_reference(image, 8), samples(work, decodes), out)
+    # The 250 ms sampling gaps are not consecutive video frames.
+    return score_samples(work, page_reference(image, 8), samples(work, decodes), out, still=True)
 
 
 def samples(work, decodes):
@@ -342,7 +347,7 @@ def score_samples(work, reference, pairs, out, *, still=False):
     model = ["--model", "version=vmaf_v0.6.1:motion.motion_force_zero=true"] if still else []
     sp.run([VMAF, *model, "-q", "-r", ref, "-d", test, "-w", "1280", "-h", "512", "-p", "420", "-b", "8",
             "--threads", "4", "--feature", "psnr", "--feature", "float_ssim", "--json", "-o", scores],
-           check=True, timeout=120)
+           check=True, timeout=max(120, count / 15))
     avg = json.loads(scores.read_text())["pooled_metrics"]
     return dict(samples=count, **{k: avg[k]["mean"] for k in ("psnr_y", "float_ssim", "vmaf")})
 
@@ -376,7 +381,7 @@ def main():
         image = page()
         (work / "page").write_bytes(image.tobytes("raw", "BGRX"))
         start, trace = stream(args, work, out)
-        summary, decodes = metrics(out, start, args.seconds)
+        summary, decodes = metrics(out, start, args.seconds, scroll=True)
         summary.update(transport="native" if args.native else "moonlight",
                        profile=args.profile, kbps=args.kbps, seconds=args.seconds, start_ns=start,
                        sent_mbps=trace["tbf"]["bytes"] * 8 / args.seconds / 1e6,

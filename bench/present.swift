@@ -37,6 +37,10 @@ window.contentView!.layer!.addSublayer(layer)
 window.orderBack(nil)
 defer { window.orderOut(nil) }
 
+func visible() -> Bool {
+    window.isOnActiveSpace && window.occlusionState.contains(.visible)
+}
+
 let times = OSAllocatedUnfairLock(initialState: [Int: Double]())
 let start = CACurrentMediaTime() + 0.35
 func draw(_ index: Int) {
@@ -73,9 +77,13 @@ timer.setEventHandler {
 schedule()
 timer.resume()
 while CACurrentMediaTime() < start + arrivals.last! + 0.4 {
-    if !available() { exit(3) }
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+    // AppKit publishes the initial occlusion state during the warmup.
+    if !available() || (CACurrentMediaTime() >= start && !visible()) { exit(3) }
+    if let event = app.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.1), inMode: .default, dequeue: true) {
+        app.sendEvent(event)
+    }
 }
+guard visible() else { exit(3) }
 let result = times.withLock { $0 }
 guard delivered.count == arrivals.count else { exit(5) }
 for i in arrivals.indices { print(result[i] ?? -1, delivered[i]) }

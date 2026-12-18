@@ -9,6 +9,7 @@ import os
 import random
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess as sp
 import tempfile
@@ -70,16 +71,28 @@ def layers(work):
 
 
 STATIC_AT_MS = 800
+CROP_BYTES = 1280 * 512
+
+
+def crop_trace(work, out):
+    with (out / "frames.csv").open() as f:
+        frames = [(int(r["decode_done_ns"]), int(r["bc_seq"])) for r in csv.DictReader(f) if r["bc_ok"] == "1"]
+    if (work / "samples").stat().st_size != len(frames) * (4 + CROP_BYTES):
+        raise ValueError("scoring requires every decoded crop")
+    return frames
+
+
+def crop_at(stream, index, seq):
+    stream.seek(index * (4 + CROP_BYTES))
+    if int.from_bytes(stream.read(4), "little") != seq:
+        raise ValueError("sample and decoder trace disagree")
+    return stream.read(CROP_BYTES)
 
 
 def snapshots(work, out, start, seconds, *, history=False):
     """Return the visible crop at 800 ms, optionally with its history from the change."""
-    with (out / "frames.csv").open() as f:
-        frames = [(int(r["decode_done_ns"]), int(r["bc_seq"])) for r in csv.DictReader(f) if r["bc_ok"] == "1"]
+    frames = crop_trace(work, out)
     times = [t for t, _ in frames]
-    size = 1280 * 512
-    if (work / "samples").stat().st_size != len(frames) * (4 + size):
-        raise ValueError("static scoring requires every decoded crop")
     with (out / "pattern.csv").open() as f, (work / "samples").open("rb") as stream:
         for row in csv.DictReader(f):
             commit = int(row["commit_ns"])
@@ -91,10 +104,8 @@ def snapshots(work, out, start, seconds, *, history=False):
             if first < 0:
                 raise ValueError("no frame available after warmup")
             for index in range(first, bisect_right(times, at)):
-                stream.seek(index * (4 + size))
-                if int.from_bytes(stream.read(4), "little") != frames[index][1]:
-                    raise ValueError("sample and decoder trace disagree")
-                yield int(row["seq"]), max(0, times[index] - commit) / 1e6, stream.read(size)
+                crop = crop_at(stream, index, frames[index][1])
+                yield int(row["seq"]), max(0, times[index] - commit) / 1e6, crop
 
 
 def settled(work, out, start, seconds):
@@ -142,6 +153,41 @@ def text_quality(work, out, start, seconds, profile, image):
     return convergence(views.values(), 90 if profile.startswith("replay-") else 95)
 
 
+def animation_reference(work):
+    luma = (work / "luma").read_bytes()
+    if len(luma) != 22 * CROP_BYTES:
+        raise ValueError("incomplete reference frames")
+
+    def reference(seq):
+        phase = (seq - 1) % 44
+        offset = min(phase, 43 - phase) * CROP_BYTES
+        return luma[offset:offset + CROP_BYTES]
+
+    return reference
+
+
+def score_motion(outputs, runs):
+    # VMAF uses adjacent references. Match source order before scoring either arm.
+    indices = []
+    for out, run in zip(outputs, runs, strict=True):
+        start = run["start_ns"]
+        first = {}
+        for i, (t, seq) in enumerate(crop_trace(out, out)):
+            if start <= t < start + run["seconds"] * 10**9:
+                first.setdefault(seq, i)
+        if len(first) != run["updates"] or run["unmatched"]:
+            raise ValueError("inconsistent motion trace")
+        indices.append(first)
+    shared = sorted(indices[0].keys() & indices[1].keys())
+    if not shared:
+        raise ValueError("no common motion frames")
+    for out, run, first in zip(outputs, runs, indices, strict=True):
+        with tempfile.TemporaryDirectory(dir=out) as tmp, (out / "samples").open("rb") as stream:
+            pairs = ((seq, crop_at(stream, first[seq], seq)) for seq in shared)
+            quality = link.score_samples(Path(tmp), animation_reference(out), pairs, out)
+            run["quality"] = dict(quality, source_indices=shared)
+
+
 def trial(args, profile, out, sparse, *, text=False):
     # A long output path can exceed the UNIX socket limit for XDG_RUNTIME_DIR.
     link.SCRATCH.mkdir(parents=True, exist_ok=True)
@@ -156,13 +202,13 @@ def trial(args, profile, out, sparse, *, text=False):
             layers(work)
             pattern = ["--window", work / "window", work / "luma", "--mode", "sparse" if sparse else "continuous"]
         start, trace = link.stream(args, work, out, pattern_args=pattern, replay_loss=float(pct or 0),
-                                   sample_all=sparse)
+                                   sample_all=profile not in SCROLL)
         events = trace["events"]
         if any(a["applied_s"] >= b["target_s"] for a, b in zip(events, events[1:])):
             raise ValueError("a link change missed its entire scheduled interval")
         if "CUDA/NVDEC" not in (out / "probe.log").read_text():
             raise RuntimeError("no hardware decoder")
-        stats, decoded = link.metrics(out, start, args.seconds, sparse=sparse)
+        stats, decoded = link.metrics(out, start, args.seconds, sparse=sparse, scroll=profile in SCROLL)
         (out / "trace.json").write_text(json.dumps(trace, indent=2))
         stats.update(queue_drops=trace["tbf"]["drops"], start_ns=start, seconds=args.seconds, profile=profile, kbps=args.kbps)
         if profile in SCROLL:
@@ -170,21 +216,14 @@ def trial(args, profile, out, sparse, *, text=False):
         if text:
             quality = text_quality(work, out, start, args.seconds, profile, image)
             return dict(stats, workload="text", quality=quality, static_at_ms=500)
-        luma = (work / "luma").read_bytes()
-        size = 1280 * 512
-        if len(luma) != 22 * size:
-            raise ValueError("incomplete reference frames")
-
-        def reference(seq):
-            phase = (seq - 1) % 44
-            offset = min(phase, 43 - phase) * size
-            return luma[offset:offset + size]
-
-        pairs = settled(work, out, start, args.seconds) if sparse else link.samples(work, decoded)
-        quality = link.score_samples(work, reference, pairs, out, still=sparse)
         if sparse:
-            stats["static_at_ms"] = STATIC_AT_MS
-        return dict(stats, workload="static" if sparse else "anim-cont", quality=quality)
+            quality = link.score_samples(work, animation_reference(work), settled(work, out, start, args.seconds),
+                                         out, still=True)
+            return dict(stats, workload="static", quality=quality, static_at_ms=STATIC_AT_MS)
+        crop_trace(work, out)  # Reject truncated captures before saving the resume marker.
+        for name in ("samples", "luma"):
+            shutil.move(work / name, out / name)
+        return dict(stats, workload="anim-cont")
 
 
 def present(mac, motion, video):
@@ -305,38 +344,57 @@ def measure(directory, mac, base, goals):
         args.kbps, args.seconds = (5000, SCROLL[p]) if w == "scroll" else ("auto", 60)
         out = directory / p / w / f"{index}-{('base', 'candidate')[side]}"
         out.mkdir(parents=True, exist_ok=True)
-        marker = out / "summary.json"
-        presented = out / "present.txt"
-        if not marker.exists():
+        marker = out / ("capture.json" if w == "anim-cont" else "summary.json")
+        if not (out / "summary.json").exists() and not marker.exists():
             with lock.open("a") as fd:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 verify()
                 print(out, flush=True)
                 data = trial(args, p, out, w in ("static", "text"), text=w == "text")
                 data["build"] = stamp
-                check_run(data, p, w, stamp)
-                presented.unlink(missing_ok=True)
+                if w != "anim-cont":
+                    check_run(data, p, w, stamp)
+                elif data["unmatched"] or not data["updates"]:
+                    raise ValueError(f"invalid motion capture in {out}")
+                (out / "present.txt").unlink(missing_ok=True)
                 publish(marker, json.dumps(data, indent=2))
         return out
 
     def order(i):
         return i % 2, 1 - i % 2
 
+    def capture_pair(p, w, i):
+        outputs = [None, None]
+        for side in order(i):
+            outputs[side] = capture(p, w, i, side)
+        if w == "anim-cont":
+            # Keep both complete captures until both summaries have been published.
+            if not all((out / "summary.json").exists() for out in outputs):
+                runs = [json.loads((out / "capture.json").read_text()) for out in outputs]
+                score_motion(outputs, runs)
+                for out, run, stamp in zip(outputs, runs, stamps):
+                    check_run(run, p, w, stamp)
+                    publish(out / "summary.json", json.dumps(run, indent=2))
+            for out in outputs:
+                for name in ("samples", "luma", "capture.json"):
+                    (out / name).unlink(missing_ok=True)
+        return outputs
+
     # Keep Linux collection independent of the Mac's availability.
     for p, w in JOBS:
         for i in range(3):
-            for side in order(i):
-                capture(p, w, i, side)
+            capture_pair(p, w, i)
 
     runs = {}
     for p, w in JOBS:
         pairs = runs[f"{p}/{w}"] = []
         for i in range(4):
-            if i == 3 and not ambiguous(w, pairs):
+            if i == 3 and not ambiguous(p, w, pairs):
                 break
             pair = [None, None]
+            outputs = capture_pair(p, w, i)
             for side in order(i):
-                out = capture(p, w, i, side)
+                out = outputs[side]
                 stamp = stamps[side]
                 presented = out / "present.txt"
                 if w == "anim-cont" and not presented.exists():
