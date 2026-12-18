@@ -113,6 +113,12 @@ Protect the keys in `~/.local/state/lumen/native/`. Run `lumen unpair` on
 the running host to revoke the Mac and end any native stream or pending
 request. Moonlight pairings are separate. The host permits one stream across
 both clients. A paired Mac can replace its own stale connection.
+Both ends allow ten seconds of QUIC inactivity so a brief network outage
+can recover in the same session. The Mac keeps the last picture visible
+and sends keepalives at one-second intervals when idle. The session
+keeps the stream slot during an outage. Held keys can repeat until the
+release arrives or the session ends. Initial connection attempts to an
+unreachable host can now take up to five seconds.
 
 The native host streams the selected monitor at its current resolution and
 up to 60 Hz. The video budget starts at up to 5.5 Mbps, rises during
