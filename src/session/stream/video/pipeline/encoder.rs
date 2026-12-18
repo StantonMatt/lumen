@@ -16,13 +16,16 @@ use crate::session::stream::video::{VideoFormat, VideoStreamContext};
 pub(super) struct StreamEncoder {
 	encoder: Encoder,
 	max_bitrate: u32,
+	refine_bitrate: u32,
 	current_bitrate: u32,
 }
 
 impl StreamEncoder {
 	/// An encoder for the client's stream, with the settings for low latency.
-	pub fn new(context: &VideoContext, ctx: &VideoStreamContext) -> Result<Self, String> {
+	pub fn new(context: &VideoContext, ctx: &VideoStreamContext, native: bool) -> Result<Self, String> {
 		let max_bitrate = (ctx.bitrate as u64).clamp(1, u32::MAX as u64) as u32;
+		// Allow spaced static refinement repeats on native streams up to 2x ceiling (max 32 Mbps).
+		let refine_bitrate = max_bitrate.max(32_000_000.min(max_bitrate.saturating_mul(1 + u32::from(native))));
 		let config = match ctx.video_format {
 			VideoFormat::H264 => EncodeConfig::h264(ctx.width, ctx.height),
 			VideoFormat::Hevc => EncodeConfig::h265(ctx.width, ctx.height),
@@ -42,7 +45,9 @@ impl StreamEncoder {
 			},
 		})
 		// Keep the rate-control buffer to one frame interval.
-		.with_rate_control(RateControl::Cbr { bitrate: max_bitrate })
+		.with_rate_control(RateControl::Cbr {
+			bitrate: refine_bitrate,
+		})
 		.with_frame_rate(ctx.fps, 1)
 		.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
 		.with_max_reference_frames(ctx.max_reference_frames)
@@ -55,16 +60,20 @@ impl StreamEncoder {
 			.map(|encoder| Self {
 				encoder,
 				max_bitrate,
-				current_bitrate: max_bitrate,
+				refine_bitrate,
+				current_bitrate: refine_bitrate,
 			})
 			.map_err(|e| format!("Failed to create the {:?} encoder: {e}", ctx.video_format))
 	}
 
-	/// Update CBR bitrate in-session without forcing an IDR, clamped to the initial ceiling.
-	pub fn set_bitrate(&mut self, bitrate: u32) {
-		let br = bitrate.clamp(1, self.max_bitrate);
+	/// Update CBR bitrate in-session without forcing an IDR, clamped to normal or refine ceiling.
+	pub fn set_bitrate(&mut self, bitrate: u32, refine: bool) {
+		let ceiling = if refine { self.refine_bitrate } else { self.max_bitrate };
+		let br = bitrate.clamp(1, ceiling);
 		let min_step = (self.current_bitrate / 20).max(50_000);
-		if br == self.current_bitrate || (br != self.max_bitrate && br.abs_diff(self.current_bitrate) < min_step) {
+		if br == self.current_bitrate
+			|| (self.current_bitrate <= ceiling && br != ceiling && br.abs_diff(self.current_bitrate) < min_step)
+		{
 			return;
 		}
 		if let Err(e) = self.encoder.set_rate_control(RateControl::Cbr { bitrate: br }) {

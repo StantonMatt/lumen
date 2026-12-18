@@ -1,14 +1,37 @@
 import contextlib
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import io
 import unittest
+from unittest.mock import patch
 
-from scorecard import (JOBS, METRICS, PROFILES, SCROLL, WORKLOADS, ambiguous, compare, evaluate,
+from scorecard import (JOBS, METRICS, PROFILES, SCROLL, SCROLL_LIMITS, WORKLOADS, ambiguous, compare, evaluate,
                        fingerprint, matrices, paired, presentation, validate)
 
 
 class Scorecard(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires an awake Mac with Metal")
+    def test_hidden_replay_window_interrupts_measurement(self):
+        # Hide the driver's own window between two submissions.
+        hide = """
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            guard visible(), !delivered.isEmpty else { exit(7) }
+            window.orderOut(nil)
+            FileHandle.standardError.write(Data("window hidden".utf8))
+        }
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "main.swift"
+            source.write_text(hide + Path(__file__).with_name("present.swift").read_text())
+            binary = source.with_suffix("")
+            subprocess.run(["xcrun", "swiftc", source, "-o", binary], check=True, timeout=60)
+            run = subprocess.run([binary], input="0.01\n1.5\n", text=True, capture_output=True, timeout=10)
+            self.assertIn("window hidden", run.stderr)
+            self.assertEqual(run.returncode, 3)
+            self.assertEqual(run.stdout, "")
+
     def test_display_gaps_include_skips_and_window_edges(self):
         updates = [(0.10, 0.07), (0.15, 0.12), (0.16, 0.13), (0.17, 0.14)]
         # One skipped drawable and two callbacks delivered out of order.
@@ -23,6 +46,49 @@ class Scorecard(unittest.TestCase):
         for bad in ["0.12 0.1", "0.12 0.1\n" * 4, "0 0.1\n0 0.15\n0 0.16\n0 0.17"]:
             with self.assertRaises(ValueError):
                 presentation(updates, bad, 1)
+
+    def test_motion_aa_with_offset_sample_clocks(self):
+        import measure
+
+        # One LAN trace in ms. The two sample clocks start on different warmup frames.
+        times = [-99, -22, 10, 26, 43, 58, 73, 93, 111, 129, 149, 167, 188, 207, 225, 242, 261, 278, 295]
+        seqs = [189, 193, *range(195, 203), *range(204, 213)]
+        pixels = {seq: 55 if seq == 209 else 80 for seq in seqs}
+
+        def score(work, reference, samples, out):
+            values = [crop[0] for _, crop in samples]
+            return dict(samples=len(values), vmaf=sum(values) / len(values))
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(measure.link, "score_samples", score):
+            outputs = [Path(folder) / name for name in ("a", "b")]
+            runs, old = [], []
+            for offset, out in enumerate(outputs):
+                out.mkdir()
+                with (out / "luma").open("wb") as f:
+                    f.truncate(22 * measure.CROP_BYTES)
+                with (out / "frames.csv").open("w") as log, (out / "samples").open("wb") as samples:
+                    log.write("decode_done_ns,bc_seq,bc_ok\n")
+                    for t, seq in zip(times[offset:], seqs[offset:]):
+                        log.write(f"{(t+100)*1000000},{seq},1\n")
+                        samples.write(seq.to_bytes(4, "little") + bytes([pixels[seq]]) * measure.CROP_BYTES)
+                # The old 250 ms clock picked one different phase in each arm.
+                old.append(next(pixels[s] for t, s in zip(times, seqs) if t >= times[offset] + 250))
+                runs.append(dict(start_ns=100000000, seconds=0.3, unmatched=0, updates=len(seqs)-2))
+            self.assertEqual(paired([old] * 3, "motion_vmaf")[2], 3)
+            measure.score_motion(outputs, runs)
+            rows = []
+            for out, run in zip(outputs, runs):
+                self.assertEqual(run["quality"]["source_indices"], seqs[2:])
+                updates = [(t / 1000, (t-20) / 1000) for t in times[2:]]
+                result = presentation(updates, "".join(f"{t} {t}\n" for t, _ in updates), run["seconds"])
+                rows.append(dict(result, motion_vmaf=run["quality"]["vmaf"]))
+            for key in WORKLOADS["anim-cont"]:
+                self.assertEqual(paired([(rows[0][key], rows[1][key])] * 3, key)[2], 0, key)
+            # An arm missing an update must also remove that source index from the other arm.
+            runs[1].update(seconds=0.29, updates=len(seqs)-3)
+            measure.score_motion(outputs, runs)
+            for run in runs:
+                self.assertEqual(run["quality"]["source_indices"], seqs[2:-1])
 
     def test_static_quality_uses_the_image_still_visible_after_refinement(self):
         from measure import settled
@@ -103,6 +169,8 @@ class Scorecard(unittest.TestCase):
         for p, w in JOBS:
             row = dict.fromkeys(WORKLOADS[w], 10)
             row.update(queue_drops=0, **({"freeze_pct": 0, "p99_ms": 50} if p in SCROLL else {}))
+            if w == "scroll":
+                row.update({f"over_{ms}ms_pct": 0 for k, ms in SCROLL_LIMITS[p].items() if k.endswith("_ms")})
             if w == "anim-cont" and p in replay_limits:
                 row["freeze_pct"], row["presented_fps"] = replay_limits[p]
             runs[f"{p}/{w}"] = [[row.copy(), row.copy()] for _ in range(3)]
@@ -158,19 +226,50 @@ class Scorecard(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "removed limit"):
             failures()
         prior["goals"] = []
-        for p, k, bad in (("steady", "p99_ms", 50.001), ("starlink", "p99_ms", 55.001), ("slow", "p99_ms", 160.001),
-                          ("starlink", "p95_ms", 46.001), ("starlink", "freeze_pct", 1.051), ("slow", "queue_drops", 1)):
+        for p, k, bad in (("starlink", "freeze_pct", 1.051), ("slow", "freeze_pct", 1.101), ("slow", "queue_drops", 1)):
             row = runs[f"{p}/scroll"][0][1]
             old, row[k] = row[k], bad
             self.assertIn(f"{p} scroll run 1 {k}", failures())
             row[k] = old
+        for p, k in [("steady", "p99_ms"), ("starlink", "p95_ms"), ("slow", "p95_ms"), ("slow", "p99_ms")]:
+            ceiling = SCROLL_LIMITS[p][k]
+            tail = f"over_{ceiling}ms_pct"
+            saved = runs[f"{p}/scroll"]
+            pairs = runs[f"{p}/scroll"] = [[a.copy(), b.copy()] for a, b in saved]
+            for a, b in pairs:
+                if k == "p95_ms":
+                    a["p99_ms"] = b["p99_ms"] = ceiling + 8
+                a[k] = b[k] = ceiling
+                a[tail] = b[tail] = 1
+            pairs[0][1][k] += 6
+            self.assertFalse(failures())  # A single miss leaves the median on the limit.
+            for a, b in pairs:
+                b[k] = ceiling + 1
+            self.assertIn(f"{p} scroll median {k}", failures())
+            for a, b in pairs:
+                a[k] = ceiling + 0.5
+            self.assertFalse(failures())  # Both medians miss, small change.
+            for a, b in pairs:
+                b[tail] = 2
+            self.assertIn(f"{p} scroll {tail}", failures())
+            pairs[2][1][tail] = 1
+            with self.assertRaisesRegex(ValueError, "exactly 4"):
+                failures()  # Only the share above the limit triggers a fourth pair.
+            pairs.append(pairs[0])
+            self.assertIn(f"{p} scroll {tail}", failures())
+            pairs.pop()
+            for a, b in pairs:
+                b[tail] = a[tail]
+                b[k] += 6
+            self.assertIn(f"{p}/scroll {k}", failures())
+            runs[f"{p}/scroll"] = saved
         pairs = runs["lan/static"]
         for (a, b), value in zip(pairs, (8, 10, 12)):
             a["static_vmaf"], b["static_vmaf"] = value, value - 0.1
         self.assertFalse(failures())
         for (a, b), value in zip(pairs, (8, 8, 10)):
             a["static_vmaf"], b["static_vmaf"] = 10, value
-        self.assertTrue(ambiguous("static", pairs))
+        self.assertTrue(ambiguous("lan", "static", pairs))
         with self.assertRaisesRegex(ValueError, "exactly 4"):
             failures()
         pairs.append(pairs[0])

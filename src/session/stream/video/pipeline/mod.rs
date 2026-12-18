@@ -7,6 +7,7 @@
 
 mod adaptive;
 mod encoder;
+mod fec;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -51,9 +52,11 @@ pub(crate) enum Command {
 	Sent,
 	/// One follow-up after damage stops lets Moonlight detect a missing final frame.
 	Idle,
+	/// Progressive static refinement repeat for native streams when spare bandwidth is available.
+	Refine,
 	/// ENet peer RTT estimate and smoothed RTT in milliseconds.
 	Rtt(Option<u32>, u32),
-	Path(u32, u32),
+	Path(u32, u32, bool),
 	/// End the stream.
 	Stop,
 }
@@ -87,6 +90,9 @@ struct Submitted {
 	/// When it was submitted to the encoder.
 	submitted_at: Instant,
 	arm_refresh: bool,
+	refine: bool,
+	burst: bool,
+	budget: usize,
 	base: u32,
 	future: EncodeFuture,
 }
@@ -123,8 +129,8 @@ pub(super) fn run(
 		.map_err(|e| format!("Failed to start the send thread: {e}"))?;
 
 	let context = crate::gpu::video_context(encoder::codec(ctx.video_format))?;
-	let mut encoder = StreamEncoder::new(&context, &ctx)?;
-	encoder.set_bitrate(initial_bitrate);
+	let mut encoder = StreamEncoder::new(&context, &ctx, telemetry.is_some())?;
+	encoder.set_bitrate(initial_bitrate, false);
 	if let Some(t) = &telemetry {
 		t.sync_rate(lock_rate(&adaptive).snapshot());
 		t.encoder.store(u64::from(encoder.current_bitrate()), Ordering::Relaxed);
@@ -140,6 +146,7 @@ pub(super) fn run(
 
 	let encoding = Encoding {
 		imports: HashMap::new(),
+		fps: ctx.fps,
 		encoder,
 		context,
 		frames: frames_tx,
@@ -150,6 +157,7 @@ pub(super) fn run(
 		owes_frame: false,
 		submitted_count: 0,
 		last_invalidation: None,
+		last_capture: None,
 	};
 	let result = capture::run(&screencast, ctx.fps, &modifiers, commands_rx, encoding);
 	drop(screencast);
@@ -166,6 +174,7 @@ struct Encoding {
 	/// read them.
 	imports: HashMap<usize, DmaBufImage>,
 	encoder: StreamEncoder,
+	fps: u32,
 	context: VideoContext,
 	frames: mpsc::SyncSender<Submitted>,
 	/// Frames submitted but not sent yet.
@@ -181,11 +190,13 @@ struct Encoding {
 	submitted_count: u64,
 	/// The last invalidation answered, for `covered_by`.
 	last_invalidation: Option<(u64, u64)>,
+	/// Timestamp of the last real captured frame, to gate idle-resume bursts and static RFI.
+	last_capture: Option<Instant>,
 }
 
 impl Encoding {
 	/// Only capture increments the count, so a free slot guarantees a non-blocking send.
-	fn send(&mut self, captured_at: Instant, future: EncodeFuture, arm_refresh: bool) {
+	fn send(&mut self, captured_at: Instant, future: EncodeFuture, [arm_refresh, refine, burst]: [bool; 3]) {
 		self.in_flight += 1;
 		let base = match self.last_invalidation {
 			Some((lost, answer)) if answer == self.submitted_count => lost,
@@ -197,6 +208,9 @@ impl Encoding {
 			captured_at,
 			submitted_at: Instant::now(),
 			arm_refresh,
+			refine,
+			burst,
+			budget: (self.encoder.current_bitrate() / 8 / self.fps) as usize,
 			base,
 			future,
 		};
@@ -215,9 +229,9 @@ impl Encoding {
 		}
 	}
 
-	fn set_bitrate(&mut self, bps: u32) {
-		self.encoder.set_bitrate(bps);
-		if let Some(t) = &self.telemetry {
+	fn set_bitrate(&mut self, bps: u32, refine: bool) {
+		self.encoder.set_bitrate(bps, refine);
+		if !refine && let Some(t) = &self.telemetry {
 			t.encoder
 				.store(u64::from(self.encoder.current_bitrate()), Ordering::Relaxed);
 		}
@@ -229,11 +243,10 @@ impl Encoding {
 		rate
 	}
 
-	fn repeat(&mut self, arm_refresh: bool) {
-		let bitrate = self.rate_ready(Instant::now()).encoder_bps();
-		self.set_bitrate(bitrate);
+	fn repeat(&mut self, captured_at: Instant, arm_refresh: bool, refine: bool, bps: u32) {
+		self.set_bitrate(bps, refine);
 		match self.encoder.repeat() {
-			Ok(future) => self.send(Instant::now(), future, arm_refresh),
+			Ok(future) => self.send(captured_at, future, [arm_refresh, refine, false]),
 			Err(e) => self.failed("Failed to encode the last frame again", e),
 		}
 	}
@@ -253,7 +266,10 @@ impl capture::Handler for Encoding {
 
 	fn frame(&mut self, buffer: &Buffer) -> bool {
 		let now = Instant::now();
-		let bitrate = {
+		let idle_gap = self
+			.last_capture
+			.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(150));
+		let (bitrate, burst_bps) = {
 			let rate = self.rate_ready(now);
 			if self.in_flight >= QUEUE_CAPACITY
 				|| (!self.owes_frame
@@ -261,9 +277,12 @@ impl capture::Handler for Encoding {
 			{
 				return false;
 			}
-			rate.frame_encoder_bps(self.in_flight, now)
+			let burst = (idle_gap && self.in_flight == 0 && !self.owes_frame)
+				.then(|| rate.idle_burst_bps(now))
+				.flatten();
+			(rate.frame_encoder_bps(self.in_flight, now), burst)
 		};
-		self.set_bitrate(bitrate);
+		self.set_bitrate(burst_bps.unwrap_or(bitrate), burst_bps.is_some());
 		let image = match self.imports.entry(buffer.key()) {
 			Entry::Occupied(entry) => entry.into_mut(),
 			Entry::Vacant(entry) => match self.encoder.import(buffer) {
@@ -283,7 +302,10 @@ impl capture::Handler for Encoding {
 			tracing::warn!("{e}");
 		}
 		match submitted {
-			Ok(future) => self.send(buffer.captured_at, future, true),
+			Ok(future) => {
+				self.last_capture = Some(buffer.captured_at);
+				self.send(buffer.captured_at, future, [true, false, burst_bps.is_some()]);
+			},
 			Err(e) => self.failed("Failed to encode a frame", e),
 		}
 		true
@@ -303,12 +325,25 @@ impl capture::Handler for Encoding {
 			Command::Sent => self.in_flight -= 1,
 			Command::Idle => {
 				if self.in_flight == 0 && !pending {
-					self.repeat(false);
+					let now = Instant::now();
+					let bps = self.rate_ready(now).encoder_bps();
+					self.repeat(now, false, false, bps);
 				}
 				return true;
 			},
-			Command::Path(rtt, queue) => {
+			Command::Refine => {
+				if self.in_flight == 0 && !pending && !self.owes_frame {
+					let now = Instant::now();
+					let bps = self.rate_ready(now).refine_encoder_bps(now);
+					if let Some(bps) = bps {
+						self.repeat(now, false, true, bps);
+					}
+				}
+				return true;
+			},
+			Command::Path(rtt, queue, fec) => {
 				let mut rate = lock_rate(&self.adaptive);
+				rate.peer_fec = fec;
 				rate.report_path(rtt, queue, Instant::now());
 				if let Some(t) = &self.telemetry {
 					t.sync_rate(rate.snapshot());
@@ -326,11 +361,17 @@ impl capture::Handler for Encoding {
 			Command::Invalidate(first, last) => {
 				let first = u64::from(first.max(1)) - 1;
 				let last = u64::from(last.max(1)) - 1;
+				let now = Instant::now();
 				if covered_by(self.last_invalidation, first, last) {
+					lock_rate(&self.adaptive).note_invalidation(now, true);
 					return true;
 				}
 				tracing::debug!("Reference frame invalidation requested from display order {first}");
-				lock_rate(&self.adaptive).report_frame_loss(Instant::now());
+				{
+					let mut rate = lock_rate(&self.adaptive);
+					rate.report_frame_loss(now);
+					rate.note_invalidation(now, false);
+				}
 				if let Some(t) = &self.telemetry {
 					t.invalidations.fetch_add(1, Ordering::Relaxed);
 				}
@@ -342,7 +383,15 @@ impl capture::Handler for Encoding {
 			},
 		}
 		if self.owes_frame && !pending && self.submitted_count > 0 && self.in_flight < QUEUE_CAPACITY {
-			self.repeat(true);
+			let now = Instant::now();
+			let cap = self.last_capture.filter(|_| self.telemetry.is_some());
+			let (normal, rfi) = {
+				let r = self.rate_ready(now);
+				let idle = cap.filter(|&t| now.saturating_duration_since(t) >= REFINE_START);
+				(r.encoder_bps(), idle.and_then(|_| r.refine_encoder_bps(now)))
+			};
+			let (bps, refine) = rfi.map_or((normal, false), |b| (b, true));
+			self.repeat(cap.unwrap_or(now), true, refine, bps);
 		}
 		true
 	}
@@ -393,23 +442,25 @@ fn run_sender(
 	let mut pace_clock = Instant::now();
 	let mut stats = Stats::default();
 
-	let mut refresh = false;
+	let (mut refresh, mut static_refine) = (false, StaticRefine::new(Instant::now()));
 	loop {
-		// Allow the last picture to arrive and its ACK to return, even on long RTT paths.
-		let pending = native.as_ref().filter(|n| n.ack() < frame_number);
-		let frame = if refresh || pending.is_some() {
-			let idle = Duration::from_millis(120);
-			let wait = pending.map_or(idle, |n| idle.max(2 * n.connection.rtt()));
-			match frames.recv_timeout(wait) {
+		let deadline = match &native {
+			Some(sender) => static_refine.deadline(frame_number.saturating_sub(sender.ack())),
+			None if refresh => Some(Instant::now() + Duration::from_millis(120)),
+			None => None,
+		};
+		let frame = if let Some(at) = deadline {
+			match frames.recv_timeout(at.saturating_duration_since(Instant::now())) {
 				Ok(frame) => frame,
 				Err(mpsc::RecvTimeoutError::Timeout) => {
-					let command = match pending.map(Native::ack) {
-						Some(ack) if ack < frame_number => Command::Invalidate(ack + 1, frame_number),
-						_ if refresh => Command::Idle,
-						_ => continue,
+					let cmd = match &native {
+						Some(s) => static_refine.on_timeout(s.ack(), frame_number, Instant::now()),
+						None => {
+							refresh = false;
+							Some(Command::Idle)
+						},
 					};
-					let _ = commands.send(command);
-					refresh = false;
+					let _ = cmd.map(|c| commands.send(c));
 					continue;
 				},
 				Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -429,6 +480,7 @@ fn run_sender(
 				// Its number is used, so that frame numbers keep matching display orders.
 				tracing::warn!("Failed to read back an encoded frame: {e}; requesting IDR");
 				frame_number += 1;
+				static_refine.await_recovery(Instant::now());
 				let _ = commands.send(Command::Idr { client: false });
 				continue;
 			},
@@ -443,22 +495,33 @@ fn run_sender(
 			if packet.key_frame {
 				t.keyframes.fetch_add(1, Ordering::Relaxed);
 			}
+			let base = if packet.key_frame { 0 } else { frame.base };
 			let picture = lumen_protocol::media::Picture {
 				id: frame_number,
-				base: if packet.key_frame { 0 } else { frame.base },
+				base,
 				data: &packet.data,
 				sent_ms: epoch.get_or_insert(encoded_at).elapsed().as_millis() as u32,
 			};
 			sender.sent.store(frame_number, Ordering::Relaxed);
-			match sender.transmit(picture, &adaptive) {
-				Ok(()) => &t.sent,
-				Err(e) if e.kind() == std::io::ErrorKind::TimedOut => &t.timeouts,
+			let sent_ok = match sender.transmit(picture, (frame.refine, frame.burst), &adaptive) {
+				Ok(()) => true,
+				Err(e) if e.kind() == std::io::ErrorKind::TimedOut => false,
 				Err(_) => {
 					let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 					break;
 				},
-			}
-			.fetch_add(1, Ordering::Relaxed);
+			};
+			if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
+			let now = Instant::now();
+			let pr = (lock_rate(&adaptive).pace_wait(now), sender.connection.rtt());
+			static_refine.on_frame(
+				(frame.refine, frame.arm_refresh),
+				(packet.data.len(), frame.budget),
+				sent_ok,
+				(base != frame_number - 1).then_some(frame_number),
+				pr,
+				(frame.captured_at, now),
+			);
 		} else if let Some((socket, packetizer)) = &mut moonlight {
 			// Clients take the RTP timestamp (90 kHz) as the frame's presentation time. A re-encoded
 			// frame is stamped when it is encoded, which can be later than a queued frame's capture.
@@ -519,6 +582,15 @@ fn run_sender(
 			packet.key_frame,
 		);
 	}
+	if native.is_some() {
+		let (f, ratio) = lock_rate(&adaptive).fec_telemetry();
+		let ovh_pm = f.parity_wire.saturating_mul(1000).checked_div(f.data_wire).unwrap_or(0);
+		tracing::info!(
+			target: "lumen::native",
+			"Native FEC summary: planned frames={} protected={} data_pkts={} parity_pkts={} data_wire={} parity_wire={} ovh_pm={} ratio={ratio:.3} headroom_waits={} (completed sends) blackouts={}",
+			f.frames, f.protected, f.data_pkts, f.parity_pkts, f.data_wire, f.parity_wire, ovh_pm, f.headroom_waits, f.blackouts
+		);
+	}
 	tracing::debug!("Video send thread stopped.");
 }
 
@@ -527,31 +599,67 @@ impl Native {
 		self.decoded.load(Ordering::Relaxed)
 	}
 
-	fn transmit(&self, picture: lumen_protocol::media::Picture<'_>, rate: &Mutex<AdaptiveRate>) -> std::io::Result<()> {
+	fn transmit(
+		&self,
+		mut picture: lumen_protocol::media::Picture<'_>,
+		(refine, burst): (bool, bool),
+		rate: &Mutex<AdaptiveRate>,
+	) -> std::io::Result<()> {
 		let mtu = self
 			.connection
 			.max_datagram_size()
 			.filter(|size| *size >= 600)
 			.ok_or(std::io::ErrorKind::Unsupported)?;
-		let now = Instant::now();
-		let (bytes, is_key) = (picture.wire_size(mtu), picture.base == 0);
-		let pace = {
+		let (now, is_key) = (Instant::now(), picture.base == 0);
+		let recovery = is_key || picture.base != picture.id - 1;
+		let path = self.connection.stats().path;
+		let (parity, bytes, pace, delay) = {
 			let mut rate = lock_rate(rate);
-			let plan = rate.on_frame_packetized(bytes, is_key || picture.base != picture.id - 1, now);
-			let tight = is_key || rate.congested_burst(now) || picture.id <= 30;
-			let burst = if tight { 4_800 } else { 9_600 };
+			let used_burst = burst && rate.consume_idle_burst(picture.data.len(), now);
+			let stats = [path.sent_packets, path.lost_packets, path.congestion_events];
+			let (parity, bytes, plan) = rate.plan_native_frame(
+				(picture.data_shards(mtu), picture.wire_size(mtu)),
+				|m| picture.wire_size_with_parity(mtu, m),
+				(recovery, refine || used_burst),
+				stats,
+				now,
+			);
+			let tight = is_key
+				|| ((refine || used_burst) && path.rtt > Duration::from_millis(8))
+				|| rate.congested_burst(now)
+				|| picture.id <= 30;
+			let burst = if tight { 4_800 } else { 8_400 };
 			self.telemetry.sync_rate(rate.snapshot());
+			let delay = plan
+				.filter(|_| bytes > 8_000)
+				.map_or(Duration::ZERO, |(_, at)| at.saturating_duration_since(now))
+				.min(Duration::from_millis(45));
 			// The first keyframe already has a bounded QUIC window and no earlier media to protect.
-			plan.filter(|_| picture.id > 1)
-				.map(|(bps, _)| (if is_key { bps.max(1_000_000) } else { bps }, burst))
+			let pace = plan
+				.filter(|_| picture.id > 1)
+				.map(|(bps, _)| (if is_key { bps.max(1_000_000) } else { bps }, burst));
+			(parity, bytes, pace, delay)
 		};
 		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));
-		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (45, 45, 220) };
-		let wait = (pace_ms + pad).clamp(lo, hi);
-		self.runtime.block_on(async {
-			let send = picture.send_paced(&self.connection, mtu, pace, self.audio);
-			tokio::time::timeout(Duration::from_millis(wait), send).await?
-		})
+		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
+		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
+		let waits = self.runtime.block_on(async {
+			tokio::time::timeout(Duration::from_millis(wait), async {
+				if delay >= Duration::from_millis(1) {
+					let t0 = Instant::now();
+					tokio::time::sleep(delay).await;
+					picture.sent_ms = picture.sent_ms.wrapping_add(t0.elapsed().as_millis() as u32);
+				}
+				picture
+					.send_paced_fec(&self.connection, mtu, parity, pace, self.datagram_capacity, self.audio)
+					.await
+			})
+			.await?
+		})?;
+		if waits > 0 {
+			lock_rate(rate).note_headroom_waits(waits);
+		}
+		Ok(())
 	}
 }
 
@@ -602,9 +710,115 @@ impl Stats {
 	}
 }
 
+const REFINE_START: Duration = Duration::from_millis(40);
+const REFINE_DONE_BYTES: usize = 4_096;
+
+/// Progressive static convergence schedule and ACK timeout tracker for native streams.
+struct StaticRefine {
+	step: u8,
+	due: Instant,
+	stop_at: Instant,
+	ack_due: Instant,
+	// Skip invalidated frames only for refinement. Retries still use the actual ACK.
+	ack_floor: u32,
+	last_cap: Option<Instant>,
+	start: Duration,
+}
+
+impl StaticRefine {
+	fn new(now: Instant) -> Self {
+		Self {
+			step: 0,
+			due: now,
+			stop_at: now,
+			ack_due: now,
+			ack_floor: 0,
+			last_cap: None,
+			start: REFINE_START,
+		}
+	}
+
+	fn on_frame(
+		&mut self,
+		(refine, arm): (bool, bool),
+		(bytes, budget): (usize, usize),
+		sent_ok: bool,
+		recovery: Option<u32>,
+		(pace, rtt): (Duration, Duration),
+		(cap, now): (Instant, Instant),
+	) {
+		if sent_ok && let Some(id) = recovery {
+			self.ack_floor = id.saturating_sub(1);
+		}
+		// A recovery reuses the capture timestamp and must not change the measured cadence.
+		if arm
+			&& let Some(prev) = self.last_cap.replace(cap)
+			&& cap > prev
+		{
+			let (gap, ms) = (cap.saturating_duration_since(prev), Duration::from_millis);
+			let target = if gap <= ms(85) {
+				(gap + ms(20)).max(REFINE_START)
+			} else {
+				REFINE_START
+			};
+			self.start = if gap >= ms(150) || target >= self.start {
+				target
+			} else {
+				self.start.saturating_sub(ms(4)).max(target)
+			};
+		}
+		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
+		let wait = pace.max(Duration::from_millis(4));
+		let stop = if arm {
+			cap + Duration::from_millis(500)
+		} else {
+			self.stop_at
+		};
+		let done = REFINE_DONE_BYTES.min(budget / 4);
+		let cont = sent_ok && now < stop && (arm || (refine && self.step < 8)) && !(refine && bytes <= done);
+		if !cont {
+			self.step = 0;
+		} else if arm {
+			(self.step, self.due, self.stop_at) = (1, (cap + self.start).max(now + wait), stop);
+		} else {
+			(self.step, self.due) = (self.step + 1, now + wait);
+		}
+	}
+
+	fn deadline(&self, unacked: u32) -> Option<Instant> {
+		let ack = (unacked > 0).then_some(self.ack_due);
+		ack.into_iter().chain((self.step > 0).then_some(self.due)).min()
+	}
+
+	fn await_recovery(&mut self, now: Instant) {
+		self.step = 0;
+		self.ack_due = now + Duration::from_millis(120);
+	}
+
+	fn on_timeout(&mut self, ack: u32, frame_number: u32, now: Instant) -> Option<Command> {
+		let unacked = frame_number.saturating_sub(ack);
+		if unacked > 0 && now >= self.ack_due {
+			self.await_recovery(now);
+			return Some(Command::Invalidate(ack + 1, frame_number));
+		}
+		if self.step > 0 && now >= self.due {
+			if now >= self.stop_at {
+				self.step = 0;
+			} else {
+				let inflight = frame_number.saturating_sub(ack.max(self.ack_floor));
+				let cap = if ack < self.ack_floor { 2 } else { 3 };
+				self.due = now + Duration::from_millis(if inflight > cap { 16 } else { 20 });
+				return (inflight <= cap).then_some(Command::Refine);
+			}
+		}
+		None
+	}
+}
+
 #[cfg(test)]
 mod tests {
-	use super::covered_by;
+	use super::{Command, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by};
+	use std::time::{Duration, Instant};
 
 	#[test]
 	fn covered_by_skips_only_repeats_of_the_answered_loss() {
@@ -617,5 +831,87 @@ mod tests {
 		// Loss from before the answered one.
 		assert!(!covered_by(answered, 8, 9));
 		assert!(!covered_by(None, 1, 2));
+	}
+
+	#[test]
+	fn static_refine_converges_yields_to_motion_polls_unacked_and_preserves_rfi() {
+		let (mut t, ms) = (Instant::now(), Duration::from_millis);
+		let mut r = StaticRefine::new(t);
+		let timing = (Duration::ZERO, ms(30));
+		for _ in 0..8 {
+			r.on_frame((false, true), (12_000, 32_000), true, None, timing, (t, t));
+			t += ms(16);
+			assert!(r.on_timeout(10, 10, t).is_none());
+		}
+		t += REFINE_START;
+		assert!(matches!(r.on_timeout(10, 10, t), Some(Command::Refine)));
+		r.on_frame((true, false), (24_000, 32_000), true, None, (ms(20), ms(30)), (t, t));
+		// Handover backlog (unacked > 3) polls in 16 ms steps rather than sleeping 120 ms ack_due.
+		assert_eq!(r.deadline(4), Some(t + ms(20)));
+		assert!(r.on_timeout(6, 10, t + ms(20)).is_none());
+		assert_eq!(r.deadline(4), Some(t + ms(36)));
+		assert!(matches!(r.on_timeout(10, 10, t + ms(36)), Some(Command::Refine)));
+		// Static RFI preserves capture anchor and lets up to 2 post-recovery refines pipeline before ACK.
+		let (cap, rec) = (t, (ms(10), ms(30)));
+		let rfi = |r: &mut StaticRefine, a, id, dt| {
+			r.on_frame((true, a), (20_000, 32_000), true, id, rec, (cap, cap + ms(dt)))
+		};
+		rfi(&mut r, true, Some(11), 250);
+		assert_eq!(r.deadline(5), Some(cap + ms(260)));
+		assert!(matches!(r.on_timeout(6, 11, cap + ms(260)), Some(Command::Refine)));
+		rfi(&mut r, false, None, 280);
+		assert!(matches!(r.on_timeout(6, 12, cap + ms(290)), Some(Command::Refine)));
+		assert!(r.on_timeout(6, 13, cap + ms(310)).is_none());
+		assert!(matches!(
+			r.on_timeout(6, 13, cap + ms(405)),
+			Some(Command::Invalidate(7, 13))
+		));
+		rfi(&mut r, true, Some(14), 420);
+		assert!(r.on_timeout(14, 14, cap + ms(510)).is_none() && r.deadline(0).is_none());
+		r.on_frame((false, true), (12_000, 32_000), true, None, timing, (t, t));
+		r.on_frame((true, false), (REFINE_DONE_BYTES, 32_000), true, None, timing, (t, t));
+		assert!(r.deadline(0).is_none());
+		assert!(matches!(
+			r.on_timeout(8, 12, t + ms(130)),
+			Some(Command::Invalidate(9, 12))
+		));
+		// A failed readback already requested an IDR. Give it time to arrive.
+		r.await_recovery(t + ms(500));
+		assert!(r.on_timeout(12, 13, t + ms(500)).is_none());
+		assert_eq!(r.deadline(1), Some(t + ms(620)));
+	}
+
+	#[test]
+	fn refinement_yields_to_20_and_24_hz_then_resets_after_idle() {
+		let ms = Duration::from_millis;
+		for gaps in [[50, 50, 50, 50], [33, 50, 33, 50]] {
+			let mut t = Instant::now();
+			let mut r = StaticRefine::new(t);
+			let capture = |r: &mut StaticRefine, t| {
+				r.on_frame((false, true), (12_000, 32_000), true, None, (ms(0), ms(20)), (t, t))
+			};
+			capture(&mut r, t);
+			for gap in gaps {
+				t += ms(gap);
+				capture(&mut r, t);
+				assert!(r.deadline(0).unwrap() > t + ms(50));
+			}
+			assert!(matches!(r.on_timeout(1, 1, t + ms(75)), Some(Command::Refine)));
+			t += ms(200);
+			capture(&mut r, t);
+			assert_eq!(r.deadline(0), Some(t + REFINE_START));
+		}
+	}
+
+	#[test]
+	fn convergence_scales_with_the_encoder_budget() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let mut r = StaticRefine::new(t);
+		let timing = (ms(15), ms(20));
+		r.on_frame((false, true), (2_000, 3_333), true, None, timing, (t, t));
+		for (bytes, at, more) in [(3_300, 40, true), (833, 60, false)] {
+			r.on_frame((true, false), (bytes, 3_333), true, None, timing, (t, t + ms(at)));
+			assert_eq!(r.deadline(0).is_some(), more);
+		}
 	}
 }

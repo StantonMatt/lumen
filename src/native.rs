@@ -236,7 +236,7 @@ async fn stream(
 	};
 	// Clipboard and cursor shapes are available only during interactive sessions.
 	let flags = u8::from(config.audio) | if config.input { 2 | 4 } else { 0 };
-	media::display(connection, width as u16, height as u16, flags).await?;
+	media::display(connection, width as u16, height as u16, flags | media::FEC).await?;
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
 	let (cursor, shapes) = watch::channel(None);
@@ -247,8 +247,8 @@ async fn stream(
 		decoded: decoded.clone(),
 		telemetry,
 		runtime: tokio::runtime::Handle::current(),
-		// Nothing is queued yet.
-		audio: config.audio.then(|| connection.datagram_send_buffer_space()),
+		audio: config.audio,
+		datagram_capacity: connection.datagram_send_buffer_space(),
 	};
 	let video = video::start(
 		config.output.clone(),
@@ -325,7 +325,7 @@ async fn stream(
 					let rtt = connection.rtt().as_millis() as u32;
 					if queue.max(last_path.2) >= 10 || rtt != last_path.1 || last_path.0.elapsed() >= Duration::from_millis(100) {
 						last_path = (Instant::now(), rtt, queue);
-						video.report_path(rtt, queue);
+						video.report_path(rtt, queue, report.fec);
 					}
 					if report.lost > 0 && report.lost <= report.latest {
 						video.invalidate_reference_frames(report.lost, report.latest);

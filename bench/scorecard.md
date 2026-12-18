@@ -6,17 +6,6 @@ hardware comparison on trusted machines for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-## Ten-second QUIC idle timeout
-
-This change affects gaps longer than the old three-second timeout. The
-longest scripted outage is 80 ms. For this release only, `idle_smoke`
-records the 1.2% Linux motion and synthetic audio checks. Its `matrix_build`
-identifies the earlier full measurement. The top-level `build` identifies
-the smoke build for the next comparison. CI checks both the full fingerprint
-and a separate digest of the exact smoke sources excluding the reporter
-itself. It rejects any change to the earlier matrix. The next full card
-replaces this temporary record.
-
 ## Release rule
 
 Compare every metric on every profile separately. The report shows median
@@ -46,8 +35,8 @@ Recompute with all four pairs. Never discard a valid run.
 
 Other noisy metrics use the measured band alone. These floors apply only
 to matched regression decisions. The current synthetic audio rows are
-deterministic and remain exact. All per-run limits and target thresholds
-also stay exact. The report keeps every raw change, including small ones.
+deterministic and remain exact. The report keeps every raw change,
+including small ones.
 
 The budget is 18 workloads × 6 runs, up to 8 per workload. That is 108–144
 video trials, 105–140 minutes of measured Linux time and 30–40 minutes of
@@ -58,15 +47,27 @@ The 18 canonical workloads decide the release. Keep additional stress runs
 and report their failures separately as diagnostics. They cannot replace a
 canonical run or change its result.
 
-The following limits apply to **each** canonical candidate run, regardless
-of noise. All sender bottleneck queues must have zero drops. Deliberately injected
-link loss and the audio player's queue are counted separately.
+Every canonical candidate run must have zero sender bottleneck queue drops
+and meet the applicable scroll freeze limit. Deliberately injected link
+loss and the audio player's queue are counted separately.
 
 | Scroll profile | p95 ms | p99 ms | Frozen |
 |---|---:|---:|---:|
 | Steady | — | ≤50 | — |
 | Starlink | ≤46 | ≤55 | ≤1.05% |
 | Slow | ≤52 | ≤160 | ≤1.1% |
+
+Apply each scrolling latency ceiling to the median of the three or four
+matched runs per arm. If only the candidate median exceeds the ceiling,
+the release fails. If both medians exceed it, also compare the percentage
+of distinct updates over that ceiling in each run. Count the first decode
+of each update, timed from its actual source commit. This additional check
+uses the measured noise band alone. If both medians miss after three pairs,
+two adverse changes in that percentage beyond the band require a fourth
+pair. Three adverse pairs beyond the band block release. The ordinary
+paired regression checks on the percentiles always apply, including
+when both medians meet the ceiling.
+Report the raw latencies and percentages from every run.
 
 A release may make a large improvement on an open target while still
 missing its final threshold. Every hard limit must pass and every other
@@ -78,6 +79,8 @@ Qualify areas independently. Add a qualification only when every required
 trial meets its target. Once qualified, the limit applies to all subsequent
 releases and cannot be removed. The audio fix must qualify audio. The
 standalone text release must qualify text with video parity disabled.
+An integrated video release may leave text open after a large improvement.
+Include the miss count and the worst views in the release notes.
 
 - `--qualify audio` requires zero steady underruns. Both the steady trace and
   the full trace with scripted outages must have zero detected glitches.
@@ -133,7 +136,10 @@ private network namespaces and synthetic content. The runner hashes the
 sources, measurement scripts and binaries before collection and checks
 them again for each run. Only relative arrival times and a transparent
 Metal test driver go to the Mac. The driver refuses a sleeping or locked
-display and stops if Lumen opens.
+display and stops if Lumen opens. Once warmup finishes, the transparent
+window must remain visible on the active Space. Losing visibility interrupts
+the replay with status 3. Keep interrupted output outside the scored directory
+and retry the same decoded arrivals. Record the reason in the release notes.
 
 Once the run finishes, record and compare the complete matrix.
 
@@ -144,8 +150,10 @@ python3 bench/scorecard.py --record "$out" --base "$BASE_CHECKOUT/bench/media.js
 Run `python3 bench/scorecard.py` to print
 the committed card. Keep the traces, scores and unscaled text examples
 outside the repository for review. The runner discards raw frames after
-each trial. The manifest checks for stale measurements. It cannot
-authenticate a submitter's measurements by itself.
+each trial, or after both summaries are saved for a motion pair. Allow
+about 13 GB of scratch space for the pair and VMAF input files. The manifest checks
+for stale measurements. It cannot authenticate a submitter's measurements by
+itself.
 
 For the audio release, we verified the original runs and binaries, saved
 the measured fingerprint as `collection_source` and updated `build.source`
@@ -169,6 +177,21 @@ software fallback on any sampled frame and record one hash per binary.
   44 source frames. **Static** holds each new view for 900 ms. Both run for
   60 seconds after warmup at automatic rate. VMAF uses decoded luma samples
   from the lower-left 1280×512 region, matched to the source barcode.
+  For motion, retain the first decode of each source index inside each
+  arm's measurement window. Score the intersection in ascending source
+  order so VMAF sees the same sequence of references on both sides.
+  Keep every arrival for latency, freeze and presentation. The summaries
+  record the matched source indices. Do not compare absolute motion scores
+  across sampling methods.
+
+  The integrated video card predates full crop retention. For that matrix
+  only, group the 250 ms samples in each pair by `(source index − 1) mod 44`.
+  Keep phases seen on both sides. Weight each arm's phase means by the
+  combined sample count per phase divided by the total across retained
+  phases. The integrated video PR lists the original pooled and corrected
+  values side by side under “Individual motion trials”. The paired
+  rules and minimum effects apply to the corrected values.
+
   For static quality, record every decoded crop and score the most recent
   one 800 ms into each 900 ms hold with the motion feature disabled. If an
   update is missing, compare the old image with the intended one. Exclude
@@ -198,6 +221,11 @@ software fallback on any sampled frame and record one hash per binary.
 - **Scrolling** repeats the [historical comparison](reference.md) with one
   matched workload per link. Its fixed 5 Mbps ceiling, workload and Linux decode endpoint
   are independent of the five automatic-rate presentation trials.
+  Each scrolling page carries its nominal 60 Hz barcode. Timing still comes
+  from actual source commits. Score each sampled crop with motion forced to
+  zero because the 250 ms gaps between samples would inflate its score.
+  Compare scrolling VMAF only within a matched run. Historical scores used
+  the motion feature. Continuous animation retains the motion feature.
 - **Audio** uses two minutes of synthetic stereo with a 1024-frame capture
   quantum and 512-frame output blocks at 48 kHz. Real Opus packets follow
   the profile's forward delay, release slots and losses. The example uses

@@ -278,9 +278,11 @@ static void commit_frame(void) {
     }
     uint64_t commit_ns = monotonic_ns();
     // A changing clock barcode alters the encoder's allocation even outside the scored crop.
-    // Give each 900 ms hold identical pixels across trials. The CSV keeps the real commit.
-    bool hold = g_text || (g_window && !g_continuous);
-    bc_draw_xrgb8888(b->pixels, g_width, seq, hold ? seq * 900000000ULL : commit_ns);
+    // Paint nominal page times across trials. The CSV keeps the real commit.
+    uint64_t tag = commit_ns;
+    if (g_text || (g_window && !g_continuous)) tag = seq * 900000000ULL;
+    else if (g_page && !g_window && g_continuous) tag = seq * 1000000000ULL / 60;
+    bc_draw_xrgb8888(b->pixels, g_width, seq, tag);
     b->busy = true;
 
     wl_surface_attach(g_surface, b->wl_buf, 0, 0);

@@ -1,5 +1,6 @@
 """Link measurements and native decoder feedback."""
 import csv
+import json
 import os
 import select
 import struct
@@ -8,7 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from link import REPLAY_LOSS, events, host_config, metrics, netem_args, parse_kbps, replay_events
+from link import (REPLAY_LOSS, VMAF, events, host_config, metrics, netem_args, page, page_reference,
+                  parse_kbps, quality, replay_events)
 
 
 @unittest.skipUnless(os.getenv("LUMEN_PROBE"), "set LUMEN_PROBE to the built bench probe")
@@ -62,15 +64,36 @@ class LinkMetrics(unittest.TestCase):
                 self.assertEqual(result["longest_gap_ms"], longest)
                 self.assertEqual(result["stalled_pct"], pct)
 
-    def test_sparse_barcodes_match_the_page_but_latency_uses_the_real_commit(self):
+    def test_page_barcodes_match_the_sequence_but_latency_uses_the_real_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            (out / "pattern.csv").write_text("seq,commit_ns\n5,1100000000\n")
-            (out / "frames.csv").write_text("decode_done_ns,bc_ok,bc_seq,bc_commit_ns\n"
-                                             "1110000000,1,5,3600000000\n1120000000,1,5,4500000000\n")
-            stats, _ = metrics(out, 10**9, 1, sparse=True)
-            self.assertEqual(stats["unmatched"], 1)
-            self.assertEqual(stats["latency_ms"][50], 20)
+            (out / "pattern.csv").write_text("seq,commit_ns\n" + "".join(
+                f"{n},{10**9 + (n - 1) * 20_000_000}\n" for n in range(1, 51)))
+            for args, tag in [({"sparse": True}, 4_500_000_000), ({"scroll": True}, 83_333_000)]:
+                (out / "frames.csv").write_text("decode_done_ns,bc_ok,bc_seq,bc_commit_ns\n"
+                                                f"1090000000,1,5,3600000000\n1100000000,1,5,{tag}\n")
+                stats, _ = metrics(out, 10**9, 1, **args)
+                self.assertEqual(stats["unmatched"], 1)
+                self.assertEqual(stats["latency_ms"][50], 20)
+
+    @unittest.skipUnless(VMAF.is_file(), "requires the VMAF CLI")
+    def test_scroll_quality_is_independent_of_sample_order(self):
+        from PIL import Image, ImageFilter
+        image = page()
+        reference = page_reference(image, 8)
+        samples = []
+        for seq in (202, 218):
+            crop = Image.frombytes("L", (1280, 512), reference(seq))
+            samples.append(seq.to_bytes(4, "little") + crop.filter(ImageFilter.GaussianBlur(0.45)).tobytes())
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            scores = []
+            for order in (samples, samples[::-1]):
+                (out / "samples").write_bytes(b"".join(order))
+                quality(out, image, {202, 218}, out)
+                frames = json.loads((out / "scores.json").read_text())["frames"]
+                scores.append([f["metrics"]["vmaf"] for f in frames])
+            self.assertEqual(scores[0], scores[1][::-1])
 
     def test_replay_profile_and_auto_kbps(self):
         evs = list(replay_events(60))

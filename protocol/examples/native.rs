@@ -78,6 +78,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 			receiver.decoded(id, output.read_u8().await? == 1);
 		}
 	}
+	let s = receiver.stats();
+	eprintln!(
+		"video_stats frames={} recovered={} unrepaired={} shards_recovered={} redundant_parity={} late_pkts={} bad_pkts={}",
+		s.frames_delivered,
+		s.frames_recovered,
+		s.frames_unrepaired,
+		s.shards_recovered,
+		s.redundant_parity,
+		s.late_packets,
+		s.bad_packets,
+	);
 	drop(input);
 	connection.close(0u32.into(), b"done");
 	if !timeout(Duration::from_secs(4), child.wait()).await??.success() {

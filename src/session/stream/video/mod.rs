@@ -166,8 +166,8 @@ impl VideoStreamHandle {
 		let _ = self.0.send(Command::Rtt(sample_ms, smoothed_ms));
 	}
 
-	pub fn report_path(&self, rtt: u32, forward_queue: u32) {
-		let _ = self.0.send(Command::Path(rtt, forward_queue));
+	pub fn report_path(&self, rtt: u32, forward_queue: u32, fec: bool) {
+		let _ = self.0.send(Command::Path(rtt, forward_queue, fec));
 	}
 
 	/// End the stream.
@@ -224,8 +224,8 @@ pub(crate) struct Native {
 	pub sent: Arc<AtomicU32>,
 	pub telemetry: Arc<NativeTelemetry>,
 	pub runtime: tokio::runtime::Handle,
-	/// With audio, the connection's datagram queue's free space when empty: pictures leave audio room.
-	pub audio: Option<usize>,
+	pub audio: bool,
+	pub datagram_capacity: usize,
 }
 
 pub(crate) enum Destination {

@@ -202,15 +202,16 @@ Both modes measure Linux decode including readback.
 Mac presentation and physical input latency need separate tests.
 
 - The source scrolls synthetic color text eight pixels per refresh. Each
-  unique decoded barcode is matched by sequence and commit timestamp.
-  Latency runs from surface commit to first decode. Check update rate and
+  unique barcode carries the sequence and its nominal 60 Hz timestamp.
+  Latency uses the logged surface commit and first decode. Check update rate and
   unmatched counts alongside percentiles, which describe survivors only.
 - Stalls are gaps of at least 100 ms between matched updates, clipped to
   the measurement window, including both edges. Stalled percentage counts
   the entire duration of those gaps. A total freeze can count as one stall.
 - At most four times per second the probe saves a 1280×512 text crop below
   the barcode. VMAF scores matched samples against the corresponding limited
-  range Rec.709 luma, with neutral chroma. Report mean per-sample PSNR-Y,
+  range Rec.709 luma, with neutral chroma and motion disabled for these
+  nonconsecutive samples. Report mean per-sample PSNR-Y,
   float SSIM, VMAF and sample count. A tiny sample cannot establish quality.
   This comparison excludes chroma fidelity and missing updates.
 
