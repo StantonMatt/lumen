@@ -277,7 +277,10 @@ static void commit_frame(void) {
         memcpy(b->pixels + tail, g_page, offset * 4);
     }
     uint64_t commit_ns = monotonic_ns();
-    bc_draw_xrgb8888(b->pixels, g_width, seq, commit_ns);
+    // A changing clock barcode alters the encoder's allocation even outside the scored crop.
+    // Give each 900 ms hold identical pixels across trials. The CSV keeps the real commit.
+    bool hold = g_text || (g_window && !g_continuous);
+    bc_draw_xrgb8888(b->pixels, g_width, seq, hold ? seq * 900000000ULL : commit_ns);
     b->busy = true;
 
     wl_surface_attach(g_surface, b->wl_buf, 0, 0);

@@ -13,6 +13,8 @@ const VIDEO: u8 = 1;
 const HEADER: usize = 21;
 const FEEDBACK: u8 = 0x91;
 const MAX_FRAME: usize = 16 << 20;
+/// Datagram buffer kept free for audio: three 247-byte packets plus Quinn's 32 bytes each.
+const AUDIO_RESERVE: usize = 1200;
 
 pub async fn display(conn: &Connection, width: u16, height: u16, flags: u8) -> io::Result<()> {
 	let mut stream = conn.open_uni().await?;
@@ -37,11 +39,20 @@ impl Picture<'_> {
 	}
 
 	pub async fn send(&self, conn: &Connection, mtu: usize) -> io::Result<()> {
-		self.send_paced(conn, mtu, None).await
+		self.send_paced(conn, mtu, None, None).await
 	}
 
-	/// Send a picture over QUIC datagrams, pacing bytes beyond `free_burst` at `pace_bps`.
-	pub async fn send_paced(&self, conn: &Connection, mtu: usize, pace: Option<(u64, usize)>) -> io::Result<()> {
+	/// Send a picture over QUIC datagrams, pacing bytes beyond `free_burst` at `pace_bps`. Quinn
+	/// sends datagrams in order without priority. With audio, given the datagram queue's free space
+	/// when empty, leave room for a whole audio callback and queue at most one burst or 4 ms of the
+	/// pace ahead of it.
+	pub async fn send_paced(
+		&self,
+		conn: &Connection,
+		mtu: usize,
+		pace: Option<(u64, usize)>,
+		audio: Option<usize>,
+	) -> io::Result<()> {
 		let size = mtu
 			.checked_sub(HEADER)
 			.filter(|s| (512..=1200).contains(s))
@@ -55,6 +66,7 @@ impl Picture<'_> {
 		let slice_limit = pace.map_or(usize::MAX, |(bps, _)| {
 			((bps / 8) * 3 / 1000).clamp(4_800, 12_000) as usize
 		});
+		let backlog = pace.map_or(usize::MAX, |(bps, burst)| burst.max(bps as usize / 2000));
 		for (index, chunk) in self.data.chunks(size).enumerate() {
 			packet.put_u8(VIDEO);
 			packet.put_u32(self.id);
@@ -64,6 +76,15 @@ impl Picture<'_> {
 			packet.put_u16(size as u16);
 			packet.put_u16(index as u16);
 			packet.extend_from_slice(chunk);
+			while let Some(empty) = audio
+				&& conn.close_reason().is_none()
+			{
+				let space = conn.datagram_send_buffer_space();
+				if space >= packet.len() + AUDIO_RESERVE && space.saturating_add(backlog) >= empty {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(1)).await;
+			}
 			conn.send_datagram_wait(packet.split().freeze())
 				.await
 				.map_err(Error::other)?;

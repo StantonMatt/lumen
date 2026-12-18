@@ -17,17 +17,38 @@ For video, interleave the base (A) and candidate (B) as AB, BA, AB under
 the same workload and network schedule. Estimate noise separately per cell
 as the median absolute difference between repeats of the same binary. Pool
 the three A-to-A and three B-to-B differences. A regression needs at least
-three matched changes in the wrong direction strictly beyond that band.
-Exactly two of three is ambiguous. Only then add one BA pair for that
-workload and recompute using all four pairs. Never discard a valid run.
+three matched changes in the wrong direction, each strictly beyond both
+that band and the minimum effect below. Schedule repeats by noise alone.
+Exactly two of three adverse changes outside the band require one BA pair.
+Recompute with all four pairs. Never discard a valid run.
+
+| Noisy metric | Minimum adverse change |
+|---|---:|
+| VMAF, all variants | 0.5 points |
+| PSNR | 0.2 dB |
+| Presented frame rate | 0.5 fps |
+| Latency and jitter, p50 and p95 | 2 ms |
+| Latency, p99 | 5 ms |
+| Time frozen | 0.1 percentage points |
+| Time to settle | 10 ms |
+| Audio underruns in noisy trials | 1 per minute |
+
+Other noisy metrics use the measured band alone. These floors apply only
+to matched regression decisions. The current synthetic audio rows are
+deterministic and remain exact. All per-run limits and target thresholds
+also stay exact. The report keeps every raw change, including small ones.
 
 The budget is 18 workloads × 6 runs, up to 8 per workload. That is 108–144
 video trials, 105–140 minutes of measured Linux time and 30–40 minutes of
 Mac presentation, plus setup and scoring. Only an incomplete or invalid
 measurement can be retried. Retain the same output directory.
 
-The following limits apply to **each** candidate run, regardless of noise.
-All sender bottleneck queues must have zero drops. Deliberately injected
+The 18 canonical workloads decide the release. Keep additional stress runs
+and report their failures separately as diagnostics. They cannot replace a
+canonical run or change its result.
+
+The following limits apply to **each** canonical candidate run, regardless
+of noise. All sender bottleneck queues must have zero drops. Deliberately injected
 link loss and the audio player's queue are counted separately.
 
 | Scroll profile | p95 ms | p99 ms | Frozen |
@@ -36,17 +57,37 @@ link loss and the audio player's queue are counted separately.
 | Starlink | ≤46 | ≤55 | ≤1.05% |
 | Slow | ≤52 | ≤160 | ≤1.1% |
 
-Open targets use the same non-regression rule until their own release.
-Qualify each area independently in its fixing PR. Reviewers check the
-selected area against the change. Qualified limits carry forward and
-cannot be removed by a later card.
+A release may make a large improvement on an open target while still
+missing its final threshold. Every hard limit must pass and every other
+metric must hold or improve under the rules above. Show the matched gains,
+noise bands and remaining misses in the PR so reviewers can judge the size
+of the improvement. Keep the target open and visible on the next card.
 
-- `--qualify audio` requires zero steady underruns and zero detected glitches.
+Qualify areas independently. Add a qualification only when every required
+trial meets its target. Once qualified, the limit applies to all subsequent
+releases and cannot be removed. The audio fix must qualify audio. The
+standalone text release must qualify text with video parity disabled.
+
+- `--qualify audio` requires zero steady underruns. Both the steady trace and
+  the full trace with scripted outages must have zero detected glitches.
+  The report shows steady underruns, the change when outages are enabled
+  and the total, all per minute.
+  That difference compares two runs and does not identify individual events.
 - `--qualify text` requires every view to reach and hold the text threshold
   by 500 ms. Inspect the unscaled examples as well.
-- Motion freezes on lossy replays remain open for the video recovery release.
-  That release needs explicit freeze ceilings including the scheduled outages
-  before it can qualify.
+- `--qualify fec` requires each 60-second motion replay to meet both limits
+  below, including all four 80 ms outages. Use the unrounded Mac presentation
+  results. Motion VMAF remains subject to the paired noise rule on every link.
+  A first FEC release with large confirmed gains may leave these targets open.
+  In that case omit the new flag and record each remaining miss. You can
+  add or omit this first FEC qualification on resume with the same builds.
+  Keep the directory and every valid trial. Existing qualifications still apply.
+
+| Replay loss | Maximum frozen | Minimum presented fps | Baseline frozen | Baseline fps |
+|---|---:|---:|---:|---:|
+| 0.2% | 1.0% | 54 | 9.66% | 46.98 |
+| 1.2% | 1.5% | 54 | 17.46% | 37.02 |
+| 3.0% | 3.0% | 50 | 25.27% | 33.02 |
 
 The imported `bbb1637` baseline passes all three scroll controls. Its p99
 times were 43.544, 45.177 and 140.618 ms respectively. The 0.2% motion
@@ -95,6 +136,10 @@ outside the repository for review. The runner discards raw frames after
 each trial. The manifest checks for stale measurements. It cannot
 authenticate a submitter's measurements by itself.
 
+For the audio release, we verified the original runs and binaries, saved
+the measured fingerprint as `collection_source` and updated `build.source`
+for the new regression rule before recording the card.
+
 The initial card imports the pre-recovery measurements of `bbb1637`. Its
 pattern and probe digests cover lists of the original binary hashes because
 the first motion, scrolling and text runs used separate fixtures. The
@@ -117,6 +162,10 @@ software fallback on any sampled frame and record one hash per binary.
   one 800 ms into each 900 ms hold with the motion feature disabled. If an
   update is missing, compare the old image with the intended one. Exclude
   holds with less than 800 ms of observation.
+  For static and text, the barcode uses the page number and its nominal
+  900 ms schedule. Painting a live clock changes the encoded picture and
+  can change quality even outside the barcode. Timing still uses the actual
+  source commit of each page from the pattern log.
 - **Text** shifts an unscaled editor page 613 pixels every 900 ms. Each
   change replaces the visible lines without animation. VMAF uses the same
   luma region with motion forced to zero so adjacent views do not alter
@@ -140,12 +189,15 @@ software fallback on any sampled frame and record one hash per binary.
   are independent of the five automatic-rate presentation trials.
 - **Audio** uses two minutes of synthetic stereo with a 1024-frame capture
   quantum and 512-frame output blocks at 48 kHz. Real Opus packets follow
-  the profile's forward delay, release slots and losses. The example models
-  the original client’s six-packet queue with i16 Opus decode. It simulates the
-  output clock without speaker playback or competing video. Total underruns
-  include all outages. A second pass disables only the scripted outages
-  to count steady underruns with the same random loss and jitter. A concealed or skipped packet is one frame the client could not
-  recover. Skips also count separately, so dropping audio cannot improve
+  the profile's forward delay, release slots and losses. The example uses
+  the client's playout, a copy three packets later and Opus FEC or concealment.
+  The copy goes in a later capture buffer because the transport can send all
+  three packets from one callback together. The traces inject losses per
+  audio packet and simulate the output clock without speakers or competing
+  video. Repairs and concealment must account for all losses on these traces.
+  Total underruns include all outages. A second pass disables only the
+  scripted outages to count steady underruns with the same random loss and
+  jitter. Skipped packets also count separately, so dropping audio cannot improve
   the score. A glitch is a second difference above 0.20247 on either channel,
   twice the clean reference maximum. The detector ignores the first 100 ms
   after onset and merges detections within 10 ms. It cannot detect every

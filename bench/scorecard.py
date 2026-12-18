@@ -5,11 +5,12 @@ import hashlib
 import json
 import math
 import re
-from itertools import combinations
 from pathlib import Path
 from statistics import median
 import subprocess
 import sys
+
+from gates import FLOORS, HIGHER, paired
 
 PROFILES = ("lan", "wan25", "replay-0.2", "replay-1.2", "replay-3.0")
 METRICS = ("presented_fps", "jitter_p95_ms", "jitter_p99_ms", "freeze_pct",
@@ -18,16 +19,18 @@ METRICS = ("presented_fps", "jitter_p95_ms", "jitter_p99_ms", "freeze_pct",
            "concealed_or_missing_min", "missing_min", "glitches_min", "steady_underruns_min", "queue_drops")
 SCROLL = {"steady": 60, "starlink": 60, "slow": 30}
 SCROLL_METRICS = ("updates_s", "freeze_pct", "p50_ms", "p95_ms", "p99_ms", "vmaf", "queue_drops")
-HIGHER = {"presented_fps", "static_vmaf", "motion_vmaf", "text_vmaf", "text_min_vmaf", "updates_s", "vmaf"}
 CARD = Path("bench/media.json")
 SOURCES = ("src", "protocol/src", "protocol/examples/native.rs", "client/src", "client/examples/audio.rs",
            "mac/App.swift", "mac/Link.swift", "mac/Media.swift", "mac/Lumen.h", "mac/build.sh",
            "Cargo.toml", "Cargo.lock", "protocol/Cargo.toml", "client/Cargo.toml",
-           "bench/measure.py", "bench/scorecard.py", "bench/link.py", "bench/run.py", "bench/present.swift",
+           "bench/measure.py", "bench/scorecard.py", "bench/gates.py", "bench/link.py", "bench/run.py", "bench/present.swift",
            "bench/probe.c", "bench/pattern.c", "bench/barcode.h", "bench/Makefile")
 AUDIO_SECONDS = 120
 SCROLL_LIMITS = {"steady": {"p99_ms": 50}, "starlink": {"p95_ms": 46, "p99_ms": 55, "freeze_pct": 1.05},
                  "slow": {"p95_ms": 52, "p99_ms": 160, "freeze_pct": 1.1}}
+# Every motion replay includes four 80 ms handovers. Use unrounded Metal measurements.
+FEC_LIMITS = {"replay-0.2": (1.0, 54), "replay-1.2": (1.5, 54), "replay-3.0": (3.0, 50)}
+QUALIFICATIONS = ("audio", "text", "fec")
 AUDIO = tuple(k for k in METRICS if k.endswith("_min"))
 WORKLOADS = {"anim-cont": METRICS[:6] + ("motion_vmaf",), "static": ("static_vmaf",),
              "text": METRICS[8:12], "scroll": SCROLL_METRICS[:-1]}
@@ -136,7 +139,7 @@ def read_video(folder, profile, workload, build):
 
 
 def rates(sound):
-    if (sound["seconds"] != AUDIO_SECONDS or sound["missing"] != sound["network_lost"] + sound["queue_drops"]
+    if (sound["seconds"] != AUDIO_SECONDS or sound["repairs"] + sound["concealed"] != sound["network_lost"]
             or any(type(v) is not int or v < 0 for v in sound.values())):
         raise ValueError("invalid audio run")
     row = {k: sound[k.removesuffix("_min")] * 60 / AUDIO_SECONDS for k in AUDIO if k != "concealed_or_missing_min"}
@@ -144,16 +147,9 @@ def rates(sound):
     return row
 
 
-def paired(values, key):
-    # Typical absolute difference between two runs of the SAME executable.
-    band = median(abs(a - b) for arm in zip(*values) for a, b in combinations(arm, 2))
-    delta = [b - a for a, b in values]
-    worse = sum((d < -band if key in HIGHER else d > band) for d in delta)
-    return delta, band, worse
-
-
 def ambiguous(workload, pairs):
-    return any(paired([(a[k], b[k]) for a, b in pairs[:3]], k)[2] == 2 for k in WORKLOADS[workload])
+    return any(paired([(a[k], b[k]) for a, b in pairs[:3]], k, scheduling=True)[2] == 2
+               for k in WORKLOADS[workload])
 
 
 def matrices(runs, audio, arm, *, initial=False):
@@ -232,8 +228,12 @@ def targets(p, w, row):
         for k, ceiling in SCROLL_LIMITS[p].items():
             if row[k] > ceiling:
                 yield "scroll", k
-    elif w == "anim-cont" and p.startswith("replay-") and row["freeze_pct"]:
-        yield "fec", "motion freeze"
+    elif w == "anim-cont" and p in FEC_LIMITS:
+        max_freeze, min_fps = FEC_LIMITS[p]
+        if row["freeze_pct"] > max_freeze:
+            yield "fec", "freeze_pct"
+        if row["presented_fps"] < min_fps:
+            yield "fec", "presented_fps"
     elif w == "text":
         threshold = 90 if p.startswith("replay-") else 95
         if row["text_min_vmaf"] < threshold or row["miss_pct"] or row["settle_p95_ms"] > 500:
@@ -247,7 +247,7 @@ def evaluate(card, prior):
     failures = set()
     if changed:
         check_build(card["base"], prior["build"]["source"])
-        if not set(prior["goals"]) <= goals <= {"audio", "text"}:
+        if not set(prior["goals"]) <= goals <= set(QUALIFICATIONS):
             raise ValueError("invalid qualification or removed limit")
         runs = card["runs"]
         if matrices(runs, card["audio"], 1) != (scores, scroll):
@@ -263,6 +263,11 @@ def evaluate(card, prior):
     print("Static measures paused animation at 800 ms. Text shows mean and worst VMAF at 500 ms.")
     print("Settling requires VMAF ≥95 on clean links or ≥90 on replay. 800 ms is the observation limit.")
     print("Audio uses synthetic arrivals. Steady underruns exclude scripted outages. Glitches count discontinuities.")
+    print("\nAudio underruns per minute with and without scripted outages")
+    print("\n|Profile|Steady|Change with outages|Total|\n|---|---:|---:|---:|")
+    for p, row in scores.items():
+        steady, total = row["steady_underruns_min"], row["underruns_min"]
+        print(f"|{p}|{steady:g}|{total - steady:+g}|{total:g}|")
     print("\nConcealed frames/min, excluding skipped frames, in profile order")
     print(" · ".join(f"{scores[p]['concealed_or_missing_min'] - scores[p]['missing_min']:.3f}" for p in PROFILES))
     print("\n## Matched 5 Mbps scrolling to Linux NVDEC")
@@ -270,25 +275,32 @@ def evaluate(card, prior):
     print(Path("bench/reference.md").read_text())
     print("## Release limits")
     print("Qualified areas", ", ".join(sorted(goals)) or "none yet")
-    print("Scroll p99 limits in ms are 50 steady, 55 Starlink and 160 slow. Every sender queue must have zero drops.")
+    print("Scroll p99 limits in ms are 50 steady, 55 Starlink and 160 slow. Every canonical trial must have zero queue drops.")
+    print("Report stress trials separately. Large gains may ship with targets open if all required limits and comparisons pass.")
+    print("\nMotion limits include all scheduled outages. Each run must meet both limits once FEC qualifies.")
+    for p, (freeze, fps) in FEC_LIMITS.items():
+        print(f"- {p} · frozen ≤{freeze:g}% · presented ≥{fps} fps")
     misses = set()
     for p in PROFILES:
         for k in ("steady_underruns_min", "glitches_min"):
             if scores[p][k]:
                 misses.add(("audio", f"{p} {k}"))
+        if "audio" in card and card["audio"][p]["steady_glitches"]:
+            misses.add(("audio", f"{p} steady_glitches"))
     for p, w in JOBS:
-        rows = [b for _, b in runs[f"{p}/{w}"]] if changed else [(scroll if w == "scroll" else scores)[p]]
+        rows = ([b for _, b in card["runs"][f"{p}/{w}"]] if "runs" in card
+                else [(scroll if w == "scroll" else scores)[p]])
         for i, row in enumerate(rows):
             for area, reason in targets(p, w, row):
-                misses.add((area, f"{p} {w} run {i+1} {reason}" if changed else f"{p} {reason}"))
+                misses.add((area, f"{p} {w} run {i+1} {reason}" if "runs" in card else f"{p} {reason}"))
     for area, item in sorted(misses):
         strict = area in goals or area in ("scroll", "queue")
         print(f"- {'Required' if strict else 'Open'} · {area} · {item}")
         if changed and strict:
             failures.add(item)
     if changed:
-        print("\n## Individual paired changes\n\n|Trial|Metric|Candidate − base|Noise band|Result|")
-        print("|---|---|---|---:|---|")
+        print("\n## Individual paired changes\n\n|Trial|Metric|Candidate − base|Noise band|Minimum effect|Result|")
+        print("|---|---|---|---:|---:|---|")
         for key, pairs in runs.items():
             for k in pairs[0][0]:
                 delta, band, worse = paired([(a[k], b[k]) for a, b in pairs], k)
@@ -297,9 +309,11 @@ def evaluate(card, prior):
                 elif worse >= 3:
                     result = "**regression**"
                     failures.add(f"{key} {k}")
+                elif sum(d > band if k in HIGHER else d < -band for d in delta) >= 3:
+                    result = "gain beyond noise"
                 else:
                     result = "pass"
-                print(f"|{key}|{k}|{' · '.join(f'{d:+.6g}' for d in delta)}|{band:.6g}|{result}|")
+                print(f"|{key}|{k}|{' · '.join(f'{d:+.6g}' for d in delta)}|{band:.6g}|{FLOORS.get(k, 0):g}|{result}|")
     return failures
 
 

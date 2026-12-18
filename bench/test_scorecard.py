@@ -5,7 +5,7 @@ import io
 import unittest
 
 from scorecard import (JOBS, METRICS, PROFILES, SCROLL, WORKLOADS, ambiguous, compare, evaluate,
-                       fingerprint, matrices, presentation, validate)
+                       fingerprint, matrices, paired, presentation, validate)
 
 
 class Scorecard(unittest.TestCase):
@@ -71,16 +71,40 @@ class Scorecard(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate({"lan": baseline["lan"]})
 
+    def test_noise_and_minimum_effect_both_apply_to_repeated_regressions(self):
+        steady = [(99.969802, 99.974644), (99.974749, 99.972701),
+                  (99.975053, 99.973253), (99.976319, 99.972738)]
+        for metric, values, blocked in [
+            ("vmaf", steady, False),
+            ("vmaf", [(99, 98.4)] * 3, True),
+            ("text_min_vmaf", [(99, 98.5)] * 3, False),
+            ("motion_vmaf", [(90, 89.4), (92, 91.4), (94, 93.4)], False),
+            ("psnr_y", [(40, 39.8)] * 3, False),
+            ("presented_fps", [(60, 59.5)] * 3, False),
+            ("jitter_p95_ms", [(5, 7)] * 3, False),
+            ("p95_ms", [(40, 42.1)] * 3, True),
+            ("p99_ms", [(50, 55)] * 3, False),
+            ("freeze_pct", [(1, 1.1)] * 3, False),
+            ("settle_p95_ms", [(300, 311)] * 3, True),
+        ]:
+            with self.subTest(metric=metric, values=values):
+                self.assertEqual(paired(values, metric)[2] >= 3, blocked)
+        self.assertAlmostEqual(paired(steady, "vmaf")[1], 0.0014805)
+        self.assertEqual(paired(steady[:3], "vmaf", scheduling=True)[2], 2)
+
     def test_matched_runs_noise_budget_and_hard_limits(self):
         build = dict.fromkeys(("lumen", "native", "pattern", "probe", "audio"), "a" * 64)
         build["source"] = fingerprint()
-        sound = dict(seconds=120, underruns=2, steady_underruns=1, glitches=0, concealed=0,
-                     missing=0, network_lost=0, queue_drops=0)
+        sound = dict(seconds=120, underruns=2, steady_underruns=1, steady_glitches=0, glitches=0, concealed=0,
+                     missing=0, network_lost=0, repairs=0)
         audio = dict.fromkeys(PROFILES, sound)
         runs = {}
+        replay_limits = {"replay-0.2": (1, 54), "replay-1.2": (1.5, 54), "replay-3.0": (3, 50)}
         for p, w in JOBS:
             row = dict.fromkeys(WORKLOADS[w], 10)
             row.update(queue_drops=0, **({"freeze_pct": 0, "p99_ms": 50} if p in SCROLL else {}))
+            if w == "anim-cont" and p in replay_limits:
+                row["freeze_pct"], row["presented_fps"] = replay_limits[p]
             runs[f"{p}/{w}"] = [[row.copy(), row.copy()] for _ in range(3)]
         scores, scroll = matrices(runs, audio, 1)
         prior = dict(build=build, scores=scores, scroll=scroll, goals=[])
@@ -94,10 +118,43 @@ class Scorecard(unittest.TestCase):
         self.assertFalse(failures())
         card["goals"] = ["audio"]
         self.assertIn("lan steady_underruns_min", failures())
+        sound["steady_glitches"] = 1
+        self.assertIn("replay-1.2 steady_glitches", failures())
+        sound["steady_glitches"] = 0
         card["goals"] = ["text"]
         self.assertIn("lan text run 1 500 ms deadline", failures())
+        card["goals"] = ["fec"]
+        self.assertFalse(failures())
+        for i, (p, (freeze, fps)) in enumerate(replay_limits.items()):
+            row = runs[f"{p}/anim-cont"][i][1]
+            for k, bad in (("freeze_pct", freeze + 0.001), ("presented_fps", fps - 1/60)):
+                old, row[k] = row[k], bad
+                card["goals"] = []
+                self.assertFalse(failures())
+                with contextlib.redirect_stdout(io.StringIO()) as report:
+                    self.assertFalse(evaluate(card, None))
+                self.assertIn(f"{p} anim-cont run {i+1} {k}", report.getvalue())
+                card["goals"] = ["fec"]
+                self.assertEqual(failures(), {f"{p} anim-cont run {i+1} {k}"})
+                row[k] = old
+        # A large gain can ship with FEC still open. It cannot excuse another regression.
+        pairs = runs["replay-1.2/anim-cont"]
+        for a, b in pairs:
+            a.update(freeze_pct=17.46, presented_fps=37.02)
+            b.update(freeze_pct=1.58, presented_fps=53.83)
         card["goals"] = []
-        prior["goals"] = ["audio"]
+        self.assertFalse(failures())
+        pairs[0][1]["queue_drops"] = 1
+        self.assertEqual(failures(), {"replay-1.2 anim-cont run 1 queue_drops"})
+        pairs[0][1]["queue_drops"] = 0
+        for a, b in runs["replay-1.2/anim-cont"]:
+            b["motion_vmaf"] = a["motion_vmaf"] - 1
+        self.assertEqual(failures(), {"replay-1.2/anim-cont motion_vmaf"})
+        for a, b in pairs:
+            a.update(freeze_pct=1.5, presented_fps=54)
+            b.update(a)
+        prior["goals"] = ["fec"]
+        card["goals"] = []
         with self.assertRaisesRegex(ValueError, "removed limit"):
             failures()
         prior["goals"] = []

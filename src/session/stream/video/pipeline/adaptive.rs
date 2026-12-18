@@ -33,7 +33,6 @@ pub(super) struct AdaptiveRate {
 	wire_per_enc: f64,
 	pace_until: Instant,
 	drain_until: Instant,
-	probe_rtt_until: Instant,
 }
 
 impl AdaptiveRate {
@@ -67,7 +66,6 @@ impl AdaptiveRate {
 			wire_per_enc: (max_wire_bps as f64 / f64::from(max_video_bps)).clamp(0.85, 2.0),
 			pace_until: now,
 			drain_until: now,
-			probe_rtt_until: now,
 		}
 	}
 
@@ -106,14 +104,6 @@ impl AdaptiveRate {
 		} else {
 			0
 		}
-	}
-
-	/// A small QUIC window can stall local sends during BBR ProbeRTT or loss recovery.
-	pub fn note_probe_rtt(&mut self, now: Instant) {
-		if now >= self.probe_rtt_until {
-			self.high_delay = None;
-		}
-		self.probe_rtt_until = now + Duration::from_millis(220);
 	}
 
 	/// Time-based recovery back to the resting rate when idle or app-limited.
@@ -171,7 +161,7 @@ impl AdaptiveRate {
 	}
 
 	pub fn congested_burst(&self, now: Instant) -> bool {
-		self.fresh_qdelay(now) >= 18 || now < self.drain_until.max(self.probe_rtt_until)
+		self.fresh_qdelay(now) >= 18 || now < self.drain_until
 	}
 
 	// Sparse updates can restart the measurement window without filling the link.
@@ -197,10 +187,10 @@ impl AdaptiveRate {
 		self.min_rtt_ms = self.min_rtt_ms.min(base);
 		self.last_path_at = now;
 		let (prev, raw) = (self.queue_delay_ms, sample_ms.unwrap_or(base));
-		let q = match (self.native, now >= self.probe_rtt_until) {
-			(true, true) => raw,
-			(true, false) => base.saturating_sub(self.min_rtt_ms),
-			(false, _) => raw.saturating_sub(self.min_rtt_ms),
+		let q = if self.native {
+			raw
+		} else {
+			raw.saturating_sub(self.min_rtt_ms)
 		};
 		self.queue_delay_ms = q;
 		self.window_qdelay.1 = self.window_qdelay.1.min(q);
@@ -231,7 +221,7 @@ impl AdaptiveRate {
 	}
 
 	pub fn report_frame_loss(&mut self, now: Instant) {
-		if !self.active(now) || (self.native && now < self.probe_rtt_until && self.fresh_qdelay(now) < 35) {
+		if !self.active(now) {
 			return;
 		}
 		let (factor, congested, reason) = if self.native {
@@ -580,14 +570,6 @@ mod tests {
 			assert_eq!(s.frame_encoder_bps(0, t), s.encoder_bps());
 			s.on_frame_packetized(s.snapshot().0 as usize / 8 / 60, false, t);
 		}
-		// Local QUIC BBR ProbeRTT stalls tighten burst pacing without triggering false queue or loss cuts.
-		let pre_probe_rtt = s.snapshot().0;
-		s.note_probe_rtt(t);
-		assert!(s.congested_burst(t + Duration::from_millis(50)));
-		s.report_path(38, 220, t + Duration::from_millis(60));
-		s.report_frame_loss(t + Duration::from_millis(70));
-		assert_eq!(s.snapshot().0, pre_probe_rtt);
-		t += Duration::from_millis(250);
 		// Persistent standing queue trims gently while filling and keeps probing cautious near the ceiling.
 		let before_trim = s.snapshot().0;
 		for _ in 0..34 {

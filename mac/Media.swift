@@ -287,44 +287,49 @@ final class Screen: NSView {
     }
 }
 
+// The output device pulls audio on its own thread; the session's jitter buffer fills it.
 final class Audio {
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    typealias Render = (UInt32, UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>) -> Void
+    let engine = AVAudioEngine()
     static let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
-    private var queued = 0
+    private var observer: NSObjectProtocol?
 
-    init() {
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: Self.format)
+    init(_ render: @escaping Render) {
+        let source = AVAudioSourceNode(format: Self.format) { _, _, frames, list in
+            let buffers = UnsafeMutableAudioBufferListPointer(list)
+            if buffers.count == 2, let left = buffers[0].mData, let right = buffers[1].mData {
+                render(frames, left.assumingMemoryBound(to: Float.self), right.assumingMemoryBound(to: Float.self))
+            }
+            return noErr
+        }
+        engine.attach(source)
+        engine.connect(source, to: engine.mainMixerNode, format: Self.format)
     }
 
-    static func pcm(_ bytes: Data) -> AVAudioPCMBuffer? {
-        guard !bytes.isEmpty, bytes.count % 4 == 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(bytes.count / 4)),
-              let channels = buffer.floatChannelData else { return nil }
-        buffer.frameLength = buffer.frameCapacity
-        bytes.withUnsafeBytes { raw in
-            for i in 0..<Int(buffer.frameLength) {
-                channels[0][i] = Float(raw.loadUnaligned(fromByteOffset: i * 4, as: Int16.self)) / 32768
-                channels[1][i] = Float(raw.loadUnaligned(fromByteOffset: i * 4 + 2, as: Int16.self)) / 32768
+    func start(onFailure: @escaping () -> Void) throws {
+        // A device change stops the engine. Leave the audio thread before restarting it.
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                                          object: engine, queue: nil) { [weak self] _ in
+            DispatchQueue.main.async { self?.restart(attempts: 5, onFailure) }
+        }
+        do { try engine.start() } catch { stop(); throw error }
+    }
+
+    // A new device can refuse to start for a moment: retry for about two seconds, until stopped.
+    private func restart(attempts: Int, _ onFailure: @escaping () -> Void) {
+        guard observer != nil, !engine.isRunning else { return }
+        do { try engine.start() } catch {
+            guard attempts > 1 else { return onFailure() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.restart(attempts: attempts - 1, onFailure)
             }
         }
-        return buffer
     }
 
-    func play(_ bytes: Data) throws {
-        guard queued < 2880, let buffer = Self.pcm(bytes) else { return } // Bound playout to ~60 ms.
-        if !engine.isRunning { try engine.start() }
-        let count = Int(buffer.frameLength)
-        queued += count
-        player.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self] _ in
-            DispatchQueue.main.async { self?.queued -= count }
-        }
-        if !player.isPlaying { player.play() }
-    }
-
+    // Returns after the last render call.
     func stop() {
-        player.stop()
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
         engine.stop()
     }
 }

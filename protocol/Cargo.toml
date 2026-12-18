@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 bytes = "1"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11.19", default-features = false }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 time = { version = "0.3", features = ["parsing"] }

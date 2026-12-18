@@ -222,7 +222,7 @@ async fn stream(
 		.map_err(Error::other)?;
 	let fps = hz.clamp(1, 60);
 	let ceiling = config.native_bitrate.clamp(500_000, 100_000_000);
-	let audio_bps = if config.audio { audio::BITRATE + 72_000 } else { 0 };
+	let audio_bps = if config.audio { audio::NATIVE_WIRE_BPS } else { 0 };
 	let budget = ceiling - audio_bps;
 	let context = video::VideoStreamContext {
 		width,
@@ -247,6 +247,8 @@ async fn stream(
 		decoded: decoded.clone(),
 		telemetry,
 		runtime: tokio::runtime::Handle::current(),
+		// Nothing is queued yet.
+		audio: config.audio.then(|| connection.datagram_send_buffer_space()),
 	};
 	let video = video::start(
 		config.output.clone(),
@@ -358,8 +360,6 @@ async fn log_rates(connection: &Connection, t: &video::NativeTelemetry) {
 		let cong = path.congestion_events.saturating_sub(prev.path.congestion_events);
 		(last, prev, counts) = (now, stats, frames);
 
-		// Quinn exposes BBR's pacing rate, not its raw bandwidth estimate.
-		let bbr = connection.congestion_state().metrics().pacing_rate.unwrap_or(0) / 1000;
 		let target = t.target.load(Ordering::Relaxed) / 1000;
 		let encoder = t.encoder.load(Ordering::Relaxed) / 1000;
 		let estimate = if sent > 0 {
@@ -371,7 +371,7 @@ async fn log_rates(connection: &Connection, t: &video::NativeTelemetry) {
 		let avg_kb = bytes as f64 / enc.max(1) as f64 / 1024.0;
 		tracing::debug!(
 			"Native 1s: target_kbps={target} enc_kbps={encoder} sent_kbps={sent_kbps} est_video_kbps={estimate} \
-             bbr_pacing_kbps={bbr} cwnd_kb={} rtt_ms={} min_rtt_ms={} qdelay_ms={queue} lost_pkts={lost} cong={cong} \
+             cwnd_kb={} rtt_ms={} min_rtt_ms={} qdelay_ms={queue} lost_pkts={lost} cong={cong} \
              cap={cap} enc={enc} sent={sent} coal={coal} idr={idr} inv={inv} timeouts={timeouts} avg_kb={avg_kb:.1}",
 			path.cwnd / 1024,
 			path.rtt.as_millis(),

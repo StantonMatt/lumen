@@ -224,6 +224,8 @@ pub(crate) struct Native {
 	pub sent: Arc<AtomicU32>,
 	pub telemetry: Arc<NativeTelemetry>,
 	pub runtime: tokio::runtime::Handle,
+	/// With audio, the connection's datagram queue's free space when empty: pictures leave audio room.
+	pub audio: Option<usize>,
 }
 
 pub(crate) enum Destination {

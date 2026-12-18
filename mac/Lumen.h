@@ -6,8 +6,8 @@
 // Events 1 awaiting approval (seq 1 if replacing, 32-byte TLS exporter for
 // SSH stdin only or empty for a local-only host), 2 paired credentials (binary,
 // save in Keychain then connect), 3 admitted (seq = width << 16 | height),
-// 4 HEVC Annex B access unit (seq = frame number), 5 interleaved stereo PCM
-// i16 48 kHz, 6 clipboard UTF-8, 7 disconnected/error (seq = reason below),
+// 4 HEVC Annex B access unit (seq = frame number), 5 unused (audio is
+// pulled with lumen_audio), 6 clipboard UTF-8, 7 disconnected/error (seq = reason below),
 // 8 unavailable feature (seq 1 audio, 2 clipboard), 9 cursor (four BE u16s
 // width, height, hotspot x, hotspot y followed by premultiplied RGBA8,
 // empty restores arrow), 10 discovery snapshot (UTF-8 name/id/ip tokens
@@ -36,3 +36,9 @@ void *lumen_start(const char *address, const uint8_t *credentials, size_t length
 int32_t lumen_send(void *session, uint32_t kind, int32_t a, int32_t b, int32_t c, const uint8_t *data, size_t length);
 // Cancels and joins. No further callbacks after return. Do not race with send.
 void lumen_stop(void *session);
+// Fills deinterleaved 48 kHz stereo audio, silence until the stream plays. Call
+// only from the output render thread, and stop that thread before lumen_stop.
+void lumen_audio(void *session, uint32_t frames, float *left, float *right);
+// After stopping the render thread, writes a NUL-terminated per-session audio
+// summary with no private data. Returns its length, zero if no audio arrived.
+size_t lumen_audio_summary(void *session, uint8_t *buffer, size_t capacity);

@@ -535,31 +535,23 @@ impl Native {
 			.ok_or(std::io::ErrorKind::Unsupported)?;
 		let now = Instant::now();
 		let (bytes, is_key) = (picture.wire_size(mtu), picture.base == 0);
-		let cwnd = self.connection.stats().path.cwnd;
 		let pace = {
 			let mut rate = lock_rate(rate);
-			if cwnd <= 8 * 1024 {
-				rate.note_probe_rtt(now);
-			}
 			let plan = rate.on_frame_packetized(bytes, is_key || picture.base != picture.id - 1, now);
-			let tight = is_key || rate.congested_burst(now) || (picture.id <= 30 && cwnd < 256 * 1024);
+			let tight = is_key || rate.congested_burst(now) || picture.id <= 30;
 			let burst = if tight { 4_800 } else { 9_600 };
 			self.telemetry.sync_rate(rate.snapshot());
-			// Leave the startup IDR unpaced so artificial pacing cannot make QUIC BBR exit Startup early.
+			// The first keyframe already has a bounded QUIC window and no earlier media to protect.
 			plan.filter(|_| picture.id > 1)
 				.map(|(bps, _)| (if is_key { bps.max(1_000_000) } else { bps }, burst))
 		};
 		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));
 		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (45, 45, 220) };
 		let wait = (pace_ms + pad).clamp(lo, hi);
-		let res = self.runtime.block_on(async {
-			let send = picture.send_paced(&self.connection, mtu, pace);
+		self.runtime.block_on(async {
+			let send = picture.send_paced(&self.connection, mtu, pace, self.audio);
 			tokio::time::timeout(Duration::from_millis(wait), send).await?
-		});
-		if self.connection.stats().path.cwnd <= 8 * 1024 {
-			lock_rate(rate).note_probe_rtt(Instant::now());
-		}
-		res
+		})
 	}
 }
 

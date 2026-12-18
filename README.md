@@ -122,8 +122,18 @@ The combined audio and video target defaults to a ceiling of 20 Mbps. To overrid
 set `native_bitrate` in bits per second. After motion stops, the host refines
 large changes and waits for the Mac to acknowledge the last frame.
 
+With audio on, video keeps the shared send queue short and leaves room for
+audio. Each 10 ms Opus packet can carry a copy of one sent 20 ms or more
+earlier. With 1,024-frame capture buffers, the copy comes from a previous
+buffer. The Mac buffers audio according to arrival jitter, repairs missing
+packets when it can, and uses Opus to conceal remaining gaps. The Mac logs
+playback and buffer statistics under `org.lumen.client` in the `audio`
+category when the session ends.
+An interruption counts one continuous stretch of concealment or a
+playback reset. Either can be inaudible.
+
 Each session ends with a summary in the host log. For one-second samples of
-bitrate, BBR pacing, round-trip time, loss and frame counts, start the host
+bitrate, congestion window, round-trip time, loss and frame counts, start the host
 with `LUMEN_LOG=info,lumen::native=debug`. This also logs why the host cuts,
 trims, probes or restores the native video budget.
 
