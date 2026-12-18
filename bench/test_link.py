@@ -62,6 +62,16 @@ class LinkMetrics(unittest.TestCase):
                 self.assertEqual(result["longest_gap_ms"], longest)
                 self.assertEqual(result["stalled_pct"], pct)
 
+    def test_sparse_barcodes_match_the_page_but_latency_uses_the_real_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "pattern.csv").write_text("seq,commit_ns\n5,1100000000\n")
+            (out / "frames.csv").write_text("decode_done_ns,bc_ok,bc_seq,bc_commit_ns\n"
+                                             "1110000000,1,5,3600000000\n1120000000,1,5,4500000000\n")
+            stats, _ = metrics(out, 10**9, 1, sparse=True)
+            self.assertEqual(stats["unmatched"], 1)
+            self.assertEqual(stats["latency_ms"][50], 20)
+
     def test_replay_profile_and_auto_kbps(self):
         evs = list(replay_events(60))
         self.assertEqual(evs, list(replay_events(60)))

@@ -234,10 +234,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             if screen.input == nil { resume(sender) }
             sender.send(8, Int32(bitPattern: seq))
-        case .audio(let bytes):
-            guard screen.input != nil, !unavailable.contains(1) else { return }
-            if audio == nil { audio = Audio() }
-            do { try audio?.play(bytes) } catch { disable(1) }
         case .clipboard(let bytes):
             if clipboard?.receive(bytes) == false { disable(2) }
         case .unavailable(let feature): disable(feature)
@@ -270,6 +266,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, let sender else { return }
             if kind == 6 && a == 47 && !syncClipboard(sender) { return }
             sender.send(kind, a, b, c)
+        }
+        if audio == nil && !unavailable.contains(1) {
+            let output = Audio(sender.render)
+            do {
+                try output.start { [weak self] in self?.disable(1) }
+                audio = output
+            } catch { disable(1) }
         }
         if !unavailable.contains(2) {
             clipboard = Clipboard()

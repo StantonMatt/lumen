@@ -5,11 +5,12 @@ use std::{
 	net::SocketAddr,
 	ptr, slice,
 	sync::{
-		Arc, OnceLock,
-		atomic::{AtomicU16, AtomicU32, Ordering},
+		Arc, Mutex, OnceLock,
+		atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
+		mpsc::{Receiver as Packets, SyncSender, sync_channel},
 	},
 	thread,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -32,6 +33,9 @@ use tokio::{
 	time::{sleep, timeout},
 };
 use zeroize::{Zeroize, Zeroizing};
+
+mod audio;
+use audio::{Arrival, Playout};
 
 use lumen_protocol::clipboard::{self, LIMIT as MAX_TEXT};
 const NO_TAILNET: u32 = 1;
@@ -113,6 +117,45 @@ pub struct Session {
 	commands: Arc<OnceLock<Controls>>,
 	cancel: watch::Sender<bool>,
 	worker: thread::JoinHandle<()>,
+	audio: Arc<Output>,
+}
+
+/// The worker queues received audio. Only the output device's render thread plays it.
+struct Output {
+	epoch: Instant,
+	/// Packets the worker received, and those it could not queue.
+	arrived: AtomicU64,
+	dropped: AtomicU64,
+	state: Mutex<(Packets<Arrival>, Option<Playout>)>,
+}
+
+impl Output {
+	fn new(queued: Packets<Arrival>) -> Self {
+		Self {
+			epoch: Instant::now(),
+			arrived: AtomicU64::new(0),
+			dropped: AtomicU64::new(0),
+			state: Mutex::new((queued, None)),
+		}
+	}
+
+	fn admit(&self, packets: &SyncSender<Arrival>, seq: u16, data: &[u8]) {
+		self.arrived.fetch_add(1, Ordering::Relaxed);
+		// A full queue means the device is not playing; drop rather than wait.
+		let packet = Arrival::new(seq, data, self.epoch.elapsed().as_secs_f64());
+		if packet.is_none_or(|packet| packets.try_send(packet).is_err()) {
+			self.dropped.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	/// One line without private data, if any audio arrived, whether or not the device played it.
+	fn summary(&self) -> Option<String> {
+		let arrived = self.arrived.load(Ordering::Relaxed);
+		let state = self.state.lock().ok()?;
+		let stats = &state.1.as_ref().filter(|_| arrived > 0)?.stats;
+		let dropped = self.dropped.load(Ordering::Relaxed);
+		Some(format!("arrived={arrived} dropped={dropped} {}", stats.summary()))
+	}
 }
 
 /// # Safety
@@ -143,6 +186,9 @@ pub unsafe extern "C" fn lumen_start(
 	let sink = Sink { callback, context };
 	let commands = Arc::new(OnceLock::new());
 	let outbox = commands.clone();
+	let (packets, queued) = sync_channel(64);
+	let audio = Arc::new(Output::new(queued));
+	let output = audio.clone();
 	// Either change stops the worker. Only a queue failure needs a disconnect event.
 	let (cancel, mut stop) = watch::channel(false);
 	let worker = thread::Builder::new().spawn(move || {
@@ -169,7 +215,7 @@ pub unsafe extern "C" fn lumen_start(
 						.map_err(connect_error)?,
 				);
 				drop(peer);
-				let reason = match stream(conn, &outbox, &sink).await {
+				let reason = match stream(conn, &outbox, &sink, &output, packets).await {
 					Err(e) if e.kind() == ErrorKind::InvalidData => DISPLAY,
 					_ => LOST,
 				};
@@ -199,6 +245,7 @@ pub unsafe extern "C" fn lumen_start(
 			commands,
 			cancel,
 			worker,
+			audio,
 		})),
 		Err(_) => ptr::null_mut(),
 	}
@@ -276,6 +323,51 @@ pub unsafe extern "C" fn lumen_send(
 		let _ = session.cancel.send(true);
 	}
 	if sent { 0 } else { -1 }
+}
+
+/// # Safety
+/// Call only from the audio render thread with a live handle, and stop that thread before
+/// lumen_stop. Both buffers must hold `frames` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_audio(session: *mut Session, frames: u32, left: *mut f32, right: *mut f32) {
+	if left.is_null() || right.is_null() {
+		return;
+	}
+	let (left, right) = unsafe {
+		(
+			slice::from_raw_parts_mut(left, frames as usize),
+			slice::from_raw_parts_mut(right, frames as usize),
+		)
+	};
+	// Only this thread plays, and the worker locks once at stream start.
+	if let Some(audio) = unsafe { session.as_ref() }.map(|s| &s.audio)
+		&& let Ok(mut state) = audio.state.try_lock()
+		&& let (packets, Some(playout)) = &mut *state
+	{
+		playout.render(packets.try_iter(), left, right, audio.epoch.elapsed().as_secs_f64());
+	} else {
+		left.fill(0.0);
+		right.fill(0.0);
+	}
+}
+
+/// # Safety
+/// Use a live handle after stopping the render thread. `buffer` must hold `capacity` bytes.
+/// Writes a NUL-terminated summary without private data and returns its length, zero if none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_audio_summary(session: *mut Session, buffer: *mut u8, capacity: usize) -> usize {
+	let Some(summary) = (unsafe { session.as_ref() })
+		.filter(|_| !buffer.is_null() && capacity > 0)
+		.and_then(|session| session.audio.summary())
+	else {
+		return 0;
+	};
+	let length = summary.len().min(capacity - 1);
+	unsafe {
+		ptr::copy_nonoverlapping(summary.as_ptr(), buffer, length);
+		*buffer.add(length) = 0;
+	}
+	length
 }
 
 /// # Safety
@@ -400,7 +492,13 @@ async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u3
 	Ok(())
 }
 
-async fn stream(conn: &Connection, commands: &OnceLock<Controls>, sink: &Sink) -> io::Result<()> {
+async fn stream(
+	conn: &Connection,
+	commands: &OnceLock<Controls>,
+	sink: &Sink,
+	output: &Output,
+	packets: SyncSender<Arrival>,
+) -> io::Result<()> {
 	let (receiver, width, height, flags) = Receiver::start(conn).await?;
 	let mut input = conn.open_uni().await?;
 	input.set_priority(1).map_err(io::Error::other)?;
@@ -460,7 +558,7 @@ async fn stream(conn: &Connection, commands: &OnceLock<Controls>, sink: &Sink) -
 			}
 			std::future::pending::<()>().await
 		} => unreachable!(),
-		result = play(receiver, feedback, flags, sink) => result,
+		result = play(receiver, feedback, flags, sink, output, packets) => result,
 	}
 }
 
@@ -469,16 +567,14 @@ async fn play(
 	mut feedback: mpsc::Receiver<(u32, bool)>,
 	flags: u8,
 	sink: &Sink,
+	output: &Output,
+	packets: SyncSender<Arrival>,
 ) -> io::Result<()> {
-	let mut audio = if flags & 1 == 0 {
-		None
-	} else {
-		opus::Decoder::new(48000, opus::Channels::Stereo).ok()
-	};
-	if audio.is_none() {
+	let mut audio = flags & 1 != 0
+		&& Playout::new().is_some_and(|playout| output.state.lock().map(|mut s| s.1 = Some(playout)).is_ok());
+	if !audio {
 		sink.emit(8, 1, &[]);
 	}
-	let mut last = None;
 	loop {
 		let frame = select! {
 			biased;
@@ -494,24 +590,10 @@ async fn play(
 					receiver.decoded(id, false);
 				}
 			},
-			Event::Audio { seq, data } => {
-				let Some(decoder) = audio.as_mut() else { continue };
-				if last.is_some_and(|prev| seq.wrapping_sub(prev) as i16 <= 0) {
-					continue;
-				}
-				last = Some(seq);
-				let mut pcm = [0i16; 960];
-				if matches!(decoder.decode(&data, &mut pcm, false), Ok(480)) {
-					// The C ABI takes native-endian interleaved i16 samples as bytes.
-					let bytes = unsafe { slice::from_raw_parts(pcm.as_ptr().cast(), size_of_val(&pcm)) };
-					sink.emit(5, u32::from(seq), bytes);
-				} else {
-					audio = None;
-					sink.emit(8, 1, &[]);
-				}
-			},
+			Event::Audio { seq, data } if audio => output.admit(&packets, seq, &data),
+			Event::Audio { .. } => {},
 			Event::AudioUnavailable => {
-				if audio.take().is_some() {
+				if std::mem::take(&mut audio) {
 					sink.emit(8, 1, &[]);
 				}
 			},
@@ -586,8 +668,22 @@ mod tests {
 			commands: Arc::new(OnceLock::from(commands)),
 			cancel,
 			worker: thread::spawn(|| ()),
+			audio: Arc::new(Output::new(sync_channel(1).1)),
 		};
 		(Box::into_raw(Box::new(session)), stopped)
+	}
+
+	#[test]
+	fn audio_summary_counts_what_arrived_even_if_never_played() {
+		let (packets, queued) = sync_channel(1);
+		let output = Output::new(queued);
+		output.state.lock().unwrap().1 = Playout::new();
+		assert_eq!(output.summary(), None);
+		for seq in 0..3 {
+			output.admit(&packets, seq, &[0xfc, 0xff, 0xfe]);
+		}
+		let s = output.summary().unwrap();
+		assert!(s.starts_with("arrived=3 dropped=2 seconds=0 received=0 "), "{s}");
 	}
 
 	#[test]

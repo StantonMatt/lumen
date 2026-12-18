@@ -15,7 +15,9 @@ use quinn::rustls::{
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, ServerConfig, TransportConfig};
 use tokio::time::timeout;
 
+pub mod audio;
 pub mod clipboard;
+mod congestion;
 pub mod pair;
 pub mod tailnet;
 
@@ -93,13 +95,10 @@ impl Identity {
 
 fn transport() -> TransportConfig {
 	let mut config = TransportConfig::default();
-	let mut bbr = quinn::congestion::BbrConfig::default();
-	bbr.initial_window(64 * 1024);
 	config
 		.max_idle_timeout(Some(Duration::from_secs(3).try_into().unwrap()))
 		.initial_mtu(1200)
 		.mtu_discovery_config(None)
-		.congestion_controller_factory(Arc::new(bbr))
 		.datagram_send_buffer_size(16 * 1024);
 	config
 }
@@ -154,7 +153,9 @@ impl Listener {
 			let tls = identity.server_tls(&leaf, ALPN)?;
 			let mut config =
 				ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(Error::other)?));
-			config.transport_config(Arc::new(transport())).migration(false);
+			let mut limits = transport();
+			limits.congestion_controller_factory(Arc::new(congestion::Media));
+			config.transport_config(Arc::new(limits)).migration(false);
 			self.endpoint.set_server_config(Some(config));
 			self.pin = Some(leaf);
 		}
@@ -251,7 +252,11 @@ pub async fn connect(
 	let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(Error::other)?));
 	// An idle desktop may produce no media for longer than QUIC's idle timeout.
 	let mut limits = transport();
-	limits.keep_alive_interval(Some(Duration::from_secs(1)));
+	let mut bbr = quinn::congestion::BbrConfig::default();
+	bbr.initial_window(64 * 1024);
+	limits
+		.congestion_controller_factory(Arc::new(bbr))
+		.keep_alive_interval(Some(Duration::from_secs(1)));
 	config.transport_config(Arc::new(limits));
 	let endpoint = endpoint((local, 0).into())?;
 	timeout(SETUP_TIMEOUT, async {

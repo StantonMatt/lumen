@@ -13,7 +13,7 @@ final class Link {
 
     enum Event {
         case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32), frame(UInt32, VideoFrame?)
-        case submissionFailed, audio(Data), clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32)
+        case submissionFailed, clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32)
     }
 
     let request: Request
@@ -111,7 +111,6 @@ final class Link {
                 post(.submissionFailed)
                 return -1
             }
-        case 5: post(.audio(Data(bytes)))
         case 6: post(.clipboard(Data(bytes)))
         case 7:
             disconnected.store(true, ordering: .releasing)
@@ -135,8 +134,20 @@ final class Link {
         }
     }
 
+    // Valid on the render thread until the Audio using it stops, which must precede stop().
+    var render: Audio.Render {
+        let handle = handle
+        return { frames, left, right in lumen_audio(handle, frames, left, right) }
+    }
+
     func stop() {
         guard let handle else { return }
+        var line = [UInt8](repeating: 0, count: 1024)
+        let count = lumen_audio_summary(handle, &line, line.count)
+        if count > 0 {
+            let summary = String(decoding: line[..<count], as: UTF8.self)
+            Logger(subsystem: "org.lumen.client", category: "audio").notice("Native audio summary: \(summary, privacy: .public)")
+        }
         lumen_stop(handle)
         self.handle = nil
         let snapshot = stats.withLock { $0 }

@@ -134,11 +134,27 @@ key(.keyUp, 0, .shift)
 key(.flagsChanged, 60)
 check(events == [[3,42,1,0], [3,30,1,0], [3,30,0,0], [3,42,0,0]])
 
-check(Audio.pcm(Data([1,2,3])) == nil)
-let pcm = Audio.pcm(Data([0,128,255,127,0,64,0,192]))
-check(pcm?.frameLength == 2 && pcm?.format.sampleRate == 48000)
-check(pcm?.floatChannelData?[0][0] == -1 && pcm?.floatChannelData?[1][0] == Float(32767)/32768)
-check(pcm?.floatChannelData?[0][1] == 0.5 && pcm?.floatChannelData?[1][1] == -0.5)
+do {
+    // The device pulls deinterleaved stereo from the render callback, without a real device.
+    var pulled = 0
+    let audio = Audio { frames, left, right in
+        for i in 0..<Int(frames) { left[i] = 0.25; right[i] = -0.5 }
+        pulled += Int(frames)
+    }
+    try audio.engine.enableManualRenderingMode(.offline, format: Audio.format, maximumFrameCount: 512)
+    try audio.start { fatalError("Audio restart failed") }
+    let output = AVAudioPCMBuffer(pcmFormat: audio.engine.manualRenderingFormat, frameCapacity: 512)!
+    check(try audio.engine.renderOffline(512, to: output) == .success && pulled >= 512)
+    check(abs(output.floatChannelData![0][300] - 0.25) < 1e-4 && abs(output.floatChannelData![1][300] + 0.5) < 1e-4)
+    // A device change restarts the stopped engine on main, but not once audio has stopped.
+    for stopped in [false, true] {
+        audio.engine.stop()
+        if stopped { audio.stop() }
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: audio.engine)
+        RunLoop.main.run(until: Date() + 0.1)
+        check(audio.engine.isRunning == !stopped)
+    }
+}
 
 func parse(_ bytes: [UInt8]) -> AccessUnit? { bytes.withUnsafeBufferPointer { AccessUnit($0) } }
 let unit = parse([0,0,0,1,64,1,7,0,0,1,38,1,9,0,0,3,1])

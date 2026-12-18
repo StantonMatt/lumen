@@ -1267,6 +1267,7 @@ dependencies = [
  "bytes",
  "if-addrs",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "serde_json",
  "socket2",

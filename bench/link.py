@@ -282,7 +282,8 @@ def metrics(out, start, seconds, *, sparse=False):
             if not start <= ns < end:
                 continue
             frames += 1
-            if r["bc_ok"] != "1" or seq not in commits or commits[seq] // 1000 != int(r["bc_commit_ns"]) // 1000:
+            tag = seq * 900_000_000 if sparse else commits.get(seq, 0)
+            if r["bc_ok"] != "1" or seq not in commits or tag // 1000 != int(r["bc_commit_ns"]) // 1000:
                 invalid += 1
                 continue
             decodes.setdefault(seq, ns)

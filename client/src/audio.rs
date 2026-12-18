@@ -1,0 +1,591 @@
+//! Native audio playout, pulled by the output device. Packets play in sequence order after an
+//! adaptive delay. A missing packet is repaired from the exact copy a later packet carries when that
+//! arrives in time, and otherwise concealed by Opus: in-band FEC from the next packet when it is
+//! buffered, else PLC. Small playout-rate changes hold the delay on target and absorb clock drift.
+use lumen_protocol::audio::copy;
+
+pub const RATE: f64 = 48_000.0;
+const FRAME: usize = 480;
+const PACKET_S: f64 = 0.01;
+/// Packets held at once (640 ms). Anything further ahead restarts the timeline.
+const SLOTS: usize = 64;
+pub const MAX_PACKET: usize = 512;
+const MAX_TARGET: f64 = 0.2;
+/// Until 50 packets have shown the jitter, start with at least this much delay.
+const START_TARGET: f64 = 0.06;
+/// Keep copies in time this long from the first packet, until losses are ruled out, and after each loss.
+const START_S: f64 = 5.0;
+const LOSSY_S: f64 = 60.0;
+/// Playout rate stays within ±0.5%, removing 10 ms of excess delay in about 2 s at most. Under clock
+/// drift it settles CORRECTION_S × drift below target: the margin covers 500 ppm and the 1 ms bins.
+const MAX_ADJUST: f64 = 0.005;
+const CORRECTION_S: f64 = 2.0;
+const MARGIN: f64 = 0.002;
+/// Forget arrival history over about 14 s (1/(1-f) packets), like WebRTC's NetEq.
+const FORGET: f64 = 0.9993;
+/// The fastest transit, the zero of the lateness histogram, rises this much per packet (2 ms/s) to
+/// follow clock drift and slower routes.
+const RISE: f64 = 0.00002;
+/// Share of packets whose lateness the delay covers: near the peak of the last 14 s.
+const QUANTILE: f64 = 0.9995;
+/// Share of copies kept in time: a copy only matters when its packet is lost.
+const COPY_QUANTILE: f64 = 0.99;
+/// Concealment waits for a late packet until the delay is this far past the target.
+const WAIT_S: f64 = 0.03;
+/// Arrival-to-playout telemetry in 1 ms bins.
+const BINS: usize = 512;
+
+#[derive(Clone, Copy)]
+pub struct Arrival {
+	seq: u16,
+	len: u16,
+	/// Carried in a later packet's padding.
+	copy: bool,
+	at: f64,
+	data: [u8; MAX_PACKET],
+}
+
+impl Arrival {
+	/// A packet received `at` seconds after the session epoch.
+	pub fn new(seq: u16, packet: &[u8], at: f64) -> Option<Self> {
+		let (mut data, len) = ([0; MAX_PACKET], packet.len() as u16);
+		data.get_mut(..packet.len())
+			.filter(|_| len > 0)?
+			.copy_from_slice(packet);
+		Some(Self {
+			seq,
+			len,
+			copy: false,
+			at,
+			data,
+		})
+	}
+
+	fn body(&self) -> &[u8] {
+		&self.data[..usize::from(self.len)]
+	}
+}
+
+/// Session totals. Frames are 10 ms.
+#[derive(Default, Clone)]
+pub struct Stats {
+	pub received: u64,
+	/// Originals that were already buffered from an earlier original.
+	pub duplicate: u64,
+	/// Originals that arrived after their frame was played or concealed.
+	pub late: u64,
+	pub played: u64,
+	pub repaired: u64,
+	pub concealed: u64,
+	/// Buffered packets dropped after concealment because the delay had grown past the target.
+	pub skipped: u64,
+	pub underruns: u64,
+	pub resyncs: u64,
+	pub errors: u64,
+	/// Runs of concealed output plus resyncs while playing: each is a potential audible event.
+	pub interruptions: u64,
+	pub first: Option<f64>,
+	pub startup: Option<f64>,
+	pub last: f64,
+	/// Arrival to playout of each played frame.
+	delay: Vec<u64>,
+	pub ratio: (f64, f64),
+	pub target: f64,
+	pub jitter: f64,
+}
+
+impl Stats {
+	fn delay_ms(&self, p: u64) -> usize {
+		let (total, mut seen) = (self.delay.iter().sum::<u64>(), 0);
+		let mut reached = self.delay.iter().map(|&n| {
+			seen += n;
+			total > 0 && seen * 100 >= total * p
+		});
+		reached.position(|r| r).unwrap_or(0)
+	}
+
+	/// One line with no private data.
+	pub fn summary(&self) -> String {
+		let s = self;
+		let seconds = s.first.map_or(0.0, |first| s.last - first);
+		let (received, played, repaired, concealed) = (s.received, s.played, s.repaired, s.concealed);
+		let (skipped, late, duplicate, underruns) = (s.skipped, s.late, s.duplicate, s.underruns);
+		let (resyncs, errors, interruptions) = (s.resyncs, s.errors, s.interruptions);
+		let per_min = interruptions as f64 * 60.0 / seconds.max(1.0);
+		let (startup, target, jitter) = (s.startup.unwrap_or(0.0) * 1e3, s.target * 1e3, s.jitter * 1e3);
+		let (p50, p95, max) = (s.delay_ms(50), s.delay_ms(95), s.delay_ms(100));
+		let (low, high) = ((s.ratio.0 - 1.0) * 1e6, (s.ratio.1 - 1.0) * 1e6);
+		format!(
+			"seconds={seconds:.0} received={received} played={played} repaired={repaired} concealed={concealed} \
+			 skipped={skipped} late={late} duplicate={duplicate} underruns={underruns} resyncs={resyncs} \
+			 errors={errors} interruptions={interruptions} interruptions_per_min={per_min:.2} startup_ms={startup:.0} \
+			 delay_ms_p50/p95/max={p50}/{p95}/{max} target_ms={target:.0} jitter_p99.95_ms={jitter:.0} \
+			 ratio_ppm={low:.0}/{high:.0}"
+		)
+	}
+}
+
+pub struct Playout {
+	decoder: opus::Decoder,
+	slots: Box<[Option<Arrival>; SLOTS]>,
+	next: u16,
+	playing: bool,
+	/// The last frame was concealed with nothing buffered.
+	dry: bool,
+	/// The last frame was concealed, so dropping packets now adds no discontinuity.
+	concealing: bool,
+	/// Interleaved stereo with one frame of history before `pos`.
+	pcm: Vec<f32>,
+	pos: f64,
+	/// Keep copies in time to repair losses until then.
+	lossy_until: f64,
+	/// How many packets after its original a copy arrives. 1 without copies keeps the next packet in
+	/// time for Opus in-band FEC.
+	copy_distance: u16,
+	jitter: Jitter,
+	pub stats: Stats,
+}
+
+impl Playout {
+	pub fn new() -> Option<Self> {
+		let mut pcm = Vec::with_capacity(8 * FRAME);
+		pcm.extend([0.0; 2]);
+		Some(Self {
+			decoder: opus::Decoder::new(48_000, opus::Channels::Stereo).ok()?,
+			slots: Box::new([None; SLOTS]),
+			next: 0,
+			playing: false,
+			dry: false,
+			concealing: true,
+			pcm,
+			pos: 1.0,
+			lossy_until: f64::MIN,
+			copy_distance: 1,
+			jitter: Jitter {
+				last: None,
+				base: 0.0,
+				histogram: [0.0; 101],
+				samples: 0.0,
+				stall: f64::MIN,
+			},
+			stats: Stats {
+				delay: vec![0; BINS],
+				ratio: (1.0, 1.0),
+				..Default::default()
+			},
+		})
+	}
+
+	/// Every buffered packet is at or after `next`.
+	fn buffered(&self) -> bool {
+		self.slots.iter().any(Option::is_some)
+	}
+
+	fn push(&mut self, packet: Arrival, now: f64) {
+		if !self.playing && now - packet.at > MAX_TARGET {
+			return; // Queued while the device was stopped.
+		}
+		self.stats.received += 1;
+		if self.stats.first.is_none() {
+			self.stats.first = Some(packet.at);
+			self.lossy_until = packet.at + START_S;
+		}
+		if let Some((distance, data)) = copy(packet.body())
+			&& let Some(copy) = Arrival::new(packet.seq.wrapping_sub(distance.into()), data, packet.at)
+		{
+			self.copy_distance = distance.into();
+			self.store(Arrival { copy: true, ..copy });
+		}
+		self.store(packet);
+		self.jitter.arrive(packet.seq, packet.at); // After any restart.
+	}
+
+	fn store(&mut self, packet: Arrival) {
+		let mut ahead = packet.seq.wrapping_sub(self.next) as i16;
+		// Until playing, start from the earliest packet or copy.
+		if !self.playing && (!self.buffered() || (ahead < 0 && ahead > -(SLOTS as i16) / 2)) {
+			(self.next, ahead) = (packet.seq, 0);
+		}
+		if ahead < 0 {
+			self.stats.late += u64::from(!packet.copy);
+			return;
+		}
+		if ahead as usize >= SLOTS {
+			if packet.copy {
+				return;
+			}
+			// The sender restarted or jumped past the buffer: start again here.
+			self.stats.resyncs += u64::from(self.playing);
+			self.stats.interruptions += u64::from(self.playing);
+			self.flush(packet.seq);
+		}
+		match &mut self.slots[usize::from(packet.seq) % SLOTS] {
+			// An original after its copy means the copy repaired nothing.
+			Some(held) if held.seq == packet.seq => {
+				self.stats.duplicate += u64::from(!packet.copy && !held.copy);
+				held.copy &= packet.copy;
+			},
+			slot => *slot = Some(packet),
+		}
+	}
+
+	fn flush(&mut self, next: u16) {
+		self.slots.fill(None);
+		self.next = next;
+		self.playing = false;
+		self.dry = false;
+		self.jitter.last = None;
+		self.clear();
+		let _ = self.decoder.reset_state();
+	}
+
+	/// Drop decoded audio and interpolation history: nothing decoded before a restart or pause plays after it.
+	fn clear(&mut self) {
+		self.pcm.clear();
+		self.pcm.extend([0.0; 2]);
+		self.pos = 1.0;
+	}
+
+	/// How long after its fastest expected arrival `next` starts playing, for output at `at`.
+	fn delay(&self, at: f64) -> f64 {
+		at + ((self.pcm.len() / 2) as f64 - self.pos) / RATE - self.jitter.expected(self.next)
+	}
+
+	/// Fill deinterleaved output `now` seconds after the session epoch, taking any queued packets first.
+	pub fn render(&mut self, queue: impl IntoIterator<Item = Arrival>, left: &mut [f32], right: &mut [f32], now: f64) {
+		// A stopped device leaves everything stale: start over rather than play old audio. After a
+		// shorter pause, drop the decoded audio and skip what the pause delayed: that adds no discontinuity.
+		let paused = now - self.stats.last > 0.05;
+		if self.playing && now - self.stats.last > 0.2 {
+			self.stats.resyncs += 1;
+			self.stats.interruptions += 1;
+			self.flush(self.next);
+		} else if paused {
+			self.clear();
+		}
+		self.concealing |= paused;
+		self.stats.last = now;
+		let late = self.stats.late;
+		for packet in queue {
+			self.push(packet, now);
+		}
+		// Originals came in only behind the timeline that ran on while dry: the source paused and
+		// resumed in sequence, so restart from what arrives next instead of discarding it as late.
+		if self.dry && self.stats.late > late && !self.buffered() {
+			self.stats.resyncs += 1;
+			self.flush(self.next);
+		}
+		// A packet is in time if it arrives by the render before its frame starts: cover nearly all
+		// lateness plus one block and, while losses occur, the lateness of the copy that follows.
+		let jitter = self.jitter.quantile(QUANTILE);
+		let copy = self.jitter.quantile(COPY_QUANTILE) + f64::from(self.copy_distance) * PACKET_S;
+		let need = jitter.max(if now < self.lossy_until { copy } else { 0.0 });
+		let start = if self.jitter.samples < 50.0 { START_TARGET } else { 0.0 };
+		let target = (need + left.len() as f64 / RATE + MARGIN).clamp(start, MAX_TARGET);
+		(self.stats.jitter, self.stats.target) = (jitter, target);
+		let delay = self.delay(now);
+		if !self.playing {
+			if !self.buffered() || delay < target {
+				left.fill(0.0);
+				right.fill(0.0);
+				return;
+			}
+			self.playing = true;
+			self.concealing = true;
+			self.stats.startup.get_or_insert(now - self.stats.first.unwrap_or(now));
+		}
+		let ratio = 1.0 + ((delay - target) / CORRECTION_S).clamp(-MAX_ADJUST, MAX_ADJUST);
+		self.stats.ratio = (self.stats.ratio.0.min(ratio), self.stats.ratio.1.max(ratio));
+		for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+			while (self.pcm.len() / 2) as f64 - self.pos < 3.0 {
+				// Compact before each frame, so no output block size grows the buffer.
+				let used = self.pos as usize - 1;
+				self.pcm.drain(..2 * used);
+				self.pos -= used as f64;
+				self.produce(now + i as f64 / RATE);
+			}
+			let at = self.pos as usize;
+			let t = self.pos.fract() as f32;
+			let p = &self.pcm[2 * at - 2..2 * at + 6];
+			*l = cubic(p[0], p[2], p[4], p[6], t);
+			*r = cubic(p[1], p[3], p[5], p[7], t);
+			self.pos += ratio;
+		}
+	}
+
+	/// Decode or conceal the frame of `next`, for output at `at`.
+	fn produce(&mut self, at: f64) {
+		let mut pcm = [0f32; 2 * FRAME];
+		loop {
+			let next = self.next;
+			let held = self.slots[usize::from(next) % SLOTS].take_if(|p| p.seq == next);
+			let excess = self.delay(at) - self.stats.target;
+			if held.is_none() && !self.buffered() {
+				// Nothing buffered: conceal, and wait a little for it to arrive late.
+				self.stats.underruns += u64::from(!self.dry);
+				self.dry = true;
+				if excess > WAIT_S {
+					self.next = next.wrapping_add(1);
+				}
+				break self.conceal(None, &mut pcm);
+			}
+			self.dry = false;
+			self.next = next.wrapping_add(1);
+			if held.is_none_or(|p| p.copy) {
+				self.lossy_until = at + LOSSY_S;
+			}
+			// After concealment, drop what only adds delay: lost frames it covered, then stale packets.
+			if self.concealing && excess > if held.is_some() { 1.5 } else { 0.5 } * PACKET_S {
+				self.stats.skipped += u64::from(held.is_some() && self.stats.played > 0);
+				continue;
+			}
+			let Some(packet) = held else {
+				let following = self.slots[usize::from(self.next) % SLOTS].filter(|p| p.seq == self.next);
+				break self.conceal(following, &mut pcm);
+			};
+			if !matches!(self.decoder.decode_float(packet.body(), &mut pcm, false), Ok(FRAME)) {
+				self.stats.errors += 1;
+				break self.conceal(None, &mut pcm);
+			}
+			let ahead = (self.pcm.len() / 2) as f64 - self.pos;
+			let delay = ((at + ahead / RATE - packet.at) * 1000.0) as usize;
+			self.stats.delay[delay.min(BINS - 1)] += 1;
+			self.stats.played += 1;
+			self.stats.repaired += u64::from(packet.copy);
+			self.concealing = false;
+			break;
+		}
+		self.pcm.extend_from_slice(&pcm);
+	}
+
+	/// Opus in-band FEC from the following packet if buffered (Opus itself falls back to PLC), else PLC.
+	fn conceal(&mut self, following: Option<Arrival>, pcm: &mut [f32]) {
+		if !following.is_some_and(|p| matches!(self.decoder.decode_float(p.body(), pcm, true), Ok(FRAME))) {
+			let _ = self.decoder.decode_float(&[], pcm, false);
+		}
+		self.stats.interruptions += u64::from(!self.concealing);
+		self.stats.concealed += 1;
+		self.concealing = true;
+	}
+}
+
+/// Catmull-Rom interpolation between `b` and `c`.
+fn cubic(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+	b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+/// Arrival lateness relative to the fastest recent packet, as an exponentially forgotten histogram.
+struct Jitter {
+	/// The newest sequence number and its index since the start.
+	last: Option<(u16, i64)>,
+	base: f64,
+	/// Lateness in 1 ms bins up to 100 ms.
+	histogram: [f64; 101],
+	samples: f64,
+	/// When the last stalled packet arrived.
+	stall: f64,
+}
+
+impl Jitter {
+	fn index(&self, seq: u16) -> i64 {
+		self.last.map_or(0, |(s, i)| i + i64::from(seq.wrapping_sub(s) as i16))
+	}
+
+	/// When `seq` arrives if it is as fast as the fastest recent packet.
+	fn expected(&self, seq: u16) -> f64 {
+		self.base + self.index(seq) as f64 * PACKET_S
+	}
+
+	fn arrive(&mut self, seq: u16, at: f64) {
+		let index = self.index(seq);
+		let transit = at - index as f64 * PACKET_S;
+		self.base = self.last.map_or(transit, |_| transit.min(self.base + RISE));
+		if self.last.is_none_or(|(_, i)| index > i) {
+			self.last = Some((seq, index));
+		}
+		// A stall is concealed and skipped, not sized for: ignore packets over 100 ms late and the burst
+		// released with them, or the delay would hold up to 100 ms for 14 s.
+		let bin = ((transit - self.base) * 1000.0) as usize;
+		if bin >= self.histogram.len() {
+			self.stall = at;
+		}
+		if at - self.stall < 0.005 {
+			return;
+		}
+		self.samples += 1.0;
+		let forget = FORGET.min(1.0 - 1.0 / self.samples);
+		self.histogram.iter_mut().for_each(|h| *h *= forget);
+		self.histogram[bin] += 1.0 - forget;
+	}
+
+	/// The lateness that share `q` of packets stays within, in seconds.
+	fn quantile(&self, q: f64) -> f64 {
+		let mut sum = 0.0;
+		let bin = self.histogram.iter().position(|&p| {
+			sum += p;
+			sum >= q
+		});
+		bin.unwrap_or(0) as f64 / 1000.0
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A steady two-tone signal as host packets (Opus Audio with in-band FEC), with copies if asked.
+	fn packets(start: u16, count: usize, copies: bool) -> Vec<(u16, Vec<u8>)> {
+		let mut encoder = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio).unwrap();
+		encoder.set_vbr(false).unwrap();
+		encoder.set_bitrate(opus::Bitrate::Bits(96_000)).unwrap();
+		encoder.set_inband_fec(true).unwrap();
+		encoder.set_packet_loss_perc(3).unwrap();
+		let mut sent: Vec<Vec<u8>> = Vec::new();
+		(0..count)
+			.map(|n| {
+				let pcm: Vec<f32> = (0..2 * FRAME)
+					.map(|i| {
+						((n * FRAME + i / 2) as f32 * [440.0, 660.0][i % 2] / 48_000.0 * std::f32::consts::TAU).sin()
+							* 0.3
+					})
+					.collect();
+				let opus = encoder.encode_vec_float(&pcm, 400).unwrap();
+				let mut packet = Vec::new();
+				if !(copies && n >= 2 && lumen_protocol::audio::wrap(&opus, 2, &sent[n - 2], &mut packet)) {
+					packet = opus.clone();
+				}
+				sent.push(opus);
+				(start.wrapping_add(n as u16), packet)
+			})
+			.collect()
+	}
+
+	/// Deliver `packets` with `delay(n)` (None drops) and pull 512-frame blocks at `rate` until `end`.
+	fn run(packets: &[(u16, Vec<u8>)], rate: f64, delay: impl Fn(usize) -> Option<f64>) -> (Playout, Vec<f32>) {
+		let mut playout = Playout::new().unwrap();
+		let mut arrivals: Vec<Arrival> = packets
+			.iter()
+			.enumerate()
+			.filter_map(|(n, (seq, data))| Arrival::new(*seq, data, n as f64 * PACKET_S + delay(n)?))
+			.collect();
+		arrivals.sort_by(|a, b| a.at.total_cmp(&b.at));
+		let (mut left, mut right, mut output) = ([0f32; 512], [0f32; 512], Vec::new());
+		let (mut next, mut now) = (0, 0.0);
+		while now < packets.len() as f64 * PACKET_S {
+			let ready = arrivals[next..].iter().take_while(|a| a.at <= now).count();
+			playout.render(arrivals[next..next + ready].iter().copied(), &mut left, &mut right, now);
+			next += ready;
+			output.extend_from_slice(&left);
+			now += 512.0 / rate;
+		}
+		(playout, output)
+	}
+
+	fn counts(s: &Stats) -> [u64; 8] {
+		[
+			s.repaired,
+			s.concealed,
+			s.underruns,
+			s.late,
+			s.skipped,
+			s.duplicate,
+			s.resyncs,
+			s.errors,
+		]
+	}
+
+	#[test]
+	fn this_libopus_ignores_the_copy_in_padding() {
+		// Old clients decode new hosts' packets exactly as the plain ones (run on the Mac's libopus too).
+		let (wire, plain) = (packets(0, 50, true), packets(0, 50, false));
+		let mut decoders = [(); 2].map(|_| opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap());
+		let mut pcm = [[0f32; 2 * FRAME]; 2];
+		for ((_, a), (_, b)) in wire.iter().zip(&plain) {
+			for (decoder, (packet, out)) in decoders.iter_mut().zip([a, b].into_iter().zip(&mut pcm)) {
+				assert_eq!(decoder.decode_float(packet, out, false).unwrap(), FRAME);
+			}
+			assert_eq!(pcm[0], pcm[1]);
+		}
+		assert!(wire[2].1.len() > plain[2].1.len() + 100);
+	}
+
+	#[test]
+	fn jittered_reordered_stream_plays_without_gaps_across_wrap() {
+		// Up to 25 ms of jitter reorders packets behind their copies; the sequence wraps mid-stream.
+		let jitter = |n: usize| Some(0.02 + ((n * 7919) % 26) as f64 / 1000.0);
+		let (mut playout, _) = run(&packets(u16::MAX - 300, 1000, true), RATE, jitter);
+		let s = &playout.stats;
+		// An original after its copy is neither a repair nor a duplicate.
+		assert_eq!(counts(s), [0; 8], "{}", s.summary());
+		// With no losses, the copies' extra delay lapses after 5 s and the delay follows the target down.
+		assert!(s.played > 990 && s.target < 0.04, "{}", s.summary());
+		assert!(playout.delay(s.last) < s.target + 0.002, "{}", s.summary());
+		// Audio decoded before a 100 ms device pause never plays after it, and a long device block
+		// compacts the decoded audio rather than growing it on the render thread.
+		let capacity = playout.pcm.capacity();
+		playout.pcm.fill(0.9);
+		let (mut left, mut right) = ([0f32; 4096], [0f32; 4096]);
+		playout.render([], &mut left, &mut right, playout.stats.last + 0.1);
+		assert!(left.iter().all(|x| x.abs() < 0.5) && playout.pcm.capacity() == capacity);
+	}
+
+	#[test]
+	fn losses_keep_copies_in_time_and_are_concealed_without_them() {
+		// The first loss after 10 clean seconds meets a delay sized for jitter only. Its concealment
+		// keeps the copies in time, so the later losses, including a pair, are repaired exactly.
+		let lost = [1000, 1600, 2000, 2001, 2500];
+		let (playout, _) = run(&packets(0, 3000, true), RATE, |n| (!lost.contains(&n)).then_some(0.02));
+		let s = &playout.stats;
+		assert_eq!(counts(s), [4, 1, 0, 0, 0, 0, 0, 0], "{}", s.summary());
+		// Without copies every loss is concealed, by in-band FEC when the next packet is buffered. That
+		// is kept in time, so only the pair finds nothing buffered.
+		let (plain, _) = run(&packets(0, 3000, false), RATE, |n| (!lost.contains(&n)).then_some(0.02));
+		let p = &plain.stats;
+		assert_eq!(counts(p), [0, 5, 1, 0, 0, 0, 0, 0], "{}", p.summary());
+		assert!(p.target + 0.009 < s.target, "{} vs {}", p.summary(), s.summary());
+	}
+
+	#[test]
+	fn a_source_pause_restarts_rather_than_concealing_what_follows() {
+		// The sender stops for 200 ms and resumes in sequence, with no burst to catch up. Copies
+		// repair the very first packet and, after the restart, the two frames before it.
+		let delay = |n| (n > 0).then_some(if n < 300 { 0.02 } else { 0.22 });
+		let (playout, _) = run(&packets(0, 1500, true), RATE, delay);
+		let s = &playout.stats;
+		let counts = [s.resyncs, s.underruns, s.late, s.repaired, s.errors];
+		assert_eq!(counts, [1, 1, 1, 3, 0], "{}", s.summary());
+		assert!(s.played == s.received && s.concealed < 20, "{}", s.summary());
+	}
+
+	#[test]
+	fn drift_is_absorbed_by_rate_not_drops() {
+		for ppm in [-500.0, 500.0] {
+			let (playout, _) = run(&packets(0, 3000, true), RATE * (1.0 + ppm * 1e-6), |_| Some(0.02));
+			let s = &playout.stats;
+			assert_eq!(counts(s), [0; 8], "{ppm}: {}", s.summary());
+			assert!((s.ratio.0 - 1.0).abs() <= MAX_ADJUST && (s.ratio.1 - 1.0).abs() <= MAX_ADJUST);
+			assert!(playout.delay(s.last) < s.target + 0.002, "{ppm}: {}", s.summary());
+		}
+	}
+
+	#[test]
+	fn stalls_conceal_then_skip_jumps_resync_and_stopped_devices_restart() {
+		// 200 ms of packets held up and released together, then a sequence jump past the buffer.
+		let mut list = packets(0, 600, false);
+		for (n, packet) in list.iter_mut().enumerate().skip(400) {
+			packet.0 = (n as u16).wrapping_add(30_000);
+		}
+		let (mut playout, output) = run(&list, RATE, |n| Some(if (150..170).contains(&n) { 0.22 } else { 0.02 }));
+		let s = &playout.stats;
+		// The held packets are concealed, then dropped as late or stale instead of adding 200 ms of delay.
+		assert_eq!((s.resyncs, s.underruns), (1, 1), "{}", s.summary());
+		assert!(s.concealed >= 15 && s.late + s.skipped >= 18, "{}", s.summary());
+		assert!(s.played >= 570 && s.delay_ms(100) < 70, "{}", s.summary());
+		assert!(output.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+		// A device that stopped rendering restarts without playing audio decoded before it stopped.
+		let (mut left, mut right) = ([1f32; 512], [1f32; 512]);
+		playout.render([], &mut left, &mut right, s.last + 0.5);
+		assert_eq!((playout.stats.resyncs, &playout.pcm[..]), (2, &[0.0; 2][..]));
+		assert!(left.iter().chain(&right).all(|&x| x == 0.0));
+	}
+}

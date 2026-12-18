@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from PIL import Image, ImageDraw, ImageFont
 
 import link
-from scorecard import (AUDIO_SECONDS, CARD, JOBS, PROFILES, SCROLL, ambiguous, check_build, check_run,
+from scorecard import (AUDIO_SECONDS, CARD, JOBS, PROFILES, QUALIFICATIONS, SCROLL, ambiguous, check_build, check_run,
                        fingerprint, frames, matrices, percentile, presentation, rates, read_run, read_video)
 
 
@@ -237,6 +237,7 @@ def audio_trials(binary):
         sound = run(profile, True)
         steady = run(profile, False) if profile.startswith("replay-") else sound
         sound["steady_underruns"] = steady["underruns"]
+        sound["steady_glitches"] = steady["glitches"]
         rates(sound)
         rows[profile] = sound
     return rows
@@ -275,8 +276,11 @@ def measure(directory, mac, base, goals):
     goals = sorted(set(prior["goals"]).union(goals))
     plan = dict(builds=stamps, goals=goals)
     path = directory / "build.json"
-    if path.exists() and json.loads(path.read_text()) != plan:
-        raise ValueError("build or release changed, use a fresh measurement directory")
+    if path.exists():
+        saved = json.loads(path.read_text())
+        # A first FEC release may keep that target open using the same trials.
+        if saved["builds"] != stamps or (set(saved["goals"]) ^ set(goals)) - {"fec"}:
+            raise ValueError("build or release changed, use a fresh measurement directory")
 
     def verify():
         if [manifest() for _, _, manifest in sides] != stamps:
@@ -350,7 +354,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--mac", required=True)
     parser.add_argument("--base", type=Path, required=True, help="trusted checkout of the PR base")
-    parser.add_argument("--qualify", action="append", choices=["audio", "text"], default=[])
+    parser.add_argument("--qualify", action="append", choices=QUALIFICATIONS, default=[])
     args = parser.parse_args()
     if os.getuid() == 0:
         parser.error("run as a desktop user")
