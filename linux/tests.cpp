@@ -1,4 +1,5 @@
-#include "home.h"
+#include "stream.h"
+#include <linux/input-event-codes.h>
 #include <QApplication>
 #include <QHostAddress>
 #include <QMenu>
@@ -75,6 +76,88 @@ static void check(bool ok, int line)
 }
 #define CHECK(test) check((test), __LINE__)
 
+using Packet = std::array<int, 4>;
+static QList<Packet> sent;
+
+int32_t lumen_send(void *session, uint32_t kind, int32_t a, int32_t b, int32_t c, const uint8_t *, size_t)
+{
+    CHECK(session == pending);
+    sent.append({int(kind), a, b, c});
+    return 0;
+}
+
+Audio::Audio(void *, std::function<void()>) {}
+Audio::~Audio() = default;
+Decoder::Decoder(QSize size) : dimensions(size) {}
+Decoder::~Decoder() = default;
+std::shared_ptr<AVFrame> Decoder::decode(const uint8_t *data, size_t size)
+{
+    if (!size || !data[0]) return {};
+    auto f = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *frame) { av_frame_free(&frame); });
+    f->width = dimensions.width();
+    f->height = dimensions.height();
+    f->format = AV_PIX_FMT_NV12;
+    CHECK(av_frame_get_buffer(f.get(), 32) == 0);
+    for (int i = 0; i < 2; ++i)
+        memset(f->data[i], i ? 128 : 235, f->linesize[i] * (f->height >> i));
+    return f;
+}
+
+static void sessionTest(Home &home)
+{
+    Stream stream(home);
+    auto screen = stream.findChild<QOpenGLWidget *>();
+    CHECK(screen);
+    auto picture = [&] {
+        CHECK(pending);
+        sent.clear();
+        pending->send(3, (64 << 16) | 48);
+        pending->send(4, 1, QByteArray(1, 0));
+        CHECK(QTest::qWaitFor([] { return sent.contains({8, 1, 1, 0}); }));
+        CHECK(!sent.contains({9}));
+        pending->send(4, 2, "picture");
+        CHECK(QTest::qWaitFor([] { return sent.contains({9}); }));
+        CHECK(screen->isValid() && !home.isVisible() && sent.contains({8, 2, 0, 0}));
+    };
+    auto key = [&](int code, bool down, int symbol = Qt::Key_unknown, Qt::KeyboardModifiers mods = {}) {
+        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, symbol, mods, code + 8, 0, 0);
+        QApplication::sendEvent(screen, &event);
+    };
+    QTest::keyClick(&home, Qt::Key_Return);
+    picture();
+    sent.clear();
+    key(KEY_LEFTMETA, true);
+    key(KEY_LEFTMETA, false);
+    key(KEY_LEFTCTRL, true);
+    CHECK(sent.isEmpty());
+    key(KEY_C, true);
+    key(KEY_C, false);
+    CHECK(sent.contains({3, KEY_LEFTCTRL, 1}) && sent.contains({3, KEY_C, 1}));
+    key(KEY_V, true);
+    key(KEY_V, false);
+    key(KEY_LEFTSHIFT, true);
+    key(KEY_V, true);
+    CHECK(sent.contains({6, KEY_V}) && sent.contains({6, KEY_V, 1}));
+    QFocusEvent blur(QEvent::FocusOut);
+    QApplication::sendEvent(screen, &blur);
+    CHECK(sent.last() == Packet{5});
+    key(KEY_W, true, Qt::Key_W);
+    const auto chord = Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier;
+    key(KEY_W, false, Qt::Key_W, chord);
+    CHECK(sent.contains({3, KEY_W, 0}));
+    pending->send(7, 2);
+    settle();
+    picture();
+    CHECK(QMetaObject::invokeMethod(&stream, "sleep", Q_ARG(bool, true)));
+    CHECK(!pending);
+    CHECK(QMetaObject::invokeMethod(&stream, "sleep", Q_ARG(bool, false)));
+    picture();
+    pending->send(7, 2);
+    settle();
+    key(KEY_W, true, Qt::Key_W, chord);
+    CHECK(!pending && home.isVisible() && !stream.isVisible());
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -115,8 +198,12 @@ int main(int argc, char **argv)
     pending->send(2, 0, "old");
     settle();
     CHECK(streams == 1 && used == "old" && stored.size() == 1);
+    QSettings history;
+    const auto ended = QDateTime::currentDateTime();
+    home.outcome("Connection lost   ·   %1", ended, false);
     home.finished();
     settle();
+    CHECK(history.value("A/ended").toDateTime() == ended && !history.contains("B/ended"));
     CHECK(checks > 0 && streams == 1 && !pending);
     auto list = home.findChild<QListWidget *>();
     auto menu = [&] {
@@ -157,13 +244,13 @@ int main(int argc, char **argv)
     canForget = false;
     QApplication::activeModalWidget()->findChildren<QPushButton *>().last()->click();
     settle();
-    CHECK(stored.size() == 1 && streams == 2);
+    CHECK(stored.size() == 1 && streams == 2 && history.contains("A/last"));
     key(Qt::Key_Return);
     CHECK(QApplication::activeModalWidget() && streams == 2);
     canForget = true;
     QApplication::activeModalWidget()->findChildren<QPushButton *>().last()->click();
     settle();
-    CHECK(stored.isEmpty() && streams == 2);
+    CHECK(stored.isEmpty() && streams == 2 && !history.contains("A/last") && !history.contains("A/ended"));
     key(Qt::Key_Return);
     CHECK(pending && !pending->send(11, 0, "confirmed"));
     writable = false;
@@ -175,5 +262,8 @@ int main(int argc, char **argv)
     QApplication::activeModalWidget()->findChildren<QPushButton *>().last()->click();
     settle();
     CHECK(requests == before && streams == 3 && used == "confirmed");
+    home.finished();
+    settle();
+    sessionTest(home);
     return 0;
 }

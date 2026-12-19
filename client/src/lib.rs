@@ -38,6 +38,7 @@ mod audio;
 use audio::{Arrival, Playout};
 
 use lumen_protocol::clipboard::{self, LIMIT as MAX_TEXT};
+const NATIVE_CLIPBOARD: bool = cfg!(all(target_os = "linux", feature = "wayland"));
 const NO_TAILNET: u32 = 1;
 const LOST: u32 = 2;
 const BUSY: u32 = 3;
@@ -339,7 +340,7 @@ pub unsafe extern "C" fn lumen_send(
 		| (4, -32768..=32767, -32768..=32767, _)
 		| (5, 0, 0, 0)
 		| (6, 30 | 44..=47, 0, 0)
-		| (6, 44, 1, 0) => {
+		| (6, 44 | 47, 1, 0) => {
 			let seq = tx.seq.fetch_add(1, Ordering::Relaxed);
 			// A faster motion datagram must wait for preceding clicks and scrolls on the stream.
 			if matches!(kind, 2 | 4 | 5) {
@@ -360,7 +361,8 @@ pub unsafe extern "C" fn lumen_send(
 			}
 			tx.ordered.try_send(packet.freeze()).is_ok()
 		},
-		(7, 0, 0, 0) if length != 0 => {
+		(9, 0, 0, 0) if NATIVE_CLIPBOARD && length == 0 => tx.clipboard.try_send(Vec::new()).is_ok(),
+		(7, 0, 0, 0) if !NATIVE_CLIPBOARD && length != 0 => {
 			let text = unsafe { slice::from_raw_parts(data, length) };
 			if text.contains(&0) || str::from_utf8(text).is_err() || tx.clipboard.try_send(text.to_vec()).is_err() {
 				return -1;
@@ -549,6 +551,22 @@ async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u3
 	Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+async fn paste_count(requests: &mpsc::Sender<tokio::sync::oneshot::Sender<bool>>, copies: &AtomicU16) -> Option<u16> {
+	let (reply, wait) = tokio::sync::oneshot::channel();
+	match requests.try_send(reply) {
+		// Without sync, allow the host's own clipboard at the last accepted count.
+		Err(mpsc::error::TrySendError::Closed(_)) => {},
+		Err(mpsc::error::TrySendError::Full(_)) => return None,
+		Ok(()) => {
+			if !matches!(timeout(Duration::from_secs(2), wait).await, Ok(Ok(true))) {
+				return None;
+			}
+		},
+	}
+	Some(copies.load(Ordering::Relaxed))
+}
+
 async fn stream(
 	conn: &Connection,
 	commands: &OnceLock<Controls>,
@@ -579,20 +597,41 @@ async fn stream(
 	});
 	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[]);
 	let stopped = input.stopped();
+	#[cfg(all(target_os = "linux", feature = "wayland"))]
+	let (paste, requests) = mpsc::channel(1);
+	#[cfg(all(target_os = "linux", feature = "wayland"))]
+	let copies = &commands.get().unwrap().copies;
 	let keys = async {
 		let mut held = std::collections::HashSet::new();
 		loop {
-			let packet = select! {
-				packet = records.recv() => match packet {
-					Some(packet) => packet,
-					None => break,
-				},
-				_ = sleep(Duration::from_millis(90)), if !held.is_empty() => {
-					let pulse = conn.send_datagram_wait(Bytes::from_static(media::HELD));
-					let _ = timeout(Duration::from_millis(10), pulse).await;
-					continue;
+			// Keep the lease alive while a Wayland paste waits for the current selection.
+			#[cfg(not(all(target_os = "linux", feature = "wayland")))]
+			let mut next = std::pin::pin!(records.recv());
+			#[cfg(all(target_os = "linux", feature = "wayland"))]
+			let mut next = std::pin::pin!(async {
+				loop {
+					let packet = records.recv().await?;
+					if flags & 2 != 0 && packet[4] == 6 && packet[7] == 47 {
+						let Some(required) = paste_count(&paste, copies).await else {
+							continue;
+						};
+						let mut packet = BytesMut::from(&packet[..]);
+						packet[10..].copy_from_slice(&required.to_be_bytes());
+						return Some(packet.freeze());
+					}
+					return Some(packet);
+				}
+			});
+			let packet = loop {
+				select! {
+					packet = &mut next => break packet,
+					_ = sleep(Duration::from_millis(90)), if !held.is_empty() => {
+						let pulse = conn.send_datagram_wait(Bytes::from_static(media::HELD));
+						let _ = timeout(Duration::from_millis(10), pulse).await;
+					}
 				}
 			};
+			let Some(packet) = packet else { break };
 			timeout(Duration::from_secs(1), input.write_all(&packet)).await??;
 			if packet[5] != 0 {
 				let (code, down) = match packet[4] {
@@ -624,6 +663,12 @@ async fn stream(
 	};
 	let sync = async {
 		if flags & 2 != 0 {
+			#[cfg(all(target_os = "linux", feature = "wayland"))]
+			if text.recv().await.is_some_and(|message| message.is_empty()) {
+				let pastes = clipboard::wayland::Pastes { requests, copies };
+				let _ = clipboard::wayland::viewer(conn, pastes).await;
+			}
+			#[cfg(not(all(target_os = "linux", feature = "wayland")))]
 			let _ = sync_text(conn, text, sink).await;
 		}
 		if conn.close_reason().is_none() {
@@ -719,6 +764,7 @@ async fn cursors(conn: &Connection, sink: &Sink) -> io::Result<()> {
 	}
 }
 
+#[cfg(not(all(target_os = "linux", feature = "wayland")))]
 async fn sync_text(conn: &Connection, mut text: mpsc::Receiver<Vec<u8>>, sink: &Sink) -> io::Result<()> {
 	let (mut output, mut input) = conn.open_bi().await?;
 	output.write_all(b"C").await?;
@@ -788,6 +834,30 @@ mod tests {
 		assert!(s.starts_with("arrived=3 dropped=2 seconds=0 received=0 "), "{s}");
 	}
 
+	#[cfg(all(target_os = "linux", feature = "wayland"))]
+	#[tokio::test(flavor = "current_thread")]
+	async fn paste_after_clipboard_failure_uses_the_last_accepted_count() {
+		let copies = AtomicU16::new(0);
+		let (requests, mut queue) = mpsc::channel(1);
+		for accepted in [false, true] {
+			let (count, ()) = tokio::join!(paste_count(&requests, &copies), async {
+				let reply = queue.recv().await.unwrap();
+				if accepted {
+					copies.fetch_add(1, Ordering::Relaxed);
+				}
+				reply.send(accepted).unwrap();
+			});
+			assert_eq!(count, accepted.then_some(1));
+		}
+		requests.try_send(tokio::sync::oneshot::channel().0).unwrap();
+		assert_eq!(paste_count(&requests, &copies).await, None);
+		drop(queue);
+		for n in [0, 3, u16::MAX] {
+			copies.store(n, Ordering::Relaxed);
+			assert_eq!(paste_count(&requests, &copies).await, Some(n));
+		}
+	}
+
 	#[test]
 	fn congestion_replaces_motion_and_closes_on_lost_release() {
 		let (motion, position) = watch::channel(Bytes::new());
@@ -807,7 +877,13 @@ mod tests {
 		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
 		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
 		assert_eq!(copy(&[0xff]), -1);
-		assert_eq!(copy(b"ok"), 0);
+		if NATIVE_CLIPBOARD {
+			assert_eq!(copy(b"ok"), -1);
+			assert_eq!(send(9, 0, 0, 0), 0);
+		} else {
+			assert_eq!(send(9, 0, 0, 0), -1);
+			assert_eq!(copy(b"ok"), 0);
+		}
 		assert_eq!(copy(b"slow"), -1);
 		for x in 1..=512 {
 			assert_eq!(send(1, x, 9, 0), 0);
@@ -833,7 +909,7 @@ mod tests {
 		assert!(!*stop.borrow());
 		assert_eq!(send(5, 0, 0, 0), -1);
 		assert!(*stop.borrow());
-		assert_eq!(&keys.try_recv().unwrap()[10..], &[0, 1]); // Only the accepted copy counts.
+		assert_eq!(&keys.try_recv().unwrap()[10..], &[0, u8::from(!NATIVE_CLIPBOARD)]); // Starting sync is not a copy.
 		assert_eq!(send(3, 30, 1, 0), -1);
 		unsafe { lumen_stop(session) };
 	}

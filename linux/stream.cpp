@@ -1,0 +1,398 @@
+#include "stream.h"
+#include <QApplication>
+#include <QCloseEvent>
+#include <QDBusConnection>
+#include <QMouseEvent>
+#include <QPushButton>
+#include <QVBoxLayout>
+#include <QtEndian>
+
+Stream::Stream(Home &home) : home(home)
+{
+    home.start = [this](const Pairing &pairing) { begin(pairing); };
+    home.cancel = [this] { finish(); };
+    setMinimumSize(480, 300);
+    resize(settings.value("size", QSize(1280, 750)).toSize());
+    screen = new Screen(this);
+    screen->setMouseTracking(true);
+    screen->setFocusPolicy(Qt::StrongFocus);
+    screen->installEventFilter(this);
+    screen->failed = [this] {
+        if (link) QTimer::singleShot(0, link.get(), [this] { finish(10); });
+    };
+
+    bar = new QWidget(this);
+    bar->setAutoFillBackground(true);
+    auto controls = new QHBoxLayout(bar);
+    controls->setContentsMargins(5, 0, 12, 0);
+    auto launcher = new QToolButton;
+    launcher->setText("Lumen");
+    launcher->setFocusPolicy(Qt::NoFocus);
+    launcher->setAutoRaise(true);
+    launcher->setPopupMode(QToolButton::InstantPopup);
+    menu = new QMenu(launcher);
+    menu->setMinimumWidth(264);
+    launcher->setMenu(menu);
+    menu->installEventFilter(this);
+    launcher->setStyleSheet("QToolButton {padding:3px 10px} QToolButton::menu-indicator {image:none}");
+    menu->addAction("Disconnect\tCtrl+Alt+Shift+W", this, [this] { finish(); });
+    full = menu->addAction("Enter Full Screen\tCtrl+Alt+Shift+F", this, &Stream::toggle);
+    menu->addSeparator();
+    menu->addAction("Quit Lumen\tCtrl+Alt+Shift+Q", this, [this] { finish(0, true); });
+    connect(menu, &QMenu::aboutToShow, this, [this] {
+        hideMenu.stop();
+        if (input) input->release();
+    });
+    connect(menu, &QMenu::aboutToHide, this, [this] { screen->setFocus(); showBar(); });
+    controls->addWidget(launcher);
+    controls->addStretch();
+    status = new QLabel;
+    controls->addWidget(status);
+    status->hide();
+    shade = new QWidget(this);
+    shade->setObjectName("shade");
+    shade->setStyleSheet("#shade{background:rgba(12,16,20,145)} #shade QLabel{color:white}");
+    shade->hide();
+    auto layout = new QVBoxLayout(shade);
+    layout->setAlignment(Qt::AlignCenter);
+    title = new QLabel;
+    title->setStyleSheet("font-size:20px;font-weight:600");
+    title->setWordWrap(true);
+    title->setTextFormat(Qt::PlainText);
+    title->setAlignment(Qt::AlignCenter);
+    detail = new QLabel;
+    auto leave = button("Disconnect");
+    leave->installEventFilter(this);
+    connect(leave, &QPushButton::clicked, this, [this] { finish(); });
+    for (QWidget *w : QList<QWidget *>{title, detail, leave})
+        layout->addWidget(w, 0, Qt::AlignCenter);
+    toast = new QLabel(this);
+    toast->setStyleSheet("color:white;background:rgba(20,26,32,216);border-radius:9px;padding:10px 16px");
+    toast->setAttribute(Qt::WA_TransparentForMouseEvents);
+    toast->hide();
+    for (auto timer : {&retry, &deadline, &grace, &watchdog, &hideMenu, &hideToast})
+        timer->setSingleShot(true);
+    deadline.setTimerType(Qt::PreciseTimer);
+    connect(&watchdog, &QTimer::timeout, this, [this] { finish(8); });
+    connect(&grace, &QTimer::timeout, this, &Stream::overlay);
+    connect(&tick, &QTimer::timeout, this, &Stream::overlay);
+    connect(&deadline, &QTimer::timeout, this, [this] { finish(failure); });
+    connect(&retry, &QTimer::timeout, this, &Stream::attempt);
+    connect(&hideToast, &QTimer::timeout, toast, &QWidget::hide);
+    connect(&hideMenu, &QTimer::timeout, this, [this] {
+        if (isFullScreen() && !menu->isVisible()) {
+            if (bar->underMouse()) showBar();
+            else bar->hide();
+        }
+    });
+    QDBusConnection::systemBus().connect("org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager", "PrepareForSleep", this, SLOT(sleep(bool)));
+}
+
+Stream::~Stream() { stop(); }
+
+void Stream::begin(Pairing pairing)
+{
+    device = std::move(pairing);
+    drops = attempts = 0;
+    setWindowTitle(device.token.section('/', 0, 0));
+    attempt();
+}
+
+void Stream::attempt()
+{
+    ++attempts;
+    link = std::make_unique<Link>(device, [this](auto kind, auto seq, auto data, auto image) {
+        receive(kind, seq, data, image);
+    });
+    if (shade->isVisible()) overlay();
+}
+
+void Stream::stop()
+{
+    if (input) input->release();
+    input.reset();
+    screen->painted = {};
+    link.reset();
+    screen->unsetCursor();
+    retry.stop();
+    watchdog.stop();
+    disabled.clear();
+    band = nextBand = -1;
+    status->hide();
+    toast->hide();
+}
+
+static QString duration(qint64 seconds)
+{
+    if (seconds < 60) return QString::number(seconds) + " s";
+    if (seconds < 3600) return QString::number(seconds / 60) + " min";
+    return QString::number(seconds / 3600) + " h" + (seconds % 3600 < 60 ? QString()
+            : " " + QString::number(seconds / 60 % 60) + " min");
+}
+
+void Stream::finish(int reason, bool quit)
+{
+    const bool lost = dropped.isValid() && (reason == 1 || reason == 2 || reason == 3 || reason == 11);
+    if (started.isValid()) {
+        const auto end = dropped.isValid() ? dropped : QDateTime::currentDateTime();
+        const QString when = "   ·   %1   ·   ";
+        const auto span = duration(started.secsTo(end));
+        QString summary;
+        if (!reason && !dropped.isValid()) {
+            summary = "Disconnected by you" + when + span;
+            if (drops) summary += QString("   ·   %1 drop%2 recovered").arg(drops).arg(drops == 1 ? "" : "s");
+        } else if (lost || !reason) {
+            summary = "Connection lost" + when + "after " + span
+                    + (reason ? "   ·   reconnect failed   ·   " + issue(reason) : "   ·   stopped by you");
+        } else {
+            summary = "Ended   ·   " + (reason == 4 ? "pairing removed or changed" : issue(reason)) + when + span;
+        }
+        home.outcome(summary, end, lost);
+        if (reason != 4) reason = 0;
+        if (!isFullScreen() && !isMaximized()) settings.setValue("size", size());
+        settings.setValue("full", isFullScreen());
+    }
+    stop();
+    for (auto timer : {&grace, &deadline, &tick, &hideMenu, &hideToast}) timer->stop();
+    started = dropped = {};
+    suspended = waking = false;
+    device = {};
+    shade->hide();
+    screen->dim(false);
+    screen->clear();
+    hide();
+    if (quit) return QApplication::quit();
+    home.finished(reason);
+}
+
+void Stream::closeEvent(QCloseEvent *e)
+{
+    e->ignore();
+    finish();
+}
+
+void Stream::sleep(bool preparing)
+{
+    if (!started.isValid() || suspended == preparing) return;
+    suspended = preparing;
+    if (preparing) {
+        waking = !dropped.isValid();
+        if (waking) dropped = QDateTime::currentDateTime();
+        stop();
+        grace.stop();
+        deadline.stop();
+        tick.stop();
+        shade->hide();
+    } else {
+        failure = 2;
+        recover();
+    }
+}
+
+void Stream::recover()
+{
+    stop();
+    if (!dropped.isValid()) dropped = QDateTime::currentDateTime();
+    if (deadline.isActive()) {
+        retry.start(500);
+        return;
+    }
+    elapsed.start();
+    attempts = 0;
+    grace.start(300);
+    deadline.start(10000);
+    attempt();
+}
+
+void Stream::overlay()
+{
+    screen->dim(true);
+    title->setFixedWidth(qMin(740, width() - 44));
+    title->setText("Reconnecting to " + windowTitle() + "…");
+    detail->setText(QString("Attempt %1   ·   %2 s").arg(attempts).arg(elapsed.elapsed() / 1000));
+    shade->show();
+    shade->raise();
+    bar->raise();
+    if (!tick.isActive()) tick.start(1000);
+}
+
+void Stream::notice(const QString &text)
+{
+    toast->setText(text);
+    toast->adjustSize();
+    toast->move((width() - toast->width()) / 2, 50);
+    toast->show();
+    toast->raise();
+    hideToast.start(3000);
+}
+
+void Stream::resume()
+{
+    screen->painted = {};
+    tick.stop();
+    const bool shown = shade->isVisible();
+    screen->dim(false);
+    shade->hide();
+    if (!started.isValid()) {
+        started = QDateTime::currentDateTime();
+    } else if (!waking) {
+        ++drops;
+    }
+    waking = false;
+    dropped = {};
+    input = std::make_unique<Input>([this](int kind, int a, int b, int c) { link->send(kind, a, b, c); });
+    screen->setFocus();
+    if (!disabled.contains(1)) link->sound();
+    if (!disabled.contains(2) && !link->send(9)) disable(2);
+    frames = 0;
+    sample.start();
+    QStringList messages;
+    if (shown) messages << QString("Reconnected after %1 s").arg(qRound(elapsed.elapsed() / 1000.0));
+    if (!disabled.isEmpty()) messages << warning();
+    if (!messages.isEmpty()) notice(messages.join("   ·   "));
+}
+
+void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AVFrame> frame)
+{
+    switch (kind) {
+    case 3: watchdog.start(5000); break;
+    case 4:
+        if (!frame) {
+            if (!watchdog.isActive()) watchdog.start(5000);
+            return;
+        }
+        watchdog.stop();
+        if (!input && !screen->painted) {
+            // A minimized Wayland surface can defer painting indefinitely.
+            // A fresh authenticated image ends the retry budget, but input waits for paint.
+            deadline.stop();
+            grace.stop();
+            screen->painted = [this, size = QSize(frame->width, frame->height)] {
+                QTimer::singleShot(0, link.get(), [this, size] {
+                    if (!input) {
+                        home.connected(size);
+                        resume();
+                    }
+                });
+            };
+            if (!started.isValid()) {
+                if (settings.value("full").toBool()) showFullScreen();
+                else showNormal();
+                showBar();
+            }
+        }
+        screen->present(frame);
+        ++frames;
+        break;
+    case 7:
+        failure = int(seq);
+        if (started.isValid() && (seq == 1 || seq == 2)) recover();
+        else finish(failure);
+        break;
+    case 8: disable(int(seq)); break;
+    case 9: cursor(data); break;
+    case 13: if (input) quality(seq); break;
+    }
+}
+
+void Stream::disable(int feature)
+{
+    disabled.insert(feature);
+    if (feature == 1) link->audio.reset();
+    if (input) notice(warning());
+}
+
+QString Stream::warning() const
+{
+    if (disabled.size() == 2) return "Audio and clipboard unavailable";
+    return disabled.contains(1) ? "Audio unavailable" : "Clipboard unavailable";
+}
+
+void Stream::cursor(const QByteArray &data)
+{
+    if (data.isEmpty()) return screen->unsetCursor();
+    if (data.size() < 8) return;
+    auto field = [&](int i) { return qFromBigEndian<quint16>(data.constData() + i * 2); };
+    int w = field(0), h = field(1), x = field(2), y = field(3);
+    if (!w || !h || w > 256 || h > 256 || x >= w || y >= h || data.size() != 8 + 4 * w * h) return;
+    QImage shape(reinterpret_cast<const uchar *>(data.constData() + 8), w, h, QImage::Format_RGBA8888_Premultiplied);
+    screen->setCursor(QCursor(QPixmap::fromImage(shape.copy()), x, y));
+}
+
+void Stream::quality(uint32_t value)
+{
+    int ms = value >> 16, loss = value & 65535;
+    const int level = ms < 40 && loss < 10 ? 0 : ms <= 100 && loss <= 50 ? 1 : 2;
+    int fps = qRound(1000.0 * frames / qMax<qint64>(1, sample.restart()));
+    frames = 0;
+    if (band >= 0 && level != band) {
+        if (nextBand != level) { nextBand = level; pendingBand.start(); }
+        if (pendingBand.elapsed() < 3000) return;
+    }
+    band = level;
+    nextBand = -1;
+    const char *colors[] = {"#169457", "#dc8b1a", "#dc4751"};
+    status->setText(QString("<font color='%1'>●</font>  %2 ms").arg(colors[level]).arg(ms));
+    status->setToolTip(QString("Round trip %1 ms · Loss %2% · %3 fps").arg(ms).arg(loss / 10.0, 0, 'f', 1).arg(fps));
+    status->show();
+}
+
+void Stream::toggle()
+{
+    if (input) input->release();
+    if (isFullScreen()) showNormal();
+    else showFullScreen();
+    showBar();
+}
+
+void Stream::resizeEvent(QResizeEvent *)
+{
+    bar->setGeometry(0, 0, width(), 30);
+    int top = isFullScreen() ? 0 : 30;
+    screen->setGeometry(0, top, width(), height() - top);
+    shade->setGeometry(screen->geometry());
+    toast->move((width() - toast->width()) / 2, 50);
+    full->setText(isFullScreen() ? "Exit Full Screen\tCtrl+Alt+Shift+F" : "Enter Full Screen\tCtrl+Alt+Shift+F");
+}
+
+void Stream::showBar()
+{
+    bar->show();
+    if (isFullScreen()) hideMenu.start(1600);
+}
+
+bool Stream::eventFilter(QObject *sender, QEvent *event)
+{
+    if (sender != screen && event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
+        return false;
+    switch (event->type()) {
+    case QEvent::FocusOut:
+        if (input) input->release();
+        return false;
+    case QEvent::ShortcutOverride:
+        event->accept();
+        return true;
+    case QEvent::KeyPress: case QEvent::KeyRelease: {
+        auto key = static_cast<QKeyEvent *>(event);
+        if (event->type() == QEvent::KeyPress && key->modifiers() == (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier)
+            && (key->key() == Qt::Key_W || key->key() == Qt::Key_Q || key->key() == Qt::Key_F)) {
+            if (!key->isAutoRepeat()) {
+                menu->close();
+                if (key->key() == Qt::Key_F) toggle();
+                else finish(0, key->key() == Qt::Key_Q);
+            }
+            return true;
+        }
+        return sender == screen && input && input->key(key);
+    }
+    case QEvent::MouseMove:
+        if (isFullScreen() && static_cast<QMouseEvent *>(event)->position().y() < 2
+            && !static_cast<QMouseEvent *>(event)->buttons()) showBar();
+        [[fallthrough]];
+    case QEvent::MouseButtonPress: case QEvent::MouseButtonRelease: case QEvent::MouseButtonDblClick:
+    case QEvent::Wheel:
+        return input && isActiveWindow() && input->pointer(event, screen->videoRect());
+    default: return false;
+    }
+}

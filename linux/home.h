@@ -65,7 +65,7 @@ public:
     void open();
     void finished(int reason = 0);
     void connected(const QSize &size);
-    void outcome(QString summary, bool lost);
+    void outcome(QString summary, QDateTime end, bool lost);
 protected:
     void closeEvent(QCloseEvent *) override;
     void keyPressEvent(QKeyEvent *) override;

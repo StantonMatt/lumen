@@ -2,7 +2,6 @@
 #![allow(clippy::result_unit_err)]
 
 mod capture;
-mod clipboard;
 mod config;
 mod enrollment;
 mod gpu;

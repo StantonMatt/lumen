@@ -742,6 +742,8 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

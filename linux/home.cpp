@@ -84,6 +84,24 @@ static QLabel *label(const QString &text, int size, bool bold = false)
     return l;
 }
 
+class SessionDetail : public QLabel {
+public:
+    explicit SessionDetail(QString text) : full(std::move(text))
+    {
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        setForegroundRole(QPalette::PlaceholderText);
+        auto f = font();
+        f.setPixelSize(12);
+        setFont(f);
+    }
+private:
+    QString full;
+    void resizeEvent(QResizeEvent *) override
+    {
+        setText(fontMetrics().elidedText(full, Qt::ElideMiddle, contentsRect().width()));
+    }
+};
+
 Home::Home()
 {
     setWindowTitle("Lumen");
@@ -281,17 +299,17 @@ void Home::render()
     if (offline || (!lost.isEmpty() && paired.contains(lost) && target.isEmpty())) {
         banner = new QWidget;
         banner->setObjectName("banner");
-        const QColor amber("#eda01c");
+        const QColor tint(offline ? "#eda01c" : "#dc4751");
         banner->setStyleSheet(QString("#banner{background:%1; border:1px solid %2; border-radius:6px}")
-                              .arg(tinted(amber, 15), tinted(amber, 48)));
+                              .arg(tinted(tint, 15), tinted(tint, 48)));
         auto row = new QHBoxLayout(banner);
         auto alert = label("!", 13, true);
         alert->setAlignment(Qt::AlignCenter);
         alert->setFixedSize(18, 18);
-        alert->setStyleSheet("#banner QLabel{background:#dd8e1e;color:white;border-radius:9px}");
+        alert->setStyleSheet(QString("background:%1;color:white;border-radius:9px").arg(tint.name()));
         row->addWidget(alert);
-        row->addWidget(label(offline ? "Tailscale is off" : "Connection lost · " + paired[lost].token.section('/', 0, 0), 14, true), 1);
-        auto retry = button(offline ? "Retry" : "Reconnect");
+        row->addWidget(label(offline ? "Tailscale is off" : "Connection lost   ·   " + paired[lost].token.section('/', 0, 0), 14, true), 1);
+        auto retry = button(offline ? "Retry" : "Reconnect", !offline);
         row->addWidget(retry);
         connect(retry, &QPushButton::clicked, this, [this] { if (offline) open(); else connectTo(lost); });
         if (!offline) {
@@ -331,6 +349,12 @@ void Home::render()
         }
         auto name = (saved ? paired[id].token : available[id]).section('/', 0, 0);
         QString history = settings.value(id + "/last").toString();
+        if (!history.isEmpty()) {
+            auto ended = settings.value(id + "/ended").toDateTime().toLocalTime();
+            auto days = ended.date().daysTo(QDate::currentDate());
+            auto time = locale().toString(ended, days >= 7 ? "d MMM" : days >= 2 ? "ddd HH:mm" : "HH:mm");
+            history = history.arg(days == 1 ? "Yesterday " + time : time);
+        }
         auto display = settings.value(id + "/display").toString();
         bool refused = !failedForget.contains(id) && settings.value(id + "/refused").toBool();
         auto text = saved ? QString("Checking…") : QString("Online   ·   not paired");
@@ -401,10 +425,27 @@ void Home::render()
         info->addLayout(state);
         if (!help.isEmpty()) info->addWidget(label(help, 12));
         if (!history.isEmpty()) {
-            auto last = label(history, 12);
+            auto record = new QHBoxLayout;
+            record->setSpacing(0);
+            auto detail = history;
+            if (!history.startsWith("Disconnected by you")) {
+                const bool dark = palette().base().color().lightness() < 128;
+                const QString tint = history.endsWith("stopped by you") ? (dark ? "#efa828" : "#905300")
+                                                                         : (dark ? "#ff858c" : "#ae2531");
+                auto title = label(history.section("   ·   ", 0, 0), 12, true);
+                title->setForegroundRole(QPalette::WindowText);
+                title->setStyleSheet("color:" + tint);
+                title->setToolTip(history);
+                record->addWidget(title);
+                detail.remove(0, title->text().size());
+                // Keep the reason in the tooltip without truncating the outcome.
+                if (detail.contains("reconnect failed"))
+                    detail = detail.section("   ·   ", 0, 3);
+            }
+            auto last = new SessionDetail(detail);
             last->setToolTip(history);
-            last->setText(last->fontMetrics().elidedText(history, Qt::ElideRight, 325));
-            info->addWidget(last);
+            record->addWidget(last, 1);
+            info->addLayout(record);
         }
         line->addLayout(info, 1);
         auto act = button(action);
@@ -556,8 +597,9 @@ void Home::connected(const QSize &size)
     hide();
 }
 
-void Home::outcome(QString summary, bool failed)
+void Home::outcome(QString summary, QDateTime end, bool failed)
 {
+    settings.setValue(target + "/ended", end);
     settings.setValue(target + "/last", summary);
     if (failed) lost = target;
 }

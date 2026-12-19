@@ -268,7 +268,7 @@ async fn stream(
 	let mut pointers = std::pin::pin!(send_cursors(connection, shapes));
 	let mut sync_pointer = config.input;
 	let (applied, copies) = watch::channel(0);
-	let mut clipboard = std::pin::pin!(crate::clipboard::sync(connection, applied));
+	let mut clipboard = std::pin::pin!(lumen_protocol::clipboard::wayland::host(connection, applied));
 	let mut sync_text = config.input;
 	let mut pointer = Pointer::default();
 	let mut floor = (Instant::now(), i32::MAX, i32::MAX);
