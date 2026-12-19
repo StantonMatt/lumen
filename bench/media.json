@@ -1,6 +1,6 @@
 {
   "build": {
-    "source": "1804cdc9370b1ced46f9ffdbcf1df46166e8ca1724892c65c27cf7a006846d69",
+    "source": "296cc6190f0215b476e0c941ce10352ab8b04845dac0e205a22640b0a4f06ceb",
     "lumen": "94452a9429e4aaf724a458862140136ece657a5283db610e9d53db9b0e3ec6ca",
     "native": "ec0c8578635fcb16c47564d11a38b5fe45093062ab11d5e7c65473c539ed656f",
     "audio": "96e4eed5489877454554d7937a983f7e017232597fc92618ec1cb3fc6315e780",
@@ -1593,5 +1593,6 @@
   "planned_pairs": {
     "replay-1.2/anim-cont": 9,
     "replay-3.0/anim-cont": 9
-  }
+  },
+  "collection_source": "1804cdc9370b1ced46f9ffdbcf1df46166e8ca1724892c65c27cf7a006846d69"
 }

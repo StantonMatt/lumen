@@ -2,6 +2,7 @@
 
 #include "vault.h"
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDialog>
 #include <QListWidget>
 #include <QProcess>
