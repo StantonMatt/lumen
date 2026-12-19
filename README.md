@@ -1,14 +1,16 @@
 # lumen
 
 lumen streams one monitor, desktop audio, keyboard and mouse from a KDE Plasma
-Wayland desktop with an NVIDIA GPU to its native macOS client.
+Wayland desktop with an NVIDIA GPU to a Mac or Kubuntu viewer.
 
-To connect from a Mac, sign in to Tailscale with the same personal account
+Sign in to Tailscale with the same personal account
 on both devices. [Install the host](#install-on-linux) and
-[build the app](#build-on-macos). Open Lumen on the Mac, click **Pair…**
+[build the Mac app](#build-on-macos) or [install the Kubuntu viewer](#kubuntu-viewer)
+on the other device. Open Lumen there, click **Pair…**
 and click **Allow** on the unlocked desktop. The stream starts automatically.
 
 - `bench/` measures latency and quality across isolated network links.
+- [`linux/`](#kubuntu-viewer) contains the Kubuntu viewer.
 - [`mac/`](#build-on-macos) contains the Mac app.
 - `client/` builds the Rust client library with `cargo build --release -p lumen-client`.
   Its C interface is in [Lumen.h](mac/Lumen.h).
@@ -17,6 +19,8 @@ and click **Allow** on the unlocked desktop. The stream starts automatically.
   loopback with temporary identities. See the isolated native benchmark in [bench](bench/README.md).
 
 ## Install on Linux
+
+Run these host steps only on the desktop you want to control.
 
 From a Plasma Wayland session with Rust and the build dependencies installed,
 run `./install.sh` as your regular user. On Kubuntu you can install the
@@ -55,12 +59,13 @@ PipeWire's default of 1024). A client's held keys and buttons are released when 
 
 Lumen always opens to Home. Choose **Connect** to start streaming, even
 when there is only one paired desktop. Home also lists Lumen hosts on
-your Tailscale account that this Mac hasn't paired. It keeps looking if
+your Tailscale account that this device hasn't paired. It keeps looking if
 the desktop has not started yet. Click **Pair…** next to a desktop, or select
-it and press Return. Check the Mac name on the desktop before clicking
+it and press Return. Check the device name on the desktop before clicking
 **Allow**. A request lasts two minutes, and the row counts it down.
 
-Away from the desktop, click **Approve from This Mac** after three seconds.
+Away from the desktop, choose **Approve from This Mac** or
+**Approve from This Device** after three seconds.
 Lumen uses existing SSH access to approve only this request. The desktop’s
 Tailscale IP must already have a trusted SSH host key. Lumen uses the same
 login name on both devices and a local key that works without a prompt.
@@ -68,7 +73,7 @@ It can use an `IdentityFile` under `~/.ssh/` for a literal matching host in
 `~/.ssh/config`. It ignores proxies, agent forwarding and other SSH settings.
 If SSH is unavailable, click **Allow** on the desktop or run `lumen pair` in an
 interactive terminal on the desktop (including over SSH) and type `yes`
-only for the Mac you expect. End an active Lumen stream before pairing.
+only for the device you expect. End an active Lumen stream before pairing.
 
 First pairing trusts Tailscale and the local operating systems to identify
 both devices. Any process on an eligible machine can request access. Only
@@ -80,23 +85,23 @@ versions of Lumen on both ends for new pairings. Existing pairings keep
 their keys and also need the same personal account and Tailscale tools.
 
 By default the native listener uses the desktop’s Tailscale IPv4 address.
-Allow only your Mac to reach TCP 50011 for discovery and pairing and UDP
+Allow only your viewer to reach TCP 50011 for discovery and pairing and UDP
 50011 for streaming over Tailscale. The host handles one incoming pairing
 or discovery request at a time.
-To further restrict access, set `native_peer` in `config.toml` to the Mac’s
+To further restrict access, set `native_peer` in `config.toml` to the viewer’s
 exact Tailscale IP as a quoted string. A specific `address` must be the
 desktop’s Tailscale address in the same family. Restart the idle service
 after changing settings.
 
-Only one Mac can be paired at a time. Allowing a new one replaces the old
+Only one viewer can be paired at a time. Allowing a new one replaces the old
 pairing. Lumen pins both certificates and checks them for each session.
 Protect the keys in `~/.local/state/lumen/native/`. Run `lumen unpair` on
-the running host to revoke the Mac and end any native stream or pending
-request. The host permits one stream at a time. The paired Mac can replace
+the running host to revoke the viewer and end any native stream or pending
+request. The host permits one stream at a time. The paired viewer can replace
 its own stale connection.
 
 Both ends allow ten seconds of QUIC inactivity so a brief network outage
-can recover in the same session. The Mac keeps the last picture visible
+can recover in the same session. The viewer keeps the last picture visible
 and sends keepalives at one-second intervals when idle. The session
 keeps the stream slot during an outage. When both ends support input leases,
 the host releases held keys and buttons after 300 ms without a heartbeat.
@@ -109,12 +114,12 @@ demanding motion and backs off when packets queue. After congestion clears,
 even an idle desktop can return to its starting budget before the next frame.
 The combined audio and video target defaults to a ceiling of 20 Mbps. To override it,
 set `native_bitrate` in bits per second. After motion stops, the host refines
-large changes and waits for the Mac to acknowledge the last frame.
+large changes and waits for the viewer to acknowledge the last frame.
 
 With audio on, video keeps the shared send queue short and leaves room for
 audio. Each 10 ms Opus packet can carry a copy of one sent 20 ms or more
 earlier. With 1,024-frame capture buffers, the copy comes from a previous
-buffer. The Mac buffers audio according to arrival jitter, repairs missing
+buffer. The viewer buffers audio according to arrival jitter, repairs missing
 packets when it can, and uses Opus to conceal remaining gaps. The Mac logs
 playback and buffer statistics under `org.lumen.client` in the `audio`
 category when the session ends.
@@ -127,10 +132,37 @@ with `LUMEN_LOG=info,lumen::native=debug`. This also logs why the host cuts,
 trims, probes or restores the native video budget. `LUMEN_LOG=lumen=debug`
 logs per-frame latency summaries.
 
-The Mac draws the pointer locally using cursor shapes from KWin.
+The viewer draws the pointer locally using cursor shapes from KWin.
 An empty image restores the arrow.
 Setting `input = false` disables native input, clipboard
 sync and cursor metadata.
+
+## Kubuntu viewer
+
+On a Kubuntu 26.04 laptop, use Plasma Wayland, KWallet, PipeWire, Tailscale,
+Rust and a hardware HEVC decoder. Install the viewer as your regular user.
+This installs a Lumen application launcher and leaves host services alone.
+
+```sh
+sudo apt-get install build-essential cmake pkg-config qt6-base-dev libqt6opengl6-dev qt6-wayland \
+  libavcodec-dev libavutil-dev libpipewire-0.3-dev libspa-0.2-dev libopus-dev
+cmake -S linux -B build/viewer -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build build/viewer --parallel
+cmake --install build/viewer
+```
+
+Open **Lumen** from the application launcher. Unlock the wallet if prompted.
+The viewer tries Intel VA-API first, then NVIDIA NVDEC. Use a driver with
+HEVC Main support and OpenGL 3.3. On hybrid laptops the GPU that displays
+the desktop can differ from the one decoding the stream.
+
+Open the **Lumen** menu to disconnect, enter full screen or quit. In full
+screen, move to the top edge to show it. The shortcuts are Ctrl+Alt+Shift
+with W, F or Q respectively. Plasma global shortcuts stay local. Ctrl+C
+goes to the remote app. Use Ctrl+Shift+C and Ctrl+Shift+V in a terminal.
+New plain text can sync in both directions even in the background. Disconnect
+before copying sensitive text. **Forget…** removes the local wallet entry.
+Use **Pair Again…** if the desktop’s saved pairing changes.
 
 ## Build on macOS
 

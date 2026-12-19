@@ -252,3 +252,40 @@ software fallback on any sampled frame and record one hash per binary.
   twice the clean reference maximum. The detector ignores the first 100 ms
   after onset and merges detections within 10 ms. It cannot detect every
   audible distortion.
+
+## Supplemental Kubuntu viewer measurement
+
+On the trusted Linux machine, install the [viewer dependencies](../README.md#kubuntu-viewer),
+the matching `qt6-base-private-dev` headers, KWin, D-Bus and Wayland development
+tools. Check that both Intel VA-API and NVIDIA NVDEC can decode HEVC Main.
+With the desktop idle, use the same directory and base as above.
+
+```bash
+heavy python3 bench/fast.py "$out" --base "$BASE_CHECKOUT"
+```
+
+This adds a synthetic 200 Mbps link in each direction, with 19 ms propagation
+each way, 1–5 ms release slots, a 1280-byte MTU and no injected loss.
+Both arms keep their default rate policy. The comparison uses the same
+paired capture, matched motion VMAF, static and text scoring as the main
+card. Audio uses the two deterministic 120 s playout traces.
+
+For motion, both decoder paths replay the same received HEVC units at
+their recorded arrival offsets. The viewer's Qt renderer runs on a private
+2560 × 1440 KWin output. The compositor reports presentation timestamps via
+`wp_presentation`. Match each unit to the original frame number, arrival
+and source barcode. Count the first visible presentation per source update.
+Reject incomplete traces and p95 replay scheduling error above 2 ms.
+Inspect the Qt renderer in each GPU log before claiming a hybrid path.
+These results cover the virtual compositor. Physical laptop latency still
+requires a measurement on the target display.
+
+Keep all valid trials. A fourth BA pair is required for ambiguity on either
+decoder, including p99 latency. The per-arm results in `wan200/trials.json`
+establish a separate baseline. Report adverse changes and queue drops
+alongside the release card. The 18 canonical workloads still decide release.
+
+For each arm, read the one-second target samples in the trial’s `host.log`
+to find the first increase above 5.5 Mbps. The target is a send budget.
+Use the receive timestamps and payload sizes in `frames.csv` for the
+delivered video rate.

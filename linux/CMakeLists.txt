@@ -22,6 +22,11 @@ add_executable(lumen-viewer main.cpp decoder.cpp audio.cpp)
 add_dependencies(lumen-viewer client-build)
 target_link_libraries(lumen-viewer PRIVATE session home "${client}" ${CMAKE_DL_LIBS})
 
+include(GNUInstallDirs)
+configure_file(org.lumen.client.desktop.in org.lumen.client.desktop @ONLY)
+install(TARGETS lumen-viewer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.lumen.client.desktop" DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+
 include(CTest)
 if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS Test)
