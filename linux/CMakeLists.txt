@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.22)
+project(Lumen LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets DBus Network)
+add_library(home STATIC home.cpp pairing.cpp vault.cpp)
+target_link_libraries(home PUBLIC Qt6::Widgets Qt6::DBus Qt6::Network)
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_executable(viewer-tests tests.cpp)
+    target_link_libraries(viewer-tests PRIVATE home Qt6::Test)
+    add_test(NAME viewer-tests COMMAND viewer-tests -platform offscreen)
+    add_executable(vault-tests tests/vault.cpp)
+    target_link_libraries(vault-tests PRIVATE home)
+    add_test(NAME vault-tests COMMAND dbus-run-session
+        --config-file=${CMAKE_CURRENT_SOURCE_DIR}/tests/session.conf --
+        /usr/bin/python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/wallet.py $<TARGET_FILE:vault-tests>)
+    set_tests_properties(vault-tests PROPERTIES TIMEOUT 15)
+endif()

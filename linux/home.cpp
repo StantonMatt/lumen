@@ -1,0 +1,622 @@
+#include "home.h"
+#include <QApplication>
+#include <QCloseEvent>
+#include <QLabel>
+#include <QMenu>
+#include <QPainter>
+#include <QPushButton>
+#include <QScrollBar>
+#include <QStyle>
+#include <QVBoxLayout>
+
+QString issue(int code)
+{
+    switch (code) {
+    case 1: return "Tailscale unavailable";
+    case 3: return "Another session is open";
+    case 4: return "Desktop identity changed";
+    case 5: return "Pairing declined";
+    case 6: return "Pairing expired";
+    case 7: return "Desktop display unavailable";
+    case 8: return "HEVC video decoder unavailable";
+    case 9: return "KDE Wallet unavailable";
+    case 10: return "Video display unavailable";
+    case 11: return "Pairing in progress";
+    default: return "Desktop unreachable";
+    }
+}
+
+QString hint(int code)
+{
+    switch (code) {
+    case 1: return "Connect to Tailscale, then retry.";
+    case 2: return "Check that both devices are on Tailscale.";
+    case 3: return "End the other stream before connecting.";
+    case 4: return "Pair again only if you expected this change.";
+    case 5: return "No pairing was saved.";
+    case 6: return "Make sure the desktop is unlocked, then retry.";
+    case 9: return "Unlock your wallet and allow Lumen access.";
+    case 11: return "Finish or cancel pairing on the other device.";
+    default: return {};
+    }
+}
+
+QPixmap monitor()
+{
+    QPixmap icon(84, 64);
+    icon.setDevicePixelRatio(2);
+    icon.fill(Qt::transparent);
+    QPainter p(&icon);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(QColor("#697881"), 2));
+    p.drawLine(21, 24, 21, 30);
+    p.drawLine(13, 30, 29, 30);
+    QLinearGradient blue(5, 0, 37, 25);
+    blue.setColorAt(0, QColor("#1959c7"));
+    blue.setColorAt(.5, QColor("#1785d6"));
+    blue.setColorAt(1, QColor("#61d6cf"));
+    p.setPen(Qt::NoPen);
+    p.setBrush(blue);
+    p.drawRoundedRect(1, 0, 40, 26, 4, 4);
+    p.setPen(QPen(Qt::white, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawPolyline(QPolygon{{6, 21}, {16, 9}, {21, 16}, {29, 11}, {36, 21}});
+    return icon;
+}
+
+QPushButton *button(const QString &text, bool primary)
+{
+    auto b = new QPushButton(text);
+    b->setAutoDefault(false);
+    b->setMinimumSize(88, 30);
+    b->setDefault(primary);
+    return b;
+}
+
+static QLabel *label(const QString &text, int size, bool bold = false)
+{
+    auto l = new QLabel(text);
+    l->setTextFormat(Qt::PlainText);
+    auto font = l->font();
+    font.setPixelSize(size);
+    font.setWeight(bold ? QFont::DemiBold : QFont::Normal);
+    l->setFont(font);
+    if (size <= 13) l->setForegroundRole(QPalette::PlaceholderText);
+    return l;
+}
+
+Home::Home()
+{
+    setWindowTitle("Lumen");
+    setStyleSheet(R"(
+        QPushButton { font-size:13px; padding:0 10px; border:1px solid palette(mid); border-radius:4px; background:palette(button) }
+        QPushButton:hover { border-color:#3189c6 }
+        QPushButton:default { background:#1976b8; border-color:#21699b; color:white }
+        QPushButton:default:hover { background:#135d94 }
+        QPushButton:disabled { background:palette(window); border-color:palette(midlight); color:palette(mid) }
+        QPushButton:flat { border:none; background:transparent; padding:0 }
+        QListWidget { background:transparent; border:none; outline:none }
+        QListWidget::item:selected { background:transparent }
+    )");
+    auto layout = new QVBoxLayout(this);
+    layout->setContentsMargins(16, 10, 16, 10);
+    list = new QListWidget;
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
+    list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    list->setFocusPolicy(Qt::NoFocus);
+    list->setContextMenuPolicy(Qt::CustomContextMenu);
+    layout->addWidget(list);
+    connect(list, &QListWidget::currentItemChanged, this, [this](auto *item) {
+        if (item) { selected = item->data(Qt::UserRole).toString(); select(); }
+    });
+    connect(list, &QListWidget::itemDoubleClicked, this, [this](auto *) { activate(selected); });
+    connect(list, &QListWidget::customContextMenuRequested, this, [this](QPoint pos) {
+        auto item = list->itemAt(pos);
+        if (item && item->flags().testFlag(Qt::ItemIsSelectable)) {
+            list->setCurrentItem(item);
+            menu(selected, list->viewport()->mapToGlobal(pos));
+        }
+    });
+    connect(&timer, &QTimer::timeout, this, &Home::refresh);
+}
+
+Home::~Home() { delete approval; halt(); }
+
+void Home::open()
+{
+    halt();
+    paired.clear();
+    QList<Pairing> devices;
+    locked = !vault.load(devices);
+    for (const auto &device : devices) {
+        QString id = deviceId(device.token);
+        if (id.isEmpty()) { locked = true; break; }
+        paired[id] = device;
+    }
+    if (locked)
+        paired.clear();
+    render();
+    show();
+    refresh();
+}
+
+void Home::refresh()
+{
+    if (locked || !target.isEmpty())
+        return;
+    timer.start(5000);
+    if (isMinimized() || !isVisible())
+        return;
+    inspect({});
+    for (const auto &[id, device] : paired.asKeyValueRange())
+        if (!offline && !settings.value(id + "/refused").toBool())
+            inspect(device);
+}
+
+void Home::halt()
+{
+    timer.stop();
+    qDeleteAll(checks);
+    checks.clear();
+}
+
+void Home::inspect(const Pairing &device)
+{
+    auto id = deviceId(device.token);
+    if (checks.contains(id))
+        return;
+    checks[id] = new Request(device, !id.isEmpty(), [this, id](int kind, int code, QByteArray data) {
+        delete checks.take(id);
+        if (id.isEmpty()) {
+            if (kind == 10) snapshot(QString::fromUtf8(data));
+            else if (code == 1) { offline = true; found.clear(); }
+        } else {
+            statuses[id] = {kind == 12 ? code : 1, QDeadlineTimer(15000)};
+            if (!code && (errors.value(id) == 3 || errors.value(id) == 11))
+                errors.remove(id);
+            if (code == 4)
+                settings.setValue(id + "/refused", true);
+        }
+        render();
+    });
+}
+
+void Home::snapshot(const QString &text)
+{
+    QMap<QString, QString> tokens;
+    const auto items = text.split('\n', Qt::SkipEmptyParts);
+    for (const auto &token : items) {
+        auto id = deviceId(token);
+        if (id.isEmpty() || tokens.contains(id))
+            return;
+        tokens[id] = token;
+    }
+    offline = false;
+    QSet<QString> missing;
+    for (auto it = found.begin(); it != found.end();) {
+        auto id = deviceId(*it);
+        if (tokens.contains(id)) *it = tokens.take(id);
+        else if (absent.contains(id)) { it = found.erase(it); continue; }
+        else missing.insert(id);
+        ++it;
+    }
+    absent = missing;
+    for (const auto &token : items)
+        if (tokens.contains(deviceId(token))) found.append(token);
+}
+
+void Home::select()
+{
+    for (int i = 0; i < list->count(); ++i) {
+        auto item = list->item(i);
+        if (!item->flags().testFlag(Qt::ItemIsSelectable))
+            continue;
+        auto row = list->itemWidget(item);
+        bool current = list->currentItem() == item;
+        const bool active = current && !offline;
+        if (row->property("selected").toBool() != active) {
+            row->setProperty("selected", active);
+            row->style()->unpolish(row);
+            row->style()->polish(row);
+            row->update();
+        }
+        row->findChild<QPushButton *>()->setDefault(current && !offline && lost.isEmpty());
+    }
+}
+
+void Home::render()
+{
+    if (failedForget.contains(lost) || settings.value(lost + "/refused").toBool()) lost.clear();
+    if (banner) {
+        banner->hide();
+        banner->deleteLater();
+        banner = nullptr;
+    }
+    QSignalBlocker quiet(list);
+    const int scroll = list->verticalScrollBar()->value();
+    QStringList previous;
+    for (int i = qMax(0, list->currentRow()); i < list->count(); ++i)
+        previous << list->item(i)->data(Qt::UserRole).toString();
+    list->clear();
+    QList<QString> devices = paired.keys();
+    std::sort(devices.begin(), devices.end(), [this](const auto &a, const auto &b) {
+        auto x = settings.value(a + "/used").toLongLong(), y = settings.value(b + "/used").toLongLong();
+        return x != y ? x > y : paired[a].token.section('/', 0, 0) < paired[b].token.section('/', 0, 0);
+    });
+    QMap<QString, QString> available;
+    for (const auto &token : found) {
+        auto id = deviceId(token);
+        if (!paired.contains(id)) {
+            devices.append(id);
+            available[id] = token;
+        }
+    }
+    list->setVisible(!locked && !devices.isEmpty());
+    if (locked || devices.isEmpty()) {
+        banner = new QWidget;
+        auto box = new QVBoxLayout(banner);
+        box->setAlignment(Qt::AlignCenter);
+        box->addWidget(label(locked ? issue(9) : offline ? "Tailscale is off" : "Start Lumen on your desktop", 17, true),
+                       0, Qt::AlignCenter);
+        if (locked || !offline)
+            box->addWidget(label(locked ? "Unlock your wallet and allow Lumen access." : "Looking for desktops on Tailscale…", 13),
+                           0, Qt::AlignCenter);
+        if (locked || offline) {
+            auto retry = button("Retry", true);
+            box->addSpacing(8);
+            box->addWidget(retry, 0, Qt::AlignCenter);
+            connect(retry, &QPushButton::clicked, this, &Home::open);
+        }
+        layout()->addWidget(banner);
+        setFixedSize(600, locked ? 140 : 115);
+        return;
+    }
+    auto tinted = [this](QColor color, int percent) {
+        auto base = palette().base().color();
+        auto mix = [percent](int a, int b) { return (a * (100 - percent) + b * percent) / 100; };
+        return QColor(mix(base.red(), color.red()), mix(base.green(), color.green()),
+                      mix(base.blue(), color.blue())).name();
+    };
+    int height = 20;
+    if (offline || (!lost.isEmpty() && paired.contains(lost) && target.isEmpty())) {
+        banner = new QWidget;
+        banner->setObjectName("banner");
+        const QColor amber("#eda01c");
+        banner->setStyleSheet(QString("#banner{background:%1; border:1px solid %2; border-radius:6px}")
+                              .arg(tinted(amber, 15), tinted(amber, 48)));
+        auto row = new QHBoxLayout(banner);
+        auto alert = label("!", 13, true);
+        alert->setAlignment(Qt::AlignCenter);
+        alert->setFixedSize(18, 18);
+        alert->setStyleSheet("#banner QLabel{background:#dd8e1e;color:white;border-radius:9px}");
+        row->addWidget(alert);
+        row->addWidget(label(offline ? "Tailscale is off" : "Connection lost · " + paired[lost].token.section('/', 0, 0), 14, true), 1);
+        auto retry = button(offline ? "Retry" : "Reconnect");
+        row->addWidget(retry);
+        connect(retry, &QPushButton::clicked, this, [this] { if (offline) open(); else connectTo(lost); });
+        if (!offline) {
+            auto dismiss = new QPushButton("×");
+            dismiss->setFlat(true);
+            row->addWidget(dismiss);
+            connect(dismiss, &QPushButton::clicked, this, [this] { lost.clear(); render(); });
+        }
+        static_cast<QVBoxLayout *>(layout())->insertWidget(0, banner);
+        height += 55;
+    }
+    auto add = [&](QWidget *widget, int h, QString id = {}) {
+        auto item = new QListWidgetItem(list);
+        item->setSizeHint(QSize(0, h));
+        item->setData(Qt::UserRole, id);
+        if (id.isEmpty()) item->setFlags(Qt::NoItemFlags);
+        list->setItemWidget(item, widget);
+        height += h;
+        return item;
+    };
+    if (!devices.contains(selected)) {
+        if (previous.isEmpty()) selected = devices.first();
+        else {
+            selected = devices.last();
+            for (const QString &id : previous)
+                if (devices.contains(id)) { selected = id; break; }
+        }
+    }
+    QListWidgetItem *choice = nullptr;
+    for (int i = 0; i < devices.size(); i++) {
+        auto id = devices[i];
+        const bool saved = paired.contains(id);
+        if (i == 0 || i == paired.size()) {
+            auto header = label(saved ? "Paired" : "Found on Tailscale", 12, true);
+            header->setContentsMargins(6, 0, 0, 0);
+            add(header, i ? 35 : 27);
+        }
+        auto name = (saved ? paired[id].token : available[id]).section('/', 0, 0);
+        QString history = settings.value(id + "/last").toString();
+        auto display = settings.value(id + "/display").toString();
+        bool refused = !failedForget.contains(id) && settings.value(id + "/refused").toBool();
+        auto text = saved ? QString("Checking…") : QString("Online   ·   not paired");
+        auto action = saved ? QString("Connect") : QString("Pair…");
+        bool enabled = (!offline || failedForget.contains(id)) && target.isEmpty();
+        QString color = saved ? "#929ca4" : "#169457";
+        if (target == id && approval && approval->pending()) {
+            qint64 seconds = approval->remaining();
+            text = "Needs approval";
+            if (seconds) text += QString("   ·   %1:%2 left").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
+            color = "#cf8a08";
+            if (saved) action = "Pair Again…";
+        } else if (target == id && !approval) {
+            text = "Connecting…"; action = "Cancel"; enabled = true; color = "#2489c8";
+        } else if (refused || errors.contains(id)) {
+            text = refused ? "Needs pairing" : issue(errors[id]);
+            action = refused ? "Pair Again…" : "Retry";
+            color = "#c53b42";
+        } else if (saved && (offline || statuses.contains(id))) {
+            const auto status = statuses.value(id);
+            switch (offline || status.expiry.hasExpired() ? 1 : status.code) {
+            case 0: text = "Ready"; if (!display.isEmpty()) text += "   ·   " + display;
+                    color = "#169457"; break;
+            case 1: text = "Status unknown"; break;
+            case 3: case 11: text = status.code == 3 ? "In use   ·   another session" : "In use   ·   pairing in progress";
+                    color = "#cf8a08"; break;
+            case 12: text = "Offline"; break;
+            default: text = "Not responding"; color = "#cf8a08";
+            }
+        }
+        const QString help = target != id ? hint(errors.value(id)) : QString();
+        auto row = new QWidget;
+        row->setObjectName("device");
+        const bool first = i == 0 || i == paired.size();
+        const bool lastEntry = i + 1 == paired.size() || i + 1 == devices.size();
+        row->setStyleSheet(QString("#device{background:palette(base);border:1px solid palette(midlight);"
+            "border-top-left-radius:%1px;border-top-right-radius:%1px;border-bottom-left-radius:%2px;"
+            "border-bottom-right-radius:%2px;} #device[selected=true]{background:%3;}")
+            .arg(first ? 8 : 0).arg(lastEntry ? 8 : 0)
+            .arg(tinted(palette().highlight().color(), 20)));
+        row->setBackgroundRole(QPalette::Base);
+        row->setAttribute(Qt::WA_StyledBackground);
+        auto line = new QHBoxLayout(row);
+        line->setContentsMargins(12, 4, 8, 4);
+        line->setSpacing(12);
+        auto icon = new QLabel;
+        icon->setPixmap(monitor());
+        line->addWidget(icon);
+        auto info = new QVBoxLayout;
+        info->setSpacing(2);
+        info->setAlignment(Qt::AlignVCenter);
+        auto title = label(name, 15, true);
+        title->setToolTip(name);
+        title->setText(title->fontMetrics().elidedText(name, Qt::ElideRight, 325));
+        info->addWidget(title);
+        auto state = new QHBoxLayout;
+        state->setSpacing(6);
+        auto dot = label("●", 11);
+        dot->setForegroundRole(QPalette::WindowText);
+        dot->setStyleSheet("color:" + color);
+        state->addWidget(dot);
+        auto status = label(text, 13);
+        if (!help.isEmpty()) {
+            status->setForegroundRole(QPalette::WindowText);
+            status->setStyleSheet("color:#c53b42;");
+        }
+        state->addWidget(status, 1);
+        info->addLayout(state);
+        if (!help.isEmpty()) info->addWidget(label(help, 12));
+        if (!history.isEmpty()) {
+            auto last = label(history, 12);
+            last->setToolTip(history);
+            last->setText(last->fontMetrics().elidedText(history, Qt::ElideRight, 325));
+            info->addWidget(last);
+        }
+        line->addLayout(info, 1);
+        auto act = button(action);
+        act->setFocusPolicy(Qt::NoFocus);
+        act->setEnabled(enabled);
+        line->addWidget(act);
+        connect(act, &QPushButton::clicked, this, [this, id] { selected = id; activate(id); });
+        auto item = add(row, (history.isEmpty() ? 62 : 79) + (help.isEmpty() ? 0 : 18), id);
+        if (saved) {
+            auto more = new QPushButton("•••");
+            more->setFlat(true);
+            more->setAccessibleName("Options for " + name);
+            more->setFocusPolicy(Qt::NoFocus);
+            more->setFixedSize(30, 30);
+            line->addWidget(more);
+            connect(more, &QPushButton::clicked, this, [this, more, id, item] {
+                list->setCurrentItem(item);
+                menu(id, more->mapToGlobal(QPoint(0, 30)));
+            });
+        } else line->addSpacing(42);
+        item->setData(Qt::AccessibleTextRole, name + ", " + text);
+        if (id == selected) choice = item;
+    }
+    setFixedSize(600, qMin(height, 700));
+    list->setCurrentItem(choice);
+    select();
+    list->verticalScrollBar()->setValue(scroll);
+}
+
+void Home::activate(QString id)
+{
+    if (!target.isEmpty()) {
+        if (id == target && !approval) cancel();
+        return;
+    }
+    if (locked || id.isEmpty()) return;
+    if (failedForget.contains(id)) return forget(id);
+    if (offline)
+        return;
+    if (!paired.contains(id) || settings.value(id + "/refused").toBool())
+        return pair(id);
+    connectTo(id);
+}
+
+void Home::connectTo(QString id)
+{
+    if (offline || !target.isEmpty() || !paired.contains(id) || settings.value(id + "/refused").toBool())
+        return;
+    failedForget.remove(id);
+    halt();
+    errors.remove(id);
+    lost.clear();
+    selected = target = id;
+    render();
+    start(paired[id]);
+}
+
+void Home::pair(const QString &id)
+{
+    auto token = paired.value(id).token;
+    for (const auto &candidate : found)
+        if (deviceId(candidate) == id) token = candidate;
+    if (offline || !target.isEmpty() || token.isEmpty())
+        return;
+    halt();
+    failedForget.remove(id);
+    target = selected = id;
+    errors.remove(id);
+    approval = new Approval(this, vault, token);
+    auto tick = new QTimer(approval);
+    connect(tick, &QTimer::timeout, this, &Home::render);
+    tick->start(1000);
+    connect(approval, &QDialog::finished, this, [this, id](int result) {
+        approval->deleteLater();
+        approval = nullptr;
+        target.clear();
+        if (result == QDialog::Accepted) {
+            settings.remove(id + "/refused");
+            settings.remove(id + "/display");
+            statuses.remove(id);
+            open();
+            if (!locked) connectTo(id);
+        } else {
+            render();
+            refresh();
+        }
+    });
+    render();
+    approval->open();
+}
+
+void Home::menu(const QString &id, QPoint position)
+{
+    if (!paired.contains(id)) return;
+    auto options = new QMenu(this);
+    options->setAttribute(Qt::WA_DeleteOnClose);
+    auto connectAction = options->addAction("Connect", this, [this, id] { connectTo(id); });
+    connectAction->setEnabled(!offline && target.isEmpty() && !settings.value(id + "/refused").toBool());
+    options->addSeparator();
+    options->addAction("Pair Again…", this, [this, id] { pair(id); })->setEnabled(!offline && target.isEmpty());
+    options->addAction("Forget…", this, [this, id] { forget(id); })->setEnabled(target != id);
+    options->popup(position);
+}
+
+void Home::forget(const QString &id)
+{
+    auto dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle("Forget " + paired[id].token.section('/', 0, 0) + "?");
+    auto box = new QVBoxLayout(dialog);
+    auto info = label("This removes the saved pairing on this device. Revoke access on the desktop separately.", 13);
+    info->setForegroundRole(QPalette::WindowText);
+    info->setWordWrap(true);
+    info->setFixedWidth(568);
+    box->addWidget(info);
+    auto buttons = new QHBoxLayout;
+    buttons->addStretch();
+    auto back = button("Cancel", true);
+    buttons->addWidget(back);
+    connect(back, &QPushButton::clicked, dialog, &QDialog::reject);
+    auto remove = button("Forget");
+    buttons->addWidget(remove);
+    connect(remove, &QPushButton::clicked, dialog, &QDialog::accept);
+    box->addLayout(buttons);
+    connect(dialog, &QDialog::accepted, this, [this, id] {
+        delete checks.take(id);
+        QList<Pairing> fresh;
+        if ((!failedForget.contains(id) || vault.load(fresh)) && vault.forget(id)) {
+            failedForget.remove(id);
+            paired.remove(id);
+            settings.remove(id);
+            statuses.remove(id);
+            errors.remove(id);
+            if (lost == id) lost.clear();
+        } else {
+            failedForget.insert(id);
+            errors[id] = 9;
+        }
+        render();
+        refresh();
+    });
+    dialog->open();
+}
+
+void Home::connected(const QSize &size)
+{
+    settings.setValue(target + "/display", QString("%1 × %2").arg(size.width()).arg(size.height()));
+    settings.setValue(target + "/used", QDateTime::currentSecsSinceEpoch());
+    hide();
+}
+
+void Home::outcome(QString summary, bool failed)
+{
+    settings.setValue(target + "/last", summary);
+    if (failed) lost = target;
+}
+
+void Home::finished(int reason)
+{
+    if (reason) errors[target] = reason;
+    if (reason == 4) settings.setValue(target + "/refused", true);
+    target.clear();
+    open();
+}
+
+void Home::closeEvent(QCloseEvent *event)
+{
+    if (approval) {
+        approval->reject();
+        if (approval) return event->ignore();
+    }
+    if (!target.isEmpty()) cancel();
+    halt();
+    QWidget::closeEvent(event);
+}
+
+void Home::keyPressEvent(QKeyEvent *event)
+{
+    int direction = event->key() == Qt::Key_Up ? -1 : 1;
+    switch (event->key()) {
+    case Qt::Key_Return: case Qt::Key_Enter:
+        if (locked || offline) return open();
+        if (!lost.isEmpty() && target.isEmpty()) return connectTo(lost);
+        return activate(selected);
+    case Qt::Key_Menu: case Qt::Key_F10:
+        if (list->currentItem() && (event->key() == Qt::Key_Menu || event->modifiers() == Qt::ShiftModifier))
+            menu(selected, list->viewport()->mapToGlobal(list->visualItemRect(list->currentItem()).center()));
+        return;
+    case Qt::Key_Escape:
+        if (!target.isEmpty() && !approval) cancel();
+        return;
+    case Qt::Key_Up: case Qt::Key_Down:
+        for (int i = list->currentRow() + direction; i >= 0 && i < list->count(); i += direction) {
+            if (list->item(i)->flags().testFlag(Qt::ItemIsSelectable)) {
+                list->setCurrentRow(i);
+                break;
+            }
+        }
+        return;
+    default:
+        if (!(event->modifiers() & (Qt::MetaModifier | Qt::ControlModifier))
+            && !event->text().isEmpty() && (event->text().front().isLetterOrNumber() || event->text() == "-")) {
+            if (typedUntil.hasExpired()) typed.clear();
+            typed += event->text();
+            typedUntil = QDeadlineTimer(1000);
+            for (int i = 0; i < list->count(); ++i) {
+                if (list->item(i)->data(Qt::AccessibleTextRole).toString().startsWith(typed, Qt::CaseInsensitive)) {
+                    list->setCurrentRow(i);
+                    return;
+                }
+            }
+        }
+        QWidget::keyPressEvent(event);
+    }
+}

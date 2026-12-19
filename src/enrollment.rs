@@ -137,7 +137,7 @@ pub fn serve(
 	Ok((host, quic, node, updates))
 }
 
-// The desktop and Mac must not see success until the listener has drained
+// The desktop and viewer must not see success until the listener has drained
 // the old session and applied the durable pin, including on revocation.
 async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin) -> io::Result<()> {
 	let slot = pins.reserve().await.map_err(|_| ErrorKind::BrokenPipe)?;
@@ -375,7 +375,7 @@ fn invoke(unpair: bool) -> io::Result<()> {
 			break cli;
 		}
 		if !waiting {
-			eprintln!("Waiting for a Mac to start pairing…");
+			eprintln!("Waiting for a device to start pairing…");
 			waiting = true;
 		}
 		std::thread::sleep(Duration::from_millis(500));
@@ -387,7 +387,7 @@ fn invoke(unpair: bool) -> io::Result<()> {
 			return Err(ErrorKind::InvalidData.into());
 		}
 		eprintln!(
-			"Allow {} to view and control your desktop, hear audio and share clipboard text? Type yes to pair and replace any previous Mac.",
+			"Allow {} to view and control your desktop, hear audio and share clipboard text? Type yes to pair and replace any previous device.",
 			String::from_utf8_lossy(&name)
 		);
 		// The command exits on cancellation or expiry even while waiting for input.
@@ -401,7 +401,7 @@ fn invoke(unpair: bool) -> io::Result<()> {
 	}
 	match reply[0] {
 		b'Y' => Ok(()),
-		0 => Err(Error::other("No Mac is waiting for approval")),
+		0 => Err(Error::other("No device is waiting for approval")),
 		_ => Err(Error::other("Pairing change did not complete")),
 	}
 }
@@ -415,7 +415,7 @@ pub fn command(unpair: bool) -> ExitCode {
 				if unpair {
 					"Native pairing removed."
 				} else {
-					"Mac paired."
+					"Device paired."
 				}
 			);
 			ExitCode::SUCCESS

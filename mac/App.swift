@@ -832,7 +832,7 @@ func issue(_ reason: UInt32) -> (String, String) {
     switch reason {
     case 1: ("Tailscale unavailable", "Connect to Tailscale, then retry.")
     case 3: ("Another session is open", "End the other stream before connecting.")
-    case 11: ("Pairing in progress", "Finish or cancel pairing in Lumen on the Mac, then try again.")
+    case 11: ("Pairing in progress", "Finish or cancel pairing in Lumen on the other device, then try again.")
     case 4: ("Desktop identity changed", "Pair again only if you expected this change.")
     case 5: ("Pairing declined", "")
     case 6: ("Pairing expired", "Make sure the desktop is unlocked, then retry.")
