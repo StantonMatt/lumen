@@ -171,15 +171,22 @@ def ambiguous(profile, workload, pairs):
     return any(paired([(a[k], b[k]) for a, b in first], k, scheduling=True)[2] == 2 for k in metrics)
 
 
-def matrices(runs, audio, arm, *, initial=False):
+def matrices(runs, audio, arm, *, initial=False, planned_pairs=None):
     scores = {p: rates(audio[p]) for p in PROFILES}
     scroll = {}
     if set(runs) != {f"{p}/{w}" for p, w in JOBS}:
         raise ValueError("incomplete trial matrix")
+    if planned_pairs is not None and (initial or not isinstance(planned_pairs, dict) or planned_pairs.keys() - runs.keys()):
+        raise ValueError("invalid trial plan")
     for p, w in JOBS:
         key = f"{p}/{w}"
         pairs = runs[key]
         expected = 1 if initial else 3 + (len(pairs) >= 3 and ambiguous(p, w, pairs))
+        if planned_pairs and key in planned_pairs:
+            count = planned_pairs[key]
+            if type(count) is not int or count < expected:
+                raise ValueError(f"{key} requires at least {expected} pairs")
+            expected = count
         if len(pairs) != expected:
             raise ValueError(f"{key} requires exactly {expected} pairs")
         fields = {*WORKLOADS[w], "queue_drops"}
@@ -261,6 +268,10 @@ def targets(p, w, row):
             yield "text", "500 ms deadline"
 
 
+def confirmations(pairs):
+    return math.ceil(3 * len(pairs) / 4)
+
+
 def scroll_latency(profile, pairs):
     for tail, (key, limit) in latency_tails(profile).items():
         before, after = (median(row[key] for row in arm) for arm in zip(*pairs))
@@ -278,7 +289,7 @@ def scroll_latency(profile, pairs):
             _, band, worse = paired([(a[tail], b[tail]) for a, b in pairs], tail)
             print(f"\nBoth medians exceed the limit. The noise band for the share above it is {band:g} percentage "
                   f"points. {worse} pairs exceeded the band in the wrong direction.")
-            if worse >= 3:
+            if worse >= confirmations(pairs):
                 yield f"{profile} scroll {tail}"
 
 
@@ -292,9 +303,10 @@ def evaluate(card, prior):
         if not set(prior["goals"]) <= goals <= set(QUALIFICATIONS):
             raise ValueError("invalid qualification or removed limit")
         runs = card["runs"]
-        if matrices(runs, card["audio"], 1) != (scores, scroll):
+        plan = card.get("planned_pairs")
+        if matrices(runs, card["audio"], 1, planned_pairs=plan) != (scores, scroll):
             raise ValueError("published scores disagree with trials")
-        base_scores, base_scroll = matrices(runs, card["audio"], 0)
+        base_scores, base_scroll = matrices(runs, card["audio"], 0, planned_pairs=plan)
         for p in PROFILES:
             for k in AUDIO:
                 base_scores[p][k] = prior["scores"][p][k]
@@ -353,10 +365,10 @@ def evaluate(card, prior):
                 delta, band, worse = paired([(a[k], b[k]) for a, b in pairs], k)
                 if k == "queue_drops":
                     result = "absolute limit"
-                elif worse >= 3:
+                elif worse >= confirmations(pairs):
                     result = "**regression**"
                     failures.add(f"{key} {k}")
-                elif sum(d > band if k in HIGHER else d < -band for d in delta) >= 3:
+                elif sum(d > band if k in HIGHER else d < -band for d in delta) >= confirmations(pairs):
                     result = "gain beyond noise"
                 else:
                     result = "pass"

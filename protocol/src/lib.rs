@@ -25,6 +25,7 @@ pub const SERVER_NAME: &str = "lumen.invalid";
 const ALPN: &[u8] = b"lumen/1";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: u32 = 1;
+const IDLE: u32 = 5;
 
 pub struct Identity {
 	pub certificate: CertificateDer<'static>,
@@ -177,8 +178,16 @@ impl Listener {
 			let pin = self.pin.as_ref().ok_or(ErrorKind::PermissionDenied)?;
 			let connection = incoming.await?;
 			check_leaf(&connection, pin)?;
-			expect(&connection, b"open").await?;
-			Ok(Request { connection, pin })
+			let status = match receive(&connection, 6).await?.as_slice() {
+				b"open" => false,
+				b"status" => true,
+				_ => return Err(ErrorKind::InvalidData.into()),
+			};
+			Ok(Request {
+				connection,
+				pin,
+				status,
+			})
 		})
 		.await?
 	}
@@ -192,6 +201,7 @@ impl Listener {
 pub struct Request<'a> {
 	connection: Connection,
 	pin: &'a CertificateDer<'static>,
+	status: bool,
 }
 
 impl Request<'_> {
@@ -214,6 +224,18 @@ impl Request<'_> {
 		self.connection
 			.close(BUSY.into(), if pairing { b"pairing" } else { b"busy" });
 	}
+
+	/// A status request asks only whether the desktop is busy. Answer it and never admit it.
+	pub fn is_status(&self) -> bool {
+		self.status
+	}
+
+	pub fn answer(self, busy: Option<bool>) {
+		match busy {
+			Some(pairing) => self.busy(pairing),
+			None => self.connection.close(IDLE.into(), b"idle"),
+		}
+	}
 }
 
 async fn send(connection: &Connection, message: &[u8]) -> io::Result<()> {
@@ -222,30 +244,31 @@ async fn send(connection: &Connection, message: &[u8]) -> io::Result<()> {
 	stream.finish().map_err(Error::other)
 }
 
-async fn expect(connection: &Connection, message: &[u8]) -> io::Result<()> {
-	let mut stream = match connection.accept_uni().await {
-		Err(ConnectionError::ApplicationClosed(close)) if close.error_code == BUSY.into() => {
-			let kind = if close.reason == b"pairing"[..] {
+fn refused(error: ConnectionError) -> Error {
+	match error {
+		ConnectionError::ApplicationClosed(close) if close.error_code == BUSY.into() => {
+			if close.reason == b"pairing"[..] {
 				ErrorKind::WouldBlock
 			} else {
 				ErrorKind::ResourceBusy
-			};
-			return Err(kind.into());
+			}
+			.into()
 		},
-		result => result?,
-	};
-	if stream.read_to_end(message.len()).await.map_err(Error::other)? != message {
-		return Err(ErrorKind::InvalidData.into());
+		error => error.into(),
 	}
-	Ok(())
 }
 
-/// Return a usable client connection only after the desktop explicitly admits it.
-pub async fn connect(
+async fn receive(connection: &Connection, limit: usize) -> io::Result<Vec<u8>> {
+	let mut stream = connection.accept_uni().await.map_err(refused)?;
+	stream.read_to_end(limit).await.map_err(Error::other)
+}
+
+async fn dial(
 	local: IpAddr,
 	identity: &Identity,
 	host: SocketAddr,
 	pin: &CertificateDer<'_>,
+	message: &[u8],
 ) -> io::Result<Connection> {
 	check_path(local, host.ip())?;
 	let tls = identity.client_tls(pin, ALPN)?;
@@ -258,16 +281,49 @@ pub async fn connect(
 		.congestion_controller_factory(Arc::new(bbr))
 		.keep_alive_interval(Some(Duration::from_secs(1)));
 	config.transport_config(Arc::new(limits));
-	let endpoint = endpoint((local, 0).into())?;
+	// Local socket policy errors are not evidence of a changed certificate.
+	let endpoint = endpoint((local, 0).into()).map_err(|e| match e.kind() {
+		ErrorKind::PermissionDenied => Error::new(ErrorKind::AddrNotAvailable, e),
+		_ => e,
+	})?;
+	let connection = endpoint
+		.connect_with(config, host, SERVER_NAME)
+		.map_err(Error::other)?
+		.await?;
+	check_leaf(&connection, pin)?;
+	send(&connection, message).await?;
+	Ok(connection)
+}
+
+/// Return a usable client connection only after the desktop explicitly admits it.
+pub async fn connect(
+	local: IpAddr,
+	identity: &Identity,
+	host: SocketAddr,
+	pin: &CertificateDer<'_>,
+) -> io::Result<Connection> {
 	timeout(SETUP_TIMEOUT, async {
-		let connection = endpoint
-			.connect_with(config, host, SERVER_NAME)
-			.map_err(Error::other)?
-			.await?;
-		check_leaf(&connection, pin)?;
-		send(&connection, b"open").await?;
-		expect(&connection, b"ready").await?;
+		let connection = dial(local, identity, host, pin, b"open").await?;
+		if receive(&connection, 5).await? != b"ready" {
+			return Err(ErrorKind::InvalidData.into());
+		}
 		Ok(connection)
+	})
+	.await?
+}
+
+/// Ask a paired desktop whether it is free without starting, replacing or disturbing a session.
+/// An older desktop or an unverified node can close without giving an answer.
+pub async fn status(local: IpAddr, identity: &Identity, host: SocketAddr, pin: &CertificateDer<'_>) -> io::Result<()> {
+	timeout(SETUP_TIMEOUT, async {
+		let connection = dial(local, identity, host, pin, b"status").await?;
+		match connection.closed().await {
+			ConnectionError::ApplicationClosed(close) if close.error_code == IDLE.into() => Ok(()),
+			ConnectionError::ApplicationClosed(close) if close.error_code == 0u32.into() => {
+				Err(ErrorKind::Unsupported.into())
+			},
+			error => Err(refused(error)),
+		}
 	})
 	.await?
 }

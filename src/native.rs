@@ -1,5 +1,4 @@
-//! A native session holds the same desktop reservation as Moonlight. The listener
-//! authenticates a single enrolled peer before any display access or input.
+//! Native QUIC session listener. Authenticates a single enrolled peer before any display access or input.
 use std::io::{self, Error, ErrorKind};
 use std::net::IpAddr;
 use std::sync::{
@@ -23,44 +22,35 @@ use crate::session::{
 };
 use crate::{ShutdownReason, capture, config::Config, input::Injector};
 
-pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<ShutdownReason>) {
+pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<ShutdownReason>) -> Result<(), ()> {
+	let dir = crate::config::state_dir()?;
+	let bind: IpAddr = config
+		.address
+		.parse()
+		.map_err(|_| tracing::error!("Invalid listen address '{}'", config.address))?;
+	if !bind.is_unspecified() && (bind.is_loopback() || lumen_protocol::check_path(bind, bind).is_err()) {
+		tracing::error!("Listen address '{}' is not a usable Tailscale address", config.address);
+		return Err(());
+	}
 	let Ok(delay) = shutdown.delay_shutdown_token() else {
-		return;
+		return Err(());
 	};
 	tokio::spawn(async move {
 		let _delay = delay;
-		let Ok(dir) = crate::config::state_dir() else { return };
-		let Ok(bind) = config.address.parse::<IpAddr>() else {
-			return;
-		};
-		if !bind.is_unspecified() && (bind.is_loopback() || lumen_protocol::check_path(bind, bind).is_err()) {
-			return;
-		}
-		if [
-			config.port,
-			config.https_port(),
-			config.rtsp_port(),
-			config.video_port(),
-			config.control_port(),
-			config.audio_port(),
-		]
-		.contains(&PORT)
-		{
-			tracing::warn!("Native service disabled because Moonlight uses port {PORT}");
-			return;
-		}
-		let mut reported = false;
-		// Plasma may finish login before Tailscale is ready. Don't block Moonlight.
+		let mut reported = None;
+		let mut retry = 1;
+		// Plasma may finish login before Tailscale is ready.
 		loop {
 			let start = async {
 				let local = if bind.is_unspecified() {
 					let v6 = config.native_peer.is_some_and(|ip| ip.is_ipv6());
 					tailnet::Network::read()
-						.await?
+						.await
+						.map_err(|e| ("Tailscale status", e))?
 						.local
 						.into_iter()
 						.find(|ip| ip.is_ipv6() == v6)
-						.ok_or(ErrorKind::AddrNotAvailable)?
+						.ok_or(("Tailscale address", Error::from(ErrorKind::AddrNotAvailable)))?
 				} else {
 					bind
 				};
@@ -70,8 +60,9 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 					&dir,
 					desktop.clone(),
 					shutdown.clone(),
-				)?;
-				Ok::<_, Error>((local, server))
+				)
+				.map_err(|e| ("Native listener setup", e))?;
+				Ok::<_, (&str, Error)>((local, server))
 			};
 			let server = tokio::select! {
 				_ = shutdown.wait_shutdown_triggered() => return,
@@ -79,7 +70,9 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 			};
 			match server {
 				Ok((local, (identity, mut listener, mut node, mut pins))) => {
-					reported = false;
+					tracing::info!("lumen is ready. Streaming output {}.", config.output);
+					reported = None;
+					retry = 1;
 					while let Some((grant, applied)) =
 						sessions(&listener, node.as_deref(), &config, &desktop, &shutdown, &mut pins).await
 					{
@@ -92,18 +85,20 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 						let _ = applied.send(result);
 					}
 				},
-				Err(error) if !reported => {
-					tracing::warn!("Native listener unavailable, retrying: {error}");
-					reported = true;
+				Err((stage, error)) if reported != Some((stage, error.kind())) => {
+					tracing::warn!("{stage} unavailable, retrying: {error}");
+					reported = Some((stage, error.kind()));
 				},
 				Err(_) => {},
 			}
 			tokio::select! {
 				_ = shutdown.wait_shutdown_triggered() => return,
-				_ = tokio::time::sleep(Duration::from_secs(5)) => {},
+				_ = tokio::time::sleep(Duration::from_secs(retry)) => {},
 			}
+			retry = (retry * 2).min(4);
 		}
 	});
+	Ok(())
 }
 
 // A new pin cancels pending admission and drains the old stream before the
@@ -116,7 +111,7 @@ async fn sessions(
 	shutdown: &ShutdownManager<ShutdownReason>,
 	pins: &mut tokio::sync::mpsc::Receiver<crate::enrollment::Update>,
 ) -> Option<crate::enrollment::Update> {
-	let mut waiting = std::pin::pin!(authorized(listener, node));
+	let mut waiting = std::pin::pin!(authorized(listener, node, desktop));
 	let mut next = None;
 	loop {
 		let request = match next.take() {
@@ -128,7 +123,7 @@ async fn sessions(
 				request = &mut waiting => request,
 			},
 		};
-		waiting.set(authorized(listener, node));
+		waiting.set(authorized(listener, node, desktop));
 		let _owner = match desktop.reserve(Activity::Streaming) {
 			Ok(owner) => owner,
 			Err(busy) => {
@@ -189,17 +184,23 @@ async fn sessions(
 	}
 }
 
-async fn authorized<'a>(listener: &'a Listener, node: Option<&str>) -> Request<'a> {
+async fn authorized<'a>(listener: &'a Listener, node: Option<&str>, desktop: &Desktop) -> Request<'a> {
 	loop {
 		if let Ok(request) = listener.request().await {
-			if let Some(id) = node {
+			if node.is_some() || (request.is_status() && !request.address().ip().is_loopback()) {
 				let Ok(local) = listener.local_addr() else { continue };
 				let Ok(peer) = tailnet::identify(local.ip(), request.address(), "udp").await else {
 					continue;
 				};
-				if peer.id != id {
+				if node.is_some_and(|id| peer.id != id) {
 					continue;
 				}
+			}
+			// Only the paired Mac learns whether the desktop is busy. A status request never
+			// reaches admission, so it cannot replace or stop a session.
+			if request.is_status() {
+				request.answer(desktop.activity().map(|a| a == Activity::Pairing));
+				continue;
 			}
 			return request;
 		}
@@ -228,14 +229,12 @@ async fn stream(
 		width,
 		height,
 		fps,
-		max_reference_frames: crate::rtsp::reference_frames(0, fps),
+		max_reference_frames: video::reference_frames(fps),
 		configured_bitrate: budget,
 		bitrate: budget * 80 / 100,
-		video_format: video::VideoFormat::Hevc,
-		..Default::default()
 	};
 	// Clipboard and cursor shapes are available only during interactive sessions.
-	let flags = u8::from(config.audio) | if config.input { 2 | 4 } else { 0 };
+	let flags = u8::from(config.audio) | if config.input { 2 | 4 | media::INPUT_LEASE } else { 0 };
 	media::display(connection, width as u16, height as u16, flags | media::FEC).await?;
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
@@ -250,21 +249,16 @@ async fn stream(
 		audio: config.audio,
 		datagram_capacity: connection.datagram_send_buffer_space(),
 	};
-	let video = video::start(
-		config.output.clone(),
-		context,
-		video::Destination::Native(destination),
-		stop.clone(),
-	)
-	.map_err(|_| Error::other("failed to start video"))?;
+	let video = video::start(config.output.clone(), context, destination, stop.clone())
+		.map_err(|_| Error::other("failed to start video"))?;
 	*video_handle = Some(video.clone());
 	if config.audio {
-		*audio_handle = audio::start_native(connection.clone(), stop.clone()).ok();
+		*audio_handle = audio::start(connection.clone(), stop.clone()).ok();
 	}
 	let mut injector = if config.input {
 		let output = config.output.clone();
 		Some(
-			tokio::task::spawn_blocking(move || Injector::new_native(&output))
+			tokio::task::spawn_blocking(move || Injector::new(&output))
 				.await?
 				.map_err(Error::other)?,
 		)
@@ -279,7 +273,11 @@ async fn stream(
 	let mut pointer = Pointer::default();
 	let mut floor = (Instant::now(), i32::MAX, i32::MAX);
 	let mut last_path = (Instant::now(), 0, u32::MAX);
+	let mut quality = (Instant::now(), connection.stats().path);
 	let mut input = std::pin::pin!(read_input(connection, None, &copies));
+	let mut leased = false;
+	let mut renewed = Instant::now();
+	let expiry = Duration::from_millis(300);
 	loop {
 		tokio::select! {
 			_ = &mut pointers, if sync_pointer => sync_pointer = false,
@@ -289,6 +287,12 @@ async fn stream(
 				if let Err(error) = result && connection.close_reason().is_none() {
 					tracing::warn!("Clipboard unavailable: {error}");
 				}
+			},
+			_ = tokio::time::sleep_until((renewed + expiry).into()), if leased => {
+				if let Some(handler) = &mut injector {
+					handler.native(5, 0, 0, 0);
+				}
+				leased = false;
 			},
 			result = &mut input => {
 				let (stream, record) = result?;
@@ -302,6 +306,8 @@ async fn stream(
 					} else {
 						handler.native(record[4], arg(6), arg(8), arg(10));
 					}
+					leased = record[5] != 0 && handler.holding();
+					renewed = Instant::now();
 					if matches!(record[4], 2 | 4 | 5) && let Some((x, y)) = pointer.barrier(seq) {
 						handler.native(1, x, y, 0);
 					}
@@ -309,7 +315,9 @@ async fn stream(
 			},
 			packet = connection.read_datagram() => {
 				let packet = packet?;
-				if let Some(report) = Feedback::parse(&packet) {
+				if leased && packet.as_ref() == media::HELD {
+					renewed = Instant::now();
+				} else if let Some(report) = Feedback::parse(&packet) {
 					if report.latest > sent.load(Ordering::Relaxed) || report.decoded > report.latest {
 						continue;
 					}
@@ -330,6 +338,12 @@ async fn stream(
 					if report.lost > 0 && report.lost <= report.latest {
 						video.invalidate_reference_frames(report.lost, report.latest);
 					}
+				} else if packet[..] == [media::QUALITY] && quality.0.elapsed() >= Duration::from_millis(500) {
+					let path = connection.stats().path;
+					let sent = path.sent_packets.saturating_sub(quality.1.sent_packets);
+					let lost = path.lost_packets.saturating_sub(quality.1.lost_packets);
+					quality = (Instant::now(), path);
+					media::report_quality(connection, sent, lost).await;
 				} else if packet.len() == 13 && packet[0] == 0x90 && let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(packet[1..5].try_into().unwrap());
 					let x = u16::from_be_bytes([packet[5], packet[6]]);
@@ -456,7 +470,7 @@ async fn read_input(
 	if record[4] == 4 {
 		stream.read_exact(&mut record[12..]).await.map_err(Error::other)?;
 	}
-	if record[5] != 0 || !(2..=6).contains(&record[4]) {
+	if record[5] > 1 || !(2..=6).contains(&record[4]) {
 		return Err(ErrorKind::InvalidData.into());
 	}
 	if record[4] == 6 && record[6..8] == 47u16.to_be_bytes() {
@@ -506,6 +520,34 @@ impl Pointer {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use lumen_protocol::{connect, pair::generate_identity, status};
+
+	#[tokio::test]
+	async fn a_status_check_never_reaches_admission_or_replaces_the_session() {
+		let (host, client) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let ip = IpAddr::from([127, 0, 0, 1]);
+		let listener = Listener::bind((ip, 0).into(), &host, ip, client.certificate.clone()).unwrap();
+		let addr = listener.local_addr().unwrap();
+		let desktop = Desktop::default();
+		let mut waiting = std::pin::pin!(authorized(&listener, None, &desktop));
+		for (activity, expected) in [
+			(Some(Activity::Streaming), Some(ErrorKind::ResourceBusy)),
+			(Some(Activity::Pairing), Some(ErrorKind::WouldBlock)),
+			(None, None),
+		] {
+			let _held = activity.map(|a| desktop.reserve(a).unwrap());
+			let answer = tokio::select! {
+				_ = &mut waiting => panic!("a status check reached admission"),
+				answer = status(ip, &client, addr, &host.certificate) => answer,
+			};
+			assert_eq!(answer.err().map(|e| e.kind()), expected);
+		}
+		let (admitted, session) = tokio::join!(
+			async { waiting.await.admit().await },
+			connect(ip, &client, addr, &host.certificate)
+		);
+		assert!(admitted.is_ok() && session.is_ok());
+	}
 
 	#[tokio::test]
 	async fn paste_waits_for_its_own_selection() {

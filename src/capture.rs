@@ -24,6 +24,7 @@ use wayland_client::protocol::{wl_output, wl_registry};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_plasma::fake_input::client::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
+use wayland_protocols_plasma::keystate::client::org_kde_kwin_keystate::OrgKdeKwinKeystate;
 use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1::{self, KdeOutputOrderV1};
 use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_stream_unstable_v1::{
 	self as stream_v1, ZkdeScreencastStreamUnstableV1,
@@ -128,6 +129,9 @@ pub(crate) struct Wayland {
 	/// Bind `org_kde_kwin_fake_input`: KWin adds an input device for each binding.
 	bind_fake_input: bool,
 	pub fake_input: Option<OrgKdeKwinFakeInput>,
+	/// Lock key states, bound with fake input, and its last reported Caps Lock state.
+	pub keystate: Option<OrgKdeKwinKeystate>,
+	pub caps: Option<u32>,
 	xdg_outputs: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
 	pub outputs: Vec<Output>,
 	primary: Option<String>,
@@ -167,6 +171,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Wayland {
 				"zkde_screencast_unstable_v1" => state.screencast = Some(registry.bind(name, version.min(4), qh, ())),
 				"org_kde_kwin_fake_input" if version >= 4 && state.bind_fake_input => {
 					state.fake_input = Some(registry.bind(name, version.min(5), qh, ()))
+				},
+				"org_kde_kwin_keystate" if state.bind_fake_input => {
+					state.keystate = Some(registry.bind(name, 1, qh, ()))
 				},
 				"zxdg_output_manager_v1" if version >= 2 => state.xdg_outputs = Some(registry.bind(name, 2, qh, ())),
 				_ => {},

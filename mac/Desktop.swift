@@ -27,6 +27,7 @@ struct Candidate {
     let name: String
     let token: String
     let ip: String
+    var id: Substring { token.split(separator: "/")[1] }
 
     init?(_ token: String) {
         let parts = token.split(separator: "/", omittingEmptySubsequences: false)
@@ -88,38 +89,195 @@ struct Desktop: Codable {
         return validAddress(address)
     }
 
-    // Replace the entire record in one update, so a failed re-pair keeps the old pin.
-    private static let key: [CFString: Any] = [
-        kSecClass: kSecClassGenericPassword, kSecAttrService: "org.lumen.client", kSecAttrAccount: "desktop"
-    ]
+    /// The Tailscale node ID, or the address of a pairing saved before node IDs.
+    var key: String { target.flatMap(Candidate.init).map { String($0.id) } ?? "@" + address.lowercased() }
+    var account: String { "desktop:" + key }
 
-    static func load() throws -> Desktop? {
-        var query = key, result: CFTypeRef?
-        query[kSecReturnData] = true
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let bytes = result as? Data else { throw CocoaError(.fileReadNoPermission) }
-        let desktop = try JSONDecoder().decode(Self.self, from: bytes)
-        guard desktop.valid else { throw CocoaError(.fileReadCorruptFile) }
-        return desktop
+    func same(as candidate: Candidate) -> Bool {
+        key == candidate.id || target == nil && (address.lowercased() == candidate.name || address == candidate.ip)
+    }
+}
+
+/// The login keychain. Each write replaces one whole record, so a failed re-pair keeps the old pin.
+protocol Vault {
+    func accounts() throws -> [String]
+    func read(_ account: String) throws -> Data?
+    func write(_ account: String, _ data: Data) throws
+    func delete(_ account: String) -> Bool
+}
+
+struct Pairing {
+    let desktop: Desktop
+    var accounts: [String]
+}
+
+extension Vault {
+    // The single record from earlier versions stays until its desktop is saved again or forgotten.
+    func pairings() throws -> [Pairing] {
+        var found = [String: Pairing]()
+        for account in try accounts().sorted() {
+            // A crash during commit can leave staged credentials. Never use them to connect.
+            if account.hasPrefix("pending:") { _ = delete(account); continue }
+            guard account == "desktop" || account.hasPrefix("desktop:") else { continue }
+            guard let bytes = try read(account) else { continue }
+            let desktop = try JSONDecoder().decode(Desktop.self, from: bytes)
+            guard desktop.valid, account == "desktop" || account == desktop.account else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            found[desktop.key] = Pairing(desktop: desktop, accounts: (found[desktop.key]?.accounts ?? []) + [account])
+        }
+        return Array(found.values)
     }
 
-    func save() throws {
-        guard valid else { throw CocoaError(.fileWriteUnknown) }
-        let bytes = try JSONEncoder().encode(self)
-        var status = SecItemUpdate(Self.key as CFDictionary, [kSecValueData: bytes] as CFDictionary)
+    func save(_ desktop: Desktop, replacing old: [String]) throws {
+        guard desktop.valid, desktop.target != nil else { throw CocoaError(.fileWriteUnknown) }
+        // Replace a legacy record in place. A separate add and delete can leave two identities.
+        let account = old == ["desktop"] ? "desktop" : desktop.account
+        try write(account, JSONEncoder().encode(desktop))
+        for other in old where other != account {
+            guard delete(other) else { throw CocoaError(.fileWriteNoPermission) }
+        }
+    }
+}
+
+struct Keychain: Vault {
+    private func query(_ account: String? = nil) -> [CFString: Any] {
+        var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "org.lumen.client"]
+        query[kSecAttrAccount] = account
+        return query
+    }
+
+    private func copy(_ query: [CFString: Any]) throws -> CFTypeRef? {
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw CocoaError(.fileReadNoPermission) }
+        return result
+    }
+
+    func accounts() throws -> [String] {
+        var all = query()
+        all[kSecMatchLimit] = kSecMatchLimitAll
+        all[kSecReturnAttributes] = true
+        let items = try copy(all) as? [[CFString: Any]] ?? []
+        return items.compactMap { $0[kSecAttrAccount] as? String }
+    }
+
+    func read(_ account: String) throws -> Data? {
+        var one = query(account)
+        one[kSecReturnData] = true
+        return try copy(one) as? Data
+    }
+
+    func write(_ account: String, _ data: Data) throws {
+        var status = SecItemUpdate(query(account) as CFDictionary, [kSecValueData: data] as CFDictionary)
         if status == errSecItemNotFound {
-            var entry = Self.key
-            entry[kSecValueData] = bytes
+            var entry = query(account)
+            entry[kSecValueData] = data
             entry[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             status = SecItemAdd(entry as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw CocoaError(.fileWriteNoPermission) }
     }
 
-    static func forget() -> Bool {
-        let status = SecItemDelete(key as CFDictionary)
+    func delete(_ account: String) -> Bool {
+        let status = SecItemDelete(query(account) as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
+    }
+}
+
+/// How the latest session with a desktop ended.
+struct Outcome: Codable, Equatable {
+    enum Kind: Int, Codable { case you, failed, stopped, ended }
+    var kind: Kind
+    var at: Date
+    var duration: TimeInterval?
+    var drops = 0
+    var reason: String?
+
+    var title: String { ["Disconnected by you", "Connection lost", "Connection lost", "Ended"][kind.rawValue] }
+
+    func detail(now: Date = Date()) -> String {
+        let time = clock(at, now: now), length = duration.map(span) ?? "?"
+        switch kind {
+        case .you: return " · \(time) · \(length)" + (drops > 0 ? " · \(drops) drop\(drops == 1 ? "" : "s") recovered" : "")
+        case .failed: return " · \(time) · after \(length) · reconnect failed"
+        case .stopped: return " · \(time) · after \(length) · stopped by you"
+        case .ended: return " · \(reason ?? "") · \(time)" + (duration.map { " · " + span($0) } ?? "")
+        }
+    }
+}
+
+/// What this Mac remembers about each desktop besides its pairing.
+struct Info: Codable {
+    var used: Date?
+    var display: String?
+    var refused = false
+    var last: Outcome?
+}
+
+func span(_ seconds: TimeInterval) -> String {
+    let s = Int(seconds.rounded(.down))
+    if s < 60 { return "\(s) s" }
+    if s < 3600 { return "\(s / 60) min" }
+    return "\(s / 3600) h" + (s % 3600 < 60 ? "" : " \(s % 3600 / 60) min")
+}
+
+func clock(_ date: Date, now: Date, calendar: Calendar = .current) -> String {
+    let format = DateFormatter()
+    format.calendar = calendar
+    format.timeZone = calendar.timeZone
+    format.locale = calendar.locale
+    let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day!
+    if (2..<7).contains(days) { format.dateFormat = "EEE HH:mm" }
+    else { format.setLocalizedDateFormatFromTemplate(days < 2 ? "Hm" : "dMMM") }
+    return (days == 1 ? "Yesterday " : "") + format.string(from: date)
+}
+
+/// Statuses from the latest refresh of a paired desktop.
+enum Status: Equatable {
+    case ready, busy(pairing: Bool), silent, offline, refused, unknown
+
+    init(_ code: UInt32) {
+        switch code {
+        case 0: self = .ready
+        case 1: self = .unknown
+        case 3, 11: self = .busy(pairing: code == 11)
+        case 4: self = .refused
+        case 12: self = .offline
+        default: self = .silent
+        }
+    }
+}
+
+/// Found hosts stay until they miss two refreshes. New ones go at the end.
+func merge(_ found: [(Candidate, Int)], _ snapshot: [Candidate]) -> [(Candidate, Int)] {
+    let seen = Dictionary(snapshot.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    let kept = found.compactMap { old, misses in seen[old.id].map { ($0, 0) } ?? (misses < 1 ? (old, misses + 1) : nil) }
+    return kept + snapshot.filter { new in !found.contains { $0.0.id == new.id } }.map { ($0, 0) }
+}
+
+/// Keep the selection on the same row, or move to the next row that remains.
+func follow(_ selected: String?, from old: [String], to new: [String]) -> String? {
+    guard let selected, let index = old.firstIndex(of: selected) else { return new.contains(selected ?? "") ? selected : new.first }
+    return old[index...].first(where: new.contains) ?? new.last
+}
+
+/// Keep the title bar's colour and reading together until a new band holds for 3 s.
+struct Quality {
+    private var level: Int?
+    private var next: (Int, Double)?
+
+    mutating func update(rtt: Int, loss: Double, at time: Double) -> Int? {
+        let band = rtt < 40 && loss < 0.01 ? 0 : rtt <= 100 && loss <= 0.05 ? 1 : 2
+        guard let level, band != level else {
+            (level, next) = (band, nil)
+            return band
+        }
+        if next?.0 != band { next = (band, time) }
+        guard let next, time - next.1 >= 3 else { return nil }
+        (self.level, self.next) = (band, nil)
+        return band
     }
 }
 

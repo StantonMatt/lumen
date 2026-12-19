@@ -1,4 +1,4 @@
-//! Native enrollment is independent of the Moonlight PIN socket.
+//! Native client enrollment and revocation over a local Unix control socket.
 
 use std::fs;
 use std::io::{self, Error, ErrorKind, IsTerminal, Read, Write};
@@ -11,14 +11,14 @@ use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
 use lumen_protocol::{Identity, Listener, pair, tailnet};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
 	ShutdownReason,
-	session::manager::{Activity, Desktop},
+	session::manager::{Activity, Desktop, Reservation},
 	state::write_private,
 };
 
@@ -164,6 +164,25 @@ async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin) -> io::Resul
 	synced
 }
 
+async fn accept(listener: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
+	match listener.accept().await {
+		Ok(accepted) => Some(accepted),
+		Err(e) => {
+			tracing::warn!("Failed to accept a connection: {e}");
+			tokio::time::sleep(Duration::from_millis(100)).await;
+			None
+		},
+	}
+}
+
+async fn reserve_pairing(desktop: &Desktop) -> Reservation {
+	// A busy desktop must look like an unanswered prompt until cancellation or expiry.
+	match desktop.reserve(Activity::Pairing) {
+		Ok(slot) => slot,
+		Err(_) => std::future::pending().await,
+	}
+}
+
 async fn run(
 	listener: &TcpListener,
 	allowed: Option<IpAddr>,
@@ -183,7 +202,7 @@ async fn run(
 		let (started, mut active) = oneshot::channel();
 		let result = {
 			let attempt = async {
-				let Some((mut tcp, addr)) = crate::webserver::accept(listener).await else {
+				let Some((mut tcp, addr)) = accept(listener).await else {
 					return Ok(());
 				};
 				let _ = started.send(());
@@ -201,12 +220,7 @@ async fn run(
 					host,
 					replacing,
 					async |proof| {
-						// Remote input must never be able to approve another device.
-						reservation = Some(
-							desktop
-								.reserve(Activity::Pairing)
-								.map_err(|_| ErrorKind::ResourceBusy)?,
-						);
+						reservation = Some(reserve_pairing(desktop).await);
 						let _ = binding.set(proof);
 						let (tx, rx) = oneshot::channel::<UnixStream>();
 						let _ = offer.send(tx);
@@ -268,7 +282,7 @@ async fn run(
 					_ = &mut active, if !pending => { pending = true; continue; }
 					stream = control.accept() => stream?,
 					// Never queue a second approval behind an outstanding request.
-					_ = crate::webserver::accept(listener), if pending => continue,
+					_ = accept(listener), if pending => continue,
 				};
 				match tokio::time::timeout(Duration::from_secs(1), cli.read_u8()).await {
 					Ok(Ok(b'P')) => match waiting.try_recv() {
@@ -392,7 +406,7 @@ fn invoke(unpair: bool) -> io::Result<()> {
 	}
 }
 
-/// `lumen pair` or `lumen unpair`. Moonlight still uses `lumen pair <PIN>`.
+/// `lumen pair` or `lumen unpair`.
 pub fn command(unpair: bool) -> ExitCode {
 	match invoke(unpair) {
 		Ok(()) => {
@@ -417,6 +431,18 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
+	async fn busy_pairing_stays_unanswered_even_after_disconnect() {
+		let desktop = Desktop::default();
+		let stream = desktop.reserve(Activity::Streaming).unwrap();
+		let mut attempt = std::pin::pin!(reserve_pairing(&desktop));
+		assert!(futures_util::poll!(&mut attempt).is_pending());
+		drop(stream);
+		assert!(futures_util::poll!(&mut attempt).is_pending());
+		let _fresh = reserve_pairing(&desktop).await;
+		assert_eq!(desktop.activity(), Some(Activity::Pairing));
+	}
+
+	#[tokio::test]
 	async fn only_the_current_ssh_approval_can_win_once() {
 		let (send, receive) = oneshot::channel();
 		let mut slot = Some(send);
@@ -439,7 +465,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn legacy_pins_need_their_configured_peer_and_never_revive_after_unpair() {
-		let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+		let root = std::env::temp_dir().join(format!("lumen-enrollment-test-{}", std::process::id()));
+		fs::create_dir(&root).unwrap();
 		let path = root.join("paired.toml");
 		let host = identity(&root).unwrap();
 		let ip = "100.64.0.3".parse().unwrap();

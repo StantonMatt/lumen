@@ -11,11 +11,15 @@
 // 8 unavailable feature (seq 1 audio, 2 clipboard), 9 cursor (four BE u16s
 // width, height, hotspot x, hotspot y followed by premultiplied RGBA8,
 // empty restores arrow), 10 discovery snapshot (UTF-8 name/id/ip tokens
-// separated by newlines, empty if none), 11 committing the approved pairing.
-// Return zero to accept video submission (4) or finish pairing (11).
+// separated by newlines, empty if none), 11 stage approved credentials (binary),
+// 12 status from lumen_check (seq 0 free or a reason below, optional resolved
+// name/id/ip token for legacy records), 13 path quality
+// when sampled (seq = round trip ms << 16 | desktop-to-Mac loss per mille).
+// Return zero to accept video submission (4) or authorize the pairing commit (11).
+// Return 9 on Keychain failure to abort before the host changes the pairing.
 // After accepting 11, wait for 2 or 7 before stopping.
 // Reasons 1 no tailnet, 2 unreachable/session lost, 3 busy, 4 identity/revoked,
-// 5 declined, 6 expired, 7 display unavailable, 11 pairing in progress.
+// 5 declined, 6 expired, 7 display unavailable, 11 pairing in progress, 12 offline.
 // Never log the exporter or credentials.
 typedef int32_t (*LumenEvent)(void *, uint32_t, uint32_t, const uint8_t *, size_t);
 // Empty credentials discover once for an empty address or request pairing
@@ -24,9 +28,12 @@ typedef int32_t (*LumenEvent)(void *, uint32_t, uint32_t, const uint8_t *, size_
 // Address and credentials are copied.
 // Returns NULL on invalid arguments. Stop from outside the event callback.
 void *lumen_start(const char *address, const uint8_t *credentials, size_t length, LumenEvent event, void *context);
+// Like lumen_start with saved credentials, but only asks the paired desktop
+// whether it is busy and reports one event 12. Never starts or replaces a session.
+void *lumen_check(const char *address, const uint8_t *credentials, size_t length, LumenEvent event, void *context);
 // kind 1 pointer (a,b = normalized x,y 0..65535), 2 button (a,b = x,y,
 // c = 1 left, 2 middle, 3 right; OR 0x100 for pressed), 3 key (a = evdev,
-// b = pressed), 4 scroll (a vertical, b horizontal, signed 120/detent,
+// b = pressed; c = 1 with a = 58 sets Caps Lock to b), 4 scroll (a vertical, b horizontal, signed 120/detent,
 // positive up/right, c = (int32_t)((uint32_t)x << 16 | (uint32_t)y)), 5 release all, 6 shortcut (a evdev C/X/V/A/Z, b = shift),
 // 7 clipboard (UTF-8 data up to 64 KiB), 8 decoded (a = frame number,
 // b 0 success or 1 decoder error). Empty data for other kinds.

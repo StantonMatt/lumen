@@ -18,13 +18,28 @@ final class Input {
     private var modifiers = Set<Int32>()
     private var held = Set<Int32>()
     private var buttons = Set<Int32>()
-    init(_ send: @escaping Sender) { self.send = send }
+    private var suppressed: NSEvent.ModifierFlags
+
+    init(suppressing flags: NSEvent.ModifierFlags = [], _ send: @escaping Sender) {
+        suppressed = flags
+        self.send = send
+    }
+
+    private func active(_ flags: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
+        suppressed.formIntersection(flags)
+        return flags.subtracting(suppressed)
+    }
 
     func release() {
         send(5, 0, 0, 0)
         modifiers.removeAll()
         held.removeAll()
         buttons.removeAll()
+    }
+
+    // Older hosts ignore this. Newer ones toggle only when the desktop disagrees.
+    func syncCaps(_ flags: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
+        send(3, 58, flags.contains(.capsLock) ? 1 : 0, 1)
     }
 
     private static let sides: [(NSEvent.ModifierFlags, Int32, Int32)] = [
@@ -61,11 +76,13 @@ final class Input {
         guard code < evdev.count else { return false }
         let key = evdev[Int(code)]
         guard key != 0 else { return false }
-        let mods = flags.intersection([.command, .shift, .option, .control])
+        let physical = flags.intersection([.command, .shift, .option, .control])
+        let mods = active(physical)
         if type == .flagsChanged {
             if key == 58 {
                 send(3, key, 1, 0)
                 send(3, key, 0, 0)
+                syncCaps(flags)
                 return true
             }
             guard Self.sides.contains(where: { $0.1 == key || $0.2 == key }) else { return false }
@@ -73,8 +90,8 @@ final class Input {
             return true
         }
         if type == .keyUp { up(key); return true }
-        if (mods == .command && [16,17,15,57,41].contains(key)) ||
-            (mods == [.control, .command] && key == 33) { return false }
+        if (physical == .command && [16,17,15,57,41].contains(key)) ||
+            (physical == [.control, .command] && key == 33) { return false }
         if repeatKey { return true }
         if (mods == .command && [46,45,47,30,44].contains(key)) ||
             (mods == [.command, .shift] && key == 44) {
@@ -96,7 +113,7 @@ final class Input {
         switch type {
         case .mouseMoved: send(1, x, y, 0)
         case .scrollWheel:
-            pressModifiers(flags)
+            pressModifiers(active(flags))
             let scale: CGFloat = precise ? 12 : 120
             func units(_ delta: CGFloat) -> Int32 {
                 Int32(min(32767, max(-32768, (delta * scale).rounded())))
@@ -108,7 +125,7 @@ final class Input {
             switch type {
             case .leftMouseDown, .rightMouseDown, .otherMouseDown:
                 guard rect.contains(point) else { return }
-                pressModifiers(flags)
+                pressModifiers(active(flags))
                 buttons.insert(code)
                 send(2, x, y, code | 0x100)
             case .leftMouseUp, .rightMouseUp, .otherMouseUp:

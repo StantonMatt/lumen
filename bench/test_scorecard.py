@@ -179,7 +179,7 @@ class Scorecard(unittest.TestCase):
         card = dict(prior, runs=runs, base=build, audio=audio)
 
         def failures():
-            card["scores"], card["scroll"] = matrices(runs, audio, 1)
+            card["scores"], card["scroll"] = matrices(runs, audio, 1, planned_pairs=card.get("planned_pairs"))
             with contextlib.redirect_stdout(io.StringIO()):
                 return evaluate(card, prior)
 
@@ -263,6 +263,29 @@ class Scorecard(unittest.TestCase):
                 b[k] += 6
             self.assertIn(f"{p}/scroll {k}", failures())
             runs[f"{p}/scroll"] = saved
+        saved = runs["slow/scroll"]
+        for n, needed in [(3, 3), (4, 3), (9, 7)]:
+            with self.subTest(pairs=n):
+                card["planned_pairs"] = {"slow/scroll": n}
+                pairs = runs["slow/scroll"] = [[r.copy() for r in saved[0]] for _ in range(n)]
+                for i, (a, b) in enumerate(pairs):
+                    a["p95_ms"], b["p95_ms"] = 40, 44 if i < needed else 40
+                self.assertEqual(failures(), {"slow/scroll p95_ms"})
+                pairs[needed - 1][1]["p95_ms"] = 40
+                if n > 3:
+                    self.assertFalse(failures())
+                for i, (a, b) in enumerate(pairs):
+                    a.update(p95_ms=53, p99_ms=60)
+                    b.update(p95_ms=53, p99_ms=60, over_52ms_pct=1 if i < needed else 0)
+                self.assertEqual(failures(), {"slow scroll over_52ms_pct"})
+                if n > 3:
+                    pairs[needed - 1][1]["over_52ms_pct"] = 0
+                    self.assertFalse(failures())
+                pairs.pop()
+                with self.assertRaises(ValueError):
+                    failures()
+        runs["slow/scroll"] = saved
+        del card["planned_pairs"]
         pairs = runs["lan/static"]
         for (a, b), value in zip(pairs, (8, 10, 12)):
             a["static_vmaf"], b["static_vmaf"] = value, value - 0.1

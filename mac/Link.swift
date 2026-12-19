@@ -8,15 +8,17 @@ import Synchronization
 // The main thread owns the handle and checks the sender before consuming events.
 final class Link {
     enum Request {
-        case discover, pair(Candidate), connect(Desktop)
+        case discover, pair(Candidate), connect(Desktop), check(Desktop)
     }
 
     enum Event {
         case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32), frame(UInt32, VideoFrame?)
-        case submissionFailed, clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32)
+        case submissionFailed, clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32), status(UInt32, Candidate?), quality(UInt32)
     }
 
     let request: Request
+    private let vault: Vault
+    private var staged: String?
     private var handle: UnsafeMutableRawPointer?
     private let decoder = Decoder()
     // Exactly one of Cancel on the main thread and ACK on the worker wins.
@@ -31,7 +33,8 @@ final class Link {
     private let stats = OSAllocatedUnfairLock(initialState: VideoStats())
     private let receive: (Link, Event) -> Void
 
-    init?(_ request: Request, receive: @escaping (Link, Event) -> Void) {
+    init?(_ request: Request, vault: Vault = Keychain(), receive: @escaping (Link, Event) -> Void) {
+        self.vault = vault
         self.receive = receive
         self.request = request
         let address: String
@@ -39,14 +42,15 @@ final class Link {
         switch request {
         case .discover: address = ""
         case let .pair(candidate): address = candidate.token
-        case let .connect(desktop):
+        case let .connect(desktop), let .check(desktop):
             address = desktop.target ?? desktop.address
             credentials = desktop.credentials
         }
         guard credentials?.isEmpty != true else { return nil }
+        let start = if case .check = request { lumen_check } else { lumen_start }
         handle = (credentials ?? Data()).withUnsafeBytes { bytes in
             let pointer = bytes.isEmpty ? nil : bytes.bindMemory(to: UInt8.self).baseAddress
-            return lumen_start(address, pointer, bytes.count, { raw, kind, seq, data, count in
+            return start(address, pointer, bytes.count, { raw, kind, seq, data, count in
                 let link = Unmanaged<Link>.fromOpaque(raw!).takeUnretainedValue()
                 return link.event(kind, seq, UnsafeBufferPointer(start: data, count: count))
             }, Unmanaged.passUnretained(self).toOpaque())
@@ -119,8 +123,15 @@ final class Link {
         case 9: post(.cursor(Data(bytes)))
         case 10: post(.snapshot(String(decoding: bytes, as: UTF8.self)))
         case 11:
-            guard case .pair = request, !decided.exchange(true, ordering: .acquiringAndReleasing) else { return -1 }
+            guard case let .pair(candidate) = request, !decided.exchange(true, ordering: .acquiringAndReleasing) else { return -1 }
+            // The host may replace the old pin as soon as we acknowledge. Stage separately until SAVED.
+            let account = "pending:" + candidate.id
+            do { try vault.write(account, JSONEncoder().encode(candidate.paired(Data(bytes)))) }
+            catch { return 9 }
+            staged = account
             post(.committing)
+        case 12: post(.status(seq, Candidate(String(decoding: bytes, as: UTF8.self))))
+        case 13: post(.quality(seq))
         default: return -1
         }
         return 0
@@ -149,6 +160,7 @@ final class Link {
             Logger(subsystem: "org.lumen.client", category: "audio").notice("Native audio summary: \(summary, privacy: .public)")
         }
         lumen_stop(handle)
+        if let staged { _ = vault.delete(staged) }
         self.handle = nil
         let snapshot = stats.withLock { $0 }
         if let summary = snapshot.summary(at: CACurrentMediaTime()) {

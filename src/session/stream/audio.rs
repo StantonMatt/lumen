@@ -1,32 +1,26 @@
-//! Audio: the default sink's monitor, captured through PipeWire and Opus-encoded. Native clients
-//! receive sequenced QUIC datagrams. Moonlight expects RTP (after Moonshine's `audio/encoder.rs`),
-//! AES-CBC encrypted if requested, with two Reed-Solomon parity packets after every four.
+//! Audio: the default sink's monitor, captured through PipeWire and Opus-encoded into sequenced
+//! QUIC datagrams.
 //!
 //! The capture stream follows whatever the default sink is and asks for no particular latency, so
 //! it never changes the graph's quantum; it gets the sink's buffers at that quantum.
 
 use std::cell::Cell;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use async_shutdown::ShutdownManager;
-use fec_rs::ReedSolomon;
 use pipewire as pw;
 use pw::spa;
 use spa::param::ParamType;
 use spa::param::audio::{AudioFormat, AudioInfoRaw};
 use spa::pod::{Object, Pod, Value, serialize::PodSerializer};
 
-use crate::crypto::encrypt_cbc;
-use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
 
 const SAMPLE_RATE: u32 = 48_000;
-const NATIVE_PACKET_MS: u32 = 10;
+const PACKET_MS: u32 = 10;
 const CHANNELS: usize = 2;
-/// Moonlight's bitrate for stereo (Sunshine's and Moonshine's normal quality stereo).
-pub(crate) const BITRATE: usize = 96_000;
+const BITRATE: usize = 96_000;
 /// Each native packet also carries one sent at least two earlier, so a client that waits that much
 /// longer can repair up to two consecutive losses, including when Opus chooses CELT without in-band
 /// FEC. Packets kept for that: the largest distance, a power of two so sequence numbers wrap evenly.
@@ -34,97 +28,6 @@ const COPIES: usize = 4;
 /// Native audio on the wire, 100 packets a second: the 3-byte header, two 120-byte CBR packets
 /// and 4 bytes of code-3 framing, plus 87 bytes of QUIC, UDP and IP overhead.
 pub(crate) const NATIVE_WIRE_BPS: usize = 100 * (3 + 2 * BITRATE / 800 + 4 + 87) * 8;
-
-const DATA_SHARDS: usize = 4;
-const PARITY_SHARDS: usize = 2;
-/// The parity rows Moonlight's decoder uses (moonlight-common-c `RtpAudioQueue.c`), which differ
-/// from the Reed-Solomon crate's own.
-const PARITY_MATRIX: [u8; 8] = [0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c];
-const OPUS_PAYLOAD_TYPE: u8 = 97;
-const FEC_PAYLOAD_TYPE: u8 = 127;
-/// Most pings read per buffer, so a flood can't hold up the capture.
-const MAX_PINGS_PER_BUFFER: usize = 32;
-
-/// The audio stream as the client asked for it in RTSP ANNOUNCE.
-#[derive(Clone, Debug)]
-pub struct AudioStreamContext {
-	/// Length of each Opus packet: 5 or 10 ms.
-	pub packet_duration_ms: u32,
-	pub qos: bool,
-	pub encrypt: bool,
-}
-
-/// Numbers Opus payloads into RTP packets and adds a block's parity packets after its fourth.
-struct Packetizer {
-	sequence: u16,
-	/// The next packet's RTP timestamp, in milliseconds as Moonlight's FEC expects.
-	timestamp: u32,
-	packet_duration_ms: u32,
-	/// The current block's payloads.
-	block: Vec<Vec<u8>>,
-	/// Timestamp of the block's first packet.
-	block_timestamp: u32,
-	fec: ReedSolomon,
-}
-
-impl Packetizer {
-	fn new(packet_duration_ms: u32) -> Self {
-		let mut fec = ReedSolomon::new(DATA_SHARDS, PARITY_SHARDS).expect("valid shard counts");
-		fec.set_parity_matrix(&PARITY_MATRIX).expect("matches the shard counts");
-		Self {
-			sequence: 0,
-			timestamp: 0,
-			packet_duration_ms,
-			block: Vec::with_capacity(DATA_SHARDS),
-			block_timestamp: 0,
-			fec,
-		}
-	}
-
-	/// The packets to send for the next payload. Payloads must all be the same length (constant
-	/// bitrate), as Moonlight's FEC requires.
-	fn push(&mut self, payload: Vec<u8>, packets: &mut Vec<Vec<u8>>) {
-		let (sequence, timestamp) = (self.sequence, self.timestamp);
-		self.sequence = sequence.wrapping_add(1);
-		self.timestamp = timestamp.wrapping_add(self.packet_duration_ms);
-		if self.block.is_empty() {
-			self.block_timestamp = timestamp;
-		}
-		packets.push(rtp(OPUS_PAYLOAD_TYPE, sequence, timestamp, &payload));
-		self.block.push(payload);
-		if self.block.len() < DATA_SHARDS {
-			return;
-		}
-		let mut parity = vec![vec![0u8; self.block[0].len()]; PARITY_SHARDS];
-		if let Err(e) = self.fec.encode_sep(&self.block, &mut parity) {
-			tracing::warn!("Failed to compute audio FEC: {e:?}");
-		} else {
-			let base = sequence.wrapping_sub(DATA_SHARDS as u16 - 1);
-			for (index, parity) in parity.iter().enumerate() {
-				// FEC header: shard index, the data's payload type, then its base sequence number,
-				// timestamp and SSRC.
-				let mut fec = vec![index as u8, OPUS_PAYLOAD_TYPE];
-				fec.extend(base.to_be_bytes());
-				fec.extend(self.block_timestamp.to_be_bytes());
-				fec.extend(0u32.to_be_bytes());
-				fec.extend(parity);
-				packets.push(rtp(FEC_PAYLOAD_TYPE, self.sequence.wrapping_add(index as u16), 0, &fec));
-			}
-		}
-		self.block.clear();
-	}
-}
-
-/// An RTP packet: version 2, no extensions, SSRC 0.
-fn rtp(payload_type: u8, sequence: u16, timestamp: u32, payload: &[u8]) -> Vec<u8> {
-	let mut packet = Vec::with_capacity(12 + payload.len());
-	packet.extend([0x80, payload_type]);
-	packet.extend(sequence.to_be_bytes());
-	packet.extend(timestamp.to_be_bytes());
-	packet.extend(0u32.to_be_bytes());
-	packet.extend(payload);
-	packet
-}
 
 /// Ends the audio stream.
 #[derive(Clone)]
@@ -136,41 +39,8 @@ impl AudioStreamHandle {
 	}
 }
 
-/// Capture, encode and send audio to the client on `socket`, on a thread of its own, until
-/// stopped. The session holds `stop` open until the thread is done; a failure ends only the audio.
+/// Send 10 ms of stereo Opus per QUIC datagram until stopped. A failure ends only the audio.
 pub(crate) fn start(
-	context: AudioStreamContext,
-	keys_rx: SessionKeysReceiver,
-	socket: UdpSocket,
-	client_ip: IpAddr,
-	stop: ShutdownManager<SessionShutdownReason>,
-) -> Result<AudioStreamHandle, ()> {
-	spawn(stop, move |commands| {
-		if !matches!(context.packet_duration_ms, 5 | 10) {
-			return Err(format!(
-				"Unsupported audio packet duration {} ms",
-				context.packet_duration_ms
-			));
-		}
-		socket.set_nonblocking(true).map_err(|e| e.to_string())?;
-		if context.qos {
-			let _ = socket2::SockRef::from(&socket).set_tos_v4(224);
-		}
-		let mut sender = Moonlight {
-			packetizer: Packetizer::new(context.packet_duration_ms),
-			context,
-			keys_rx,
-			socket,
-			client_ip: client_ip.to_canonical(),
-			client: None,
-		};
-		let encoder = Encoder::new(sender.context.packet_duration_ms, opus::Application::LowDelay)?;
-		capture(commands, encoder, move |encoder, data| sender.process(encoder, data))
-	})
-}
-
-/// Send 10 ms of stereo Opus per datagram, without Moonlight's ping, RTP or FEC.
-pub(crate) fn start_native(
 	connection: quinn::Connection,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Result<AudioStreamHandle, ()> {
@@ -178,7 +48,7 @@ pub(crate) fn start_native(
 	let on_thread_failure = connection.clone();
 	spawn(stop, move |commands| {
 		let mut native = Native::new(connection);
-		Encoder::new(NATIVE_PACKET_MS, opus::Application::Audio)
+		Encoder::new()
 			.and_then(|encoder| {
 				capture(commands, encoder, move |encoder, data| {
 					let distance = encoder.copy_distance(data);
@@ -273,17 +143,6 @@ fn spawn(
 	Ok(AudioStreamHandle(commands_tx))
 }
 
-struct Moonlight {
-	context: AudioStreamContext,
-	keys_rx: SessionKeysReceiver,
-	socket: UdpSocket,
-	/// The address that launched the session: pings from anywhere else are ignored.
-	client_ip: IpAddr,
-	/// Where the client's latest ping came from. Audio waits for the first.
-	client: Option<SocketAddr>,
-	packetizer: Packetizer,
-}
-
 struct Encoder {
 	encoder: opus::Encoder,
 	frame: usize,
@@ -294,21 +153,19 @@ struct Encoder {
 }
 
 impl Encoder {
-	fn new(packet_duration_ms: u32, application: opus::Application) -> Result<Self, String> {
-		let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, application)
+	fn new() -> Result<Self, String> {
+		let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::Audio)
 			.map_err(|e| format!("Failed to create the Opus encoder: {e}"))?;
-		// Moonlight's FEC needs packets of one size.
+		// Constant 120-byte packets for predictable datagram sizing.
 		encoder.set_vbr(false).map_err(|e| e.to_string())?;
 		encoder
 			.set_bitrate(opus::Bitrate::Bits(BITRATE as i32))
 			.map_err(|e| e.to_string())?;
-		if application == opus::Application::Audio {
-			encoder.set_inband_fec(true).map_err(|e| e.to_string())?;
-			encoder.set_packet_loss_perc(3).map_err(|e| e.to_string())?;
-		}
+		encoder.set_inband_fec(true).map_err(|e| e.to_string())?;
+		encoder.set_packet_loss_perc(3).map_err(|e| e.to_string())?;
 		Ok(Self {
 			encoder,
-			frame: (SAMPLE_RATE / 1000 * packet_duration_ms) as usize * CHANNELS,
+			frame: (SAMPLE_RATE / 1000 * PACKET_MS) as usize * CHANNELS,
 			samples: Vec::new(),
 			quantum: 0,
 		})
@@ -348,49 +205,6 @@ impl Encoder {
 			send(&encoded[..length])?;
 		}
 		self.samples.drain(..start);
-		Ok(())
-	}
-}
-
-impl Moonlight {
-	fn process(&mut self, encoder: &mut Encoder, data: &[u8]) -> Result<(), String> {
-		let mut buffer = [0u8; 64];
-		for _ in 0..MAX_PINGS_PER_BUFFER {
-			match self.socket.recv_from(&mut buffer) {
-				Ok((_, address)) if address.ip().to_canonical() == self.client_ip => self.client = Some(address),
-				Ok((_, address)) => tracing::debug!("Ignoring an audio datagram from {address}"),
-				Err(_) => break,
-			}
-		}
-		let Some(client) = self.client else {
-			return Ok(());
-		};
-		let keys = self.keys_rx.borrow();
-		let mut packets = Vec::new();
-		encoder.encode(data, |encoded| {
-			let payload = if self.context.encrypt {
-				// The IV is the key ID plus the packet's sequence number, big endian.
-				let mut iv = [0u8; 16];
-				let id = (keys.remote_input_key_id as u32).wrapping_add(u32::from(self.packetizer.sequence));
-				iv[..4].copy_from_slice(&id.to_be_bytes());
-				match encrypt_cbc(encoded, &keys.remote_input_key, &iv) {
-					Ok(payload) => payload,
-					Err(e) => {
-						tracing::warn!("Failed to encrypt audio: {e}");
-						return Ok(());
-					},
-				}
-			} else {
-				encoded.to_vec()
-			};
-			self.packetizer.push(payload, &mut packets);
-			Ok(())
-		})?;
-		for packet in packets {
-			if let Err(e) = self.socket.send_to(&packet, client) {
-				tracing::debug!("Failed to send audio: {e}");
-			}
-		}
 		Ok(())
 	}
 }
@@ -495,18 +309,14 @@ mod tests {
 
 	#[tokio::test]
 	async fn native_audio_fits_the_video_reserve_carries_copies_and_never_evicts_video() {
-		use quinn::{
-			ClientConfig, Endpoint, ServerConfig, TransportConfig,
-			rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer},
-		};
+		use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig, rustls::RootCertStore};
 		use std::time::Duration;
 		use tokio::time::timeout;
 
-		let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-		let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+		let identity = lumen_protocol::pair::generate_identity().unwrap();
 		let mut roots = RootCertStore::empty();
-		roots.add(identity.cert.der().clone()).unwrap();
-		let mut config = ServerConfig::with_single_cert(vec![identity.cert.into()], key.into()).unwrap();
+		roots.add(identity.certificate.clone()).unwrap();
+		let mut config = ServerConfig::with_single_cert(vec![identity.certificate], identity.key).unwrap();
 		let mut limits = TransportConfig::default();
 		limits.datagram_send_buffer_size(4206).mtu_discovery_config(None);
 		config.transport_config(limits.into());
@@ -514,12 +324,14 @@ mod tests {
 		let server = Endpoint::server(config, local).unwrap();
 		let mut client = Endpoint::client(local).unwrap();
 		client.set_default_client_config(ClientConfig::with_root_certificates(roots.into()).unwrap());
-		let dial = client.connect(server.local_addr().unwrap(), "localhost").unwrap();
+		let dial = client
+			.connect(server.local_addr().unwrap(), lumen_protocol::SERVER_NAME)
+			.unwrap();
 		let (sender, receiver) = tokio::join!(async { server.accept().await.unwrap().await.unwrap() }, dial);
 		let receiver = receiver.unwrap();
 		let receive = || timeout(Duration::from_secs(2), receiver.read_datagram());
 
-		let mut encoder = Encoder::new(NATIVE_PACKET_MS, opus::Application::Audio).unwrap();
+		let mut encoder = Encoder::new().unwrap();
 		let mut native = Native::new(sender.clone());
 		native.sequence = u16::MAX;
 		let mut sent = Vec::new();
@@ -597,42 +409,5 @@ mod tests {
 		// Without audio, a picture keeps no reserve.
 		let video = std::pin::pin!(picture.send(&sender, 970));
 		assert!(video.poll(&mut Context::from_waker(Waker::noop())).is_ready());
-	}
-
-	#[test]
-	fn packets_follow_moonlights_fec_layout() {
-		let mut packetizer = Packetizer::new(5);
-		packetizer.sequence = u16::MAX - 3; // A block that wraps.
-		packetizer.timestamp = 1000;
-		let mut packets = Vec::new();
-		let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 60]).collect();
-		for payload in &payloads {
-			packetizer.push(payload.clone(), &mut packets);
-		}
-		assert_eq!(packets.len(), 6);
-		let base = u16::MAX - 3;
-		for (i, packet) in packets[..4].iter().enumerate() {
-			let sequence = base.wrapping_add(i as u16);
-			assert_eq!(packet[..2], [0x80, 97]);
-			assert_eq!(packet[2..4], sequence.to_be_bytes());
-			assert_eq!(packet[4..8], (1000 + i as u32 * 5).to_be_bytes());
-			assert_eq!(packet[12..], payloads[i]);
-		}
-		let mut shards: Vec<Option<Vec<u8>>> = payloads.iter().cloned().map(Some).collect();
-		for (index, packet) in packets[4..].iter().enumerate() {
-			assert_eq!(packet[..2], [0x80, 127]);
-			assert_eq!(packet[2..4], (index as u16).to_be_bytes()); // After the block, wrapped.
-			assert_eq!(packet[12..14], [index as u8, 97]);
-			assert_eq!(packet[14..16], base.to_be_bytes());
-			assert_eq!(packet[16..20], 1000u32.to_be_bytes());
-			assert_eq!(packet.len(), 12 + 12 + 60);
-			shards.push(Some(packet[24..].to_vec()));
-		}
-		// Moonlight recovers two lost payloads from the parity with its matrix.
-		shards[0] = None;
-		shards[2] = None;
-		packetizer.fec.reconstruct(&mut shards).unwrap();
-		assert_eq!(shards[0].as_deref(), Some(&payloads[0][..]));
-		assert_eq!(shards[2].as_deref(), Some(&payloads[2][..]));
 	}
 }

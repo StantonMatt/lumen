@@ -1,19 +1,18 @@
 # lumen
 
 lumen streams one monitor, desktop audio, keyboard and mouse from a KDE Plasma
-Wayland desktop with an NVIDIA GPU. The Linux host supports stock Moonlight
-and a native macOS client.
+Wayland desktop with an NVIDIA GPU to its native macOS client.
 
 To connect from a Mac, sign in to Tailscale with the same personal account
 on both devices. [Install the host](#install-on-linux) and
-[build the app](#build-on-macos). Open Lumen on the Mac, click **Pair**
+[build the app](#build-on-macos). Open Lumen on the Mac, click **Pair…**
 and click **Allow** on the unlocked desktop. The stream starts automatically.
 
-- `bench/` measures latency and resource use across hosts.
+- `bench/` measures latency and quality across isolated network links.
 - [`mac/`](#build-on-macos) contains the Mac app.
 - `client/` builds the Rust client library with `cargo build --release -p lumen-client`.
   Its C interface is in [Lumen.h](mac/Lumen.h).
-- `protocol/` contains the experimental QUIC transport for a native client.
+- `protocol/` contains the QUIC transport for the native client.
   Run `cargo test -p lumen-protocol --test transport` to exercise both ends on
   loopback with temporary identities. See the isolated native benchmark in [bench](bench/README.md).
 
@@ -29,6 +28,10 @@ the host immediately on a fresh install. An existing host keeps running until
 the next login. If KWin hasn't picked up the new permissions, log out and
 back in. The installer leaves settings and pairings alone.
 
+When upgrading, remove any retired keys from `~/.config/lumen/config.toml`
+before restarting. The host rejects `name`, `port`, `rtsp_port`,
+`fec_percentage`, `encrypt_video` and `max_packet_size`.
+
 At startup lumen selects Plasma's primary monitor or the largest active
 monitor by pixel count if the primary is unknown. To always stream a specific
 connector, set `output` in `~/.config/lumen/config.toml` and restart the
@@ -38,46 +41,24 @@ idle host with `systemctl --user restart lumen`.
 output = "DP-1"   # as `kscreen-doctor -o` lists it
 ```
 
-## Pair Moonlight
-
-Run `lumen pair 1234` with the PIN Moonlight shows while pairing.
-
-In Moonlight, add the host by IP and port (`192.168.1.10:49989`), set the resolution to the
-streamed monitor's and the audio to stereo, and start "Desktop".
-
-Moonlight must ask for that monitor's exact resolution: lumen doesn't scale yet, and `/launch`
-says which size to pick otherwise. `serverinfo` lists the monitor's mode. The pointer moves only
-within that monitor, wherever it sits in the desktop layout.
-
-Moonlight’s requested bitrate sets the ceiling. During a stream, lumen lowers the
-encoder target when loss or sustained delay indicates congestion, then probes for
-more bandwidth during active updates. After the screen stops changing, one extra
-frame lets Moonlight notice a lost final update and request recovery. A longer
-outage can still hide both frames until the screen changes again.
-
-Other keys: `input` (default `true`: inject the client's keyboard and mouse), `audio` (default
-`true`: stream the default sink), `encrypt_video` (default `true`: AES-GCM video for clients that
-ask for it; off sends the desktop in the clear, at slightly less CPU), `port` (default 49989),
-`rtsp_port`, `address`, `name`, `fec_percentage` and `max_packet_size`. The Moonlight service listens on every
-interface (`address = "0.0.0.0"`); set `address` to the desktop's Tailscale IP to accept only
-Tailscale peers (lumen then fails to start while Tailscale is down). Certificates and paired clients live
-in `~/.local/state/lumen/`. Moonlight's "unpair" doesn't revoke a device on the host: to remove one, stop
-lumen and delete its entry from `paired_certs` in `state.toml`. `LUMEN_LOG=lumen=debug` logs per-frame
-latency summaries.
+The host enables `input` and `audio` by default. Set either to `false` to
+disable keyboard and mouse input or audio from the default sink. Leave
+`address` at `0.0.0.0` to select the desktop's Tailscale address automatically.
+You can also set `native_peer` and `native_bitrate` as described below.
 
 Audio is the default sink's monitor, whichever sink is the default, as 48 kHz stereo Opus.
 lumen asks PipeWire for no particular latency, so it never changes the graph's quantum: the
 capture runs at the quantum the sink already has (it logs it; 5.3 ms at 256 frames, 21.3 ms at
-PipeWire's default of 1024). Text Moonlight pastes is typed on a US layout; other characters are
-skipped. A client's held keys and buttons are released when its session ends.
+PipeWire's default of 1024). A client's held keys and buttons are released when its session ends.
 
 ## Pair the native client
 
-With no saved desktop, Lumen looks for online Linux devices on your Tailscale
-account. It keeps looking if the desktop has not started yet. Click **Pair**
-for a single result or choose the desktop by name from the list. Check the
-Mac name on the desktop before clicking **Allow**. A request lasts two
-minutes. Finish or cancel the request before connecting with Moonlight.
+Lumen always opens to Home. Choose **Connect** to start streaming, even
+when there is only one paired desktop. Home also lists Lumen hosts on
+your Tailscale account that this Mac hasn't paired. It keeps looking if
+the desktop has not started yet. Click **Pair…** next to a desktop, or select
+it and press Return. Check the Mac name on the desktop before clicking
+**Allow**. A request lasts two minutes, and the row counts it down.
 
 Away from the desktop, click **Approve from This Mac** after three seconds.
 Lumen uses existing SSH access to approve only this request. The desktop’s
@@ -87,7 +68,7 @@ It can use an `IdentityFile` under `~/.ssh/` for a literal matching host in
 `~/.ssh/config`. It ignores proxies, agent forwarding and other SSH settings.
 If SSH is unavailable, click **Allow** on the desktop or run `lumen pair` in an
 interactive terminal on the desktop (including over SSH) and type `yes`
-only for the Mac you expect. End other Lumen streams before pairing.
+only for the Mac you expect. End an active Lumen stream before pairing.
 
 First pairing trusts Tailscale and the local operating systems to identify
 both devices. Any process on an eligible machine can request access. Only
@@ -101,7 +82,7 @@ their keys and also need the same personal account and Tailscale tools.
 By default the native listener uses the desktop’s Tailscale IPv4 address.
 Allow only your Mac to reach TCP 50011 for discovery and pairing and UDP
 50011 for streaming over Tailscale. The host handles one incoming pairing
-or discovery request at a time. Keep Moonlight ports clear of 50011.
+or discovery request at a time.
 To further restrict access, set `native_peer` in `config.toml` to the Mac’s
 exact Tailscale IP as a quoted string. A specific `address` must be the
 desktop’s Tailscale address in the same family. Restart the idle service
@@ -111,13 +92,15 @@ Only one Mac can be paired at a time. Allowing a new one replaces the old
 pairing. Lumen pins both certificates and checks them for each session.
 Protect the keys in `~/.local/state/lumen/native/`. Run `lumen unpair` on
 the running host to revoke the Mac and end any native stream or pending
-request. Moonlight pairings are separate. The host permits one stream across
-both clients. A paired Mac can replace its own stale connection.
+request. The host permits one stream at a time. The paired Mac can replace
+its own stale connection.
+
 Both ends allow ten seconds of QUIC inactivity so a brief network outage
 can recover in the same session. The Mac keeps the last picture visible
 and sends keepalives at one-second intervals when idle. The session
-keeps the stream slot during an outage. Held keys can repeat until the
-release arrives or the session ends. Initial connection attempts to an
+keeps the stream slot during an outage. When both ends support input leases,
+the host releases held keys and buttons after 300 ms without a heartbeat.
+Press them again after the connection recovers. Initial connection attempts to an
 unreachable host can now take up to five seconds.
 
 The native host streams the selected monitor at its current resolution and
@@ -141,12 +124,13 @@ playback reset. Either can be inaudible.
 Each session ends with a summary in the host log. For one-second samples of
 bitrate, congestion window, round-trip time, loss and frame counts, start the host
 with `LUMEN_LOG=info,lumen::native=debug`. This also logs why the host cuts,
-trims, probes or restores the native video budget.
+trims, probes or restores the native video budget. `LUMEN_LOG=lumen=debug`
+logs per-frame latency summaries.
 
 The Mac draws the pointer locally using cursor shapes from KWin.
 An empty image restores the arrow.
 Setting `input = false` disables native input, clipboard
-sync and cursor metadata. Moonlight keeps its embedded cursor.
+sync and cursor metadata.
 
 ## Build on macOS
 
@@ -162,20 +146,41 @@ open target/release/Lumen.app
 
 The build signs locally. Set `SIGN_IDENTITY` to a valid development signing
 identity for consistent Keychain access across builds. You can move
-`Lumen.app` to Applications. Once paired, Lumen automatically reconnects
-to the saved desktop when opened.
-To replace the pairing, choose **••• → Pair Again…** on the saved desktop.
-The previous Keychain record stays in place until both sides approve and the
-Mac saves the replacement. Cancelling, declining or letting the request
-expire keeps the old record. If the connection breaks during the final save,
-pair again. If the app shows **Desktop unreachable**, check
+`Lumen.app` to Applications. A Mac can pair with several desktops, each with
+its own Keychain record. A record saved by an earlier version stays where it
+is until that desktop is paired again or forgotten. Lumen always opens to
+Home, even with one paired desktop. Click **Connect** or press Return to
+start streaming from the selected desktop. Disconnecting or reopening Home
+from the Dock leaves you on the device list.
+
+Home refreshes every 5 s while it is visible. Paired desktops show **Ready**,
+**In use**, **Not responding**, **Offline**, **Needs pairing** or **Status
+unknown**. Only a paired desktop answers whether it is in use, and only after
+both sides prove their pinned certificates. The check never starts, replaces
+or interrupts a stream. Older hosts can still connect while their status is
+unknown. Each row also shows how its latest session ended.
+
+To replace a pairing, choose **••• → Pair Again…** on that desktop.
+After approval, the Mac saves the new credentials separately in Keychain
+before asking the desktop to commit. It keeps the old record active until
+the desktop confirms. Cancelling, declining or letting the request expire
+keeps the old pairing. If the final confirmation is lost or Keychain fails
+after the desktop commits, use **Pair Again…** to restore access. If the app shows **Desktop unreachable**, check
 both devices’ connections first. A timeout cannot prove that access was revoked.
 
-**Forget Desktop** removes the local Keychain entry. Revoke access separately
-on the host.
+**Forget…** removes this Mac's Keychain record for that desktop. Revoke access
+separately on the host.
+
+If the connection drops, Lumen dims the stream and retries for 10 s. It
+resumes only with a newly authenticated connection and a fresh frame, and
+never replays keys held during the drop. When the Mac sleeps, Lumen releases
+input, pauses the session and retries for 10 s after waking. If the retries
+fail, Home shows **Connection lost** with **Reconnect**. The title bar shows
+the round-trip time once the desktop reports its packet loss. Hover over
+the indicator for desktop-to-Mac loss and frame rate.
 
 The entire monitor fits in the window. Use Control-Command-F for full screen,
-Command-W to disconnect and Command-Q to quit. Command-C, X, V, A, Z and
+Command-W (**Window → Disconnect**) to return to Home and Command-Q to quit. Command-C, X, V, A, Z and
 Shift-Command-Z map to Linux Control shortcuts. Copy and paste in a recognized
 standalone terminal add Shift. Embedded terminals use their editor’s mapping.
 

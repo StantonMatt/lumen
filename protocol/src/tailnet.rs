@@ -30,13 +30,20 @@ impl Device {
 		format!("{}/{}/{}", self.name, self.id, self.ip)
 	}
 
-	pub fn matches(&self, key: &str, legacy: bool) -> bool {
-		key == self.token()
-			|| legacy
-				&& (key.parse() == Ok(self.ip)
-					|| [&self.name, &self.dns]
-						.iter()
-						.any(|s| s.eq_ignore_ascii_case(key.trim_end_matches('.'))))
+	pub fn matches(&self, key: &str, saved: bool) -> bool {
+		if !saved {
+			return key == self.token();
+		}
+		// A rename need not break a pinned connection. Keep both the saved node and IP.
+		if let Some((_, target)) = key.split_once('/') {
+			return target
+				.split_once('/')
+				.is_some_and(|(id, ip)| id == self.id && ip.parse() == Ok(self.ip));
+		}
+		key.parse() == Ok(self.ip)
+			|| [&self.name, &self.dns]
+				.iter()
+				.any(|s| s.eq_ignore_ascii_case(key.trim_end_matches('.')))
 	}
 }
 
@@ -102,17 +109,35 @@ fn node_id(node: &Value) -> Option<&str> {
 		.filter(|id| (1..=96).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric()))
 }
 
+fn tunnel(name: &str) -> bool {
+	if cfg!(target_os = "macos") {
+		name.starts_with("utun")
+	} else {
+		name == "tailscale0"
+	}
+}
+
 impl Network {
 	pub async fn read() -> io::Result<Self> {
-		Self::parse(&query(&["status", "--json"]).await?).ok_or(DENY.into())
+		let status = query(&["status", "--json"]).await?;
+		let interfaces = if_addrs::get_if_addrs()?;
+		Self::parse(&status, interfaces.iter().map(|i| (i.name.as_str(), i.ip()))).ok_or(DENY.into())
 	}
 
-	fn parse(data: &Value) -> Option<Self> {
+	fn parse<'a>(data: &Value, interfaces: impl IntoIterator<Item = (&'a str, IpAddr)> + Clone) -> Option<Self> {
 		let me = &data["Self"];
 		let owner = me["UserID"].as_u64().filter(|id| *id != 0)?;
 		let self_id = node_id(me)?;
-		let local: Vec<_> = addresses(me).collect();
-		if data["BackendState"] != "Running" || me["Online"] != true || !personal(me) || local.is_empty() {
+		// Control-plane reachability can change while the direct tunnel still works.
+		let local: Vec<_> = addresses(me)
+			.filter(|ip| {
+				interfaces
+					.clone()
+					.into_iter()
+					.any(|(name, addr)| tunnel(name) && addr == *ip)
+			})
+			.collect();
+		if data["BackendState"] != "Running" || !personal(me) || local.is_empty() {
 			return None;
 		}
 		let mut peers = vec![];
@@ -197,10 +222,10 @@ pub(crate) fn socket(local: SocketAddr, kind: Type) -> io::Result<Socket> {
 		{
 			let idx = if_addrs::get_if_addrs()?
 				.into_iter()
-				.find(|i| i.ip() == local.ip() && i.name.starts_with("utun"))
+				.find(|i| i.ip() == local.ip() && tunnel(&i.name))
 				.and_then(|i| i.index)
 				.and_then(std::num::NonZeroU32::new)
-				.ok_or(DENY)?;
+				.ok_or(ErrorKind::AddrNotAvailable)?;
 			if local.is_ipv4() {
 				socket.bind_device_by_index_v4(Some(idx))?
 			} else {
@@ -226,9 +251,32 @@ mod tests {
 		let status = json!({"BackendState":"Running","Self":{"ID":"me","UserID":42,"Online":true,"TailscaleIPs":["100.64.0.1"]},
 			"Peer":{"key":{"ID":"other","UserID":42,"DNSName":"studio.example.","InNetworkMap":true,
 			"OS":"linux","Online":true,"TailscaleIPs":["100.64.0.2"]}}});
-		let view = Network::parse(&status).unwrap();
+		let name = if cfg!(target_os = "macos") {
+			"utun5"
+		} else {
+			"tailscale0"
+		};
+		let ip = "100.64.0.1".parse().unwrap();
+		let parse = |data: &Value| Network::parse(data, [(name, ip)]);
+		let view = parse(&status).unwrap();
+		let mut offline = status.clone();
+		offline["Self"]["Online"] = json!(false);
+		assert_eq!(parse(&offline).unwrap().peers, view.peers);
+		assert!(Network::parse(&offline, []).is_none());
+		assert!(Network::parse(&offline, [("eth0", ip), (name, "100.64.0.2".parse().unwrap())]).is_none());
+		for field in ["TailscaleIPs", "ID", "UserID"] {
+			let mut incomplete = offline.clone();
+			incomplete["Self"][field] = Value::Null;
+			assert!(parse(&incomplete).is_none());
+		}
+		offline["BackendState"] = json!("Stopped");
+		assert!(parse(&offline).is_none());
 		let peer = &view.peers[0];
 		assert!(peer.matches("studio/other/100.64.0.2", false));
+		assert!(peer.matches("old/other/100.64.0.2", true));
+		assert!(!peer.matches("old/other/100.64.0.2", false));
+		assert!(!peer.matches("studio/different/100.64.0.2", true));
+		assert!(!peer.matches("studio/other/100.64.0.3", true));
 		assert!(peer.matches("studio.example", true));
 		assert!(!peer.matches("studio", false));
 		for (key, value) in [
@@ -244,11 +292,11 @@ mod tests {
 		] {
 			let mut bad = status.clone();
 			bad["Peer"]["key"][key] = value;
-			assert!(Network::parse(&bad).unwrap().peers.is_empty(), "{key}");
+			assert!(parse(&bad).unwrap().peers.is_empty(), "{key}");
 		}
 		let mut tagged = status;
 		tagged["Self"]["Tags"] = json!(["tag:server"]);
-		assert!(Network::parse(&tagged).is_none());
+		assert!(parse(&tagged).is_none());
 		let who = json!({"Node":{"StableID":"other","Name":"studio.example.","User":42,"Addresses":["100.64.0.2/32"]},"UserProfile":{"ID":42}});
 		assert!(attributed(peer, &who));
 		for (key, value) in [

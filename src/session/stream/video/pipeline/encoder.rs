@@ -6,12 +6,12 @@ use std::os::fd::BorrowedFd;
 use std::time::Duration;
 
 use pixelforge::{
-	ChromaFormat, Codec, ColorRange, ColorSpec, DmaBuf, DmaBufImage, DmaBufPlane, EncodeConfig, EncodeFuture, Encoder,
+	ChromaFormat, ColorRange, ColorSpec, DmaBuf, DmaBufImage, DmaBufPlane, EncodeConfig, EncodeFuture, Encoder,
 	EncoderTuningMode, Frame, PixelForgeError, RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext,
 };
 
 use crate::capture::Buffer;
-use crate::session::stream::video::{VideoFormat, VideoStreamContext};
+use crate::session::stream::video::VideoStreamContext;
 
 pub(super) struct StreamEncoder {
 	encoder: Encoder,
@@ -22,40 +22,32 @@ pub(super) struct StreamEncoder {
 
 impl StreamEncoder {
 	/// An encoder for the client's stream, with the settings for low latency.
-	pub fn new(context: &VideoContext, ctx: &VideoStreamContext, native: bool) -> Result<Self, String> {
+	pub fn new(context: &VideoContext, ctx: &VideoStreamContext) -> Result<Self, String> {
 		let max_bitrate = (ctx.bitrate as u64).clamp(1, u32::MAX as u64) as u32;
 		// Allow spaced static refinement repeats on native streams up to 2x ceiling (max 32 Mbps).
-		let refine_bitrate = max_bitrate.max(32_000_000.min(max_bitrate.saturating_mul(1 + u32::from(native))));
-		let config = match ctx.video_format {
-			VideoFormat::H264 => EncodeConfig::h264(ctx.width, ctx.height),
-			VideoFormat::Hevc => EncodeConfig::h265(ctx.width, ctx.height),
-			VideoFormat::Av1 => EncodeConfig::av1(ctx.width, ctx.height),
-		}
-		// On NVIDIA, LowLatency substantially overshoots the target at low bitrates.
-		.with_encoder_tuning_mode(EncoderTuningMode::UltraLowLatency)
-		.with_chroma_format(ChromaFormat::Yuv420)
-		.with_bit_depth(pixelforge::BitDepth::Eight)
-		// KWin's frames: sRGB, 8 bits, BGRx or BGRA in memory.
-		.with_source(Source::Rgb(RgbSource::new(RgbFormat::BGRx, ColorSpec::Srgb)))
-		.with_color(StreamColor::Sdr {
-			range: if ctx.full_range {
-				ColorRange::Full
-			} else {
-				ColorRange::Limited
-			},
-		})
-		// Keep the rate-control buffer to one frame interval.
-		.with_rate_control(RateControl::Cbr {
-			bitrate: refine_bitrate,
-		})
-		.with_frame_rate(ctx.fps, 1)
-		.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
-		.with_max_reference_frames(ctx.max_reference_frames)
-		// Each reference predicted from costs encode time; invalidation recovers from the whole
-		// window either way.
-		.with_active_reference_frames(1)
-		.with_virtual_buffer_size_ms(1000 / ctx.fps)
-		.with_initial_virtual_buffer_size_ms(0);
+		let refine_bitrate = max_bitrate.max(32_000_000.min(max_bitrate.saturating_mul(2)));
+		let config = EncodeConfig::h265(ctx.width, ctx.height)
+			// On NVIDIA, LowLatency substantially overshoots the target at low bitrates.
+			.with_encoder_tuning_mode(EncoderTuningMode::UltraLowLatency)
+			.with_chroma_format(ChromaFormat::Yuv420)
+			.with_bit_depth(pixelforge::BitDepth::Eight)
+			// KWin's frames: sRGB, 8 bits, BGRx or BGRA in memory.
+			.with_source(Source::Rgb(RgbSource::new(RgbFormat::BGRx, ColorSpec::Srgb)))
+			.with_color(StreamColor::Sdr {
+				range: ColorRange::Limited,
+			})
+			// Keep the rate-control buffer to one frame interval.
+			.with_rate_control(RateControl::Cbr {
+				bitrate: refine_bitrate,
+			})
+			.with_frame_rate(ctx.fps, 1)
+			.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
+			.with_max_reference_frames(ctx.max_reference_frames)
+			// Each reference predicted from costs encode time; invalidation recovers from the whole
+			// window either way.
+			.with_active_reference_frames(1)
+			.with_virtual_buffer_size_ms(1000 / ctx.fps)
+			.with_initial_virtual_buffer_size_ms(0);
 		Encoder::new(context.clone(), config)
 			.map(|encoder| Self {
 				encoder,
@@ -63,7 +55,7 @@ impl StreamEncoder {
 				refine_bitrate,
 				current_bitrate: refine_bitrate,
 			})
-			.map_err(|e| format!("Failed to create the {:?} encoder: {e}", ctx.video_format))
+			.map_err(|e| format!("Failed to create the HEVC encoder: {e}"))
 	}
 
 	/// Update CBR bitrate in-session without forcing an IDR, clamped to normal or refine ceiling.
@@ -144,7 +136,6 @@ impl StreamEncoder {
 pub(super) struct EncodedPacket {
 	pub data: Vec<u8>,
 	pub key_frame: bool,
-	pub recovery_frame: bool,
 	/// From the submit to the encoded frame.
 	pub wall_latency: Duration,
 }
@@ -154,7 +145,6 @@ pub(super) async fn resolve(future: EncodeFuture) -> Result<EncodedPacket, Pixel
 	let packet = future.await?;
 	Ok(EncodedPacket {
 		key_frame: packet.is_key_frame(),
-		recovery_frame: packet.is_recovery_frame,
 		wall_latency: Duration::from_nanos(packet.stats.wall_latency_ns),
 		data: packet.data,
 	})
@@ -174,13 +164,4 @@ pub(super) fn wait_released(context: &VideoContext, image: &DmaBufImage) -> Resu
 	// SAFETY: the semaphores are the encoder's, which outlives this call.
 	unsafe { context.device().wait_semaphores(&info, 1_000_000_000) }
 		.map_err(|e| format!("Waiting for the encoder to read a frame failed: {e}"))
-}
-
-/// pixelforge's codec for a stream.
-pub(super) fn codec(format: VideoFormat) -> Codec {
-	match format {
-		VideoFormat::H264 => Codec::H264,
-		VideoFormat::Hevc => Codec::H265,
-		VideoFormat::Av1 => Codec::AV1,
-	}
 }
