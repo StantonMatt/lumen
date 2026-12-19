@@ -48,6 +48,69 @@ check(restored.valid && restored.target == token && restored.credentials == pair
 check(!Desktop(address: "other", credentials: paired.credentials, target: token).valid)
 check(!Desktop(address: "studio", credentials: Data(), target: token).valid)
 
+// Each desktop has its own record. The legacy record stays until that desktop is saved again.
+final class Memory: Vault {
+    var items = [String: Data](), refuse = false
+    func accounts() throws -> [String] { Array(items.keys) }
+    func read(_ account: String) throws -> Data? { items[account] }
+    func write(_ account: String, _ data: Data) throws {
+        if refuse { throw CocoaError(.fileWriteNoPermission) }
+        items[account] = data
+    }
+    func delete(_ account: String) -> Bool { items[account] = nil; return true }
+}
+do {
+    let vault = Memory()
+    let old = try JSONEncoder().encode(Desktop(address: "studio", credentials: Data([1]), target: token))
+    (vault.items["desktop"], vault.items["unrelated"]) = (old, Data([9]))
+    vault.items["pending:Ab1"] = old
+    try vault.save(Candidate(other)!.paired(Data([2])), replacing: [])
+    let studio = { try? vault.pairings().first { $0.desktop.key == "Ab1" } }
+    check(try vault.pairings().count == 2 && studio()?.accounts == ["desktop"])
+    check(vault.items["pending:Ab1"] == nil)
+    vault.refuse = true
+    check((try? vault.save(candidate.paired(Data([3])), replacing: ["desktop"])) == nil && vault.items["desktop"] == old)
+    vault.refuse = false
+    try vault.save(candidate.paired(Data([3])), replacing: studio()!.accounts)
+    check(studio()?.accounts == ["desktop"] && studio()?.desktop.credentials == Data([3]))
+    vault.items["desktop:Ab1"] = vault.items["desktop"]
+    vault.items["desktop"] = try JSONEncoder().encode(legacy)
+    check(try vault.pairings().count == 3 && legacy.key == "@studio" && legacy.same(as: candidate))
+    vault.items["desktop:Zz"] = vault.items["desktop:Ab1"]
+    check((try? vault.pairings()) == nil)
+}
+
+var calendar = Calendar(identifier: .gregorian)
+(calendar.timeZone, calendar.locale) = (TimeZone(identifier: "UTC")!, Locale(identifier: "en_GB"))
+func day(_ d: Int, _ h: Int, _ m: Int) -> Date { calendar.date(from: DateComponents(year: 2026, month: 12, day: d, hour: h, minute: m))! }
+for (date, text) in [(day(17, 17, 50), "17:50"), (day(16, 9, 14), "Yesterday 09:14"), (day(15, 11, 2), "Tue 11:02"),
+                     (day(12, 8, 0), "Sat 08:00"), (day(9, 8, 0), "9 Dec")] {
+    check(clock(date, now: day(17, 17, 52), calendar: calendar) == text)
+}
+check([38, 2520, 7500, 7200].map(span) == ["38 s", "42 min", "2 h 5 min", "2 h"])
+let ended = Date() - 60
+for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops: 1), " · 42 min · 1 drop recovered"),
+                          (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min · reconnect failed"),
+                          (Outcome(kind: .stopped, at: ended, duration: 38), " · after 38 s · stopped by you"),
+                          (Outcome(kind: .ended, at: ended, reason: "pairing removed or changed"), "")] {
+    check(outcome.detail().hasSuffix(suffix) && outcome.detail().hasPrefix(outcome.kind == .ended ? " · pairing" : " · "))
+}
+
+var quality = Quality()
+for (rtt, loss, time, band) in [(20, 0.0, 0.0, 0), (150, 0, 1, nil), (60, 0, 2, nil), (60, 0.02, 4.9, nil), (60, 0, 5, 1),
+                                (10, 0.06, 5.5, nil), (10, 0, 6, nil), (10, 0, 9, 0)] {
+    check(quality.update(rtt: rtt, loss: loss, at: time) == band)
+}
+check([0, 1, 2, 3, 4, 11, 12].map(Status.init) == [.ready, .unknown, .silent, .busy(pairing: false), .refused,
+                                                   .busy(pairing: true), .offline])
+let hosts = ["b/B1/100.64.0.2", "a/A1/100.64.0.1", "c/C1/100.64.0.3"].map { Candidate($0)! }
+var shown = merge(merge([], [hosts[0], hosts[1]]), [hosts[2], hosts[1]])
+check(shown.map(\.0.name) == ["b", "a", "c"] && shown[0].1 == 1)
+shown = merge(shown, [hosts[1], hosts[2]])
+check(shown.map(\.0.name) == ["a", "c"])
+check(follow("b", from: ["x", "b", "y", "z"], to: ["x", "z"]) == "z" && follow("y", from: ["x", "y"], to: ["x"]) == "x")
+check(follow(nil, from: [], to: ["x"]) == "x" && follow("x", from: [], to: ["w", "x"]) == "x")
+
 check(Clipboard.permits([.string]))
 check(Clipboard.permits([.string, .html]))
 check(Clipboard.permits([.string, .html, .init("com.apple.webarchive"), .init("com.apple.WebKit.pasteboardSmartPaste")]))
@@ -93,6 +156,15 @@ check(cursors.shape(Data()) === NSCursor.arrow)
 let rect = fitted(CGSize(width: 2560, height: 1440), in: CGRect(x: 0, y: 0, width: 1600, height: 1200))
 check(rect == CGRect(x: 0, y: 150, width: 1600, height: 900))
 var events = [[Int32]]()
+do {
+    let resumed = Input(suppressing: [.shift, .control]) { events.append([Int32($0), $1, $2, $3]) }
+    check(resumed.key(.flagsChanged, 56, .control, repeatKey: false))
+    check(resumed.key(.flagsChanged, 59, [], repeatKey: false))
+    check(events.isEmpty)
+    check(resumed.key(.flagsChanged, 59, .control, repeatKey: false))
+    check(events == [[3,29,1,0]])
+    events.removeAll()
+}
 let input = Input { events.append([Int32($0), $1, $2, $3]) }
 input.mouse(.leftMouseDown, button: 0, at: .zero, in: rect)
 input.mouse(.leftMouseDragged, button: 0, at: CGPoint(x: 100,y: 200), in: rect)

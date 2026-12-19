@@ -16,8 +16,8 @@ use std::{
 use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
 	Identity, connect,
-	media::{Event, Receiver},
-	pair,
+	media::{self, Event, QUALITY, Receiver},
+	pair, status,
 	tailnet::{self, Device, Network, PORT},
 };
 use quinn::{
@@ -46,6 +46,7 @@ const DECLINED: u32 = 5;
 const EXPIRED: u32 = 6;
 const DISPLAY: u32 = 7;
 const PAIRING: u32 = 11;
+const OFFLINE: u32 = 12;
 
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
 
@@ -72,8 +73,8 @@ impl Drop for Peer {
 }
 
 impl Peer {
-	fn encode(&self) -> Zeroizing<Vec<u8>> {
-		let fields: [&[u8]; 3] = [&self.0.certificate, self.0.key.secret_der(), &self.1];
+	fn encode(identity: &Identity, pin: &CertificateDer<'_>) -> Zeroizing<Vec<u8>> {
+		let fields: [&[u8]; 3] = [&identity.certificate, identity.key.secret_der(), pin];
 		let mut out = Zeroizing::new(Vec::with_capacity(fields.iter().map(|field| 4 + field.len()).sum()));
 		for field in fields {
 			out.put_u32(field.len() as u32);
@@ -104,6 +105,7 @@ impl Peer {
 }
 
 struct Controls {
+	lease: bool,
 	seq: AtomicU32,
 	required: AtomicU32,
 	motion: watch::Sender<Bytes>,
@@ -169,6 +171,33 @@ pub unsafe extern "C" fn lumen_start(
 	event: Option<Callback>,
 	context: *mut c_void,
 ) -> *mut Session {
+	unsafe { start(address, credentials, length, event, context, false) }
+}
+
+/// # Safety
+/// As lumen_start, with credentials. Reports one status and never opens a session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_check(
+	address: *const c_char,
+	credentials: *const u8,
+	length: usize,
+	event: Option<Callback>,
+	context: *mut c_void,
+) -> *mut Session {
+	if length == 0 {
+		return ptr::null_mut();
+	}
+	unsafe { start(address, credentials, length, event, context, true) }
+}
+
+unsafe fn start(
+	address: *const c_char,
+	credentials: *const u8,
+	length: usize,
+	event: Option<Callback>,
+	context: *mut c_void,
+	check: bool,
+) -> *mut Session {
 	let Some(callback) = event else { return ptr::null_mut() };
 	if address.is_null() || length > 3 * (4 + 65536) || (length != 0 && credentials.is_null()) {
 		return ptr::null_mut();
@@ -198,17 +227,33 @@ pub unsafe extern "C" fn lumen_start(
 		};
 		let result = runtime.block_on(async {
 			let mut active = None;
+			let mut resolved = None;
 			let attempt = async {
 				let peer = credentials?;
 				let net = Network::read().await.map_err(|_| NO_TAILNET)?;
 				if address.is_empty() {
 					return discover(net, &sink).await;
 				}
-				let device = destination(&net, &address, peer.is_some()).await.ok_or(LOST)?;
+				let device = destination(&net, &address, peer.is_some()).await;
+				let device = device.ok_or(if check { OFFLINE } else { LOST })?;
 				let host = SocketAddr::new(device.ip, PORT);
 				let Some(peer) = peer else {
 					return enroll(device, host, &sink).await;
 				};
+				if check {
+					let answer = timeout(Duration::from_secs(3), status(device.local, &peer.0, host, &peer.1));
+					let result = answer.await.map_err(|_| LOST)?.map_err(|e| match e.kind() {
+						// Status 1 means unknown on Home. An older host still supports Connect.
+						ErrorKind::Unsupported => 1,
+						_ => connect_error(e),
+					});
+					if !address.contains('/')
+						&& (device.matches(&address, true) || matches!(result, Ok(()) | Err(BUSY | PAIRING)))
+					{
+						resolved = Some(device.token());
+					}
+					return result;
+				}
 				let conn = active.insert(
 					connect(device.local, &peer.0, host, &peer.1)
 						.await
@@ -224,7 +269,14 @@ pub unsafe extern "C" fn lumen_start(
 			let result = select! {
 				biased;
 				_ = stop.changed() => if *stop.borrow() { Err(LOST) } else { Ok(()) },
-				result = attempt => result,
+				// A check reports exactly one status unless cancelled.
+				result = attempt => match result {
+					result if check => {
+						sink.emit(12, result.err().unwrap_or(0), resolved.as_deref().unwrap_or_default().as_bytes());
+						Ok(())
+					},
+					result => result,
+				},
 			};
 			if let Some(conn) = active {
 				conn.close(0u32.into(), b"");
@@ -283,6 +335,7 @@ pub unsafe extern "C" fn lumen_send(
 		},
 		(2, 0..=65535, 0..=65535, 1..=3 | 0x101..=0x103)
 		| (3, 1..=65535, 0 | 1, 0)
+		| (3, 58, 0 | 1, 1)
 		| (4, -32768..=32767, -32768..=32767, _)
 		| (5, 0, 0, 0)
 		| (6, 30 | 44..=47, 0, 0)
@@ -294,7 +347,7 @@ pub unsafe extern "C" fn lumen_send(
 			}
 			let mut packet = BytesMut::with_capacity(14);
 			packet.put_u32(seq);
-			packet.put_slice(&[kind as u8, 0]);
+			packet.put_slice(&[kind as u8, u8::from(tx.lease)]);
 			packet.put_u16(a as u16);
 			packet.put_u16(b as u16);
 			if kind == 4 {
@@ -386,7 +439,7 @@ async fn destination<'a>(net: &'a Network, address: &str, saved: bool) -> Option
 	let selected = net
 		.peers
 		.iter()
-		.filter(|d| d.matches(address, legacy))
+		.filter(|d| d.matches(address, saved))
 		.min_by_key(|d| d.ip.is_ipv6());
 	if selected.is_some() || !legacy {
 		return selected;
@@ -466,15 +519,18 @@ async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u3
 	};
 	verify().await.map_err(|_: io::Error| NO_TAILNET)?;
 	let mut pending = false;
+	let mut save_failed = false;
 	let (identity, pin) = pair::enroll(
 		tcp,
 		|binding, replacing| {
 			pending = true;
 			sink.emit(1, replacing.into(), binding.as_slice().as_flattened());
 		},
-		async || {
+		async |identity, pin| {
 			verify().await?;
-			if sink.emit(11, 0, &[]) != 0 {
+			let reply = sink.emit(11, 0, &Peer::encode(identity, pin));
+			if reply != 0 {
+				save_failed = reply == 9;
 				return Err(ErrorKind::ConnectionAborted.into());
 			}
 			Ok(())
@@ -483,12 +539,13 @@ async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u3
 	.await
 	.map_err(|e| match e.kind() {
 		ErrorKind::NetworkUnreachable => NO_TAILNET,
-		ErrorKind::PermissionDenied => DECLINED,
-		ErrorKind::ResourceBusy => BUSY,
+		_ if save_failed => 9,
+		ErrorKind::PermissionDenied | ErrorKind::ResourceBusy => DECLINED,
 		ErrorKind::TimedOut if pending => EXPIRED,
 		_ => LOST,
 	})?;
-	sink.emit(2, 0, &Peer(identity, pin).encode());
+	let peer = Peer(identity, pin);
+	sink.emit(2, 0, &Peer::encode(&peer.0, &peer.1));
 	Ok(())
 }
 
@@ -511,6 +568,7 @@ async fn stream(
 		text.close();
 	}
 	let _ = commands.set(Controls {
+		lease: flags & media::INPUT_LEASE != 0,
 		seq: AtomicU32::new(1),
 		required: AtomicU32::new(0),
 		copies: AtomicU16::new(0),
@@ -522,8 +580,37 @@ async fn stream(
 	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[]);
 	let stopped = input.stopped();
 	let keys = async {
-		while let Some(packet) = records.recv().await {
+		let mut held = std::collections::HashSet::new();
+		loop {
+			let packet = select! {
+				packet = records.recv() => match packet {
+					Some(packet) => packet,
+					None => break,
+				},
+				_ = sleep(Duration::from_millis(90)), if !held.is_empty() => {
+					let pulse = conn.send_datagram_wait(Bytes::from_static(media::HELD));
+					let _ = timeout(Duration::from_millis(10), pulse).await;
+					continue;
+				}
+			};
 			timeout(Duration::from_secs(1), input.write_all(&packet)).await??;
+			if packet[5] != 0 {
+				let (code, down) = match packet[4] {
+					2 => (u16::from(packet[11]), packet[10] != 0),
+					// Synchronizing Caps Lock is a state update, not a held key.
+					3 if packet[11] == 0 => (u16::from_be_bytes([packet[6], packet[7]]), packet[9] != 0),
+					5 => {
+						held.clear();
+						continue;
+					},
+					_ => continue,
+				};
+				if down {
+					held.insert((packet[4], code));
+				} else {
+					held.remove(&(packet[4], code));
+				}
+			}
 		}
 		Ok(())
 	};
@@ -544,6 +631,17 @@ async fn stream(
 		}
 		std::future::pending::<()>().await
 	};
+	// Older hosts ignore the request. Never infer video loss from the return path.
+	let quality = async {
+		loop {
+			sleep(Duration::from_secs(1)).await;
+			let _ = timeout(
+				Duration::from_millis(1),
+				conn.send_datagram_wait(Bytes::from_static(&[QUALITY])),
+			)
+			.await;
+		}
+	};
 	select! {
 		biased;
 		_ = conn.closed() => Ok(()),
@@ -559,6 +657,7 @@ async fn stream(
 			std::future::pending::<()>().await
 		} => unreachable!(),
 		result = play(receiver, feedback, flags, sink, output, packets) => result,
+		() = quality => unreachable!(),
 	}
 }
 
@@ -592,6 +691,9 @@ async fn play(
 			},
 			Event::Audio { seq, data } if audio => output.admit(&packets, seq, &data),
 			Event::Audio { .. } => {},
+			Event::Quality { rtt_ms, loss_per_mille } => {
+				sink.emit(13, u32::from(rtt_ms) << 16 | u32::from(loss_per_mille), &[]);
+			},
 			Event::AudioUnavailable => {
 				if std::mem::take(&mut audio) {
 					sink.emit(8, 1, &[]);
@@ -652,7 +754,7 @@ mod tests {
 	#[test]
 	fn keychain_blob_requires_all_three_fields() {
 		let peer = Peer(generate_identity().unwrap(), generate_identity().unwrap().certificate);
-		let mut blob = peer.encode();
+		let mut blob = Peer::encode(&peer.0, &peer.1);
 		let parsed = Peer::parse(&blob).unwrap();
 		assert!(parsed.0.key == peer.0.key && parsed.0.certificate == peer.0.certificate && parsed.1 == peer.1);
 		for len in 0..blob.len() {
@@ -693,6 +795,7 @@ mod tests {
 		let (clipboard, _text) = mpsc::channel(1);
 		let (decoded, mut feedback) = mpsc::channel(1);
 		let (session, stop) = handle(Controls {
+			lease: false,
 			seq: AtomicU32::new(1),
 			required: AtomicU32::new(0),
 			copies: AtomicU16::new(0),

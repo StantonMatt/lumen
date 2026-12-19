@@ -111,7 +111,7 @@ pub async fn probe(local: IpAddr, host: SocketAddr) -> io::Result<()> {
 pub async fn enroll(
 	mut tcp: TcpStream,
 	pending: impl FnOnce(Option<Binding>, bool),
-	confirm: impl AsyncFnOnce() -> io::Result<()>,
+	confirm: impl AsyncFnOnce(&Identity, &CertificateDer<'static>) -> io::Result<()>,
 ) -> io::Result<(Identity, CertificateDer<'static>)> {
 	let (mut tls, identity, pin) = within_window(async |until| {
 		let identity = generate_identity()?;
@@ -142,7 +142,7 @@ pub async fn enroll(
 		})
 		.await??;
 		match tls.read_u8().await? {
-			APPROVED => confirm().await?,
+			APPROVED => confirm(&identity, &pin).await?,
 			DECLINED => return Err(ErrorKind::PermissionDenied.into()),
 			STREAMING => return Err(ErrorKind::ResourceBusy.into()),
 			_ => return Err(ErrorKind::InvalidData.into()),
@@ -220,8 +220,8 @@ pub async fn request<F: Future<Output = ()>>(
 			answer = approve(binding) => answer,
 		};
 		let Ok(Some(cancelled)) = accepted else {
-			let busy = accepted.is_err_and(|e| e.kind() == ErrorKind::ResourceBusy);
-			send(&mut tls, &[if busy { STREAMING } else { DECLINED }]).await?;
+			// Enrollment has no previous pin and must not disclose an active stream.
+			send(&mut tls, &[DECLINED]).await?;
 			return Err(ErrorKind::PermissionDenied.into());
 		};
 		let confirm = async {
@@ -275,7 +275,7 @@ mod tests {
 		let host = generate_identity().unwrap();
 		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 		let mut previous = None;
-		for (allow, confirmed) in [(false, true), (true, false), (true, true)] {
+		for (allow, confirmed) in [(false, false), (false, true), (true, false), (true, true)] {
 			let mut client_id = None;
 			let mut server_id = None;
 			let listener = bind((ip, 0).into()).unwrap();
@@ -290,6 +290,9 @@ mod tests {
 					allow,
 					async |binding| {
 						server_id = Some(binding);
+						if !allow && !confirmed {
+							return Err(ErrorKind::ResourceBusy.into());
+						}
 						Ok(allow.then(std::future::pending))
 					},
 					async || Ok(()),
@@ -306,7 +309,9 @@ mod tests {
 					assert_eq!(replacing, allow);
 					client_id = binding;
 				},
-				async || {
+				async |identity, pin| {
+					assert_eq!(*pin, host.certificate);
+					assert!(!identity.certificate.is_empty());
 					if confirmed {
 						Ok(())
 					} else {
@@ -323,7 +328,8 @@ mod tests {
 				assert_eq!(saved, host.certificate);
 				assert_eq!(pin, Some(client.certificate.to_vec()));
 			} else {
-				assert!(result.is_err() && done.is_err() && pin.is_none());
+				assert!(result.is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+				assert!(done.is_err() && pin.is_none());
 			}
 		}
 	}
@@ -353,7 +359,7 @@ mod tests {
 		};
 		let disconnect = async {
 			tokio::select! {
-				_ = enroll(client, |_, _| {}, async || Ok(())) => panic!("unexpected result"),
+				_ = enroll(client, |_, _| {}, async |_, _| Ok(())) => panic!("unexpected result"),
 				_ = rx => {},
 			}
 		};

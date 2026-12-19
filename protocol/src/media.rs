@@ -10,6 +10,11 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use quinn::Connection;
 use tokio::time::timeout;
 
+/// Hosts offering this display flag accept leased input records (byte 5 set).
+pub const INPUT_LEASE: u8 = 1 << 4;
+/// Renew existing holds only. A late datagram must never press anything.
+pub const HELD: &[u8] = &[0x94];
+
 const VIDEO: u8 = 1;
 const VIDEO_PARITY: u8 = 2;
 const HEADER: usize = 21;
@@ -19,6 +24,7 @@ const FEEDBACK: u8 = 0x91;
 const FEEDBACK_FEC: u8 = 0x93;
 /// Offer parity in the display flags. Only a peer returning FEEDBACK_FEC may receive it.
 pub const FEC: u8 = 1 << 3;
+pub const QUALITY: u8 = 0x92;
 const MAX_FRAME: usize = 16 << 20;
 /// Maximum data shards in one FEC-protected picture (`MAX_FEC_DATA + MAX_FEC_PARITY == 256` in GF(2^8)).
 pub const MAX_FEC_DATA: usize = 240;
@@ -338,10 +344,23 @@ impl Video {
 	}
 }
 
+/// Loss is directional. Only the desktop can report the loss of its outgoing packets.
+pub async fn report_quality(conn: &Connection, sent: u64, lost: u64) {
+	if sent == 0 || conn.datagram_send_buffer_space() < AUDIO_HEADROOM + 37 {
+		return;
+	}
+	let mut packet = BytesMut::with_capacity(5);
+	packet.put_u8(QUALITY);
+	packet.put_u16(conn.rtt().as_millis().min(u16::MAX.into()) as u16);
+	packet.put_u16((lost.saturating_mul(1000) / sent).min(1000) as u16);
+	let _ = timeout(Duration::from_millis(1), conn.send_datagram_wait(packet.freeze())).await;
+}
+
 pub enum Event<'a> {
 	Video { id: u32, data: &'a [u8] },
 	Audio { seq: u16, data: Bytes },
 	AudioUnavailable,
+	Quality { rtt_ms: u16, loss_per_mille: u16 },
 }
 
 pub struct Receiver {
@@ -411,6 +430,12 @@ impl Receiver {
 					});
 				},
 				0x81 => return Ok(Event::AudioUnavailable),
+				QUALITY if packet.len() == 4 => {
+					return Ok(Event::Quality {
+						rtt_ms: packet.get_u16(),
+						loss_per_mille: packet.get_u16(),
+					});
+				},
 				_ => {},
 			}
 		}

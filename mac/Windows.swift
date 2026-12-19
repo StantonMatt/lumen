@@ -1,6 +1,6 @@
 import AppKit
 
-private func mark(display: Bool) -> NSImage {
+func mark(display: Bool) -> NSImage {
     let size = display ? CGSize(width: 48, height: 36) : CGSize(width: 52, height: 52)
     return NSImage(size: size, flipped: true) { _ in
         let radius: CGFloat = display ? 4 : 13
@@ -37,8 +37,13 @@ private final class Notice: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-private final class Rows: NSView {
-    override var isFlipped: Bool { true }
+// NSAlert gives Cancel only one key equivalent. Return is the safe default here.
+final class CancelOnEscape: NSView {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.keyCode == 53, let cancel = window?.defaultButtonCell else { return false }
+        cancel.performClick(nil)
+        return true
+    }
 }
 
 extension App {
@@ -58,11 +63,11 @@ extension App {
             edit.addItem(withTitle: name, action: Selector(action), keyEquivalent: key)
         }
         let window = menu("Window")
-        window.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        window.addItem(closeItem)
         window.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)),
                        keyEquivalent: "f").keyEquivalentModifierMask = [.command,.control]
         NSApp.mainMenu = bar
-        for win in [small, stream] {
+        for win in [small, sheet, stream] {
             win.delegate = self
             win.isReleasedWhenClosed = false
             win.isRestorable = false
@@ -70,15 +75,16 @@ extension App {
         }
         small.title = "Lumen"
         small.titlebarAppearsTransparent = true
+        small.contentView = home
+        home.app = self
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = .right
-        more.target = self
-        more.action = #selector(options)
-        more.isBordered = false
-        more.title = "•••"
-        more.setAccessibilityLabel("Desktop options")
-        accessory.view = more
-        small.addTitlebarAccessoryViewController(accessory)
+        quality.isHidden = true
+        let holder = NSStackView(views: [quality])
+        holder.edgeInsets.right = 10
+        holder.frame.size = NSSize(width: 120, height: 28)
+        accessory.view = holder
+        stream.addTitlebarAccessoryViewController(accessory)
         stream.contentView = screen
         stream.contentMinSize = NSSize(width: 400, height: 225)
         stream.acceptsMouseMovedEvents = true
@@ -91,18 +97,10 @@ extension App {
         }
     }
 
-    @objc private func options() {
-        let menu = NSMenu()
-        menu.addItem(withTitle: "Pair Again…", action: #selector(discover), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Forget Desktop…", action: #selector(forget), keyEquivalent: "").target = self
-        menu.popUp(positioning: nil, at: .zero, in: more)
-    }
-
-    func clear(menu: Bool = false) {
-        small.makeFirstResponder(nil)
-        small.contentView?.subviews = []
-        more.isHidden = !menu
-        small.defaultButtonCell = nil
+    func clear() {
+        sheet.makeFirstResponder(nil)
+        sheet.contentView?.subviews = []
+        sheet.defaultButtonCell = nil
     }
 
     @discardableResult
@@ -123,11 +121,11 @@ extension App {
             line.frame = line.frame.insetBy(dx: 0, dy: (line.frame.height - height) / 2)
         }
         line.toolTip = text
-        small.contentView?.addSubview(line)
+        sheet.contentView?.addSubview(line)
         return line
     }
 
-    func buttons(_ title: String?, _ action: Selector? = nil, cancel: Bool = true, candidate: Candidate? = nil) {
+    func buttons(_ title: String?, _ action: Selector? = nil, cancel: Bool = true, candidate: Candidate? = nil, key: Bool = false) {
         let bar = NSStackView()
         bar.spacing = 9
         if cancel {
@@ -137,11 +135,11 @@ extension App {
         }
         if let title {
             let primary = NSButton(title: title, target: self, action: action)
-            if let candidate {
-                primary.cell?.representedObject = candidate
-                primary.bezelColor = .controlAccentColor
-            } else {
+            primary.cell?.representedObject = candidate
+            if candidate == nil || key {
                 primary.keyEquivalent = "\r"
+            } else {
+                primary.bezelColor = .controlAccentColor
             }
             bar.addArrangedSubview(primary)
             if action == nil {
@@ -155,7 +153,7 @@ extension App {
         }
         let size = bar.fittingSize
         bar.frame = NSRect(x: 205 - size.width / 2, y: 19, width: size.width, height: size.height)
-        small.contentView?.addSubview(bar)
+        sheet.contentView?.addSubview(bar)
     }
 
     private func heading(_ title: String, detail: String) {
@@ -166,79 +164,8 @@ extension App {
     private func desktop(_ title: String, detail: String) {
         let icon = NSImageView(image: mark(display: true))
         icon.frame = NSRect(x: 181, y: 147, width: 48, height: 36)
-        small.contentView?.addSubview(icon)
+        sheet.contentView?.addSubview(icon)
         heading(title, detail: detail)
-    }
-
-    func choose(_ choices: [Candidate]) {
-        clear()
-        let notice = "Shares clipboard text while connected."
-        if choices.count == 1, let candidate = choices.first {
-            desktop("Pair with \(candidate.name)?", detail: notice)
-            buttons("Pair", #selector(pair(_:)), candidate: candidate)
-            return
-        }
-        label("Choose a desktop", y: 164)
-        label(notice, y: 142, size: 12, color: .secondaryLabelColor)
-        let bottom: CGFloat = saved == nil ? 20 : 60
-        if saved != nil { buttons(nil) }
-        let scroll = NSScrollView(frame: NSRect(x: 22, y: bottom, width: 366, height: 132 - bottom))
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.backgroundColor = .controlBackgroundColor
-        scroll.wantsLayer = true
-        scroll.layer?.cornerRadius = 9
-        let rows = Rows()
-        let width = scroll.contentSize.width
-        var y: CGFloat = 0
-        for choice in choices {
-            let name = NSTextField(wrappingLabelWithString: choice.name)
-            name.font = .systemFont(ofSize: 13, weight: .medium)
-            name.lineBreakMode = .byCharWrapping
-            name.preferredMaxLayoutWidth = width - 92
-            let height = name.intrinsicContentSize.height
-            let row = NSButton(title: "", target: self, action: #selector(pair(_:)))
-            row.frame = NSRect(x: 0, y: y, width: width, height: max(35, height + 12))
-            row.isBordered = false
-            row.cell?.representedObject = choice
-            row.setAccessibilityLabel(choice.name)
-            let content = Notice(frame: row.bounds)
-            let mid = row.bounds.midY
-            let icon = NSImageView(image: mark(display: true))
-            icon.frame = NSRect(x: 10, y: mid - 10, width: 25, height: 19)
-            name.frame = NSRect(x: 46, y: mid - height / 2, width: name.preferredMaxLayoutWidth, height: height)
-            let arrow = NSImageView(image: NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)!)
-            arrow.frame = NSRect(x: width - 36, y: mid - 7, width: 12, height: 14)
-            arrow.contentTintColor = .secondaryLabelColor
-            content.subviews = [icon, name, arrow]
-            row.addSubview(content)
-            rows.addSubview(row)
-            y += row.frame.height
-            if choice.token != choices.last?.token {
-                let divider = NSBox(frame: NSRect(x: 0, y: y, width: width, height: 1))
-                divider.boxType = .separator
-                rows.addSubview(divider)
-                y += 1
-            }
-        }
-        rows.frame.size = NSSize(width: width, height: y)
-        if y < scroll.frame.height {
-            scroll.frame.origin.y += (scroll.frame.height - y) / 2
-            scroll.frame.size.height = y
-        }
-        scroll.documentView = rows
-        small.contentView?.addSubview(scroll)
-    }
-
-    func home(_ saved: Desktop) {
-        clear(menu: true)
-        desktop(saved.address, detail: UserDefaults.standard.string(forKey: "Display") ?? "")
-        buttons("Connect", #selector(connect), cancel: false)
-    }
-
-    func searching(offline: Bool) {
-        pending(offline ? "Connect to Tailscale" : "Start Lumen on your desktop",
-                detail: "Looking for desktops on Tailscale…", cancel: saved != nil)
     }
 
     func pending(_ title: String, detail: String = "", cancel: Bool = true) {
@@ -246,7 +173,7 @@ extension App {
         let spinner = NSProgressIndicator(frame: NSRect(x: 193, y: 148, width: 24, height: 24))
         spinner.style = .spinning
         spinner.startAnimation(nil)
-        small.contentView?.addSubview(spinner)
+        sheet.contentView?.addSubview(spinner)
         heading(title, detail: detail)
         if cancel { buttons(nil) }
     }
@@ -258,7 +185,7 @@ extension App {
             title.frame.origin.y = 121
             let icon = NSImageView(image: mark(display: true))
             icon.frame = NSRect(x: 181, y: 151, width: 48, height: 36)
-            small.contentView?.addSubview(icon)
+            sheet.contentView?.addSubview(icon)
         }
         let top = title.frame.minY - 22
         label("Click Allow on the desktop or use this Mac’s SSH access.",
@@ -281,21 +208,31 @@ extension App {
         } else {
             label("Remote approval unavailable", y: 146)
             label("Click Allow on the desktop or run lumen pair there.", y: 108, size: 12, color: .secondaryLabelColor)
-            label("To use Moonlight, cancel pairing first.", y: 82, size: 12, color: .secondaryLabelColor)
             buttons("Try Again", #selector(approve(_:)), candidate: candidate)
         }
     }
 
-    func banner(_ text: String, dim: Bool) -> NSView {
+    /// A dimmed, greyed overlay with Disconnect, or a passing notice at the top of the stream.
+    func banner(_ text: String, detail: NSTextField? = nil, symbol: String? = nil, dim: Bool) -> NSView {
         let backdrop = dim ? NSView(frame: screen.bounds) : Notice(frame: screen.bounds)
         backdrop.autoresizingMask = [.width, .height]
         backdrop.wantsLayer = true
-        backdrop.layer?.backgroundColor = dim ? NSColor.black.withAlphaComponent(0.44).cgColor : nil
+        if dim {
+            backdrop.layerUsesCoreImageFilters = true
+            backdrop.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.44).cgColor
+            let grey = CALayer()
+            grey.frame = backdrop.bounds
+            grey.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            grey.backgroundColor = NSColor.gray.cgColor
+            grey.compositingFilter = CIFilter(name: "CISaturationBlendMode")
+            backdrop.layer?.addSublayer(grey)
+        }
         let bar = NSStackView()
         bar.appearance = NSAppearance(named: .darkAqua)
         bar.wantsLayer = true
         bar.layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.93).cgColor
         bar.layer?.cornerRadius = 12
+        bar.spacing = 12
         bar.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
         if dim {
             let spinner = NSProgressIndicator()
@@ -303,13 +240,28 @@ extension App {
             spinner.style = .spinning
             spinner.startAnimation(nil)
             bar.addArrangedSubview(spinner)
+        } else if let symbol {
+            let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)!)
+            icon.contentTintColor = .white
+            bar.addArrangedSubview(icon)
         }
-        bar.addArrangedSubview(NSTextField(labelWithString: text))
+        let title = NSTextField(labelWithString: text)
+        title.lineBreakMode = .byTruncatingTail
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let lines = NSStackView(views: [title] + (detail.map { [$0] } ?? []))
+        lines.orientation = .vertical
+        lines.alignment = .leading
+        lines.spacing = 2
+        detail?.font = .systemFont(ofSize: 12)
+        detail?.textColor = .secondaryLabelColor
+        title.font = .systemFont(ofSize: 14, weight: .medium)
+        bar.addArrangedSubview(lines)
         if dim { bar.addArrangedSubview(NSButton(title: "Disconnect", target: self, action: #selector(cancel))) }
         screen.addSubview(backdrop)
         backdrop.addSubview(bar)
         bar.translatesAutoresizingMaskIntoConstraints = false
         bar.centerXAnchor.constraint(equalTo: backdrop.centerXAnchor).isActive = true
+        bar.widthAnchor.constraint(lessThanOrEqualTo: backdrop.widthAnchor, constant: -24).isActive = true
         if dim { bar.centerYAnchor.constraint(equalTo: backdrop.centerYAnchor).isActive = true }
         else { bar.topAnchor.constraint(equalTo: backdrop.topAnchor, constant: 20).isActive = true }
         return backdrop

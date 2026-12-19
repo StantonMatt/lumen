@@ -111,5 +111,5 @@ class LinkMetrics(unittest.TestCase):
         self.assertEqual({e[1] for e in events("slow", 30)}, {2, 4, 6})
         self.assertEqual(parse_kbps("auto"), "auto")
         self.assertEqual(parse_kbps("5000"), 5000)
-        self.assertNotIn("native_bitrate", host_config(True, "auto"))
-        self.assertIn("native_bitrate = 5000000", host_config(True, 5000))
+        self.assertNotIn("native_bitrate", host_config("auto"))
+        self.assertIn("native_bitrate = 5000000", host_config(5000))

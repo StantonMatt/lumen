@@ -14,13 +14,24 @@ show movement in the wrong direction, even below the release threshold.
 Audio is deterministic. A worse value than the previous card fails.
 
 For video, interleave the base (A) and candidate (B) as AB, BA, AB under
-the same workload and network schedule. Estimate noise separately per cell
-as the median absolute difference between repeats of the same binary. Pool
-the three A-to-A and three B-to-B differences. A regression needs at least
-three matched changes in the wrong direction, each strictly beyond both
-that band and the minimum effect below. Schedule repeats by noise alone.
-Exactly two of three adverse changes outside the band require one BA pair.
-Recompute with all four pairs. Never discard a valid run.
+the same workload and network schedule. For each metric, pool all pairwise
+differences within A and within B. The median absolute difference is the
+noise band. A regression requires at least `ceil(3n/4)` of the n matched
+pairs to move in the wrong direction, each strictly beyond both the band
+and the minimum effect below. This takes 3 of 3, 3 of 4 or 7 of 9 pairs.
+
+Schedule repeats by noise alone. Exactly two of the first three adverse
+changes outside the band require a fourth BA pair. For an extended series,
+declare its total pair count in `planned_pairs` by workload before taking
+additional measurements. Continue alternating the order. Include every
+valid run and recompute the band and medians on the full series. The scorer
+checks the exact count and enforces the usual minimum of three or four.
+
+For a longer series, keep the collector’s original trials and build hashes.
+Append each extra pair in base, candidate order using `scorecard.read_video`
+on both run directories. Save the declared counts (e.g. `{"slow/scroll": 9}`)
+in `trials.json` under `planned_pairs` and recompute `scores` and `scroll`
+with `scorecard.matrices(runs, audio, 1, planned_pairs=planned_pairs)` before recording.
 
 | Noisy metric | Minimum adverse change |
 |---|---:|
@@ -38,7 +49,7 @@ to matched regression decisions. The current synthetic audio rows are
 deterministic and remain exact. The report keeps every raw change,
 including small ones.
 
-The budget is 18 workloads × 6 runs, up to 8 per workload. That is 108–144
+The standard budget is 18 workloads × 6 runs, up to 8 per workload. That is 108–144
 video trials, 105–140 minutes of measured Linux time and 30–40 minutes of
 Mac presentation, plus setup and scoring. Only an incomplete or invalid
 measurement can be retried. Retain the same output directory.
@@ -57,14 +68,14 @@ loss and the audio player's queue are counted separately.
 | Starlink | ≤46 | ≤55 | ≤1.05% |
 | Slow | ≤52 | ≤160 | ≤1.1% |
 
-Apply each scrolling latency ceiling to the median of the three or four
+Apply each scrolling latency ceiling to the median of all
 matched runs per arm. If only the candidate median exceeds the ceiling,
 the release fails. If both medians exceed it, also compare the percentage
 of distinct updates over that ceiling in each run. Count the first decode
 of each update, timed from its actual source commit. This additional check
 uses the measured noise band alone. If both medians miss after three pairs,
 two adverse changes in that percentage beyond the band require a fourth
-pair. Three adverse pairs beyond the band block release. The ordinary
+pair. The same `ceil(3n/4)` rule applies to this share. The ordinary
 paired regression checks on the percentiles always apply, including
 when both medians meet the ceiling.
 Report the raw latencies and percentages from every run.

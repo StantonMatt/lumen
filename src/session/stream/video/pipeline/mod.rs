@@ -2,8 +2,8 @@
 //!
 //! The capture thread runs the PipeWire loop: each frame KWin sends is imported and submitted to
 //! pixelforge, and its buffer goes back to KWin as soon as the GPU has read it. The send thread
-//! waits for each bitstream, packetizes and encrypts it, then paces the datagrams independently
-//! of capture. When the queue fills, capture keeps only the newest unsubmitted buffer.
+//! waits for each bitstream and paces QUIC datagrams independently of capture. When the queue
+//! fills, capture keeps only the newest unsubmitted buffer.
 
 mod adaptive;
 mod encoder;
@@ -16,14 +16,12 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
-use pixelforge::{DmaBufImage, EncodeFuture, PixelForgeError, VideoContext};
+use pixelforge::{Codec, DmaBufImage, EncodeFuture, PixelForgeError, VideoContext};
 
-use super::{Destination, Native, NativeTelemetry};
+use super::{Native, NativeTelemetry};
 use crate::capture::{self, Buffer, Screencast};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
-use crate::session::stream::video::gso_socket::batch_wire_bytes;
-use crate::session::stream::video::packetizer::{FrameType, Packetizer};
 
 use adaptive::AdaptiveRate;
 use encoder::StreamEncoder;
@@ -36,26 +34,16 @@ const MAX_FRAMES_IN_FLIGHT: usize = 3;
 /// the client asked for, which aren't held back by the in-flight limit.
 const QUEUE_CAPACITY: usize = MAX_FRAMES_IN_FLIGHT + 2;
 
-/// How long the send thread waits for the client's first video `PING`. Moonlight gives up after
-/// 10 s without video.
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Messages from control and the video sender to capture.
+/// Messages from the session and video sender to capture.
 pub(crate) enum Command {
 	/// Make the next frame a key frame.
-	Idr {
-		client: bool,
-	},
+	Idr,
 	/// The client lost the frames `first..=last`.
 	Invalidate(u32, u32),
 	/// A send slot is available, even if KWin has no further damage.
 	Sent,
-	/// One follow-up after damage stops lets Moonlight detect a missing final frame.
-	Idle,
 	/// Progressive static refinement repeat for native streams when spare bandwidth is available.
 	Refine,
-	/// ENet peer RTT estimate and smoothed RTT in milliseconds.
-	Rtt(Option<u32>, u32),
 	Path(u32, u32, bool),
 	/// End the stream.
 	Stop,
@@ -101,40 +89,33 @@ struct Submitted {
 pub(super) fn run(
 	output: &str,
 	ctx: VideoStreamContext,
-	destination: Destination,
+	destination: Native,
 	commands_tx: pw::channel::Sender<Command>,
 	commands_rx: pw::channel::Receiver<Command>,
 	stop: &ShutdownManager<SessionShutdownReason>,
 ) -> Result<(), String> {
-	// The send thread warms its FEC encoders while the encoder and the capture start.
 	let max_wire = ctx.configured_bitrate.max(ctx.bitrate);
-	let now = Instant::now();
-	let (rate_init, cursor, telemetry) = match &destination {
-		Destination::Native(n) => (
-			AdaptiveRate::new_native(max_wire, ctx.bitrate, ctx.fps, now),
-			n.cursor.clone(),
-			Some(n.telemetry.clone()),
-		),
-		Destination::Moonlight(..) => (AdaptiveRate::new(max_wire, ctx.bitrate, ctx.fps, now), None, None),
-	};
+	let rate_init = AdaptiveRate::new(max_wire, ctx.bitrate, ctx.fps, Instant::now());
+	let cursor = destination.cursor.clone();
+	let telemetry = destination.telemetry.clone();
 	let initial_bitrate = rate_init.encoder_bps();
 	let adaptive = Arc::new(Mutex::new(rate_init));
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
 	let sender = std::thread::Builder::new()
 		.name("video-send".to_string())
 		.spawn({
-			let (ctx, rate, stop) = (ctx.clone(), adaptive.clone(), stop.clone());
-			move || run_sender(frames_rx, destination, ctx, commands_tx, rate, stop)
+			let (rate, stop) = (adaptive.clone(), stop.clone());
+			move || run_sender(frames_rx, destination, commands_tx, rate, stop)
 		})
 		.map_err(|e| format!("Failed to start the send thread: {e}"))?;
 
-	let context = crate::gpu::video_context(encoder::codec(ctx.video_format))?;
-	let mut encoder = StreamEncoder::new(&context, &ctx, telemetry.is_some())?;
+	let context = crate::gpu::video_context(Codec::H265)?;
+	let mut encoder = StreamEncoder::new(&context, &ctx)?;
 	encoder.set_bitrate(initial_bitrate, false);
-	if let Some(t) = &telemetry {
-		t.sync_rate(lock_rate(&adaptive).snapshot());
-		t.encoder.store(u64::from(encoder.current_bitrate()), Ordering::Relaxed);
-	}
+	telemetry.sync_rate(lock_rate(&adaptive).snapshot());
+	telemetry
+		.encoder
+		.store(u64::from(encoder.current_bitrate()), Ordering::Relaxed);
 	let modifiers = encoder.modifiers()?;
 	let screencast = Screencast::start(output, cursor)?;
 	if screencast.size != (ctx.width, ctx.height) {
@@ -161,8 +142,7 @@ pub(super) fn run(
 	};
 	let result = capture::run(&screencast, ctx.fps, &modifiers, commands_rx, encoding);
 	drop(screencast);
-	// The encoding is gone, so the send thread ends after the frames it has, or at once if it
-	// still waits for the client.
+	// The encoding is gone, so the send thread ends after the frames it has.
 	let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 	let _ = sender.join();
 	result
@@ -180,7 +160,7 @@ struct Encoding {
 	/// Frames submitted but not sent yet.
 	in_flight: usize,
 	adaptive: Arc<Mutex<AdaptiveRate>>,
-	telemetry: Option<Arc<NativeTelemetry>>,
+	telemetry: Arc<NativeTelemetry>,
 	stop: ShutdownManager<SessionShutdownReason>,
 	/// Whether the client waits for a key or recovery frame that the full queue held back. The
 	/// next captured frame is that frame, and it isn't held back by the in-flight limit.
@@ -231,8 +211,9 @@ impl Encoding {
 
 	fn set_bitrate(&mut self, bps: u32, refine: bool) {
 		self.encoder.set_bitrate(bps, refine);
-		if !refine && let Some(t) = &self.telemetry {
-			t.encoder
+		if !refine {
+			self.telemetry
+				.encoder
 				.store(u64::from(self.encoder.current_bitrate()), Ordering::Relaxed);
 		}
 	}
@@ -256,11 +237,9 @@ impl capture::Handler for Encoding {
 	type Command = Command;
 
 	fn captured(&mut self, coalesced: bool) {
-		if let Some(t) = &self.telemetry {
-			t.captured.fetch_add(1, Ordering::Relaxed);
-			if coalesced {
-				t.coalesced.fetch_add(1, Ordering::Relaxed);
-			}
+		self.telemetry.captured.fetch_add(1, Ordering::Relaxed);
+		if coalesced {
+			self.telemetry.coalesced.fetch_add(1, Ordering::Relaxed);
 		}
 	}
 
@@ -323,14 +302,6 @@ impl capture::Handler for Encoding {
 		match command {
 			Command::Stop => return false,
 			Command::Sent => self.in_flight -= 1,
-			Command::Idle => {
-				if self.in_flight == 0 && !pending {
-					let now = Instant::now();
-					let bps = self.rate_ready(now).encoder_bps();
-					self.repeat(now, false, false, bps);
-				}
-				return true;
-			},
 			Command::Refine => {
 				if self.in_flight == 0 && !pending && !self.owes_frame {
 					let now = Instant::now();
@@ -345,16 +316,10 @@ impl capture::Handler for Encoding {
 				let mut rate = lock_rate(&self.adaptive);
 				rate.peer_fec = fec;
 				rate.report_path(rtt, queue, Instant::now());
-				if let Some(t) = &self.telemetry {
-					t.sync_rate(rate.snapshot());
-				}
+				self.telemetry.sync_rate(rate.snapshot());
 			},
-			Command::Rtt(sample, smoothed) => lock_rate(&self.adaptive).report_rtt(sample, smoothed, Instant::now()),
-			Command::Idr { client } => {
+			Command::Idr => {
 				tracing::debug!("IDR frame requested");
-				if client && self.submitted_count > 10 {
-					lock_rate(&self.adaptive).report_frame_loss(Instant::now());
-				}
 				self.encoder.request_idr();
 				self.owes_frame = true;
 			},
@@ -372,9 +337,7 @@ impl capture::Handler for Encoding {
 					rate.report_frame_loss(now);
 					rate.note_invalidation(now, false);
 				}
-				if let Some(t) = &self.telemetry {
-					t.invalidations.fetch_add(1, Ordering::Relaxed);
-				}
+				self.telemetry.invalidations.fetch_add(1, Ordering::Relaxed);
 				// When no reference from before the loss is left, the encoder makes the next frame
 				// a key frame itself.
 				self.encoder.invalidate_reference_frames(first);
@@ -384,7 +347,7 @@ impl capture::Handler for Encoding {
 		}
 		if self.owes_frame && !pending && self.submitted_count > 0 && self.in_flight < QUEUE_CAPACITY {
 			let now = Instant::now();
-			let cap = self.last_capture.filter(|_| self.telemetry.is_some());
+			let cap = self.last_capture;
 			let (normal, rfi) = {
 				let r = self.rate_ready(now);
 				let idle = cap.filter(|&t| now.saturating_duration_since(t) >= REFINE_START);
@@ -416,51 +379,28 @@ fn block_on<F: Future>(future: F) -> F::Output {
 	}
 }
 
-/// The send thread: waits for each frame's bitstream, packetizes it (with FEC, encrypted when the
-/// client asked), and sends it to the address of the client's video `PING`s.
+/// The send thread: waits for each frame's bitstream and paces QUIC datagrams to the client.
 fn run_sender(
 	frames: mpsc::Receiver<Submitted>,
-	destination: Destination,
-	ctx: VideoStreamContext,
+	native: Native,
 	commands: pw::channel::Sender<Command>,
 	adaptive: Arc<Mutex<AdaptiveRate>>,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
-	let (mut moonlight, native) = match destination {
-		Destination::Moonlight(keys, socket) => {
-			let mut packetizer = Packetizer::new(ctx.encrypt_video, keys);
-			packetizer.warm_up(ctx.fec_percentage, ctx.minimum_fec_packets);
-			(Some((socket, packetizer)), None)
-		},
-		Destination::Native(sender) => (None, Some(sender)),
-	};
 	let mut frame_number = 0u32;
-	let mut sequence_number = 0u32;
 	let mut epoch = None;
-	let mut next_rtp_ticks = 0u64;
-	let mut last_send_warn: Option<Instant> = None;
-	let mut pace_clock = Instant::now();
 	let mut stats = Stats::default();
 
-	let (mut refresh, mut static_refine) = (false, StaticRefine::new(Instant::now()));
+	let mut static_refine = StaticRefine::new(Instant::now());
 	loop {
-		let deadline = match &native {
-			Some(sender) => static_refine.deadline(frame_number.saturating_sub(sender.ack())),
-			None if refresh => Some(Instant::now() + Duration::from_millis(120)),
-			None => None,
-		};
+		let deadline = static_refine.deadline(frame_number.saturating_sub(native.ack()));
 		let frame = if let Some(at) = deadline {
 			match frames.recv_timeout(at.saturating_duration_since(Instant::now())) {
 				Ok(frame) => frame,
 				Err(mpsc::RecvTimeoutError::Timeout) => {
-					let cmd = match &native {
-						Some(s) => static_refine.on_timeout(s.ack(), frame_number, Instant::now()),
-						None => {
-							refresh = false;
-							Some(Command::Idle)
-						},
-					};
-					let _ = cmd.map(|c| commands.send(c));
+					if let Some(command) = static_refine.on_timeout(native.ack(), frame_number, Instant::now()) {
+						let _ = commands.send(command);
+					}
 					continue;
 				},
 				Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -470,7 +410,7 @@ fn run_sender(
 		} else {
 			break;
 		};
-		refresh = frame.arm_refresh;
+
 		let _slot = InFlightGuard(&commands);
 		let packet = match block_on(encoder::resolve(frame.future)) {
 			Ok(packet) => packet,
@@ -481,98 +421,46 @@ fn run_sender(
 				tracing::warn!("Failed to read back an encoded frame: {e}; requesting IDR");
 				frame_number += 1;
 				static_refine.await_recovery(Instant::now());
-				let _ = commands.send(Command::Idr { client: false });
+				let _ = commands.send(Command::Idr);
 				continue;
 			},
 		};
 		let encoded_at = Instant::now();
 
 		frame_number += 1;
-		if let Some(sender) = &native {
-			let t = &sender.telemetry;
-			t.encoded.fetch_add(1, Ordering::Relaxed);
-			t.payload.fetch_add(packet.data.len() as u64, Ordering::Relaxed);
-			if packet.key_frame {
-				t.keyframes.fetch_add(1, Ordering::Relaxed);
-			}
-			let base = if packet.key_frame { 0 } else { frame.base };
-			let picture = lumen_protocol::media::Picture {
-				id: frame_number,
-				base,
-				data: &packet.data,
-				sent_ms: epoch.get_or_insert(encoded_at).elapsed().as_millis() as u32,
-			};
-			sender.sent.store(frame_number, Ordering::Relaxed);
-			let sent_ok = match sender.transmit(picture, (frame.refine, frame.burst), &adaptive) {
-				Ok(()) => true,
-				Err(e) if e.kind() == std::io::ErrorKind::TimedOut => false,
-				Err(_) => {
-					let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
-					break;
-				},
-			};
-			if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
-			let now = Instant::now();
-			let pr = (lock_rate(&adaptive).pace_wait(now), sender.connection.rtt());
-			static_refine.on_frame(
-				(frame.refine, frame.arm_refresh),
-				(packet.data.len(), frame.budget),
-				sent_ok,
-				(base != frame_number - 1).then_some(frame_number),
-				pr,
-				(frame.captured_at, now),
-			);
-		} else if let Some((socket, packetizer)) = &mut moonlight {
-			// Clients take the RTP timestamp (90 kHz) as the frame's presentation time. A re-encoded
-			// frame is stamped when it is encoded, which can be later than a queued frame's capture.
-			let epoch = *epoch.get_or_insert(frame.captured_at);
-			let since_epoch = frame.captured_at.duration_since(epoch);
-			let rtp_ticks = ((since_epoch.as_micros() * 90_000 / 1_000_000) as u64).max(next_rtp_ticks);
-			next_rtp_ticks = rtp_ticks + 1;
-			// Capture-to-packetization latency in 100µs units, clamped before the cast.
-			let latency_100us =
-				(encoded_at.duration_since(frame.captured_at).as_micros() / 100).min(u16::MAX as u128) as u16;
-			let frame_type = if packet.key_frame {
-				FrameType::Key
-			} else if packet.recovery_frame {
-				FrameType::Recovery
-			} else {
-				FrameType::Predicted
-			};
-			// Drop just this frame rather than tearing down the session: the client sees a gap (the
-			// frame number was already consumed) and requests an IDR, which recovers the stream.
-			let Ok(shards) = packetizer.packetize(
-				&packet.data,
-				frame_type,
-				ctx.packet_size,
-				ctx.minimum_fec_packets,
-				ctx.fec_percentage,
-				frame_number,
-				&mut sequence_number,
-				rtp_ticks as u32,
-				latency_100us,
-			) else {
-				tracing::warn!("Failed to packetize encoded frame");
-				continue;
-			};
-
-			let Some(client) = socket.client(CLIENT_TIMEOUT, || stop.is_shutdown_triggered()) else {
-				if !stop.is_shutdown_triggered() {
-					tracing::error!("The client sent no video PING within {CLIENT_TIMEOUT:?}.");
-				}
+		let t = &native.telemetry;
+		t.encoded.fetch_add(1, Ordering::Relaxed);
+		t.payload.fetch_add(packet.data.len() as u64, Ordering::Relaxed);
+		if packet.key_frame {
+			t.keyframes.fetch_add(1, Ordering::Relaxed);
+		}
+		let base = if packet.key_frame { 0 } else { frame.base };
+		let picture = lumen_protocol::media::Picture {
+			id: frame_number,
+			base,
+			data: &packet.data,
+			sent_ms: epoch.get_or_insert(encoded_at).elapsed().as_millis() as u32,
+		};
+		native.sent.store(frame_number, Ordering::Relaxed);
+		let sent_ok = match native.transmit(picture, (frame.refine, frame.burst), &adaptive) {
+			Ok(()) => true,
+			Err(e) if e.kind() == std::io::ErrorKind::TimedOut => false,
+			Err(_) => {
 				let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 				break;
-			};
-			let wire = batch_wire_bytes(&shards, client);
-			let recovery = packet.key_frame || packet.recovery_frame;
-			let plan = lock_rate(&adaptive).on_frame_packetized(wire, recovery, Instant::now());
-			let failed_chunks =
-				socket.send_paced(&shards, client, plan, &mut pace_clock, || stop.is_shutdown_triggered());
-			if failed_chunks > 0 && last_send_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-				tracing::warn!("GSO send failed for {failed_chunks} chunk(s), sent per-shard instead");
-				last_send_warn = Some(Instant::now());
-			}
-		}
+			},
+		};
+		if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
+		let now = Instant::now();
+		let pr = (lock_rate(&adaptive).pace_wait(now), native.connection.rtt());
+		static_refine.on_frame(
+			(frame.refine, frame.arm_refresh),
+			(packet.data.len(), frame.budget),
+			sent_ok,
+			(base != frame_number - 1).then_some(frame_number),
+			pr,
+			(frame.captured_at, now),
+		);
 		let sent_at = Instant::now();
 		stats.record(
 			sent_at - frame.captured_at,
@@ -582,7 +470,7 @@ fn run_sender(
 			packet.key_frame,
 		);
 	}
-	if native.is_some() {
+	{
 		let (f, ratio) = lock_rate(&adaptive).fec_telemetry();
 		let ovh_pm = f.parity_wire.saturating_mul(1000).checked_div(f.data_wire).unwrap_or(0);
 		tracing::info!(
@@ -617,7 +505,7 @@ impl Native {
 			let mut rate = lock_rate(rate);
 			let used_burst = burst && rate.consume_idle_burst(picture.data.len(), now);
 			let stats = [path.sent_packets, path.lost_packets, path.congestion_events];
-			let (parity, bytes, plan) = rate.plan_native_frame(
+			let (parity, bytes, (bps, at)) = rate.plan_native_frame(
 				(picture.data_shards(mtu), picture.wire_size(mtu)),
 				|m| picture.wire_size_with_parity(mtu, m),
 				(recovery, refine || used_burst),
@@ -630,14 +518,13 @@ impl Native {
 				|| picture.id <= 30;
 			let burst = if tight { 4_800 } else { 8_400 };
 			self.telemetry.sync_rate(rate.snapshot());
-			let delay = plan
-				.filter(|_| bytes > 8_000)
-				.map_or(Duration::ZERO, |(_, at)| at.saturating_duration_since(now))
-				.min(Duration::from_millis(45));
-			// The first keyframe already has a bounded QUIC window and no earlier media to protect.
-			let pace = plan
-				.filter(|_| picture.id > 1)
-				.map(|(bps, _)| (if is_key { bps.max(1_000_000) } else { bps }, burst));
+			let delay = if bytes > 8_000 {
+				at.saturating_duration_since(now).min(Duration::from_millis(45))
+			} else {
+				Duration::ZERO
+			};
+			// The first keyframe has no earlier media to protect.
+			let pace = (picture.id > 1).then_some((if is_key { bps.max(1_000_000) } else { bps }, burst));
 			(parity, bytes, pace, delay)
 		};
 		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));

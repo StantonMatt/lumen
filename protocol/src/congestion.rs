@@ -25,6 +25,8 @@ impl ControllerFactory for Media {
 struct Window {
 	mtu: u16,
 	cwnd: u64,
+	last_ack: Instant,
+	probe_window: u64,
 	since: Instant,
 	acked: u64,
 	lost: u64,
@@ -42,6 +44,8 @@ impl Window {
 		Self {
 			mtu,
 			cwnd: INITIAL,
+			last_ack: now,
+			probe_window: 0,
 			since: now,
 			acked: 0,
 			lost: 0,
@@ -98,11 +102,28 @@ impl Window {
 }
 
 impl Controller for Window {
+	fn on_end_acks(&mut self, now: Instant, in_flight: u64, _: bool, _: Option<u64>) {
+		// A delayed ACK can reset PTO without freeing a datagram. Quinn bundles our
+		// reply with queued media, so let one packet through to restart the ACK clock.
+		let full = in_flight + u64::from(self.mtu);
+		if now.duration_since(self.last_ack) >= Duration::from_secs(1) && full >= self.cwnd {
+			self.probe_window = full + 1; // Quinn blocks at equality.
+		} else {
+			self.probe_window = self.probe_window.min(full + 1);
+		}
+		self.last_ack = now;
+	}
+
+	fn on_sent(&mut self, _: Instant, _: u64, _: u64) {
+		self.probe_window = 0;
+	}
+
 	fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, _: bool, _: &RttEstimator) {
 		self.delivered(now, bytes, now.duration_since(sent));
 	}
 
 	fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
+		self.probe_window = 0;
 		if persistent {
 			*self = Self::new(now, self.mtu);
 			self.cwnd = 4 * u64::from(self.mtu);
@@ -122,7 +143,7 @@ impl Controller for Window {
 	}
 
 	fn window(&self) -> u64 {
-		self.cwnd
+		self.cwnd.max(self.probe_window)
 	}
 
 	fn initial_window(&self) -> u64 {
@@ -166,6 +187,32 @@ mod tests {
 			}
 		}
 		assert!(w.window() > INITIAL);
+	}
+
+	#[test]
+	fn one_probe_on_the_first_ack_after_silence_with_a_full_window() {
+		let start = Instant::now();
+		let mut w = Window::new(start, 1200);
+		let full = INITIAL + 12_000;
+		for (ms, flight, probe) in [
+			(999, full, false),
+			(1999, INITIAL - 1201, false),
+			(2000, full, false),
+			(3000, full, true),
+			(3001, full, false),
+			(5000, INITIAL - 1200, true),
+		] {
+			let now = start + Duration::from_millis(ms);
+			w.on_end_acks(now, flight, false, Some(ms));
+			assert_eq!(w.window(), if probe { flight + 1201 } else { INITIAL });
+			if probe {
+				// Quinn can process a second ACK before it polls for a transmit.
+				w.on_end_acks(now, flight - 2400, false, Some(ms + 1));
+				assert_eq!(w.window(), INITIAL.max(flight - 2400 + 1201));
+			}
+			w.on_sent(now, 1200, ms);
+			assert_eq!(w.window(), INITIAL);
+		}
 	}
 
 	#[test]
