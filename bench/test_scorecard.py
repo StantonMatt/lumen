@@ -150,6 +150,8 @@ class Scorecard(unittest.TestCase):
             ("jitter_p95_ms", [(5, 7)] * 3, False),
             ("p95_ms", [(40, 42.1)] * 3, True),
             ("p99_ms", [(50, 55)] * 3, False),
+            ("jitter_p99_ms", [(50, 55)] * 3, False),
+            ("jitter_p99_ms", [(50, 55.1)] * 3, True),
             ("freeze_pct", [(1, 1.1)] * 3, False),
             ("settle_p95_ms", [(300, 311)] * 3, True),
         ]:
