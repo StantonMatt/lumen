@@ -56,6 +56,16 @@ $(BUILD)/pattern: pattern.c barcode.h $(PROTO_H) $(PROTO_C)
 	$(CC) $(CFLAGS) -I. -I"$(PROTO_DIR)" pattern.c $(PROTO_C) \
 	  $$(pkg-config --cflags --libs wayland-client) -lm -o $@
 
+# The supplemental viewer replay alone needs the matching Qt private headers.
+$(BUILD)/present-linux: present-linux.cpp ../linux/screen.cpp ../linux/screen.h ../linux/decoder.cpp ../linux/decoder.h \
+                       $(PROTO_DIR)/presentation-time-client-protocol.h $(PROTO_DIR)/presentation-time-protocol.c
+	$(CC) $(CFLAGS) -c $(PROTO_DIR)/presentation-time-protocol.c -o $(PROTO_DIR)/presentation.o
+	inc=$$(pkg-config --variable=includedir Qt6Gui); v=$$(pkg-config --modversion Qt6Gui); \
+	$(CXX) -O2 -Wall -Wextra -fPIC -std=c++20 -I../linux -I"$(PROTO_DIR)" \
+	    -I"$$inc/QtGui/$$v/QtGui" -I"$$inc/QtGui/$$v" -I"$$inc/QtCore/$$v" -I"$$inc/QtCore/$$v/QtCore" \
+	    present-linux.cpp ../linux/screen.cpp ../linux/decoder.cpp $(PROTO_DIR)/presentation.o \
+	    -Wl,--wrap=av_hwdevice_ctx_create $$(pkg-config --cflags --libs Qt6OpenGLWidgets wayland-client libavcodec libavutil) -o $@
+
 $(BUILD)/probe: probe.c barcode.h
 	@mkdir -p "$(BUILD)"
 	$(CC) $(CFLAGS) -I. probe.c \

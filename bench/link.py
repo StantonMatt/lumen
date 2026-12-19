@@ -84,7 +84,7 @@ def events(profile, seconds):
         for at, rate, slot, loss in events("starlink", seconds):
             yield at, {20: 6, 8: 2, 14: 4}[rate], slot, loss
         return
-    yield 0, {"starlink": 20, "wan25": 25}.get(profile, 100), 1, 0
+    yield 0, {"starlink": 20, "wan25": 25, "wan200": 200}.get(profile, 100), 1, 0
     if profile == "starlink":
         for t in range(0, seconds, 15):
             for offset, rate, slot, loss in [(5, 8, 1, 0), (10, 14, 1, 0),
@@ -105,7 +105,7 @@ def root(*args):
 def slot_spec(profile, slot=1):
     if profile == "lan":
         return ("slot", 1, 1, 1)
-    return ("slot", slot, max(5, slot), 19 if profile == "wan25" else 16)
+    return ("slot", slot, max(5, slot), 19 if profile in ("wan25", "wan200") else 16)
 
 
 def network(stack, profile="steady", replay_loss=None):
@@ -132,6 +132,9 @@ def network(stack, profile="steady", replay_loss=None):
                                   ("toclient", ("dist", 12, 8, 11), 23, REPLAY_LOSS if replay_loss is None else replay_loss)]:
         root("tc", "-n", router, "qdisc", "add", "dev", dev, "root", "handle", "2:",
              *netem_args(spec if replay else plain, loss if replay else None, seed))
+    if profile == "wan200":
+        root("tc", "-n", client, "qdisc", "add", "dev", "tailscale0", "root", "handle", "1:",
+             "tbf", "rate", "200mbit", "burst", "4096", "limit", "131072")
     return host, router, client
 
 
@@ -217,6 +220,10 @@ def stream(args, work, out, *, pattern_args=(), replay_loss=None, sample_all=Fal
         env.update(LANG="C.UTF-8", PATH="/usr/bin:/bin", HOME=str(Path.home()), WAYLAND_DISPLAY="link",
                    PIPEWIRE_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"])
 
+        if args.profile == "wan200":
+            env["LUMEN_LOG"] = "info,lumen::native=debug"
+            if "continuous" in pattern_args:
+                env["LUMEN_BENCH_UNITS"] = str(out / "units.bin")
         if sample_all:
             env["LUMEN_SAMPLE_ALL"] = "1"
 

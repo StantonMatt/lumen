@@ -24,6 +24,7 @@ SOURCES = ("src", "protocol/src", "protocol/examples/native.rs", "client/src", "
            "mac/App.swift", "mac/Link.swift", "mac/Media.swift", "mac/Lumen.h", "mac/build.sh",
            "Cargo.toml", "Cargo.lock", "protocol/Cargo.toml", "client/Cargo.toml",
            "bench/measure.py", "bench/scorecard.py", "bench/gates.py", "bench/link.py", "bench/run.py", "bench/present.swift",
+           "linux", "bench/present-linux.cpp", "bench/fast.py",
            "bench/probe.c", "bench/pattern.c", "bench/barcode.h", "bench/Makefile")
 AUDIO_SECONDS = 120
 SCROLL_LIMITS = {"steady": {"p99_ms": 50}, "starlink": {"p95_ms": 46, "p99_ms": 55, "freeze_pct": 1.05},

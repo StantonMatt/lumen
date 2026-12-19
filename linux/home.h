@@ -1,0 +1,102 @@
+#pragma once
+
+#include "vault.h"
+#include <QDateTime>
+#include <QDeadlineTimer>
+#include <QDialog>
+#include <QListWidget>
+#include <QProcess>
+#include <QSettings>
+#include <QTimer>
+
+extern "C" {
+#include "../mac/Lumen.h"
+}
+
+QString hint(int code);
+QString deviceId(const QString &token);
+QString issue(int code);
+QPixmap monitor();
+QPushButton *button(const QString &text, bool primary = false);
+
+class Request : public QObject {
+public:
+    using Handler = std::function<void(int, int, QByteArray)>;
+    Request(Pairing device, bool check, Handler callback, Vault *store = nullptr);
+    ~Request() override;
+    bool cancel() { return !decided.exchange(true); }
+private:
+    Handler handler;
+    Vault *vault;
+    QString token;
+    std::atomic_bool decided = false;
+    void *handle = nullptr;
+    static int32_t receiveEvent(void *, uint32_t, uint32_t, const uint8_t *, size_t);
+};
+
+class Approval : public QDialog {
+public:
+    Approval(QWidget *parent, Vault &vault, const QString &target);
+    ~Approval() override;
+    void reject() override;
+    qint64 remaining() const;
+    bool pending() const { return request != nullptr; }
+private:
+    void start();
+    void receive(int kind, int code, QByteArray payload);
+    void approve();
+    void stop();
+    void page(QString title, QString detail = {}, QString action = {}, QString scope = {}, bool warning = false);
+    Vault &vault;
+    const QString token, name;
+    std::unique_ptr<Request> request;
+    QProcess *ssh = nullptr;
+    QByteArray proof, confirmed;
+    bool reload = false, committing = false;
+    QDeadlineTimer deadline;
+    QTimer choice;
+};
+
+class Home : public QWidget {
+public:
+    Home();
+    ~Home() override;
+    std::function<void(Pairing)> start;
+    std::function<void()> cancel;
+    void open();
+    void finished(int reason = 0);
+    void connected(const QSize &size);
+    void outcome(QString summary, QDateTime end, bool lost);
+protected:
+    void closeEvent(QCloseEvent *) override;
+    void keyPressEvent(QKeyEvent *) override;
+private:
+    struct Status { int code; QDeadlineTimer expiry; };
+    void refresh();
+    void halt();
+    void inspect(const Pairing &device);
+    void render();
+    void activate(QString id);
+    void connectTo(QString id);
+    void pair(const QString &id);
+    void menu(const QString &id, QPoint position);
+    void forget(const QString &id);
+    void select();
+    void snapshot(const QString &text);
+    Vault vault;
+    QSettings settings;
+    QMap<QString, Pairing> paired;
+    QMap<QString, Status> statuses;
+    QMap<QString, int> errors;
+    QMap<QString, Request *> checks;
+    QList<QString> found;
+    QSet<QString> absent, failedForget;
+    QTimer timer;
+    QListWidget *list;
+    QWidget *banner = nullptr;
+    Approval *approval = nullptr;
+    QString selected, target, lost;
+    QString typed;
+    QDeadlineTimer typedUntil;
+    bool offline = false, locked = false;
+};

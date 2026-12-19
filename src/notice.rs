@@ -6,7 +6,7 @@ use zbus::{Proxy, connection::Builder, fdo::DBusProxy, zvariant::Value};
 
 pub(crate) async fn approve(name: &str, replacing: bool) -> bool {
 	let (reply, decision) = oneshot::channel();
-	let title = format!("{name} wants to connect");
+	let title = format!("Allow pairing with {name}?");
 	// If cancelled during Notify, finish reading the ID so we can still dismiss it.
 	tokio::spawn(async move {
 		if let Err(error) = prompt(title, replacing, reply).await {
@@ -39,9 +39,9 @@ async fn prompt(title: String, replacing: bool, mut reply: oneshot::Sender<bool>
 	}
 
 	let mut body =
-		String::from("This Mac will be able to view and control your desktop, hear audio and share clipboard text.");
+		String::from("This device will be able to view and control your desktop, hear audio and share clipboard text.");
 	if replacing {
-		body.push_str(" This will replace the currently paired Mac.");
+		body.push_str(" This replaces the paired device.");
 	}
 	let actions = vec!["deny", "Deny", "allow", "Allow"];
 	let hints = HashMap::from([("transient", Value::Bool(true))]);

@@ -1,0 +1,45 @@
+cmake_minimum_required(VERSION 3.22)
+project(Lumen LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets DBus Network OpenGLWidgets)
+add_library(home STATIC home.cpp pairing.cpp vault.cpp)
+target_link_libraries(home PUBLIC Qt6::Widgets Qt6::DBus Qt6::Network)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(Media REQUIRED IMPORTED_TARGET libavcodec libavutil libpipewire-0.3>=0.3.50 opus)
+set(rust_dir "${CMAKE_CURRENT_BINARY_DIR}/rust")
+set(client "${rust_dir}/release/liblumen_client.a")
+add_custom_target(client-build
+    COMMAND cargo build --locked --release -p lumen-client --features wayland --target-dir "${rust_dir}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    BYPRODUCTS "${client}"
+    VERBATIM)
+add_library(session STATIC link.cpp stream.cpp stream.h screen.cpp input.cpp)
+set_target_properties(session PROPERTIES AUTOMOC ON)
+target_link_libraries(session PUBLIC home Qt6::OpenGLWidgets PkgConfig::Media)
+add_executable(lumen-viewer main.cpp decoder.cpp audio.cpp)
+add_dependencies(lumen-viewer client-build)
+target_link_libraries(lumen-viewer PRIVATE session home "${client}" ${CMAKE_DL_LIBS})
+
+include(GNUInstallDirs)
+configure_file(org.lumen.client.desktop.in org.lumen.client.desktop @ONLY)
+install(TARGETS lumen-viewer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.lumen.client.desktop" DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_executable(viewer-tests tests.cpp)
+    target_link_libraries(viewer-tests PRIVATE session Qt6::Test)
+    add_test(NAME viewer-tests COMMAND xvfb-run -a -s "-screen 0 1440x932x24 -nolisten tcp -extension DRI3"
+        $<TARGET_FILE:viewer-tests> -platform xcb)
+    set_tests_properties(viewer-tests PROPERTIES TIMEOUT 30 ENVIRONMENT
+        "LIBGL_ALWAYS_SOFTWARE=1;DBUS_SYSTEM_BUS_ADDRESS=disabled:;DBUS_SESSION_BUS_ADDRESS=disabled:")
+    add_executable(vault-tests tests/vault.cpp)
+    target_link_libraries(vault-tests PRIVATE home)
+    add_test(NAME vault-tests COMMAND dbus-run-session
+        --config-file=${CMAKE_CURRENT_SOURCE_DIR}/tests/session.conf --
+        /usr/bin/python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/wallet.py $<TARGET_FILE:vault-tests>)
+    set_tests_properties(vault-tests PROPERTIES TIMEOUT 15)
+endif()

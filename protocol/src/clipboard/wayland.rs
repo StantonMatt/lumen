@@ -3,11 +3,12 @@
 use std::io::{self, ErrorKind};
 use std::os::fd::AsFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, unix::AsyncFd};
 use tokio::net::unix::pipe;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 use wayland_client::backend::WaylandError;
@@ -20,7 +21,7 @@ use wayland_protocols::ext::data_control::v1::client::{
 	ext_data_control_source_v1::{self as source, ExtDataControlSourceV1 as Source},
 };
 
-use lumen_protocol::clipboard::{LIMIT, read, write};
+use super::{LIMIT, read, write};
 const TIMEOUT: Duration = Duration::from_secs(2);
 const PLAIN: &str = "text/plain";
 const UTF8: &str = "text/plain;charset=utf-8";
@@ -61,6 +62,7 @@ struct Clipboard {
 	device: Option<Device>,
 	ready: bool,
 	finished: bool,
+	paste_synced: bool,
 	format: Format,
 	read: JoinSet<Option<String>>,
 	writes: JoinSet<()>,
@@ -132,6 +134,20 @@ impl Dispatch<wl_callback::WlCallback, Option<Applied>> for Clipboard {
 	}
 }
 
+// Wait for the compositor to announce the selection that preceded Ctrl+V.
+impl Dispatch<wl_callback::WlCallback, ()> for Clipboard {
+	fn event(
+		state: &mut Self,
+		_: &wl_callback::WlCallback,
+		_: wl_callback::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		state.paste_synced = true;
+	}
+}
+
 impl Dispatch<Offer, ()> for Clipboard {
 	fn event(state: &mut Self, _: &Offer, event: offer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
 		if let offer::Event::Offer { mime_type } = event {
@@ -190,15 +206,37 @@ impl Dispatch<Source, Arc<String>> for Clipboard {
 	}
 }
 
-pub(crate) async fn sync(conn: &quinn::Connection, applied: Applied) -> io::Result<()> {
-	let (mut output, mut input) = conn.accept_bi().await?;
+pub async fn host(conn: &quinn::Connection, applied: Applied) -> io::Result<()> {
+	let (output, mut input) = conn.accept_bi().await?;
 	if input.read_u8().await? != b'C' {
 		return Err(ErrorKind::InvalidData.into());
 	}
-	let (from_mac, incoming) = mpsc::channel(1);
-	let (outgoing, mut to_mac) = mpsc::channel::<String>(1);
+	exchange(conn, output, input, applied, None).await
+}
+
+pub struct Pastes<'a> {
+	pub requests: mpsc::Receiver<oneshot::Sender<bool>>,
+	pub copies: &'a AtomicU16,
+}
+
+pub async fn viewer(conn: &quinn::Connection, pastes: Pastes<'_>) -> io::Result<()> {
+	let (mut output, input) = conn.open_bi().await?;
+	output.write_all(b"C").await?;
+	exchange(conn, output, input, watch::channel(0).0, Some(pastes)).await
+}
+
+async fn exchange(
+	conn: &quinn::Connection,
+	mut output: quinn::SendStream,
+	mut input: quinn::RecvStream,
+	applied: Applied,
+	pastes: Option<Pastes<'_>>,
+) -> io::Result<()> {
+	let (from_peer, incoming) = mpsc::channel(1);
+	let (outgoing, mut to_peer) = mpsc::channel::<String>(1);
+	let stopped = output.stopped();
 	let send = async {
-		while let Some(text) = to_mac.recv().await {
+		while let Some(text) = to_peer.recv().await {
 			write(&mut output, text.as_bytes()).await?;
 		}
 		Ok(())
@@ -206,15 +244,16 @@ pub(crate) async fn sync(conn: &quinn::Connection, applied: Applied) -> io::Resu
 	let receive = async {
 		loop {
 			let text = read(&mut input).await?;
-			if conn.close_reason().is_some() || from_mac.send(text).await.is_err() {
+			if conn.close_reason().is_some() || from_peer.send(text).await.is_err() {
 				return Ok(());
 			}
 		}
 	};
 	tokio::select! {
+		_ = stopped, if pastes.is_some() => Ok(()),
 		res = send => res,
 		res = receive => res,
-		res = run(incoming, outgoing, applied) => res.map_err(io::Error::other),
+		res = run(incoming, outgoing, applied, pastes) => res.map_err(io::Error::other),
 	}
 }
 
@@ -223,6 +262,7 @@ async fn run(
 	mut from_client: mpsc::Receiver<String>,
 	to_client: mpsc::Sender<String>,
 	applied: Applied,
+	mut pastes: Option<Pastes<'_>>,
 ) -> Result<(), String> {
 	let conn = Connection::connect_to_env().map_err(|_| "cannot connect to Wayland")?;
 	let fd = AsyncFd::new(conn.as_fd()).map_err(|_| "cannot watch Wayland")?;
@@ -232,12 +272,20 @@ async fn run(
 	conn.display().sync(&qh, None);
 	let mut state = Clipboard::default();
 	let deadline = Instant::now() + TIMEOUT;
+	let mut paste: Option<oneshot::Sender<bool>> = None;
+	let mut valid = true;
 	loop {
 		queue
 			.dispatch_pending(&mut state)
 			.map_err(|_| "Wayland dispatch failed")?;
 		if state.finished {
 			return Err("Wayland clipboard unavailable".into());
+		}
+		if state.paste_synced
+			&& state.read.is_empty()
+			&& let Some(reply) = paste.take()
+		{
+			let _ = reply.send(valid);
 		}
 		queue.flush().map_err(|_| "Wayland flush failed")?;
 		let Some(guard) = queue.prepare_read() else { continue };
@@ -252,8 +300,17 @@ async fn run(
 					Err(_) => return Err("Wayland read failed".into()),
 				}
 			},
+			Some(reply) = async { pastes.as_mut().unwrap().requests.recv().await },
+				if pastes.is_some() && state.ready && paste.is_none() => {
+				paste = Some(reply);
+				state.paste_synced = false;
+				conn.display().sync(&qh, ());
+			},
 			next = from_client.recv(), if state.ready => {
 				let Some(text) = next else { return Ok(()) };
+				// A viewer copy in progress takes precedence over a delayed host write.
+				if pastes.is_some() && !state.read.is_empty() { continue }
+				valid = true;
 				state.read = JoinSet::new();
 				let source = state.manager.as_ref().unwrap().create_data_source(&qh, Arc::new(text));
 				for mime in [UTF8, PLAIN, OUR_COPY] {
@@ -262,11 +319,12 @@ async fn run(
 				state.device.as_ref().unwrap().set_selection(Some(&source));
 				conn.display().sync(&qh, Some(applied.clone()));
 			},
-			Some(Ok(Some(text))) = state.read.join_next() => {
-				// Both ends mark their own writes. Equal text can be a deliberate
-				// copy after an excluded selection replaced the remote clipboard.
-				if !text.is_empty() && text.len() <= LIMIT && !text.contains('\0') {
-					let _ = to_client.try_send(text);
+			Some(result) = state.read.join_next() => {
+				valid = result.ok().flatten().is_some_and(|text| {
+					!text.is_empty() && text.len() <= LIMIT && !text.contains('\0') && to_client.try_send(text).is_ok()
+				});
+				if valid && let Some(viewer) = &pastes {
+					viewer.copies.fetch_add(1, Ordering::Relaxed);
 				}
 			},
 			Some(_) = state.writes.join_next() => {},

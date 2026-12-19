@@ -302,7 +302,7 @@ def compile_side(repo, directory, build):
     return args, stamp, manifest
 
 
-def measure(directory, mac, base, goals):
+def prepare(directory, base, goals):
     directory.mkdir(parents=True, exist_ok=True)
     prior = json.loads((base / CARD).read_text())
     check_build(prior["build"], fingerprint(base))
@@ -380,6 +380,14 @@ def measure(directory, mac, base, goals):
                     (out / name).unlink(missing_ok=True)
         return outputs
 
+    return SimpleNamespace(stamps=stamps, audio=audio, goals=goals, capture_pair=capture_pair,
+                           publish=publish, order=order, lock=lock)
+
+
+def measure(directory, mac, base, goals):
+    lab = prepare(directory, base, goals)
+    stamps, audio, goals = lab.stamps, lab.audio, lab.goals
+    capture_pair, publish, order = lab.capture_pair, lab.publish, lab.order
     # Keep Linux collection independent of the Mac's availability.
     for p, w in JOBS:
         for i in range(3):

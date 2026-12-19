@@ -172,6 +172,9 @@ static bool open_csv(const char *path) {
 static int native_probe(void) {
     if (decoder_setup()) return 1;
     fprintf(stderr, "start_ns=%llu\n", (unsigned long long)monotonic_ns());
+    const char *path = getenv("LUMEN_BENCH_UNITS");
+    FILE *units = path ? fopen(path, "wb") : NULL;
+    if (path && !units) { perror("units"); return 1; }
     int status = 0;
     for (;;) {
         uint32_t header[2];
@@ -185,12 +188,21 @@ static int native_probe(void) {
             break;
         }
         uint64_t before = g_dec.frames_dec;
-        decode_packet((int)length, ntohl(header[1]), monotonic_ns());
+        uint64_t received = monotonic_ns();
+        decode_packet((int)length, ntohl(header[1]), received);
         if (putchar(g_dec.frames_dec != before) == EOF || fflush(stdout)) {
             status = 1;
             break;
         }
+        // Only the supplemental fast link replays the same synthetic access units on both GPUs.
+        if (units && (fwrite(&received, sizeof(received), 1, units) != 1 ||
+                      fwrite(header, sizeof(header), 1, units) != 1 ||
+                      fwrite(g_dec.pkt_buf, 1, length, units) != length)) {
+            status = 1;
+            break;
+        }
     }
+    if (units && fclose(units)) status = 1;
     if (!g_dec.frames_dec) status = 1;
     decoder_cleanup();
     if (g_dec.csv && fclose(g_dec.csv)) status = 1;

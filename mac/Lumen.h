@@ -36,7 +36,9 @@ void *lumen_check(const char *address, const uint8_t *credentials, size_t length
 // b = pressed; c = 1 with a = 58 sets Caps Lock to b), 4 scroll (a vertical, b horizontal, signed 120/detent,
 // positive up/right, c = (int32_t)((uint32_t)x << 16 | (uint32_t)y)), 5 release all, 6 shortcut (a evdev C/X/V/A/Z, b = shift),
 // 7 clipboard (UTF-8 data up to 64 KiB), 8 decoded (a = frame number,
-// b 0 success or 1 decoder error). Empty data for other kinds.
+// b 0 success or 1 decoder error). Wayland builds use kind 9 to begin native
+// clipboard sync once the first frame is displayed, in place of 7 and event 6.
+// Empty data for other kinds.
 // Serialize kinds 1-7 on one thread.
 // If kind 7 fails, skip its paste shortcut. Only accepted copies count.
 // Nonblocking. Returns zero on success, negative if disconnected or invalid.

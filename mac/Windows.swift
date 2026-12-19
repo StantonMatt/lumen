@@ -190,7 +190,7 @@ extension App {
         let top = title.frame.minY - 22
         label("Click Allow on the desktop or use this Mac’s SSH access.",
               y: top, size: 12, color: .secondaryLabelColor)
-        let scope = replacing ? "This Mac will replace the paired Mac and gain control, audio and clipboard access."
+        let scope = replacing ? "This Mac will replace the paired device and gain control, audio and clipboard access."
                               : "This Mac can view and control the desktop, hear audio and sync clipboard text."
         let line = label(scope, y: top - 37, size: 12, color: replacing ? .systemRed : .secondaryLabelColor)
         line.usesSingleLineMode = false

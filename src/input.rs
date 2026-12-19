@@ -54,7 +54,7 @@ fn caps_toggle(reported: Option<u32>, client: bool) -> bool {
 fn shortcut(held: &[u32], code: u16, shifted: u16, terminal: impl FnOnce() -> bool) -> Vec<u32> {
 	let shift = match (code, shifted) {
 		(30 | 44 | 45, 0) => false, // A, Z, X
-		(44, 1) => true,            // Shift-Z
+		(44 | 47, 1) => true,       // Shift-Z, Shift-V
 		(46 | 47, 0) => terminal(), // C, V
 		_ => return vec![],
 	};
@@ -317,7 +317,11 @@ mod tests {
 		for key in [46, 47] {
 			assert_eq!(shortcut(&[], key, 0, || false), [29, key.into()]);
 			assert_eq!(shortcut(&[], key, 0, || true), [29, 42, key.into()]);
-			assert!(shortcut(&[], key, 1, || false).is_empty());
+			if key == 47 {
+				assert_eq!(shortcut(&[], key, 1, || false), [29, 42, 47]);
+			} else {
+				assert!(shortcut(&[], key, 1, || false).is_empty());
+			}
 		}
 		for key in [30, 44, 45] {
 			assert_eq!(shortcut(&[], key, 0, || true), [29, key.into()]);

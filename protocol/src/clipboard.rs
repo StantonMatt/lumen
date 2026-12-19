@@ -2,6 +2,9 @@
 use std::io::{self, ErrorKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub mod wayland;
+
 pub const LIMIT: usize = 64 * 1024;
 
 pub async fn write(stream: &mut quinn::SendStream, text: &[u8]) -> io::Result<()> {

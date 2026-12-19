@@ -2,7 +2,6 @@
 #![allow(clippy::result_unit_err)]
 
 mod capture;
-mod clipboard;
 mod config;
 mod enrollment;
 mod gpu;
@@ -24,8 +23,8 @@ use crate::config::Config;
 use crate::session::manager::Desktop;
 
 const USAGE: &str = "Usage: lumen [--config <path>]   run the host (default config: ~/.config/lumen/config.toml)
-       lumen pair                 approve a waiting Mac from a terminal
-       lumen unpair               revoke the paired Mac";
+       lumen pair                 approve a waiting device from a terminal
+       lumen unpair               revoke the paired device";
 
 /// Reasons for initiating a global shutdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

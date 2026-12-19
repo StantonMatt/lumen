@@ -95,6 +95,28 @@ class LinkMetrics(unittest.TestCase):
                 scores.append([f["metrics"]["vmaf"] for f in frames])
             self.assertEqual(scores[0], scores[1][::-1])
 
+    def test_wayland_replay_requires_matching_arrivals_and_counts_first_visible_update(self):
+        from fast import shown
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "pattern.csv").write_text("seq,commit_ns\n1,1000000000\n2,1040000000\n")
+            frames = "frame_num,rx_done_ns,bc_seq,bc_ok,bc_commit_ns\n"
+            rows = []
+            for n, seq in enumerate((1, 1, 1, 2)):
+                at = 1010000000 + n * 16000000
+                frames += f"{n},{at},{seq},1,{1000000000 + (seq-1)*40000000}\n"
+                rows.append(dict(frame_num=str(n), rx_done_ns=at, submitted_ns=at,
+                                 decode_done_ns=at+1000000, presented_ns=at+8000000 if n else 0))
+            (folder / "frames.csv").write_text(frames)
+            run = dict(start_ns=10**9, seconds=1)
+            result = shown(folder, run, rows)
+            self.assertEqual(result["presented_fps"], 2)
+            self.assertEqual(result["p99_ms"], 34)
+            for bad in (rows[:-1], [dict(rows[0], rx_done_ns=0), *rows[1:]],
+                        [dict(rows[0], submitted_ns=1001000000), *rows[1:]]):
+                with self.assertRaises(ValueError):
+                    shown(folder, run, bad)
+
     def test_replay_profile_and_auto_kbps(self):
         evs = list(replay_events(60))
         self.assertEqual(evs, list(replay_events(60)))

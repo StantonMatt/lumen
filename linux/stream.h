@@ -1,0 +1,79 @@
+#pragma once
+
+#include "audio.h"
+#include "decoder.h"
+#include "home.h"
+#include "input.h"
+#include "screen.h"
+#include <QLabel>
+#include <QElapsedTimer>
+#include <QMenu>
+#include <QThread>
+#include <QToolButton>
+
+// Scope queued network, audio and decoder events to one authenticated connection.
+class Link : public QObject {
+public:
+    using Handler = std::function<void(int, uint32_t, QByteArray, std::shared_ptr<AVFrame>)>;
+    Link(const Pairing &device, Handler callback);
+    ~Link() override;
+    bool send(int kind, int a = 0, int b = 0, int c = 0, const QByteArray &data = {});
+    void sound();
+    std::unique_ptr<Audio> audio;
+private:
+    static int32_t receive(void *, uint32_t, uint32_t, const uint8_t *, size_t);
+    void post(int kind, uint32_t seq, QByteArray data = {}, std::shared_ptr<AVFrame> image = {});
+    Handler handler;
+    void *handle = nullptr;
+    QThread worker;
+    QObject *queue;
+    std::unique_ptr<Decoder> decoder;
+    std::atomic_int inFlight = 0;
+    std::atomic_bool ended = false;
+};
+
+class Stream : public QWidget {
+    Q_OBJECT
+public:
+    explicit Stream(Home &home);
+    ~Stream() override;
+protected:
+    bool eventFilter(QObject *, QEvent *) override;
+    void closeEvent(QCloseEvent *) override;
+    void resizeEvent(QResizeEvent *) override;
+private slots:
+    void sleep(bool preparing);
+private:
+    void begin(Pairing device);
+    void attempt();
+    void stop();
+    void finish(int reason = 0, bool quit = false);
+    void receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AVFrame> frame);
+    void recover();
+    void resume();
+    void overlay();
+    void notice(const QString &text);
+    void toggle();
+    void showBar();
+    void quality(uint32_t value);
+    void disable(int feature);
+    QString warning() const;
+    void cursor(const QByteArray &data);
+
+    Home &home;
+    Screen *screen;
+    QWidget *bar, *shade;
+    QMenu *menu;
+    QAction *full;
+    QLabel *status, *title, *detail, *toast;
+    QTimer retry, grace, deadline, tick, watchdog, hideMenu, hideToast;
+    Pairing device;
+    std::unique_ptr<Link> link;
+    std::unique_ptr<Input> input;
+    QDateTime started, dropped;
+    QElapsedTimer elapsed, pendingBand, sample;
+    int attempts = 0, drops = 0, failure = 2, frames = 0, band = -1, nextBand = -1;
+    bool suspended = false, waking = false;
+    QSet<int> disabled;
+    QSettings settings;
+};
