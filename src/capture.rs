@@ -377,6 +377,7 @@ impl Drop for Screencast {
 
 /// A dequeued DMA-BUF, valid until returned to PipeWire or removed by the stream.
 pub struct Buffer {
+	pub damage: Option<Vec<[u32; 4]>>,
 	/// Tells the stream's buffers apart for as long as the stream has them.
 	raw: *mut pw::sys::pw_buffer,
 	pub captured_at: Instant,
@@ -593,16 +594,22 @@ pub fn run<H: Handler + 'static>(
 					)],
 				});
 				let mut params = vec![Pod::from_bytes(&buffers).expect("serialized above")];
-				let cursor;
-				if metadata {
-					cursor = serialize(Object {
+				let meta = |kind, size| {
+					serialize(Object {
 						type_: SpaTypes::ObjectParamMeta.as_raw(),
 						id: ParamType::Meta.as_raw(),
 						properties: vec![
-							Property::new(sys::SPA_PARAM_META_type, Value::Id(Id(sys::SPA_META_Cursor))),
-							Property::new(sys::SPA_PARAM_META_size, Value::Int(CURSOR_BYTES as i32)),
+							Property::new(sys::SPA_PARAM_META_type, Value::Id(Id(kind))),
+							Property::new(sys::SPA_PARAM_META_size, size),
 						],
-					});
+					})
+				};
+				let bytes = size_of::<[sys::spa_meta_region; 16]>() as i32;
+				let damage = meta(sys::SPA_META_VideoDamage, Value::Int(bytes));
+				params.push(Pod::from_bytes(&damage).expect("serialized above"));
+				let cursor;
+				if metadata {
+					cursor = meta(sys::SPA_META_Cursor, Value::Int(CURSOR_BYTES as i32));
 					params.push(Pod::from_bytes(&cursor).expect("serialized above"));
 				}
 				if let Err(e) = stream.update_params(&mut params) {
@@ -644,7 +651,14 @@ pub fn run<H: Handler + 'static>(
 						let data = unsafe { std::slice::from_raw_parts(m.data.cast(), m.size as usize) };
 						update_cursor(data, tx, &mut hidden);
 					}
-					if let Some(buffer) = unsafe { dmabuf(raw, format) } {
+					if let Some(mut buffer) = unsafe { dmabuf(raw, format) } {
+						if let Some(old) = &mut c.pending {
+							// The newest image also contains the changes we never submitted.
+							buffer.damage = old.damage.take().zip(buffer.damage).and_then(|(mut a, b)| {
+								a.extend(b);
+								(a.len() <= 256).then_some(a)
+							});
+						}
 						let coalesced = c.pending.is_some();
 						c.handler.captured(coalesced);
 						c.release(stream);
@@ -718,6 +732,27 @@ pub fn run<H: Handler + 'static>(
 	}
 }
 
+/// PipeWire must own the metadata until the last region has been read.
+unsafe fn damage(meta: Option<&sys::spa_meta>, size: Rectangle) -> Option<Vec<[u32; 4]>> {
+	let stride = size_of::<sys::spa_meta_region>() as u32;
+	let m = meta.filter(|m| !m.data.is_null() && m.size <= 256 * stride && m.size.is_multiple_of(stride))?;
+	let mut rects = Vec::new();
+	for i in 0..(m.size / stride) as usize {
+		// SAFETY: each integer-only region fits in the dequeued metadata, even if unaligned.
+		let r = unsafe { m.data.cast::<sys::spa_meta_region>().add(i).read_unaligned() }.region;
+		let (x, y, w, h) = (r.position.x as u32, r.position.y as u32, r.size.width, r.size.height);
+		if w == 0 || h == 0 {
+			break;
+		}
+		let (right, bottom) = (x.checked_add(w)?, y.checked_add(h)?);
+		if right > size.width || bottom > size.height {
+			return None;
+		}
+		rects.push([x, y, right, bottom]);
+	}
+	(!rects.is_empty()).then_some(rects)
+}
+
 /// The DMA-BUF of a dequeued buffer, or `None` if it isn't a whole one: buffers without data, a
 /// corrupted or empty frame, or planes that aren't DMA-BUFs of the same fd.
 ///
@@ -753,7 +788,9 @@ unsafe fn dmabuf(buffer: *mut pw::sys::pw_buffer, format: &VideoInfoRaw) -> Opti
 		skip("empty");
 		return None;
 	}
+	let meta = unsafe { sys::spa_buffer_find_meta(spa_buffer, sys::SPA_META_VideoDamage).as_ref() };
 	Some(Buffer {
+		damage: unsafe { damage(meta, format.size()) },
 		raw: buffer,
 		captured_at: Instant::now(),
 		fd: first.fd as RawFd,
@@ -772,6 +809,26 @@ unsafe fn dmabuf(buffer: *mut pw::sys::pw_buffer, format: &VideoInfoRaw) -> Opti
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn damage_requires_complete_in_bounds_regions() {
+		let size = Rectangle { width: 100, height: 80 };
+		assert_eq!(unsafe { damage(None, size) }, None);
+		let read = |mut words: [u32; 8], bytes| {
+			let m = sys::spa_meta {
+				type_: sys::SPA_META_VideoDamage,
+				size: bytes,
+				data: words.as_mut_ptr().cast(),
+			};
+			// SAFETY: two initialized regions live through the call.
+			unsafe { damage(Some(&m), size) }
+		};
+		assert_eq!(read([98, 60, 2, 20, 0, 0, 0, 0], 32), Some(vec![[98, 60, 100, 80]]));
+		assert_eq!(read([0; 8], 32), None);
+		assert_eq!(read([1; 8], 31), None);
+		assert_eq!(read([1, 1, 1, 1, 99, 0, 2, 3], 32), None);
+		assert_eq!(read([u32::MAX, 0, 1, 1, 0, 0, 0, 0], 32), None);
+	}
 
 	#[test]
 	fn cursor_updates() {

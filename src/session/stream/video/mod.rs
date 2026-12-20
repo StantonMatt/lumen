@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
@@ -72,6 +73,7 @@ impl VideoStreamHandle {
 /// Session-local counters shared by the capture, sender and logging tasks.
 #[derive(Default)]
 pub(crate) struct NativeTelemetry {
+	priority: tokio::sync::watch::Sender<Priority>,
 	pub captured: AtomicU64,
 	pub coalesced: AtomicU64,
 	pub encoded: AtomicU64,
@@ -87,7 +89,104 @@ pub(crate) struct NativeTelemetry {
 	pub queue_ms: AtomicU64,
 }
 
+// Only one optional picture may be in flight. Serialize cancellation with
+// admission of the first picture that would depend on it.
+#[derive(Default)]
+struct Priority {
+	received: Option<Instant>,
+	dispatched: Option<Instant>,
+	until: Option<Instant>,
+	quiet: Option<Instant>,
+	paused: Duration,
+	bonus_after: Option<Instant>,
+	optional: u32,
+	committed: bool,
+	retired: u32,
+	exceptions: u64,
+}
+
+impl Priority {
+	// A cancelled or deferred optional could have occupied the sender until its timeout.
+	const BONUS_DELAY: Duration = Duration::from_millis(280);
+	fn receive(&mut self, now: Instant) {
+		self.paused = self.pause(now);
+		(self.received, self.dispatched, self.until) = (Some(now), None, None);
+		if self.optional != 0 && self.optional != self.retired {
+			if self.committed {
+				self.exceptions += 1;
+				tracing::debug!(id = self.optional, count = self.exceptions, "Committed dependency");
+			} else {
+				self.retired = self.optional;
+				self.bonus_after = Some(now + Self::BONUS_DELAY);
+			}
+		}
+	}
+
+	fn pause(&self, now: Instant) -> Duration {
+		let end = self.until.unwrap_or(now).min(now);
+		self.paused + end.saturating_duration_since(self.received.unwrap_or(end))
+	}
+
+	fn blocked(&self, now: Instant) -> bool {
+		self.received.is_some() && self.until.is_none_or(|end| now < end)
+	}
+
+	fn defer(&mut self, issued: Instant) -> bool {
+		if self.blocked(issued) {
+			self.bonus_after = Some(Instant::now() + Self::BONUS_DELAY);
+			return true;
+		}
+		false
+	}
+
+	fn admit(&mut self, id: u32, optional: bool, at: Instant) -> bool {
+		if optional && self.defer(at) {
+			return false;
+		}
+		self.committed = !optional;
+		if optional {
+			self.optional = id;
+		}
+		true
+	}
+
+	fn finish_optional(&mut self, skipped: bool) {
+		if !skipped && self.retired == self.optional {
+			self.retired = 0;
+		}
+		self.optional = 0;
+	}
+
+	fn response(&mut self, cap: Instant, small: bool, now: Instant) {
+		if self.dispatched.is_some_and(|t| cap >= t) && self.blocked(now) {
+			self.dispatched = None;
+			self.quiet = self.received.filter(|_| small).map(|t| t + Duration::from_millis(200));
+			self.until = Some(self.quiet.unwrap_or(now).max(now));
+		} else if !small && self.dispatched.is_none() && self.blocked(now) && self.until.is_some() {
+			self.quiet = None;
+			self.until = Some(now);
+		}
+	}
+}
+
+pub(crate) struct Dispatch<'a>(&'a NativeTelemetry);
+
+impl Drop for Dispatch<'_> {
+	fn drop(&mut self) {
+		self.0.priority.send_modify(|p| {
+			let now = Instant::now();
+			p.dispatched = Some(now);
+			p.until = Some(now + Duration::from_millis(250));
+		});
+	}
+}
+
 impl NativeTelemetry {
+	pub fn input(&self) -> Dispatch<'_> {
+		self.priority.send_modify(|p| p.receive(Instant::now()));
+		Dispatch(self)
+	}
+
 	pub fn counts(&self) -> [u64; 8] {
 		[
 			&self.captured,
@@ -150,6 +249,69 @@ pub(crate) fn start(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn dispatch_ignores_stale_buffers_and_expires_without_damage() {
+		let (t, ms) = (NativeTelemetry::default(), Duration::from_millis);
+		let pending = t.input();
+		let before = Instant::now();
+		assert!(t.priority.borrow().blocked(before));
+		drop(pending);
+		let first = t.priority.borrow().dispatched.unwrap();
+		drop(t.input());
+		t.priority.send_modify(|p| {
+			let at = p.dispatched.unwrap();
+			p.response(first - ms(1), false, at);
+			assert!(p.blocked(at + ms(249)));
+			assert!(!p.blocked(at + ms(250)));
+			assert!(!p.admit(8, true, before));
+			assert!(p.admit(8, true, at + ms(250)));
+		});
+	}
+
+	#[test]
+	fn small_response_blocks_repeats_and_bonus_but_large_replacement_releases_them() {
+		let (now, ms) = (Instant::now(), Duration::from_millis);
+		for small in [true, false] {
+			let mut p = Priority::default();
+			p.receive(now);
+			p.dispatched = Some(now + ms(1));
+			p.response(now + ms(3), small, now + ms(20));
+			assert_eq!(p.blocked(now + ms(199)), small);
+			assert!(!p.blocked(now + ms(200)));
+			assert_eq!(p.quiet.is_some(), small);
+			p.response(now + ms(90), true, now + ms(100));
+			assert_eq!(p.blocked(now + ms(110)), small);
+			p.response(now + ms(120), false, now + ms(130));
+			assert!(!p.blocked(now + ms(131)) && p.quiet.is_none());
+		}
+	}
+
+	#[tokio::test]
+	async fn dependency_commit_and_input_choose_one_winner() {
+		let t = NativeTelemetry::default();
+		let mut updates = t.priority.subscribe();
+		let at = Instant::now();
+		t.priority.send_modify(|p| assert!(p.admit(7, true, at)));
+		drop(t.input());
+		let retired = updates.wait_for(|p| p.retired == 7);
+		let p = tokio::time::timeout(Duration::from_secs(1), retired)
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(p.bonus_after.is_some() && p.exceptions == 0);
+		drop(p);
+		t.priority.send_modify(|p| {
+			p.finish_optional(true);
+			let later = p.until.unwrap();
+			assert!(p.admit(8, true, later));
+			assert!(p.admit(9, false, later));
+			p.receive(later);
+			assert_eq!((p.retired, p.exceptions), (7, 1));
+			p.finish_optional(false);
+			assert_eq!((p.optional, p.retired), (0, 7));
+		});
+	}
 
 	#[test]
 	fn reference_frames_hold_the_invalidation_window() {
