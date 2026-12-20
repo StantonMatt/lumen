@@ -92,8 +92,8 @@ extension App {
         stream.setFrameAutosaveName("Stream")
         NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .keyUp]) { [weak self] event in
             guard let self, stream.isKeyWindow, NSApp.isActive, let input = screen.input else { return event }
-            return input.key(event.type, event.keyCode, event.modifierFlags,
-                             repeatKey: event.type == .keyDown && event.isARepeat) ? nil : event
+            return screen.interact(input: true) { input.key(event.type, event.keyCode, event.modifierFlags,
+                             repeatKey: event.type == .keyDown && event.isARepeat) } ? nil : event
         }
     }
 

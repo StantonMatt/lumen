@@ -126,6 +126,7 @@ impl Stats {
 }
 
 pub struct Playout {
+	last_original: Option<(f64, f64)>,
 	decoder: opus::Decoder,
 	slots: Box<[Option<Arrival>; SLOTS]>,
 	next: u16,
@@ -151,6 +152,7 @@ impl Playout {
 		let mut pcm = Vec::with_capacity(8 * FRAME);
 		pcm.extend([0.0; 2]);
 		Some(Self {
+			last_original: None,
 			decoder: opus::Decoder::new(48_000, opus::Channels::Stereo).ok()?,
 			slots: Box::new([None; SLOTS]),
 			next: 0,
@@ -241,6 +243,7 @@ impl Playout {
 
 	/// Drop decoded audio and interpolation history: nothing decoded before a restart or pause plays after it.
 	fn clear(&mut self) {
+		self.last_original = None;
 		self.pcm.clear();
 		self.pcm.extend([0.0; 2]);
 		self.pos = 1.0;
@@ -313,6 +316,16 @@ impl Playout {
 		}
 	}
 
+	/// Only original packets give a useful arrival time. A redundant copy arrived later.
+	pub fn audible_delay(&self, left: &[f32], right: &[f32]) -> Option<f64> {
+		let (at, delay) = self.last_original?;
+		(self.playing
+			&& !self.concealing
+			&& self.stats.last - at < 0.05
+			&& left.iter().chain(right).any(|v| v.abs() > 0.0001))
+		.then_some(delay)
+	}
+
 	/// Decode or conceal the frame of `next`, for output at `at`.
 	fn produce(&mut self, at: f64) {
 		let mut pcm = [0f32; 2 * FRAME];
@@ -348,7 +361,11 @@ impl Playout {
 				break self.conceal(None, &mut pcm);
 			}
 			let ahead = (self.pcm.len() / 2) as f64 - self.pos;
-			let delay = ((at + ahead / RATE - packet.at) * 1000.0) as usize;
+			let seconds = at + ahead / RATE - packet.at;
+			if !packet.copy {
+				self.last_original = Some((at, seconds));
+			}
+			let delay = (seconds * 1000.0) as usize;
 			self.stats.delay[delay.min(BINS - 1)] += 1;
 			self.stats.played += 1;
 			self.stats.repaired += u64::from(packet.copy);
@@ -492,6 +509,20 @@ mod tests {
 			s.resyncs,
 			s.errors,
 		]
+	}
+
+	#[test]
+	fn timing_requires_recent_audible_playout() {
+		let (mut player, _) = run(&packets(0, 100, true), RATE, |_| Some(0.02));
+		let (mut left, mut right) = ([0.0; FRAME], [0.0; FRAME]);
+		assert_eq!(player.audible_delay(&left, &right), None);
+		let now = player.stats.last;
+		player.render([], &mut left, &mut right, now + 0.01);
+		assert!((0.01..0.1).contains(&player.audible_delay(&left, &right).unwrap()));
+		for n in 2..20 {
+			player.render([], &mut left, &mut right, now + n as f64 * PACKET_S);
+		}
+		assert_eq!(player.audible_delay(&left, &right), None);
 	}
 
 	#[test]

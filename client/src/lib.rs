@@ -125,6 +125,7 @@ pub struct Session {
 
 /// The worker queues received audio. Only the output device's render thread plays it.
 struct Output {
+	timing: AtomicU64,
 	epoch: Instant,
 	/// Packets the worker received, and those it could not queue.
 	arrived: AtomicU64,
@@ -136,6 +137,7 @@ impl Output {
 	fn new(queued: Packets<Arrival>) -> Self {
 		Self {
 			epoch: Instant::now(),
+			timing: AtomicU64::new(0),
 			arrived: AtomicU64::new(0),
 			dropped: AtomicU64::new(0),
 			state: Mutex::new((queued, None)),
@@ -399,11 +401,31 @@ pub unsafe extern "C" fn lumen_audio(session: *mut Session, frames: u32, left: *
 		&& let Ok(mut state) = audio.state.try_lock()
 		&& let (packets, Some(playout)) = &mut *state
 	{
-		playout.render(packets.try_iter(), left, right, audio.epoch.elapsed().as_secs_f64());
+		let elapsed = audio.epoch.elapsed();
+		playout.render(packets.try_iter(), left, right, elapsed.as_secs_f64());
+		if cfg!(target_os = "macos") {
+			let sample = playout.audible_delay(left, right).map_or(0, |delay| {
+				((elapsed.as_millis() as u64) << 32) | (delay * 1e6) as u32 as u64
+			});
+			audio.timing.store(sample, Ordering::Relaxed);
+		}
 	} else {
 		left.fill(0.0);
 		right.fill(0.0);
 	}
+}
+
+/// # Safety
+/// Read only while the session is alive. Zero means no recent audible output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_audio_delay(session: *mut Session) -> f64 {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return 0.0;
+	};
+	let output = &session.audio;
+	let sample = output.timing.load(Ordering::Relaxed);
+	let age = (output.epoch.elapsed().as_millis() as u32).wrapping_sub((sample >> 32) as u32);
+	if age < 50 { sample as u32 as f64 / 1e6 } else { 0.0 }
 }
 
 /// # Safety

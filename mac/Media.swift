@@ -112,9 +112,10 @@ struct VideoStats {
     var received = 0, lastID = 0, failed = 0, submitted = 0, skipped = 0
     var decode = Timings(), toScreen = Timings(), interval = Timings(), active = Timings(), jitter = Timings()
     private var previous: Double?
+    private(set) var path = 0.0, measured = 0.0
     private(set) var late = 0, gaps = 0, reordered = 0
 
-    mutating func presented(_ time: Double, receivedAt: Double) {
+    mutating func presented(_ time: Double, receivedAt: Double, held: Double = 0) {
         guard time > 0 else { skipped += 1; return }
         toScreen.record(time - receivedAt)
         if time - receivedAt > 1.0 / 60 { late += 1 }
@@ -128,6 +129,9 @@ struct VideoStats {
                 jitter.record(abs(delta - 1.0 / 60))
             } else { gaps += 1 }
         }
+        let sample = time - receivedAt - held
+        path = time - measured < 0.15 ? 0.9 * path + 0.1 * sample : sample
+        measured = time
         previous = time
     }
 
@@ -190,6 +194,46 @@ final class Cursors {
     }
 }
 
+struct Watching<Picture> {
+    private var frames: [(Double, Picture)] = []
+    var count: Int { frames.count }
+    private(set) var latest: Picture?
+    private(set) var delay = 0.0
+    private var ticked = 0.0, arrived = 0.0
+    var activity = CACurrentMediaTime()
+
+    mutating func reset() { self = Watching(activity: activity) }
+
+    static func target(now: Double, activity: Double, playout: Double, device: Double,
+                       path: Double, measured: Double) -> Double? {
+        guard now - activity >= 3 else { return nil }
+        guard (0...0.15).contains(now - measured),
+              playout > 0, playout <= 0.3, device > 0, device <= 0.5,
+              path > 0, path <= 0.1 else { return 0 }
+        return min(0.3, max(0, playout + device - path))
+    }
+
+    mutating func append(_ picture: Picture, at now: Double) {
+        if latest == nil { ticked = now }
+        arrived = now
+        latest = picture
+        if count == 20 { frames.removeLast() }
+        frames.append((now, picture))
+    }
+
+    func stalled(_ now: Double) -> Bool { now - arrived >= 1 || now - ticked >= 1 }
+
+    mutating func due(at now: Double, target: Double) -> (Double, Picture)? {
+        let step = min(1.0 / 60, max(0, now - ticked)) * 0.02
+        ticked = now
+        if now - arrived < 0.1 { delay += min(step, max(-step, target - delay)) }
+        guard let i = frames.lastIndex(where: { $0.0 <= now - delay }) else { return nil }
+        let frame = frames[i]
+        frames.removeFirst(i + 1)
+        return (now - frame.0, frame.1)
+    }
+}
+
 final class Screen: NSView {
     private var video = CAMetalLayer()
     private var context: CIContext?
@@ -198,6 +242,70 @@ final class Screen: NSView {
     private let cursors = Cursors()
     private var cursor = Data()
     var input: Input?
+    var timing: (() -> (Double, Double))?
+    var pending: (() -> VideoFrame?)?
+    var restore: ((VideoFrame) -> Void)?
+    private var history = Watching<VideoFrame>()
+    private var clock: CADisplayLink?
+    private var rendering: CAMetalDrawable?
+    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical, .normal], queue: .main)
+    private var constrained = false, published = -1.0
+
+    @discardableResult
+    func resetWatching() -> VideoFrame? {
+        guard let clock else { return nil }
+        clock.invalidate()
+        self.clock = nil
+        rendering = nil
+        let latest = history.latest
+        history.reset()
+        if let next = pending?(), next.receivedAt > (latest?.receivedAt ?? 0) { return next }
+        return latest
+    }
+
+    func interact<T>(input: Bool = false, _ forward: () -> T) -> T {
+        if input { history.activity = CACurrentMediaTime() }
+        let retained = history
+        let newest = resetWatching()
+        let result = forward()
+        withExtendedLifetime(retained) {} // Release the decoder surfaces only after dispatch.
+        if let newest { restore?(newest) }
+        return result
+    }
+
+    private func target(_ frame: VideoFrame, _ now: Double) -> Double? {
+        guard now - history.activity >= 3, !constrained, window?.isKeyWindow == true, NSApp.isActive,
+              window?.occlusionState.contains(.visible) == true else { return nil }
+        guard let (playout, device) = timing?() else { return 0 }
+        let (path, measured) = frame.stats.withLock { ($0.path, $0.measured) }
+        // A presentation can land between the tick and the stats snapshot.
+        return Watching<VideoFrame>.target(now: CACurrentMediaTime(), activity: history.activity, playout: playout,
+                                           device: device, path: path, measured: measured)
+    }
+
+    func display(_ frame: VideoFrame) -> Bool {
+        let now = CACurrentMediaTime()
+        if clock == nil {
+            guard let goal = target(frame, now), goal > 0 else { return drawFrame(frame) }
+            clock = displayLink(target: self, selector: #selector(tick))
+            clock?.add(to: .main, forMode: .common)
+        } else if history.stalled(now) {
+            resetWatching()
+            return drawFrame(frame)
+        }
+        history.append(frame, at: now)
+        return true
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        guard clock === link, let newest = history.latest else { return }
+        let now = CACurrentMediaTime()
+        // A zero goal keeps the display link running while timing is unavailable.
+        guard let goal = target(newest, now), !history.stalled(now) else { return interact {} }
+        guard rendering == nil else { return }
+        if let (held, frame) = history.due(at: now, target: goal),
+           !drawFrame(frame, held: held, watching: link) { interact {} }
+    }
 
     func setCursor(_ data: Data) {
         cursor = data
@@ -215,10 +323,10 @@ final class Screen: NSView {
     private func pointer(_ event: NSEvent) {
         guard let input, window?.isKeyWindow == true, NSApp.isActive else { return }
         let scroll = event.type == .scrollWheel
-        input.mouse(event.type, button: scroll ? 0 : event.buttonNumber,
+        interact(input: true) { input.mouse(event.type, button: scroll ? 0 : event.buttonNumber,
             at: convert(event.locationInWindow, from: nil), in: video.frame,
             scroll: scroll ? CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY) : .zero,
-            precise: scroll && event.hasPreciseScrollingDeltas, flags: event.modifierFlags)
+            precise: scroll && event.hasPreciseScrollingDeltas, flags: event.modifierFlags) }
     }
 
     override func mouseMoved(with event: NSEvent) { pointer(event) }
@@ -235,6 +343,12 @@ final class Screen: NSView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        pressure.setEventHandler { [weak self] in
+            guard let self else { return }
+            constrained = !pressure.data.contains(.normal)
+            if constrained { interact {} }
+        }
+        pressure.resume()
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return }
@@ -244,6 +358,7 @@ final class Screen: NSView {
     }
 
     func clearVideo() {
+        published = -1
         video.removeFromSuperlayer()
         video = CAMetalLayer()
         video.device = queue?.device
@@ -266,7 +381,8 @@ final class Screen: NSView {
         }
     }
 
-    func drawFrame(_ frame: VideoFrame) -> Bool {
+    func drawFrame(_ frame: VideoFrame, held: Double = 0, watching: CADisplayLink? = nil) -> Bool {
+        if frame.receivedAt == published { return true }
         let image = metalImage(frame.buffer)
         if video.drawableSize != image.extent.size {
             video.drawableSize = image.extent.size
@@ -278,10 +394,33 @@ final class Screen: NSView {
         }
         context.render(image, to: drawable.texture, commandBuffer: command, bounds: image.extent, colorSpace: colorSpace)
         frame.stats.withLock { $0.submitted += 1 }
-        drawable.addPresentedHandler { [stats = frame.stats, receivedAt = frame.receivedAt] drawable in
-            stats.withLock { $0.presented(drawable.presentedTime, receivedAt: receivedAt) }
+        let presented: MTLDrawablePresentedHandler = { [stats = frame.stats, receivedAt = frame.receivedAt] drawable in
+            stats.withLock { $0.presented(drawable.presentedTime, receivedAt: receivedAt, held: held) }
         }
-        command.present(drawable)
+        if let watching {
+            // Wait for the GPU off the input path. Only the current display link can publish a held picture.
+            rendering = drawable
+            command.addCompletedHandler { [weak self] command in
+                DispatchQueue.main.async {
+                    guard let self, self.clock === watching else {
+                        frame.stats.withLock { $0.skipped += 1 }
+                        return
+                    }
+                    guard command.status == .completed, let drawable = self.rendering else {
+                        frame.stats.withLock { $0.skipped += 1 }
+                        return self.interact {}
+                    }
+                    self.rendering = nil
+                    self.published = frame.receivedAt
+                    drawable.addPresentedHandler(presented)
+                    drawable.present()
+                }
+            }
+        } else {
+            published = frame.receivedAt
+            drawable.addPresentedHandler(presented)
+            command.present(drawable)
+        }
         command.commit()
         return true
     }
@@ -293,6 +432,18 @@ final class Audio {
     let engine = AVAudioEngine()
     static let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
     private var observer: NSObjectProtocol?
+    var routeChanged: (() -> Void)?
+    private var latency = 0.0, sampled = 0.0
+
+    var deviceDelay: Double {
+        let now = CACurrentMediaTime()
+        if now - sampled > 0.25 {
+            // AVAudioIONode reports the device and stream latency together in seconds.
+            latency = engine.isRunning ? engine.outputNode.presentationLatency : 0
+            sampled = now
+        }
+        return latency
+    }
 
     init(_ render: @escaping Render) {
         let source = AVAudioSourceNode(format: Self.format) { _, _, frames, list in
@@ -310,7 +461,11 @@ final class Audio {
         // A device change stops the engine. Leave the audio thread before restarting it.
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
                                                           object: engine, queue: nil) { [weak self] _ in
-            DispatchQueue.main.async { self?.restart(attempts: 5, onFailure) }
+            DispatchQueue.main.async {
+                self?.sampled = 0
+                self?.routeChanged?()
+                self?.restart(attempts: 5, onFailure)
+            }
         }
         do { try engine.start() } catch { stop(); throw error }
     }

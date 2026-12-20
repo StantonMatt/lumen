@@ -145,6 +145,9 @@ final class Link {
         }
     }
 
+    var audioDelay: Double { lumen_audio_delay(handle) }
+    var pendingFrame: VideoFrame? { frameLock.withLock { pending?.1 } }
+
     // Valid on the render thread until the Audio using it stops, which must precede stop().
     var render: Audio.Render {
         let handle = handle

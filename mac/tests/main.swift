@@ -222,9 +222,80 @@ do {
     for stopped in [false, true] {
         audio.engine.stop()
         if stopped { audio.stop() }
+        var changed = false
+        audio.routeChanged = { changed = true }
         NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: audio.engine)
         RunLoop.main.run(until: Date() + 0.1)
-        check(audio.engine.isRunning == !stopped)
+        check(audio.engine.isRunning == !stopped && changed == !stopped)
+    }
+}
+
+do {
+    typealias Queue = Watching<Int>
+    func goal(_ input: Double, _ audio: Double, _ device: Double, _ path: Double, _ measured: Double = 9.99) -> Double? {
+        Queue.target(now: 10, activity: input, playout: audio, device: device, path: path, measured: measured)
+    }
+    check(abs((goal(7, 0.06, 0.14, 0.01) ?? 0) - 0.19) < 1e-6)
+    check(goal(7.001, 0.06, 0.14, 0.01) == nil)
+    check(goal(7, 0.2, 0.2, 0.01) == 0.3)
+    check(goal(7, 0.01, 0.02, 0.04) == 0)
+    check(goal(7, 0.05, 0.1, 0.01, 9.8) == 0)
+    check(goal(7, 0.05, 0.1, 0.01, 10.001) == 0)
+    check(goal(7, 0.014757, 0.00125, 0.016803) == 0)
+    for invalid in [0.0, -1, 1, .nan, .infinity] {
+        check(goal(7, invalid, 0.1, 0.01) == 0)
+        check(goal(7, 0.05, invalid, 0.01) == 0)
+        check(goal(7, 0.05, 0.1, invalid) == 0)
+    }
+    var stats = VideoStats()
+    stats.presented(4, receivedAt: 3.75, held: 0.24)
+    check(abs(stats.path - 0.01) < 1e-6)
+
+    for fps in [24, 30, 60] {
+        var q = Queue(), last = -1, lastTick = 0, next = 0
+        for tick in 0..<1200 {
+            let now = Double(tick) / 60
+            if next * 60 <= tick * fps {
+                q.append(next, at: Double(next) / Double(fps))
+                next += 1
+            }
+            let before = q.delay
+            check(!q.stalled(now))
+            if let (held, id) = q.due(at: now, target: 0.3) {
+                check(id > last && held <= 0.3 + 1.0 / 60 + 1e-6)
+                check(tick - lastTick <= 3)
+                (lastTick, last) = (tick, id)
+            }
+            check(q.delay >= before && q.delay - before <= 0.000334)
+        }
+        check(q.delay == 0.3 && q.latest == next - 1 && last < next - 1)
+        if fps == 60 {
+            check(q.count == 18)
+            for i in 0..<3 { q.append(next + i, at: 19.995 + Double(i) / 1000) }
+            check(!q.stalled(20) && q.count == 20 && q.latest == next + 2)
+        }
+        // Missing playout tapers the hold. Input during the same gap still exits.
+        let missing = goal(7, 0, 0.14, 0.01)
+        check(missing == 0 && goal(10, 0, 0.14, 0.01) == nil)
+        for tick in 0..<30 {
+            let now = 20 + Double(tick) / 60, before = q.delay
+            q.append(next + 3 + tick, at: now)
+            _ = q.due(at: now, target: missing!)
+            check(q.delay < before && before - q.delay <= 0.000334 && !q.stalled(now))
+        }
+        let reduced = q.delay
+        _ = q.due(at: 20.5, target: 0.3)
+        check(q.delay > reduced && q.delay - reduced <= 0.000334)
+        let held = q.delay
+        check(!q.stalled(21))
+        _ = q.due(at: 21, target: 0)
+        check(q.delay == held && q.stalled(21.7))
+        q.append(next + 33, at: 21.5)
+        _ = q.due(at: 21.5, target: 0)
+        check(q.delay < held && held - q.delay <= 0.000334)
+        q.activity = 6
+        q.reset()
+        check(goal(q.activity, 0.06, 0.14, 0.01)! > 0)
     }
 }
 
