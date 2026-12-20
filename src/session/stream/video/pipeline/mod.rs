@@ -531,10 +531,12 @@ fn run_sender(
 			},
 		};
 		let now = Instant::now();
-		if sent_ok && frame.arm_refresh && Some(frame.captured_at) > static_refine.last_cap {
+		if frame.arm_refresh && Some(frame.captured_at) > static_refine.last_cap {
 			static_refine.capture_pause = frame.capture_pause;
-			t.priority
-				.send_modify(|p| p.response(frame.captured_at, frame.small, now));
+			if sent_ok {
+				t.priority
+					.send_modify(|p| p.response(frame.captured_at, frame.small, now));
+			}
 		}
 		static_refine.pause(t.priority.borrow().pause(now));
 		last_sent = frame_number;
@@ -542,7 +544,7 @@ fn run_sender(
 		let pr = (lock_rate(&adaptive).pace_wait(now), native.connection.rtt());
 		if frame.arm_refresh {
 			let recovery = packet.key_frame || (!frame.local && base != frame_number - 1);
-			static_refine.arm(frame.allowance, recovery);
+			static_refine.arm(frame.allowance, recovery, now);
 		}
 		static_refine.on_frame(
 			(frame.refine, frame.arm_refresh),
@@ -743,8 +745,8 @@ impl StaticRefine {
 		}
 	}
 
-	fn arm(&mut self, allowance: Option<usize>, recovery: bool) {
-		let fallback = self.step > 0 && self.remaining.is_none();
+	fn arm(&mut self, allowance: Option<usize>, recovery: bool, now: Instant) {
+		let fallback = self.step > 0 && now < self.stop_at && self.remaining.is_none();
 		let left = self.remaining.unwrap_or(0);
 		self.remaining = allowance.filter(|_| !recovery && !fallback).map(|n| n.max(left));
 	}
@@ -859,13 +861,13 @@ mod tests {
 			let now = t + ms(at);
 			r.on_frame((!arm, arm), (bytes, 32_000), true, None, (ms(0), ms(20)), (now, now))
 		};
-		r.arm(Some(100_000), false);
+		r.arm(Some(100_000), false, t);
 		frame(&mut r, true, 5000, 0);
 		for i in 1..=8 {
 			frame(&mut r, false, 10_000, i * 40);
 		}
 		assert_eq!((r.step, r.remaining), (0, Some(20_000)));
-		r.arm(Some(0), false);
+		r.arm(Some(0), false, t + ms(500));
 		frame(&mut r, true, 5000, 500);
 		assert_eq!((r.step, r.remaining), (1, Some(20_000)));
 		assert!(r.on_timeout(1, 1, t + ms(1000)).is_none());
@@ -873,21 +875,19 @@ mod tests {
 		frame(&mut r, false, 21_000, 1140);
 		assert_eq!((r.step, r.remaining), (0, Some(0)));
 		for (n, recovery, step) in [(Some(0), false, 0), (None, false, 1), (Some(0), true, 1)] {
-			r.arm(n, recovery);
+			r.arm(n, recovery, t + ms(1500));
 			frame(&mut r, true, 5000, 1500);
 			assert_eq!(r.step, step);
-			r.arm(Some(0), false);
-			frame(&mut r, true, 5000, 1550);
-			assert_eq!(r.step, step);
+			r.arm(Some(0), false, if recovery { r.stop_at } else { t + ms(1550) });
+			assert_eq!(r.remaining.is_none(), step > 0 && !recovery);
 		}
 	}
 
 	#[test]
 	fn overlapping_holds_preserve_all_remaining_steps_without_moving_ack_deadlines() {
 		let (t, ms) = (Instant::now(), Duration::from_millis);
-		let mut r = StaticRefine::new(t);
-		let mut p = super::super::Priority::default();
-		r.arm(Some(90_000), false);
+		let (mut r, mut p) = (StaticRefine::new(t), super::super::Priority::default());
+		r.arm(Some(90_000), false, t);
 		for i in [20, 170, 370] {
 			p.receive(t + ms(i));
 			p.until = Some(t + ms(i + 250));
