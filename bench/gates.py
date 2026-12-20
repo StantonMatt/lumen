@@ -8,7 +8,7 @@ FLOORS = {
     "vmaf": 0.5, "static_vmaf": 0.5, "motion_vmaf": 0.5, "text_vmaf": 0.5, "text_min_vmaf": 0.5,
     "psnr": 0.2, "psnr_y": 0.2, "presented_fps": 0.5,
     "p50_ms": 2, "p95_ms": 2, "jitter_p50_ms": 2, "jitter_p95_ms": 2, "p99_ms": 5,
-    "freeze_pct": 0.1, "settle_p95_ms": 10, "underruns_min": 1, "steady_underruns_min": 1,
+    "jitter_p99_ms": 5, "freeze_pct": 0.1, "settle_p95_ms": 10, "underruns_min": 1, "steady_underruns_min": 1,
 }
 
 

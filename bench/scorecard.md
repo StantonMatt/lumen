@@ -39,7 +39,7 @@ with `scorecard.matrices(runs, audio, 1, planned_pairs=planned_pairs)` before re
 | PSNR | 0.2 dB |
 | Presented frame rate | 0.5 fps |
 | Latency and jitter, p50 and p95 | 2 ms |
-| Latency, p99 | 5 ms |
+| Latency and jitter, p99 | 5 ms |
 | Time frozen | 0.1 percentage points |
 | Time to settle | 10 ms |
 | Audio underruns in noisy trials | 1 per minute |

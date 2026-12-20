@@ -48,6 +48,8 @@ void lumen_stop(void *session);
 // Fills deinterleaved 48 kHz stereo audio, silence until the stream plays. Call
 // only from the output render thread, and stop that thread before lumen_stop.
 void lumen_audio(void *session, uint32_t frames, float *left, float *right);
+// Seconds from arrival to audible playout, zero when unavailable or stale.
+double lumen_audio_delay(void *session);
 // After stopping the render thread, writes a NUL-terminated per-session audio
 // summary with no private data. Returns its length, zero if no audio arrived.
 size_t lumen_audio_summary(void *session, uint8_t *buffer, size_t capacity);

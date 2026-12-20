@@ -105,21 +105,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        if (notification.object as? NSWindow) === stream { presentLatest() }
+        guard (notification.object as? NSWindow) === stream else { return }
+        if !stream.occlusionState.contains(.visible) { screen.interact {} }
+        else { presentLatest() }
     }
 
     // A hidden window can block nextDrawable. Keep the final update even if
     // the desktop stays still until the window is visible again.
-    private func presentLatest(retry: Bool = true) {
+    private func presentLatest(live: Bool = false, retry: Bool = true) {
         guard let image = deferredFrame, stream.occlusionState.contains(.visible) else { return }
-        if screen.drawFrame(image) { deferredFrame = nil }
-        else if retry { _ = after(0.05) { self.presentLatest(retry: false) } }
+        if live ? screen.drawFrame(image) : screen.display(image) { deferredFrame = nil }
+        else if retry { _ = after(0.05) { self.presentLatest(live: live, retry: false) } }
         else { failure(10) }
     }
 
-    func windowDidResignKey(_ notification: Notification) { screen.input?.release() }
+    func windowDidResignKey(_ notification: Notification) {
+        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.release() } }
+    }
     func windowDidBecomeKey(_ notification: Notification) {
-        if (notification.object as? NSWindow) === stream { screen.input?.syncCaps() }
+        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.syncCaps() } }
     }
     func windowDidEnterFullScreen(_ notification: Notification) { defaults.set(true, forKey: "FullScreen") }
     func windowDidExitFullScreen(_ notification: Notification) {
@@ -540,11 +544,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sampleStart = CACurrentMediaTime()
             watchDecoder()
         case .submissionFailed:
+            screen.interact {}
             watchDecoder()
         case let .frame(seq, image):
             if let lastFrame, Int32(bitPattern: seq &- lastFrame) <= 0 { return }
             guard let image else {
                 sender.send(8, Int32(bitPattern: seq), 1)
+                screen.interact {}
                 watchDecoder()
                 return
             }
@@ -624,6 +630,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         (info.used, info.refused, info.display) = (Date(), false, "\(dimensions >> 16) × \(dimensions & 65535)")
         infos[session.desktop.key] = info
         persist()
+        screen.resetWatching()
+        screen.pending = { [weak sender] in sender?.pendingFrame }
+        screen.restore = { [weak self] frame in
+            guard let self, frame.receivedAt >= (deferredFrame?.receivedAt ?? 0) else { return }
+            deferredFrame = frame
+            presentLatest(live: true)
+        }
         screen.input = Input(suppressing: resuming ? NSEvent.modifierFlags : []) { [weak self, weak sender] kind, a, b, c in
             guard let self, let sender else { return }
             if kind == 6 && a == 47 && !syncClipboard(sender) { return }
@@ -635,6 +648,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             do {
                 try output.start { [weak self] in self?.disable(1) }
                 audio = output
+                output.routeChanged = { [weak self] in self?.screen.interact {} }
+                screen.timing = { [weak output, weak sender] in (sender?.audioDelay ?? 0, output?.deviceDelay ?? 0) }
             } catch { disable(1) }
         }
         if !unavailable.contains(2) {
@@ -657,7 +672,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func disable(_ feature: UInt32) {
         guard unavailable.insert(feature).inserted else { return }
-        if feature == 1 { audio?.stop(); audio = nil }
+        if feature == 1 {
+            screen.timing = nil
+            audio?.stop()
+            audio = nil
+        }
         else { poll?.invalidate(); clipboard = nil }
         if screen.input != nil { toast(warning) }
     }
@@ -678,6 +697,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let ssh, ssh.isRunning { ssh.terminate() }
         ssh = nil
         proof = nil
+        screen.resetWatching()
+        (screen.pending, screen.restore, screen.timing) = (nil, nil, nil)
         screen.input?.release()
         screen.input = nil
         screen.setCursor(Data())
