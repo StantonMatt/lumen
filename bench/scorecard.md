@@ -6,6 +6,8 @@ hardware comparison on trusted machines for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
+See [the refinement arming results and owner exceptions](#refinement-arming-and-input-priority).
+
 ## Release rule
 
 Compare every metric on every profile separately. The report shows median
@@ -289,3 +291,169 @@ For each arm, read the one-second target samples in the trial’s `host.log`
 to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
+
+## Refinement arming and input priority
+
+The [recorded card](media.json) compares 16c3557 with 186f776a. The new host
+lets input interrupt optional sharpening. In a separate click test, responses
+over 100 ms fell from 45 to 4 out of 820 on each build. At 3% replay loss,
+text sharpened more slowly even without input.
+
+### Owner exceptions
+
+On December 20, 2026 the release owner accepted **two failures on this
+card**. The first was a scrolling freeze on both builds. The second was a
+[known regression](#known-regressions) in text settling. All raw scores,
+limits and required repeats stand.
+
+**Starlink scrolling, pair 4.** Both builds exceeded the 1.05% freeze cap
+in the same replay. The candidate froze for 659 ms against 675 ms on the
+base, with 630 ms allowed. The owner accepted the candidate's lower
+result for that run. The paired comparison passed with a noise band of
+0.186 percentage points.
+
+| Freeze time | Pair 1 | Pair 2 | Pair 3 | Pair 4 |
+|---|---:|---:|---:|---:|
+| Base (%) | 0.916 | 0.897 | 0.901 | 1.124 |
+| Candidate (%) | 0.941 | 0.935 | 0.693 | 1.098 |
+| Change (percentage points) | +0.025 | +0.038 | −0.209 | −0.026 |
+
+To reproduce the Linux comparison with a local base checkout, run
+`python3 bench/release.py --base "$BASE_CHECKOUT/bench/media.json"`.
+The original evaluator reports every failure. The release check then
+labels each exact match `EXCEPTED (owner)`. It checks a digest of the
+entire reviewed card, including both build manifests, the measured source,
+the trials and the decisions. An unlisted failure, a stale entry or carrying
+an entry to a different card fails the comparison. An unchanged card needs
+no new decision. The release check requires a base to verify this card's
+exceptions. Use `python3 bench/scorecard.py` for a standalone report or
+pass it the same base to see the original verdict.
+
+### Known regressions
+
+**Text settling at 3% replay loss.** Time to reach and hold 90 VMAF rose
+in every pair. Each p95 increase exceeded the 9.4 ms noise band and the
+10 ms floor. The owner prioritized the separately measured click gains.
+There was no input in this workload, so the slowdown here bought no
+measured response benefit.
+
+| Text settling p95 | Pair 1 | Pair 2 | Pair 3 |
+|---|---:|---:|---:|
+| Base (ms) | 308 | 302 | 296 |
+| Candidate (ms) | 349 | 327 | 355 |
+| Change (ms) | +41 | +25 | +59 |
+
+Every run's p95 stayed below 500 ms. At 3% loss, 2/198 candidate views
+missed the deadline against 1/198 on base. In pair 1, candidate pages 68
+and 69 scored 79.673 and 83.644 VMAF at 500 ms. Neither settled by 800 ms,
+so both were charged 800 ms. Base page 68 scored 89.001 and settled at
+527 ms. Across all profiles the candidate missed 5/1,056 views against
+3/1,056. The other misses were at 0.2% loss, where the worst candidate
+view was page 68 of pair 3 at 77.709 VMAF. The worst crops at 0.2% and
+3% showed broken strokes. All 2,112 views showed the intended page.
+
+### Standard release measurements
+
+All 18 workloads produced 120 Linux captures with zero bottleneck queue drops.
+Fourth pairs covered motion at 0.2% and 1.2% loss, text at 0.2%, static
+at 3%, and Starlink and slow scrolling. One earlier readiness check
+stopped on recent input before the presenter launched. No valid trial
+was repeated.
+
+The motion pairs shared 50,752 source updates. The 34 transparent Metal
+replays recorded 637 skipped drawables in 110,806 submissions. The
+table reports medians for each build, base → candidate. Timing combines
+Linux decode with Mac presentation of those recorded arrivals. It
+excludes live streaming and full-resolution client rendering.
+
+| Motion | Pairs | Presented fps | Frozen (%) | p95 latency (ms) | VMAF |
+|---|---:|---:|---:|---:|---:|
+| LAN | 3 | 54.23 → 54.15 | 0.00 → 0.00 | 41.11 → 41.38 | 63.07 → 62.94 |
+| WAN25 | 3 | 54.63 → 55.25 | 0.00 → 0.00 | 61.00 → 60.73 | 63.08 → 63.01 |
+| 0.2% loss | 4 | 54.13 → 53.92 | 1.55 → 1.60 | 77.98 → 79.22 | 52.89 → 52.48 |
+| 1.2% loss | 4 | 53.66 → 53.88 | 1.56 → 1.74 | 76.78 → 76.87 | 51.24 → 51.30 |
+| 3% loss | 3 | 52.75 → 52.58 | 2.87 → 2.17 | 80.37 → 77.33 | 50.28 → 51.08 |
+
+Audio remains the only qualified area. The deterministic traces matched
+base with zero steady underruns and zero detected glitches. Each loss
+profile recorded eight underruns in two minutes with outages enabled.
+Scrolling latency stayed within the median limits. Candidate p99 was
+43.52 ms on steady, 45.71 ms on Starlink and 104.32 ms on slow. The
+Starlink and slow p95 values were 43.95 and 47.06 ms.
+
+Text and FEC remain open. The missed candidate motion targets are
+listed below by pair. Each loss replay included four scheduled outages.
+
+| Loss | Frozen time over target | Frame rate below target |
+|---|---|---|
+| 0.2% | 1 (1.742%), 2 (1.678%), 3 (1.525%), 4 (1.325%) | 1 (53.767), 2 (53.883), 4 (53.967) |
+| 1.2% | 1 (2.130%), 2 (1.915%), 4 (1.560%) | 1 (52.917), 2 (53.767) |
+| 3% | 3 (3.268%) | None |
+
+### Input and refinement checks
+
+A separate instrumented comparison covered 20 matched pairs and a control
+with damage metadata disabled. Its two owner exceptions have no effect on
+the release scorer.
+
+- **WAN25 caret regular click p95 had 2/4 required wins.** Three were
+  required. The changes were −20.91, −2.11, +1.23 and −3.40 ms
+  against a 2.75 ms noise band and a 2 ms floor. No pair regressed beyond
+  both. The median improved in all four pairs. Both Starlink caret
+  conditions won 4/4 at p95.
+- **Starlink still typing changed by −0.47 to −0.71 VMAF, by design.**
+  Final scores at 1.5 seconds were 96.32–96.49 against 96.97–97.06 on
+  base. A line touched 16 tiles, below the 72 needed for refinement credit.
+  All 128 candidate key captures armed zero steps. No pause consumed a
+  step. Part of the gap was already present in the first fresh picture.
+  Across all 20 candidate captures the minimum was 96.32 and median 96.62.
+
+The table shows pooled p95 milliseconds from synthetic input to the first
+matching Linux decode and from sending a synthetic audio packet to delivery.
+Each cell shows base → candidate. Audio timing covers delivered packets
+only. Playback and display time are outside this test.
+
+| Condition | Regular click | Rapid second click | Audio | Missing packets per 6,000 |
+|---|---:|---:|---:|---:|
+| WAN25 still | 81.72 → 78.61 | 85.98 → 58.48 | 23.93 → 23.93 | 0 → 0 |
+| WAN25 caret | 87.25 → 84.88 | 90.07 → 57.01 | 23.58 → 23.92 | 0 → 0 |
+| Starlink still | 75.96 → 79.64 | 138.02 → 53.23 | 20.92 → 20.94 | 32 → 32 |
+| Starlink caret | 111.58 → 79.14 | 122.16 → 51.76 | 60.47 → 20.95 | 28 → 32 |
+| Starlink caret, 300 ms | 116.53 → 77.91 | 134.12 → 85.68 | 53.83 → 20.92 | 30 → 32 |
+
+Starlink still regular click p95 rose from 75.96 to 79.64 ms, and the
+two Starlink caret tests lost four and two more audio packets per 6,000.
+
+Both builds reached and held 90 VMAF for the same 60 of 80 openings. All
+33 candidate-only bonus selections came at least 614 ms after cancellation
+or deferral, beyond the 280 ms exclusion. No committed dependency exception
+occurred. The unchanged Mac hardware decoder matched all 11,540 candidate
+frame IDs across 20 recorded streams.
+
+### What the application tests cover
+
+In isolated sessions, every typing frame reached the 72-tile threshold
+in Konsole (8/8), Kate (9/9) and WebKitGTK (8/8). They would qualify for
+sharpening. The synthetic line understates the damage, so its zero-step
+result and sharpness loss are unlikely to apply to these cases.
+
+Estimated idle upload fell 89.75–91.81% with a small synthetic blinking
+caret. Expect that saving only with small damage like Konsole's two tiles
+per blink (0/9 reached the threshold). Kate touched 154 tiles (8/8) and
+WebKitGTK reported all 3,600 (7/7). Expect upload near the previous level
+in those cases. The application tests measured damage only. Actual upload
+and final sharpness in those applications remain unmeasured.
+
+### Follow-ups
+
+1. Investigate slower text settling under loss first, ahead of the idle
+   bonus, tight budget and stacked outage experiments. Use the existing
+   traces to distinguish refinement credit, retirement or reference
+   invalidation, and pacing accounting. Predeclare a fix before testing.
+2. Check the delay in charging accepted shards until an optional send
+   finishes. Across 165 overlapping capture opportunities both debt
+   counters read zero despite 4,304,257 bytes already handed to the
+   transport in aggregate. None selected a bonus or began a measured
+   click response. These counters cannot establish network queue depth.
+3. Include `bench/release.py` in `SOURCES` at the next measured card. This
+   card used the original measured scorer and a separate decision step.
