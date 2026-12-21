@@ -43,7 +43,7 @@ pub(crate) enum Command {
 	/// A send slot is available, even if KWin has no further damage.
 	Sent,
 	/// Progressive static refinement repeat for native streams when spare bandwidth is available.
-	Refine,
+	Refine(Instant),
 	Path(u32, u32, bool),
 	/// End the stream.
 	Stop,
@@ -73,6 +73,10 @@ impl Drop for InFlightGuard<'_> {
 
 /// A submitted frame, on its way to the send thread.
 struct Submitted {
+	capture_pause: Duration,
+	local: bool,
+	small: bool,
+	allowance: Option<usize>,
 	/// When the capture thread got the frame from KWin.
 	captured_at: Instant,
 	/// When it was submitted to the encoder.
@@ -126,6 +130,8 @@ pub(super) fn run(
 	}
 
 	let encoding = Encoding {
+		capture_pause: Duration::ZERO,
+		dirty: vec![0; ctx.width.div_ceil(32) as usize * ctx.height.div_ceil(32) as usize],
 		imports: HashMap::new(),
 		fps: ctx.fps,
 		encoder,
@@ -150,6 +156,8 @@ pub(super) fn run(
 
 /// The capture thread's state: KWin's frames go in, submitted frames go to the send thread.
 struct Encoding {
+	capture_pause: Duration,
+	dirty: Vec<u8>,
 	/// The stream's buffers, imported. Dropped before the encoder, waiting for the frames that
 	/// read them.
 	imports: HashMap<usize, DmaBufImage>,
@@ -174,17 +182,44 @@ struct Encoding {
 	last_capture: Option<Instant>,
 }
 
+/// Accumulate distinct 32-pixel tiles across small changes. Repeated caret blinks cost one tile.
+fn allowance(dirty: &mut [u8], width: u32, damage: Option<&[[u32; 4]]>) -> Option<usize> {
+	let Some(rects) = damage else {
+		dirty.fill(0);
+		return None;
+	};
+	let stride = width.div_ceil(32) as usize;
+	for &[x, y, right, bottom] in rects {
+		for row in y / 32..bottom.div_ceil(32) {
+			let line = &mut dirty[row as usize * stride..];
+			line[(x / 32) as usize..right.div_ceil(32) as usize].fill(1);
+		}
+	}
+	let tiles = dirty.iter().map(|&v| v as usize).sum::<usize>();
+	if tiles < 72 {
+		return Some(0);
+	}
+	dirty.fill(0);
+	Some(tiles * 512)
+}
+
 impl Encoding {
 	/// Only capture increments the count, so a free slot guarantees a non-blocking send.
-	fn send(&mut self, captured_at: Instant, future: EncodeFuture, [arm_refresh, refine, burst]: [bool; 3]) {
+	fn send(&mut self, captured_at: Instant, future: EncodeFuture, flags: [bool; 3], allowance: Option<usize>) {
+		let [arm_refresh, refine, burst] = flags;
 		self.in_flight += 1;
 		let base = match self.last_invalidation {
 			Some((lost, answer)) if answer == self.submitted_count => lost,
 			_ => self.submitted_count,
 		} as u32;
+		let local = !self.owes_frame && base != self.submitted_count as u32;
 		self.submitted_count += 1;
 		self.owes_frame = false;
 		let submitted = Submitted {
+			capture_pause: self.capture_pause,
+			local,
+			small: allowance.is_some_and(|n| n < self.dirty.len() * 128),
+			allowance,
 			captured_at,
 			submitted_at: Instant::now(),
 			arm_refresh,
@@ -224,11 +259,40 @@ impl Encoding {
 		rate
 	}
 
+	fn prepare(&mut self, optional: bool, at: Instant) -> bool {
+		let n = self.submitted_count;
+		let mut skip = false;
+		let admitted = self.telemetry.priority.send_if_modified(|p| {
+			skip = n > 0 && p.retired == n as u32;
+			p.admit(n as u32 + 1, optional, at)
+		});
+		if admitted && skip {
+			let first = self
+				.last_invalidation
+				.filter(|&(_, answer)| answer + 1 >= n)
+				.map_or(n - 1, |(f, _)| f);
+			self.encoder.invalidate_reference_frames(first);
+			self.last_invalidation = Some((first, n));
+		}
+		admitted
+	}
+
 	fn repeat(&mut self, captured_at: Instant, arm_refresh: bool, refine: bool, bps: u32) {
+		if !arm_refresh && self.telemetry.priority.send_if_modified(|p| p.defer(captured_at)) {
+			return;
+		}
 		self.set_bitrate(bps, refine);
+		if !self.prepare(!arm_refresh, captured_at) {
+			return;
+		}
 		match self.encoder.repeat() {
-			Ok(future) => self.send(captured_at, future, [arm_refresh, refine, false]),
-			Err(e) => self.failed("Failed to encode the last frame again", e),
+			Ok(future) => self.send(captured_at, future, [arm_refresh, refine, false], None),
+			Err(e) => {
+				if !arm_refresh {
+					self.telemetry.priority.send_modify(|p| p.finish_optional(false));
+				}
+				self.failed("Failed to encode the last frame again", e);
+			},
 		}
 	}
 }
@@ -237,6 +301,7 @@ impl capture::Handler for Encoding {
 	type Command = Command;
 
 	fn captured(&mut self, coalesced: bool) {
+		self.capture_pause = self.telemetry.priority.borrow().pause(Instant::now());
 		self.telemetry.captured.fetch_add(1, Ordering::Relaxed);
 		if coalesced {
 			self.telemetry.coalesced.fetch_add(1, Ordering::Relaxed);
@@ -256,12 +321,15 @@ impl capture::Handler for Encoding {
 			{
 				return false;
 			}
-			let burst = (idle_gap && self.in_flight == 0 && !self.owes_frame)
+			let p = self.telemetry.priority.borrow();
+			let quiet = p.quiet.max(p.bonus_after).is_some_and(|end| now < end);
+			let burst = (idle_gap && !quiet && self.in_flight == 0 && !self.owes_frame)
 				.then(|| rate.idle_burst_bps(now))
 				.flatten();
 			(rate.frame_encoder_bps(self.in_flight, now), burst)
 		};
 		self.set_bitrate(burst_bps.unwrap_or(bitrate), burst_bps.is_some());
+		self.prepare(false, now);
 		let image = match self.imports.entry(buffer.key()) {
 			Entry::Occupied(entry) => entry.into_mut(),
 			Entry::Vacant(entry) => match self.encoder.import(buffer) {
@@ -283,7 +351,8 @@ impl capture::Handler for Encoding {
 		match submitted {
 			Ok(future) => {
 				self.last_capture = Some(buffer.captured_at);
-				self.send(buffer.captured_at, future, [true, false, burst_bps.is_some()]);
+				let credit = allowance(&mut self.dirty, buffer.width, buffer.damage.as_deref());
+				self.send(buffer.captured_at, future, [true, false, burst_bps.is_some()], credit);
 			},
 			Err(e) => self.failed("Failed to encode a frame", e),
 		}
@@ -302,12 +371,12 @@ impl capture::Handler for Encoding {
 		match command {
 			Command::Stop => return false,
 			Command::Sent => self.in_flight -= 1,
-			Command::Refine => {
+			Command::Refine(issued) => {
 				if self.in_flight == 0 && !pending && !self.owes_frame {
 					let now = Instant::now();
 					let bps = self.rate_ready(now).refine_encoder_bps(now);
 					if let Some(bps) = bps {
-						self.repeat(now, false, true, bps);
+						self.repeat(issued, false, true, bps);
 					}
 				}
 				return true;
@@ -388,17 +457,20 @@ fn run_sender(
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
 	let mut frame_number = 0u32;
+	let mut last_sent = 0u32;
 	let mut epoch = None;
 	let mut stats = Stats::default();
 
 	let mut static_refine = StaticRefine::new(Instant::now());
 	loop {
-		let deadline = static_refine.deadline(frame_number.saturating_sub(native.ack()));
+		let deadline = static_refine.deadline(last_sent.saturating_sub(native.ack()));
 		let frame = if let Some(at) = deadline {
 			match frames.recv_timeout(at.saturating_duration_since(Instant::now())) {
 				Ok(frame) => frame,
 				Err(mpsc::RecvTimeoutError::Timeout) => {
-					if let Some(command) = static_refine.on_timeout(native.ack(), frame_number, Instant::now()) {
+					let now = Instant::now();
+					static_refine.pause(native.telemetry.priority.borrow().pause(now));
+					if let Some(command) = static_refine.on_timeout(native.ack(), last_sent, now) {
 						let _ = commands.send(command);
 					}
 					continue;
@@ -420,6 +492,8 @@ fn run_sender(
 				// Its number is used, so that frame numbers keep matching display orders.
 				tracing::warn!("Failed to read back an encoded frame: {e}; requesting IDR");
 				frame_number += 1;
+				last_sent = frame_number;
+				native.telemetry.priority.send_modify(|p| p.optional = 0);
 				static_refine.await_recovery(Instant::now());
 				let _ = commands.send(Command::Idr);
 				continue;
@@ -442,17 +516,36 @@ fn run_sender(
 			sent_ms: epoch.get_or_insert(encoded_at).elapsed().as_millis() as u32,
 		};
 		native.sent.store(frame_number, Ordering::Relaxed);
-		let sent_ok = match native.transmit(picture, (frame.refine, frame.burst), &adaptive) {
-			Ok(()) => true,
+		let result = native.transmit(picture, (frame.refine, frame.burst, !frame.arm_refresh), &adaptive);
+		if !frame.arm_refresh {
+			t.priority
+				.send_modify(|p| p.finish_optional(!matches!(result, Ok(true))));
+		}
+		let sent_ok = match result {
+			Ok(false) => continue,
+			Ok(true) => true,
 			Err(e) if e.kind() == std::io::ErrorKind::TimedOut => false,
 			Err(_) => {
 				let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 				break;
 			},
 		};
-		if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
 		let now = Instant::now();
+		if frame.arm_refresh && Some(frame.captured_at) > static_refine.last_cap {
+			static_refine.capture_pause = frame.capture_pause;
+			if sent_ok {
+				t.priority
+					.send_modify(|p| p.response(frame.captured_at, frame.small, now));
+			}
+		}
+		static_refine.pause(t.priority.borrow().pause(now));
+		last_sent = frame_number;
+		if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
 		let pr = (lock_rate(&adaptive).pace_wait(now), native.connection.rtt());
+		if frame.arm_refresh {
+			let recovery = packet.key_frame || (!frame.local && base != frame_number - 1);
+			static_refine.arm(frame.allowance, recovery, now);
+		}
 		static_refine.on_frame(
 			(frame.refine, frame.arm_refresh),
 			(packet.data.len(), frame.budget),
@@ -490,9 +583,15 @@ impl Native {
 	fn transmit(
 		&self,
 		mut picture: lumen_protocol::media::Picture<'_>,
-		(refine, burst): (bool, bool),
+		(refine, burst, optional): (bool, bool, bool),
 		rate: &Mutex<AdaptiveRate>,
-	) -> std::io::Result<()> {
+	) -> std::io::Result<bool> {
+		let id = picture.id;
+		let priority = &self.telemetry.priority;
+		let proceed = || !optional || priority.borrow().retired != id;
+		if !proceed() {
+			return Ok(false);
+		}
 		let mtu = self
 			.connection
 			.max_datagram_size()
@@ -504,11 +603,14 @@ impl Native {
 		let (parity, bytes, pace, delay) = {
 			let mut rate = lock_rate(rate);
 			let used_burst = burst && rate.consume_idle_burst(picture.data.len(), now);
+			if burst {
+				tracing::debug!(id, used_burst, "Idle bonus: >=150ms, free slot, outside input hold");
+			}
 			let stats = [path.sent_packets, path.lost_packets, path.congestion_events];
 			let (parity, bytes, (bps, at)) = rate.plan_native_frame(
 				(picture.data_shards(mtu), picture.wire_size(mtu)),
 				|m| picture.wire_size_with_parity(mtu, m),
-				(recovery, refine || used_burst),
+				(recovery, refine || used_burst, optional),
 				stats,
 				now,
 			);
@@ -530,23 +632,34 @@ impl Native {
 		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));
 		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
 		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
-		let waits = self.runtime.block_on(async {
-			tokio::time::timeout(Duration::from_millis(wait), async {
+		let mut handed = (0, 0);
+		let result = self.runtime.block_on(async {
+			let mut input = priority.subscribe();
+			let send = async {
 				if delay >= Duration::from_millis(1) {
 					let t0 = Instant::now();
 					tokio::time::sleep(delay).await;
 					picture.sent_ms = picture.sent_ms.wrapping_add(t0.elapsed().as_millis() as u32);
 				}
+				let audio = (self.datagram_capacity, self.audio);
 				picture
-					.send_paced_fec(&self.connection, mtu, parity, pace, self.datagram_capacity, self.audio)
+					.send_paced_fec(&self.connection, (mtu, parity), pace, audio, &mut handed, proceed)
 					.await
-			})
-			.await?
-		})?;
+			};
+			tokio::select! {
+				biased;
+				_ = input.wait_for(|p| p.retired == id), if optional => Ok(0),
+				r = tokio::time::timeout(Duration::from_millis(wait), send) => r?,
+			}
+		});
+		if optional {
+			lock_rate(rate).charge_optional(handed, (picture.wire_size(mtu), picture.data_shards(mtu)), now);
+		}
+		let waits = result?;
 		if waits > 0 {
 			lock_rate(rate).note_headroom_waits(waits);
 		}
-		Ok(())
+		Ok(handed.1 >= picture.data_shards(mtu))
 	}
 }
 
@@ -602,6 +715,10 @@ const REFINE_DONE_BYTES: usize = 4_096;
 
 /// Progressive static convergence schedule and ACK timeout tracker for native streams.
 struct StaticRefine {
+	// None keeps the original schedule for recovery or unknown damage.
+	remaining: Option<usize>,
+	capture_pause: Duration,
+	paused: Duration,
 	step: u8,
 	due: Instant,
 	stop_at: Instant,
@@ -615,6 +732,9 @@ struct StaticRefine {
 impl StaticRefine {
 	fn new(now: Instant) -> Self {
 		Self {
+			remaining: None,
+			capture_pause: Duration::ZERO,
+			paused: Duration::ZERO,
 			step: 0,
 			due: now,
 			stop_at: now,
@@ -623,6 +743,12 @@ impl StaticRefine {
 			last_cap: None,
 			start: REFINE_START,
 		}
+	}
+
+	fn arm(&mut self, allowance: Option<usize>, recovery: bool, now: Instant) {
+		let fallback = self.step > 0 && now < self.stop_at && self.remaining.is_none();
+		let left = self.remaining.unwrap_or(0);
+		self.remaining = allowance.filter(|_| !recovery && !fallback).map(|n| n.max(left));
 	}
 
 	fn on_frame(
@@ -657,13 +783,16 @@ impl StaticRefine {
 		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
 		let wait = pace.max(Duration::from_millis(4));
 		let stop = if arm {
-			cap + Duration::from_millis(500)
+			cap + Duration::from_millis(500) + self.paused.saturating_sub(self.capture_pause)
 		} else {
 			self.stop_at
 		};
+		if refine && !arm && sent_ok {
+			self.remaining = self.remaining.map(|left| left.saturating_sub(bytes));
+		}
 		let done = REFINE_DONE_BYTES.min(budget / 4);
 		let cont = sent_ok && now < stop && (arm || (refine && self.step < 8)) && !(refine && bytes <= done);
-		if !cont {
+		if !cont || self.remaining == Some(0) {
 			self.step = 0;
 		} else if arm {
 			(self.step, self.due, self.stop_at) = (1, (cap + self.start).max(now + wait), stop);
@@ -682,6 +811,11 @@ impl StaticRefine {
 		self.ack_due = now + Duration::from_millis(120);
 	}
 
+	fn pause(&mut self, total: Duration) {
+		self.stop_at += total.saturating_sub(self.paused);
+		self.paused = total;
+	}
+
 	fn on_timeout(&mut self, ack: u32, frame_number: u32, now: Instant) -> Option<Command> {
 		let unacked = frame_number.saturating_sub(ack);
 		if unacked > 0 && now >= self.ack_due {
@@ -695,7 +829,7 @@ impl StaticRefine {
 				let inflight = frame_number.saturating_sub(ack.max(self.ack_floor));
 				let cap = if ack < self.ack_floor { 2 } else { 3 };
 				self.due = now + Duration::from_millis(if inflight > cap { 16 } else { 20 });
-				return (inflight <= cap).then_some(Command::Refine);
+				return (inflight <= cap).then_some(Command::Refine(now));
 			}
 		}
 		None
@@ -706,6 +840,70 @@ impl StaticRefine {
 mod tests {
 	use super::{Command, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by};
 	use std::time::{Duration, Instant};
+
+	#[test]
+	fn damage_accumulates_once_per_tile_and_resets_on_missing_metadata() {
+		let (mut dirty, single) = ([0; 80], [[1, 0, 2, 20]]);
+		let mut mark = |rects| super::allowance(&mut dirty, 2560, rects);
+		let more = [[32, 0, 2304, 31], [33, 2, 65, 20]];
+		assert_eq!(mark(Some(&single)), Some(0));
+		assert_eq!(mark(None), None);
+		assert_eq!(mark(Some(&more)), Some(0));
+		assert_eq!(mark(Some(&single)), Some(72 * 512));
+		assert_eq!(mark(Some(&single)), Some(0));
+	}
+
+	#[test]
+	fn limits_pause_credit_and_missing_damage_restores_refinement() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let mut r = StaticRefine::new(t);
+		let frame = |r: &mut StaticRefine, arm: bool, bytes, at| {
+			let now = t + ms(at);
+			r.on_frame((!arm, arm), (bytes, 32_000), true, None, (ms(0), ms(20)), (now, now))
+		};
+		r.arm(Some(100_000), false, t);
+		frame(&mut r, true, 5000, 0);
+		for i in 1..=8 {
+			frame(&mut r, false, 10_000, i * 40);
+		}
+		assert_eq!((r.step, r.remaining), (0, Some(20_000)));
+		r.arm(Some(0), false, t + ms(500));
+		frame(&mut r, true, 5000, 500);
+		assert_eq!((r.step, r.remaining), (1, Some(20_000)));
+		assert!(r.on_timeout(1, 1, t + ms(1000)).is_none());
+		frame(&mut r, true, 5000, 1100);
+		frame(&mut r, false, 21_000, 1140);
+		assert_eq!((r.step, r.remaining), (0, Some(0)));
+		for (n, recovery, step) in [(Some(0), false, 0), (None, false, 1), (Some(0), true, 1)] {
+			r.arm(n, recovery, t + ms(1500));
+			frame(&mut r, true, 5000, 1500);
+			assert_eq!(r.step, step);
+			r.arm(Some(0), false, if recovery { r.stop_at } else { t + ms(1550) });
+			assert_eq!(r.remaining.is_none(), step > 0 && !recovery);
+		}
+	}
+
+	#[test]
+	fn overlapping_holds_preserve_all_remaining_steps_without_moving_ack_deadlines() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let (mut r, mut p) = (StaticRefine::new(t), super::super::Priority::default());
+		r.arm(Some(90_000), false, t);
+		for i in [20, 170, 370] {
+			p.receive(t + ms(i));
+			p.until = Some(t + ms(i + 250));
+			r.pause(p.pause(t + ms(i + 100)));
+		}
+		let handoff = t + ms(470);
+		r.on_frame((false, true), (4_000, 9_000), true, None, (ms(0), ms(40)), (t, handoff));
+		r.pause(p.pause(t + ms(620)));
+		assert_eq!((r.stop_at, r.ack_due), (t + ms(1100), t + ms(590)));
+		for i in 0..8 {
+			let now = t + ms(620 + 50 * i);
+			assert!(matches!(r.on_timeout(4, 4, now), Some(Command::Refine(_))));
+			r.on_frame((true, false), (10_000, 9_000), true, None, (ms(0), ms(40)), (now, now));
+		}
+		assert_eq!((r.step, r.remaining), (0, Some(10_000)));
+	}
 
 	#[test]
 	fn covered_by_skips_only_repeats_of_the_answered_loss() {
@@ -731,13 +929,13 @@ mod tests {
 			assert!(r.on_timeout(10, 10, t).is_none());
 		}
 		t += REFINE_START;
-		assert!(matches!(r.on_timeout(10, 10, t), Some(Command::Refine)));
+		assert!(matches!(r.on_timeout(10, 10, t), Some(Command::Refine(_))));
 		r.on_frame((true, false), (24_000, 32_000), true, None, (ms(20), ms(30)), (t, t));
 		// Handover backlog (unacked > 3) polls in 16 ms steps rather than sleeping 120 ms ack_due.
 		assert_eq!(r.deadline(4), Some(t + ms(20)));
 		assert!(r.on_timeout(6, 10, t + ms(20)).is_none());
 		assert_eq!(r.deadline(4), Some(t + ms(36)));
-		assert!(matches!(r.on_timeout(10, 10, t + ms(36)), Some(Command::Refine)));
+		assert!(matches!(r.on_timeout(10, 10, t + ms(36)), Some(Command::Refine(_))));
 		// Static RFI preserves capture anchor and lets up to 2 post-recovery refines pipeline before ACK.
 		let (cap, rec) = (t, (ms(10), ms(30)));
 		let rfi = |r: &mut StaticRefine, a, id, dt| {
@@ -745,9 +943,9 @@ mod tests {
 		};
 		rfi(&mut r, true, Some(11), 250);
 		assert_eq!(r.deadline(5), Some(cap + ms(260)));
-		assert!(matches!(r.on_timeout(6, 11, cap + ms(260)), Some(Command::Refine)));
+		assert!(matches!(r.on_timeout(6, 11, cap + ms(260)), Some(Command::Refine(_))));
 		rfi(&mut r, false, None, 280);
-		assert!(matches!(r.on_timeout(6, 12, cap + ms(290)), Some(Command::Refine)));
+		assert!(matches!(r.on_timeout(6, 12, cap + ms(290)), Some(Command::Refine(_))));
 		assert!(r.on_timeout(6, 13, cap + ms(310)).is_none());
 		assert!(matches!(
 			r.on_timeout(6, 13, cap + ms(405)),
@@ -783,7 +981,7 @@ mod tests {
 				capture(&mut r, t);
 				assert!(r.deadline(0).unwrap() > t + ms(50));
 			}
-			assert!(matches!(r.on_timeout(1, 1, t + ms(75)), Some(Command::Refine)));
+			assert!(matches!(r.on_timeout(1, 1, t + ms(75)), Some(Command::Refine(_))));
 			t += ms(200);
 			capture(&mut r, t);
 			assert_eq!(r.deadline(0), Some(t + REFINE_START));

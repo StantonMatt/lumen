@@ -244,7 +244,7 @@ async fn stream(
 		sent: sent.clone(),
 		connection: connection.clone(),
 		decoded: decoded.clone(),
-		telemetry,
+		telemetry: telemetry.clone(),
 		runtime: tokio::runtime::Handle::current(),
 		audio: config.audio,
 		datagram_capacity: connection.datagram_send_buffer_space(),
@@ -296,6 +296,7 @@ async fn stream(
 			},
 			result = &mut input => {
 				let (stream, record) = result?;
+				let _event = (record[4] != 0).then(|| telemetry.input());
 				input.set(read_input(connection, Some(stream), &copies));
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
@@ -350,6 +351,7 @@ async fn stream(
 					let y = u16::from_be_bytes([packet[7], packet[8]]);
 					let required = u32::from_be_bytes(packet[9..].try_into().unwrap());
 					if pointer.motion(seq, required, x, y) {
+						let _drag = handler.dragging().then(|| telemetry.input());
 						handler.native(1, x, y, 0);
 					}
 				}

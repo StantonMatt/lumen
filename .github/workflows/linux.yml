@@ -46,5 +46,5 @@ jobs:
             git show "$BASE:bench/media.json" > "$RUNNER_TEMP/base.json"
             args=(--base "$RUNNER_TEMP/base.json")
           fi
-          python3 bench/scorecard.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 bench/release.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash

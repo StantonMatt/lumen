@@ -91,20 +91,22 @@ impl Picture<'_> {
 		pace: Option<(u64, usize)>,
 		audio: Option<usize>,
 	) -> io::Result<()> {
-		self.send_paced_fec(conn, mtu, 0, pace, audio.unwrap_or_default(), audio.is_some())
+		let audio = (audio.unwrap_or_default(), audio.is_some());
+		self.send_paced_fec(conn, (mtu, 0), pace, audio, &mut (0, 0), || true)
 			.await
 			.map(|_| ())
 	}
 
 	/// Send data and up to `parity` Cauchy shards. Capture `empty` before queuing any media.
+	/// Count accepted wire bytes and shards even if the caller interrupts a pacing wait.
 	pub async fn send_paced_fec(
 		&self,
 		conn: &Connection,
-		mtu: usize,
-		parity: usize,
+		(mtu, parity): (usize, usize),
 		pace: Option<(u64, usize)>,
-		empty: usize,
-		audio: bool,
+		(empty, audio): (usize, bool),
+		handed: &mut (usize, usize),
+		mut proceed: impl FnMut() -> bool,
 	) -> io::Result<u16> {
 		let size = mtu
 			.checked_sub(HEADER)
@@ -152,9 +154,14 @@ impl Picture<'_> {
 			packet.put_u16(size as u16);
 			packet.put_u16(shard_idx as u16);
 			packet.extend_from_slice(payload);
+			if !proceed() {
+				break;
+			}
 			conn.send_datagram_wait(packet.split().freeze())
 				.await
 				.map_err(Error::other)?;
+			handed.0 += payload.len() + WIRE_OVERHEAD;
+			handed.1 += 1;
 			if let Some((bps, free_burst)) = pace.filter(|&(b, _)| b > 0 && index + 1 < total) {
 				let wire = payload.len() + WIRE_OVERHEAD;
 				sent_wire += wire;
@@ -734,7 +741,9 @@ mod tests {
 			!= 0x80
 		{}
 		assert!(blocked.await);
-		pic.send_paced_fec(&tx, mtu, 2, None, empty, true).await.unwrap();
+		pic.send_paced_fec(&tx, (mtu, 2), None, (empty, true), &mut (0, 0), || true)
+			.await
+			.unwrap();
 		let (mut old, mut skipped, mut got) = (Video::default(), 0, false);
 		for _ in 0..(pic.data_shards(mtu) + 2) {
 			let mut p = timeout(Duration::from_secs(2), rx.read_datagram())
@@ -753,7 +762,10 @@ mod tests {
 		// A single UDP loss must not erase a tiny picture and its repair together.
 		let small = Picture { data: &[7; 333], ..pic };
 		let before = tx.stats().udp_tx.datagrams;
-		small.send_paced_fec(&tx, mtu, 1, None, empty, false).await.unwrap();
+		small
+			.send_paced_fec(&tx, (mtu, 1), None, (empty, false), &mut (0, 0), || true)
+			.await
+			.unwrap();
 		for kind in [VIDEO, VIDEO_PARITY] {
 			assert_eq!(
 				timeout(Duration::from_secs(2), rx.read_datagram())
@@ -779,6 +791,33 @@ mod tests {
 			assert_eq!((ack.len(), ack[0]), (17, if flags == 7 { 0x91 } else { 0x93 }));
 			let report = Feedback::parse(&ack).unwrap();
 			assert_eq!((report.decoded, report.fec), (1, flags & FEC != 0));
+
+			// Interrupt a repeat after one shard, then predict the response from picture 1.
+			for (id, data) in [(2, pic.data), (3, small.data)] {
+				let frame = Picture {
+					id,
+					base: 1,
+					data,
+					..pic
+				};
+				let mut handed = (0, 0);
+				let mut first = true;
+				let once = || std::mem::take(&mut first);
+				frame
+					.send_paced_fec(&tx, (mtu, 1), None, (empty, true), &mut handed, once)
+					.await
+					.unwrap();
+				assert_eq!(handed, (data.len().min(mtu - HEADER) + WIRE_OVERHEAD, 1));
+			}
+			let next = timeout(Duration::from_secs(2), receiver.next()).await.unwrap().unwrap();
+			assert!(matches!(next, Event::Video { id: 3, data } if data == small.data));
+			receiver.decoded(3, true);
+			let ack = timeout(Duration::from_secs(2), tx.read_datagram())
+				.await
+				.unwrap()
+				.unwrap();
+			let report = Feedback::parse(&ack).unwrap();
+			assert_eq!((report.decoded, report.lost), (3, 0));
 		}
 		assert!(Feedback::parse(&[0x92; 17]).is_none());
 	}

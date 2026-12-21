@@ -165,7 +165,7 @@ impl AdaptiveRate {
 		&mut self,
 		(data_shards, data_wire): (usize, usize),
 		total_wire: impl Fn(usize) -> usize,
-		(recovery, refine): (bool, bool),
+		(recovery, refine, optional): (bool, bool, bool),
 		path: [u64; 3], // [sent, lost, cong]
 		now: Instant,
 	) -> (usize, usize, (u64, Instant)) {
@@ -194,10 +194,26 @@ impl AdaptiveRate {
 				.find(|&(_, b)| debt + cost(b) <= limit)
 				.unwrap_or((0, data_wire))
 		};
+		if optional {
+			return (parity, bytes, (cap_bps, self.drain_until.max(now)));
+		}
 		self.wire_at = (self.wire_at.max(now) + cost(bytes)).min(now + limit);
 		self.fec_ratio = self.fec.record_frame(data_wire, bytes, data_shards, parity);
 		let plan = self.on_frame_packetized_fec(bytes, data_wire, (recovery, refine), now);
 		(parity, bytes, plan)
+	}
+
+	// Optional pictures can be interrupted. Only charge shards actually handed to QUIC.
+	pub fn charge_optional(&mut self, (bytes, count): (usize, usize), (data, shards): (usize, usize), now: Instant) {
+		if count == 0 {
+			return;
+		}
+		let data = data.min(bytes);
+		let parity = count.saturating_sub(shards);
+		self.fec_ratio = self.fec.record_frame(data, bytes, count - parity, parity);
+		let (bps, _) = self.on_frame_packetized_fec(bytes, data, (false, true), now);
+		let cost = Duration::from_secs_f64(bytes as f64 * 8.0 / bps as f64);
+		self.wire_at = (self.wire_at.max(now) + cost).min(now + self.frame_interval * 2);
 	}
 
 	pub fn note_headroom_waits(&mut self, waits: u16) {
@@ -648,7 +664,7 @@ mod tests {
 			for i in 0..=90u64 {
 				r.peer_fec = i >= 45;
 				let (ts, p) = (t + Duration::from_millis(i * 16), [i * 8, i / 10, i / 10]);
-				let (parity, ..) = r.plan_native_frame((6, 6_000), |m| 6_000 + m * 1_100, (false, false), p, ts);
+				let (parity, ..) = r.plan_native_frame((6, 6_000), |m| 6_000 + m * 1_100, (false, false, false), p, ts);
 				if !r.peer_fec {
 					assert_eq!(parity, 0);
 				}
@@ -672,7 +688,7 @@ mod tests {
 		assert!(r.idle_burst_bps(t + Duration::from_millis(450)).is_some());
 		for _ in 0..8 {
 			t += Duration::from_millis(40);
-			r.plan_native_frame((40, 48_000), |_| 48_000, (false, true), [0, 0, 0], t);
+			r.plan_native_frame((40, 48_000), |_| 48_000, (false, true, false), [0, 0, 0], t);
 		}
 		assert_eq!((r.encoder_bps(), r.snapshot().0), (base_enc, 5_500_000));
 		// Transient slot jitter after a refine burst must not falsely cut target, and decays once quiet.
@@ -698,6 +714,24 @@ mod tests {
 	}
 
 	#[test]
+	fn only_accepted_optional_shards_create_debt() {
+		let t = Instant::now();
+		let mut r = AdaptiveRate::new(10_000_000, 5_500_000, 60, t);
+		r.plan_native_frame((6, 6000), |_| 6000, (false, true, true), [0; 3], t);
+		r.charge_optional((0, 0), (6000, 6), t);
+		assert_eq!(r.pace_wait(t), Duration::ZERO);
+		r.charge_optional((1000, 1), (6000, 6), t);
+		r.charge_optional((7000, 7), (6000, 6), t);
+		let (stats, _) = r.fec_telemetry();
+		assert_eq!(
+			(stats.data_wire, stats.parity_wire, r.window_wire_bytes),
+			(7000, 1000, 8000)
+		);
+		assert_eq!((stats.data_pkts, stats.parity_pkts), (7, 1));
+		assert!(r.pace_wait(t) > Duration::ZERO);
+	}
+
+	#[test]
 	fn duplicate_does_not_reopen_stale_refine_allowance() {
 		let (t, ms) = (Instant::now(), Duration::from_millis);
 		let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
@@ -720,7 +754,7 @@ mod tests {
 				r.plan_native_frame(
 					(1, bytes),
 					|m| bytes * (1 + m),
-					(recovery, false),
+					(recovery, false, false),
 					[8 * i, i / 6, i / 6],
 					now,
 				)

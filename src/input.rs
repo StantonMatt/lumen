@@ -123,6 +123,10 @@ impl Injector {
 		}
 	}
 
+	pub fn dragging(&self) -> bool {
+		!self.buttons.is_empty()
+	}
+
 	pub fn holding(&self) -> bool {
 		!self.keys.is_empty() || !self.buttons.is_empty()
 	}

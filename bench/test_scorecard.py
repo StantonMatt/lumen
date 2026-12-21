@@ -303,6 +303,31 @@ class Scorecard(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly 4"):
             failures()
 
+    def test_owner_exceptions(self):
+        import hashlib
+        import json
+        import release
+
+        cap, slow = "starlink scroll run 4 freeze_pct", "replay-3.0/text settle_p95_ms"
+        card = dict(build=dict(source="measured", lumen="candidate"), base=dict(lumen="base"), owner_exceptions=[
+            dict(kind="absolute", profile="starlink", workload="scroll", metric="freeze_pct", run=4, reason="both"),
+            dict(kind="paired", profile="replay-3.0", workload="text", metric="settle_p95_ms", reason="known")])
+        pin = hashlib.sha256(json.dumps(card, sort_keys=True).encode()).hexdigest()
+        for change, failures, error in [
+            ({}, {cap, slow}, None),
+            ({}, {cap, slow, "starlink scroll run 3 freeze_pct"}, SystemExit),
+            ({}, {cap}, ValueError),
+            (dict(build=dict(card["build"], source="later")), {cap, slow}, ValueError),
+            (dict(build=dict(card["build"], lumen="other")), {cap, slow}, ValueError),
+            (dict(base=dict(lumen="other")), {cap, slow}, ValueError),
+            (dict(owner_exceptions=[]), {cap, slow}, SystemExit),
+        ]:
+            with self.subTest(change=change, error=error), patch.object(release, "APPROVED_CARD", pin), \
+                    patch.object(release, "evaluate", return_value=failures), contextlib.redirect_stdout(io.StringIO()) as report:
+                with self.assertRaises(error) if error else contextlib.nullcontext():
+                    release.check(card | change, {})
+                    self.assertEqual(report.getvalue().count("EXCEPTED (owner):"), 2)
+
     def test_source_mismatch_and_mixed_binaries_are_rejected(self):
         import json
         from scorecard import check_build, fingerprint, read_run
