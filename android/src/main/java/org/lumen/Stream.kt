@@ -1,5 +1,6 @@
 package org.lumen
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.*
@@ -24,7 +25,7 @@ fun icon(context: Context, path: String, tint: Int, dp: Int = 24): Drawable =
         paint.apply { color = tint; style = Paint.Style.STROKE; strokeWidth = 1.8f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
     }
 
-private enum class Stroke { STOP, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PINCH, H, V, EDGE }
+private enum class Stroke { STOP, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PAN, PINCH, H, V, EDGE }
 class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, private val input: () -> Unit,
              disconnect: () -> Unit, lostSurface: () -> Unit, help: () -> Unit) : FrameLayout(context) {
     private val unitPx = resources.displayMetrics.density
@@ -215,6 +216,34 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         }
         invalidate()
     }
+    private var pulseAt: Long? = null
+    private fun dragFeedback() {
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        pulseAt = if (ValueAnimator.areAnimatorsEnabled()) SystemClock.uptimeMillis() else -520L
+        invalidate()
+    }
+    private fun Canvas.pulse(ms: Long) {
+        if (ms !in 0 until 520L) return
+        for (delay in 0..110 step 110) {
+            val k = (ms-delay)/410f
+            if (k < 0 || k >= 1) continue
+            val r = (4+32*(1-(1-k).pow(3)))*unitPx
+            val alpha = (if (delay == 0) .75f else .4f)*(1-k)*(1-k*.3f)
+            paint.color = 0xff4c9bff.toInt()
+            paint.alpha = (255*alpha).roundToInt()
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = (3.2f*(1-k)+.8f)*unitPx
+            drawCircle(0f,0f,r,paint)
+            paint.style = Paint.Style.FILL
+            if (delay == 0) {
+                paint.shader = RadialGradient(0f,0f,r,0x004c9bff,0xff4c9bff.toInt(),Shader.TileMode.CLAMP)
+                paint.alpha = (255*alpha*.35f).roundToInt()
+                drawCircle(0f,0f,r,paint)
+                paint.shader = null
+            }
+        }
+        postInvalidateOnAnimation()
+    }
     override fun dispatchDraw(canvas: Canvas) {
         super.dispatchDraw(canvas)
         if (!active) return
@@ -239,7 +268,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         }
         with(canvas) {
             save(); clipRect(frame); translate(ox+rx*scale,oy+ry*scale)
-            if (drag) { paint.color = 0x884c9bff.toInt(); drawCircle(0f,0f,dp(22).toFloat(),paint) }
+            if (drag || stroke == Stroke.TAP) pulseAt?.let { pulse(SystemClock.uptimeMillis()-it) }
             val factor = unitPx * if (zoom > 1) 1.2f else 1f
             val bmp = bitmap
             if (bmp != null) {
@@ -301,6 +330,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private var span = 0f
     private var time = 0L
     private var onPad = false
+    private var pan = false
     private var tapAt = -301L
     private var selectAt = 0L
     private val delayed = Handler(context.mainLooper)
@@ -309,13 +339,15 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         if (allowed && stroke == Stroke.SELECT) {
             input()
             stroke = Stroke.DRAG
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             send(2,nx,ny,257)
             move(catchUp.x,catchUp.y)
+            dragFeedback()
             postDelayed(travel,120)
         }
     }
-    private val buzz = Runnable { if (stroke == Stroke.TAP) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+    private val buzz = Runnable {
+        if (stroke == Stroke.TAP) { bringPointer(); dragFeedback() }
+    }
     private val travel = object : Runnable {
         override fun run() {
             if (stroke != Stroke.DRAG) return
@@ -335,6 +367,16 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         super.onWindowFocusChanged(focus)
         focused = focus
         if (!focus) release()
+    }
+    private val pointerVisible get() = zoom == 1f ||
+        frame.contains(floor(ox+rx*scale).toInt(),floor(oy+ry*scale).toInt())
+    private fun bringPointer(): Boolean {
+        if (pointerVisible) return false
+        rx = ((frame.exactCenterX()-ox)/scale).coerceIn(0f,w-1f)
+        ry = ((frame.exactCenterY()-oy)/scale).coerceIn(0f,h-1f)
+        send(1,nx,ny,0)
+        invalidate()
+        return true
     }
     private fun move(dx: Float, dy: Float) {
         rx = (rx+dx).coerceIn(0f,w-1f); ry = (ry+dy).coerceIn(0f,h-1f)
@@ -363,7 +405,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 else -> Stroke.TAP
             }
             px = a; py = b; time = e.eventTime
-            if (stroke == Stroke.TAP && !frame.contains((ox+rx*scale).toInt(),(oy+ry*scale).toInt())) viewport(true)
+            pulseAt = null
+            pan = zoom > 1 && frame.contains(a.toInt(),b.toInt())
             if (stroke == Stroke.TAP && !nearby) postDelayed(buzz,400)
         }
         if (action == ACTION_UP || action == ACTION_CANCEL) {
@@ -381,6 +424,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 if (stroke != Stroke.TAP || heldLong || !pad.contains(x.toInt(),y.toInt()) ||
                     x < edges.left || x > width-edges.right || y < edges.top || y > height-edges.bottom ||
                     land && tools.visibility == GONE && x > width-edges.right-dp(28)) { release(); return true }
+                pan = pan && frame.contains(x.toInt(),y.toInt())
                 stroke = Stroke.TWO
                 px = (a+e.getX(1))/2; py = (b+e.getY(1))/2
                 span = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
@@ -393,7 +437,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             action == ACTION_UP -> {
                 val click = if (stroke == Stroke.RIGHT) 3 else 1
                 if (stroke == Stroke.DRAG) send(2,nx,ny,1)
-                else if (!heldLong && (stroke == Stroke.RIGHT || stroke == Stroke.TAP)) {
+                else if (!heldLong && (stroke == Stroke.RIGHT || stroke == Stroke.TAP) && !bringPointer()) {
                     send(2,nx,ny,click or 256); send(2,nx,ny,click)
                     if (click == 1) {
                         px = a; py = b; tapAt = e.eventTime
@@ -408,20 +452,32 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 val cx = (a+e.getX(1))/2; val cy = (b+e.getY(1))/2
                 val gap = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
                 val dx = cx-px; val dy = cy-py
-                if (stroke == Stroke.TWO) stroke = when {
-                    abs(gap-span) >= slop -> Stroke.PINCH
-                    hypot(dx,dy) < slop -> return true
-                    abs(dy) >= abs(dx) -> Stroke.V
-                    else -> Stroke.H
+                if (stroke == Stroke.TWO) {
+                    stroke = when {
+                        abs(gap-span) >= slop -> Stroke.PINCH
+                        hypot(dx,dy) < slop -> return true
+                        pan -> Stroke.PAN
+                        abs(dy) >= abs(dx) -> Stroke.V
+                        else -> Stroke.H
+                    }
+                    if (stroke == Stroke.V || stroke == Stroke.H) bringPointer()
                 }
-                if (stroke == Stroke.PINCH) {
-                    val next = (zoom*gap/span).coerceIn(1f,4f)
-                    ox += dx + (if (onPad) rx*scale else px-ox) * (1-next/zoom)
-                    oy += dy + (if (onPad) ry*scale else py-oy) * (1-next/zoom)
+                if (stroke == Stroke.PAN && abs(gap-span) >= 2*slop) {
+                    stroke = Stroke.PINCH
+                    span = gap
+                }
+                if (stroke == Stroke.PINCH || stroke == Stroke.PAN) {
+                    val next = if (stroke == Stroke.PAN) zoom else (zoom*(gap/span)).coerceIn(1f,4f)
+                    val atPointer = onPad && pointerVisible
+                    val ax = if (!onPad) px-ox else if (atPointer) rx*scale else frame.exactCenterX()-ox
+                    val ay = if (!onPad) py-oy else if (atPointer) ry*scale else frame.exactCenterY()-oy
+                    ox += dx + ax * (1-next/zoom)
+                    oy += dy + ay * (1-next/zoom)
                     zoom = next; viewport()
                 } else send(4,if (stroke == Stroke.V) (dy*4/unitPx).roundToInt() else 0,
                     if (stroke == Stroke.H) (-dx*4/unitPx).roundToInt() else 0,(nx shl 16) or ny)
-                px = cx; py = cy; span = gap
+                px = cx; py = cy
+                if (stroke != Stroke.PAN) span = gap
             }
             stroke == Stroke.RIGHT -> if (hypot(a-px,b-py) >= slop) stroke = Stroke.STOP
             else -> {
@@ -429,6 +485,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 val starting = stroke == Stroke.TAP
                 if (starting) {
                     if (distance <= slop) return true
+                    bringPointer()
                     stroke = when {
                         selectAt != 0L -> Stroke.SELECT
                         heldLong -> Stroke.DRAG
@@ -443,6 +500,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                     if (starting) catchUp.set(0f,0f)
                     catchUp.offset(dx,dy)
                 } else move(dx,dy)
+                if (starting && stroke == Stroke.DRAG && pulseAt == null) dragFeedback()
                 px = a; py = b; time = e.eventTime
                 removeCallbacks(travel)
                 if (starting && stroke == Stroke.SELECT) {
