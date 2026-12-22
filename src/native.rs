@@ -155,7 +155,8 @@ async fn sessions(
 		let reason: u32 = {
 			let stats = telemetry.clone();
 			let media = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle, stats);
-			tokio::pin!(media);
+			let rates = log_rates(&connection, &telemetry);
+			tokio::pin!(media, rates);
 			loop {
 				break tokio::select! {
 					biased;
@@ -181,7 +182,7 @@ async fn sessions(
 						next = Some(replacement);
 						4
 					},
-					_ = log_rates(&connection, &telemetry), if tracing::enabled!(tracing::Level::DEBUG) => unreachable!(),
+					_ = &mut rates, if tracing::enabled!(tracing::Level::DEBUG) => unreachable!(),
 					result = &mut media => {
 						if let Err(error) = result && connection.close_reason().is_none() {
 							tracing::warn!("Native stream stopped: {error}");

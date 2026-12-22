@@ -6,7 +6,8 @@ hardware comparison on trusted machines for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-See [the device grants comparison](#device-grants-and-android-core) and
+See [the current card](#pairing-notifications-and-rate-counters),
+[the device grants comparison](#device-grants-and-android-core) and
 [the earlier refinement results](#refinement-arming-and-input-priority).
 
 ## Release rule
@@ -23,9 +24,9 @@ noise band. A regression requires at least `ceil(3n/4)` of the n matched
 pairs to move in the wrong direction, each strictly beyond both the band
 and the minimum effect below. This takes 3 of 3, 3 of 4 or 7 of 9 pairs.
 
-Schedule repeats by noise alone. Exactly two of the first three adverse
-changes outside the band require a fourth BA pair. For an extended series,
-declare its total pair count in `planned_pairs` by workload before taking
+Add a fourth BA pair if a metric worsens beyond noise in exactly two of the first
+three pairs, or in all three with at least one change at or below the floor.
+For longer series, set each workload’s total in `planned_pairs` before taking
 additional measurements. Continue alternating the order. Include every
 valid run and recompute the band and medians on the full series. The scorer
 checks the exact count and enforces the usual minimum of three or four.
@@ -283,8 +284,9 @@ Inspect the Qt renderer in each GPU log before claiming a hybrid path.
 These results cover the virtual compositor. Physical laptop latency still
 requires a measurement on the target display.
 
-Keep all valid trials. A fourth BA pair is required for ambiguity on either
-decoder, including p99 latency. The per-arm results in `wan200/trials.json`
+Keep all valid trials. For WAN200 motion, add BA if either decoder has
+exactly two adverse pairs beyond noise on any metric, including p99 latency.
+The per-arm results in `wan200/trials.json`
 establish a separate baseline. Report adverse changes and queue drops
 alongside the release card. The 18 canonical workloads still decide release.
 
@@ -293,9 +295,38 @@ to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
 
+## Pairing notifications and rate counters
+
+The [December 22 card](media.json) compares source `5501cd0c` with
+`abf477c0`. All required checks passed without exceptions. Audio remains
+the only qualification. The synthetic audio results matched the base.
+All 16 candidate text runs met their targets. Text remains unqualified.
+FEC targets remain open at 0.2% and 1.2% loss.
+
+All 118 Linux captures had zero queue drops. Fourth pairs covered WAN25
+text, 0.2% static, 1.2% motion, and steady and slow scrolling. Motion quality used
+49,582 matched source frames across 16 pairs. All 32 Mac presentations
+completed, two after resuming from the same recorded arrivals.
+
+On WAN25, text settling p95 rose by 1.14, 1.55, 2.21 and 3.55 ms. This
+small, consistent cost remains unexplained. Each change exceeded the
+0.98 ms noise band and stayed below the 10 ms floor. Across all profiles,
+all 2,112 text views showed the correct page. One base view at 3% loss
+missed the 500 ms deadline.
+
+WAN25 motion p95 rose from 61.45 to 92.87 ms and p99 jitter rose from
+10.25 to 16.67 ms. One base replay and two candidate replays had stretches
+of roughly 40 ms between the start of drawing and presentation on the Mac.
+Commit to decode p95 stayed between 54.4 and 54.8 ms across all six runs.
+Only pair 3 exceeded both thresholds for latency and jitter. At 3% loss,
+motion VMAF changed by −0.77, +0.74 and −0.61. Only the first loss
+exceeded the 0.66 band and 0.5 floor.
+Slow scrolling VMAF fell from 90.16 to 89.25, with changes of +3.38,
+−2.22, −0.87 and −1.64. Only pair 2 worsened beyond the 1.70 band.
+
 ## Device grants and Android core
 
-The [December 22 card](media.json) compares source `abf477c0` with
+The earlier device grants card compared source `abf477c0` with
 `1184790` (source `d64c8a83`). All required comparisons passed without
 exceptions. Audio remains the only qualification. The synthetic audio
 results matched the base. All 2,112 text views showed the correct page.

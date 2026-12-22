@@ -13,7 +13,7 @@ FLOORS = {
 
 
 def paired(values, key, *, scheduling=False):
-    # Keep the repeat schedule independent of the minimum effect used at release.
+    # Scheduling first counts changes beyond the band alone.
     band = median(abs(a - b) for arm in zip(*values) for a, b in combinations(arm, 2))
     delta = [b - a for a, b in values]
     floor = 0 if scheduling else FLOORS.get(key, 0)
