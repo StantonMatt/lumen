@@ -1,0 +1,227 @@
+#include "LumenAndroid.h"
+#include <aaudio/AAudio.h>
+#include <jni.h>
+#include <pthread.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <algorithm>
+#include <atomic>
+#include <iterator>
+#include <memory>
+#include <mutex>
+
+namespace {
+struct Session {
+    JavaVM* vm;
+    jobject callbacks;
+    jmethodID bind, event;
+    void* core;
+    std::mutex dispatch;
+    pthread_t monitor;
+    bool monitorStarted;
+    std::atomic<bool> stopping{false}, failed{false};
+    std::atomic<uint64_t> timing{0};
+    float left[1024], right[1024];
+};
+
+// Keep each native worker attached until exit, without detaching Java-owned threads.
+JNIEnv* attached(JavaVM* vm) {
+    struct Worker {
+        JavaVM* owner = nullptr;
+        ~Worker() { if (owner) owner->DetachCurrentThread(); }
+    };
+    thread_local Worker worker;
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return nullptr;
+        worker.owner = vm;
+    }
+    return env;
+}
+
+int checked(JNIEnv* env, jint result) {
+    if (!env->ExceptionCheck()) return result;
+    env->ExceptionClear();
+    return 9;
+}
+
+int bindSocket(void* context, int fd, int protocol) {
+    auto* s = static_cast<Session*>(context);
+    auto* env = attached(s->vm);
+    if (!env) return -1;
+    std::lock_guard guard(s->dispatch);
+    return checked(env, env->CallIntMethod(s->callbacks, s->bind, fd, protocol));
+}
+
+int event(void* context, uint32_t kind, uint32_t seq, const uint8_t* data, size_t length) {
+    auto* s = static_cast<Session*>(context);
+    auto* env = attached(s->vm);
+    if (!env || length > INT32_MAX) return 9;
+    std::lock_guard guard(s->dispatch);
+    jbyteArray bytes = env->NewByteArray(length);
+    if (!bytes) return checked(env, 9);
+    if (length) env->SetByteArrayRegion(bytes, 0, length, reinterpret_cast<const jbyte*>(data));
+    int result = env->ExceptionCheck() ? 9 :
+        env->CallIntMethod(s->callbacks, s->event, jint(kind), jint(seq), bytes);
+    env->DeleteLocalRef(bytes);
+    return checked(env, result);
+}
+
+aaudio_data_callback_result_t render(AAudioStream*, void* context, void* output, int32_t frames) {
+    auto* s = static_cast<Session*>(context);
+    auto* dst = static_cast<float*>(output);
+    while (frames > 0) {
+        int count = std::min(frames, int(std::size(s->left)));
+        lumen_audio(s->core, count, s->left, s->right);
+        for (int i = 0; i < count; ++i) {
+            *dst++ = s->left[i];
+            *dst++ = s->right[i];
+        }
+        frames -= count;
+    }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+int64_t now() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+uint64_t measure(AAudioStream* stream) {
+    int64_t frame, stamp;
+    if (AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &frame, &stamp) != AAUDIO_OK) return 0;
+    auto written = AAudioStream_getFramesWritten(stream);
+    auto time = now();
+    if (frame < 0 || frame > written || stamp <= 0 || stamp > time || time - stamp > 150000000) return 0;
+    // Project the next output frame onto the hardware clock.
+    double delay = (written - frame) / 48000.0 - (time - stamp) / 1e9;
+    if (delay <= 0 || delay > 0.5) return 0;
+    // Publish the timestamp in milliseconds and latency in nanoseconds together.
+    return (uint64_t(stamp / 1000000) << 32) | uint32_t(delay * 1e9);
+}
+
+void closeAudio(AAudioStream* stream) {
+    if (AAudioStream_requestStop(stream) == AAUDIO_OK)
+        AAudioStream_waitForStateChange(stream, AAUDIO_STREAM_STATE_STOPPING, nullptr, 1000000000);
+    AAudioStream_close(stream);
+}
+
+void* monitor(void* context) {
+    auto* s = static_cast<Session*>(context);
+    AAudioStreamBuilder* builder;
+    if (AAudio_createStreamBuilder(&builder) == AAUDIO_OK) {
+        AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+        AAudioStreamBuilder_setChannelCount(builder, 2);
+        AAudioStreamBuilder_setSampleRate(builder, 48000);
+        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+        AAudioStreamBuilder_setDataCallback(builder, render, s);
+        AAudioStreamBuilder_setErrorCallback(builder, [](AAudioStream*, void* context, aaudio_result_t) {
+            static_cast<Session*>(context)->failed = true;
+        }, s);
+        for (int attempt = 0; attempt < 4 && !s->stopping; ++attempt) {
+            if (attempt) usleep(100000);
+            AAudioStream* stream;
+            s->failed = false;
+            if (s->stopping || AAudioStreamBuilder_openStream(builder, &stream) != AAUDIO_OK) continue;
+            bool playing = !s->stopping && AAudioStream_requestStart(stream) == AAUDIO_OK;
+            while (playing && !s->stopping && !s->failed) {
+                s->timing = measure(stream);
+                if (s->timing) attempt = 0;
+                usleep(10000);
+            }
+            s->timing = 0;
+            closeAudio(stream);
+        }
+        AAudioStreamBuilder_delete(builder);
+    }
+    if (!s->stopping) event(s, 8, 1, nullptr, 0);
+    return nullptr;
+}
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_org_lumen_Native_start(
+    JNIEnv* env, jobject, jint op, jstring name, jbyteArray local, jbyteArray remote,
+    jbyteArray credentials, jbyteArray offer, jobject callbacks) {
+    if (!name || !local || !remote || !credentials || !offer || !callbacks) return 0;
+    LumenAndroidRequest r{};
+    int n = env->GetArrayLength(local);
+    if ((n != 4 && n != 16) || env->GetArrayLength(remote) != n) return 0;
+    r.version = 1;
+    r.operation = op;
+    r.family = n == 4 ? 4 : 6;
+    r.credentials_len = env->GetArrayLength(credentials);
+    r.offer_len = env->GetArrayLength(offer);
+    if (r.credentials_len > 3 * (4 + 65536) || r.offer_len > 32) return 0;
+    std::unique_ptr<Session> s(new (std::nothrow) Session{});
+    std::unique_ptr<uint8_t[]> secret(new (std::nothrow) uint8_t[r.credentials_len]);
+    if (!s || !secret || env->GetJavaVM(&s->vm) != JNI_OK) return 0;
+    auto cls = env->GetObjectClass(callbacks);
+    if (cls) s->bind = env->GetMethodID(cls, "bind", "(II)I");
+    if (s->bind) s->event = env->GetMethodID(cls, "event", "(II[B)I");
+    if (s->event) s->callbacks = env->NewGlobalRef(callbacks);
+    if (!s->callbacks) {
+        env->ExceptionClear();
+        return 0;
+    }
+    uint8_t ticket[32];
+    env->GetByteArrayRegion(local, 0, n, reinterpret_cast<jbyte*>(r.local));
+    env->GetByteArrayRegion(remote, 0, n, reinterpret_cast<jbyte*>(r.remote));
+    env->GetByteArrayRegion(credentials, 0, r.credentials_len, reinterpret_cast<jbyte*>(secret.get()));
+    env->GetByteArrayRegion(offer, 0, r.offer_len, reinterpret_cast<jbyte*>(ticket));
+    r.credentials = secret.get();
+    r.offer = ticket;
+    r.bind_socket = bindSocket;
+    r.event = event;
+    r.network = r.context = s.get();
+    r.locator = env->GetStringUTFChars(name, nullptr);
+    if (r.locator) {
+        s->core = lumen_android_start_v1(&r);
+        env->ReleaseStringUTFChars(name, r.locator);
+    }
+    memset_explicit(secret.get(), 0, r.credentials_len);
+    memset_explicit(ticket, 0, sizeof(ticket));
+    if (s->core) return reinterpret_cast<jlong>(s.release());
+    env->DeleteGlobalRef(s->callbacks);
+    env->ExceptionClear();
+    return 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_org_lumen_Native_send(
+    JNIEnv*, jobject, jlong handle, jint kind, jint a, jint b, jint c) {
+    auto* s = reinterpret_cast<Session*>(handle);
+    return s ? lumen_send(s->core, kind, a, b, c, nullptr, 0) : -1;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_org_lumen_Native_audio(JNIEnv*, jobject, jlong handle) {
+    auto* s = reinterpret_cast<Session*>(handle);
+    if (!s || s->monitorStarted) return false;
+    s->monitorStarted = pthread_create(&s->monitor, nullptr, monitor, s) == 0;
+    return s->monitorStarted;
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL Java_org_lumen_Native_delays(JNIEnv* env, jobject, jlong handle) {
+    auto* s = reinterpret_cast<Session*>(handle);
+    jdouble delays[2]{};
+    if (s) {
+        delays[0] = lumen_audio_delay(s->core);
+        uint64_t sample = s->timing;
+        uint32_t age = uint32_t(now() / 1000000) - uint32_t(sample >> 32);
+        if (age <= 150) delays[1] = uint32_t(sample) / 1e9;
+    }
+    auto result = env->NewDoubleArray(2);
+    if (result) env->SetDoubleArrayRegion(result, 0, 2, delays);
+    return result;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_lumen_Native_stop(JNIEnv* env, jobject, jlong handle) {
+    std::unique_ptr<Session> s(reinterpret_cast<Session*>(handle));
+    if (!s) return;
+    if (s->monitorStarted) {
+        s->stopping = true;
+        pthread_join(s->monitor, nullptr);
+    }
+    lumen_stop(s->core);
+    env->DeleteGlobalRef(s->callbacks);
+}

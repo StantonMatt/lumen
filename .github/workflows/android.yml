@@ -1,0 +1,50 @@
+name: Android
+on:
+  pull_request:
+    paths: ['android/**', '.github/workflows/android.yml']
+  push:
+    branches: [main]
+    paths: ['android/**', '.github/workflows/android.yml']
+permissions:
+  contents: read
+jobs:
+  viewer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the measured source and viewer boundary
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ -n "$BASE" ]] && ! git cat-file -e "$BASE:android" 2>/dev/null; then
+            git diff --exit-code "$BASE...$HEAD" -- . ':!android/**' ':!.github/workflows/android.yml'
+          fi
+          PYTHONPATH=bench python3 - <<'PY'
+          import json, scorecard
+          scorecard.check_build(json.loads(scorecard.CARD.read_text())['build'])
+          PY
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.4.1'
+      - name: Build both native libraries
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;36.0.0' 'cmake;3.22.1' 'ndk;27.1.12297006'
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install bindgen-cli --version 0.72.1 --locked
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
+          bash .github/android-core.sh aarch64-linux-android x86_64-linux-android
+      - name: Test and package
+        working-directory: android
+        run: |
+          gradle --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
+          for abi in arm64-v8a x86_64; do
+            unzip -t build/outputs/apk/debug/*.apk "lib/$abi/liblumen_jni.so"
+          done

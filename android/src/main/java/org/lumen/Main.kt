@@ -1,0 +1,755 @@
+package org.lumen
+
+import android.animation.ValueAnimator
+import android.app.Activity
+import android.app.Dialog
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.*
+import android.text.InputType
+import android.view.*
+import android.view.Gravity.*
+import android.view.ViewGroup.LayoutParams.*
+import android.view.inputmethod.EditorInfo
+import android.widget.*
+import androidx.core.text.bold
+import androidx.core.text.buildSpannedString
+import androidx.core.view.doOnAttach
+import androidx.core.view.doOnDetach
+import androidx.core.widget.doAfterTextChanged
+import java.util.HexFormat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+internal class Comparison(private val now: () -> Long = SystemClock::elapsedRealtime) {
+    private val deadline = now() + 120_000
+    private var decided = false
+    @Volatile private var matched = false
+    val remaining get() = (deadline - now()).coerceAtLeast(0)
+    val valid get() = matched && remaining > 0
+
+    @Synchronized fun decide(accept: Boolean) {
+        matched = accept && !decided && remaining > 0
+        decided = true
+    }
+
+}
+
+internal fun connectStatus(reason: Int, ticket: ByteArray) = if (reason == 3 && ticket.isEmpty()) 0 else reason
+
+class Main : Activity() {
+    private val main = Handler(Looper.getMainLooper())
+    private val io = Executors.newSingleThreadExecutor()
+    private val storage = Executors.newSingleThreadExecutor()
+    private val vault by lazy { Vault(applicationContext) }
+    private lateinit var root: FrameLayout
+    private var dialog: Dialog? = null
+    private var call: Call? = null
+    private var stream: Stream? = null
+    private var running = false
+    private var generation = 0
+    private var devices = emptyList<Device>()
+    private val states = mutableMapOf<String, Int>()
+    private var editing = false
+    private var name = ""
+    private var notice: TextView? = null
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        setRecentsScreenshotEnabled(false)
+        root = FrameLayout(this)
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+            v.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
+        }
+        setContentView(root)
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(0) {
+            when {
+                stream != null -> if (!stream!!.back()) disconnect()
+                call?.staging == true -> Unit
+                call?.silent == false || editing && devices.isNotEmpty() -> home()
+                else -> finish()
+            }
+        }
+    }
+
+    override fun onStart() { super.onStart(); running = true; if (call?.staging != true) home() }
+    override fun onStop() { running = false; if (call?.staging != true) clear(); super.onStop() }
+    override fun onDestroy() { storage.shutdown(); if (call == null) io.shutdown(); super.onDestroy() }
+    override fun onWindowFocusChanged(focus: Boolean) {
+        super.onWindowFocusChanged(focus)
+        if (!focus) stream?.release()
+        call?.video?.foreground(focus)
+    }
+
+    private fun clear() {
+        generation++
+        dialog?.dismiss()
+        dialog = null
+        val old = call
+        stream?.close()
+        stream = null
+        notice = null
+        call = null
+        old?.close()
+        if (isDestroyed) io.shutdown()
+        window.insetsController?.show(WindowInsets.Type.systemBars())
+    }
+
+    private fun home(forget: String? = null) {
+        clear()
+        if (!running) return
+        val token = generation
+        editing = false
+        states.clear()
+        page()
+        storage.execute {
+            val list = runCatching {
+                if (forget != null) vault.forget(forget)
+                vault.all()
+            }.getOrNull()
+            main.post {
+                if (token != generation) return@post
+                if (list == null) return@post problem(15)
+                devices = list
+                if (list.isEmpty()) entry() else checkNext()
+            }
+        }
+    }
+
+    private fun checkNext() {
+        list()
+        val d = devices.firstOrNull { !it.pending && it.id !in states } ?: return
+        start(2, d.name, d, silent = true)
+    }
+
+    private fun start(op: Int, host: String, d: Device? = null, silent: Boolean = false, checking: Boolean = false) {
+        clear()
+        val c = Call(op, host, d, silent, checking)
+        call = c
+        if (!silent) progress(op, host)
+        c.begin()
+    }
+
+    private inner class Call(var op: Int, val host: String, val device: Device?, val silent: Boolean, val checking: Boolean) : Callbacks {
+        private var route: Route? = null
+        private var id = ""
+        private var handle = 0L
+        private var offer = byteArrayOf()
+        private var expires = 0L
+        private val prepared = CountDownLatch(1)
+        lateinit var comparison: Comparison
+            private set
+        private val warnings = mutableSetOf<String>()
+        @Volatile var video: Video? = null
+        @Volatile var staging = false
+        @Volatile private var finalizing = false
+        @Volatile private var closed = false
+
+        fun post(block: () -> Unit) = main.post { if (call === this && !closed) block() }
+
+        fun begin() {
+            io.execute {
+                try {
+                    if (closed) return@execute
+                    val r = route ?: Route(applicationContext, host) { post { if (!finalizing) failed(1) } }.also { route = it }
+                    if (closed) return@execute
+                    val key = if (op in 2..4) vault.credentials(device!!.id) else byteArrayOf()
+                    main.post {
+                        try {
+                            if (call !== this || closed) return@post
+                            if (!r.valid()) return@post failed(1)
+                            if (op == 4 && SystemClock.elapsedRealtime() >= expires) return@post failed(3)
+                            if (op == 1) comparison = Comparison()
+                            if (op == 2) expires = SystemClock.elapsedRealtime() + 30_000
+                            handle = Native.start(op, host, r.local, r.remote, key, offer, this)
+                            offer.fill(0)
+                            if (handle == 0L) failed(2)
+                        } finally { key.fill(0) }
+                    }
+                } catch (e: Exception) { post { failed((e as? RouteFailure)?.reason ?: 15) } }
+            }
+        }
+
+        override fun bind(fd: Int, protocol: Int) = if (closed) -1 else route!!.bind(fd, protocol)
+
+        override fun event(kind: Int, seq: Int, bytes: ByteArray): Int {
+            if (closed && kind != 11 && kind != 2) return -1
+            when (kind) {
+                1 -> post { approval(this, bytes.decodeToString()) }
+                14 -> id = HexFormat.of().formatHex(bytes)
+                11, 2 -> try {
+                    if (closed) return 9
+                    if (kind == 11) {
+                        if (!comparison.valid) {
+                            post { failed(if (comparison.remaining == 0L) 6 else 8) }
+                            return 9
+                        }
+                        if (closed || !route!!.valid() || !comparison.valid) return 9
+                        staging = true
+                        post { if (running) progress(11, host) }
+                        vault.stage(host, id, bytes, device?.id) { !closed && route!!.valid() && comparison.valid }
+                    } else {
+                        finalizing = true
+                        check(staging && !closed && route!!.valid())
+                        vault.commit(id, bytes) { !closed && route!!.valid() }
+                        post { home() }
+                    }
+                } catch (_: Exception) {
+                    if (kind == 2) post { failed(13) }
+                    return 9
+                } finally { bytes.fill(0) }
+                3 -> post { admitted(seq ushr 16, seq and 65535) }
+                4 -> if (!prepared.await(2, TimeUnit.SECONDS) || video?.submit(seq, bytes) != true) return -1
+                7 -> post { failed(seq) }
+                8 -> post { warn(seq) }
+                9 -> post { stream?.cursor(bytes) }
+                12 -> post { status(seq, bytes) }
+                13 -> post { stream?.header(host, seq ushr 16) }
+            }
+            return 0
+        }
+
+        private fun retire() {
+            val old = handle
+            handle = 0L
+            if (old != 0L) io.execute { Native.stop(old) }
+        }
+
+        fun close() {
+            closed = true
+            if (::comparison.isInitialized) comparison.decide(false)
+            prepared.countDown()
+            video?.close()
+            video = null
+            offer.fill(0)
+            retire()
+            io.execute { route?.close() }
+        }
+
+        private fun status(code: Int, bytes: ByteArray) {
+            retire()
+            val reason = if (op == 2) connectStatus(code, bytes) else code
+            if (reason != 0 || silent || checking) {
+                if (!silent && reason == 3 && bytes.size == 32) {
+                    offer = bytes
+                    list(device, 3, this)
+                    main.postDelayed({ if (call === this && op == 2) failed(3) }, expires - SystemClock.elapsedRealtime())
+                } else failed(reason)
+            } else if (op == 5) {
+                clear()
+                entry()
+                pair(host, device)
+            } else {
+                op = 3
+                begin()
+            }
+        }
+
+        fun confirm() {
+            if (call !== this || op != 2 || offer.size != 32) return
+            op = 4
+            progress(op, host)
+            begin()
+        }
+
+        private fun failed(reason: Int) {
+            val result = if (staging && reason != 9) 13 else reason
+            clear()
+            if (!running) return
+            if (result == 15 || op == 1 || op == 5) return problem(result, host)
+            states[device!!.id] = result
+            if (silent || result == 0) checkNext() else list(device, result)
+        }
+
+        private fun send(kind: Int, a: Int, b: Int, c: Int) {
+            if (handle != 0L) Native.send(handle, kind, a, b, c)
+        }
+
+        private fun admitted(w: Int, h: Int) {
+            if (w < 2 || h < 2) return failed(7)
+            val screen = Stream(this@Main, ::send, { video?.input() }, ::disconnect, { post { failed(7) } }, ::gestures)
+            stream = screen
+            root.removeAllViews()
+            root.setBackgroundColor(0xff0a0f15.toInt())
+            root.addView(screen)
+            bars()
+            screen.header(host, null)
+            screen.size(w, h)
+            screen.ready { view ->
+                if (!closed) {
+                    video = Video(view, w, h, { Native.delays(handle) },
+                        { frame, ok -> send(8, frame, if (ok) 0 else 1, 0) },
+                        screen::live, { error -> post { failed(error) } })
+                    prepared.countDown()
+                }
+            }
+            if (!Native.audio(handle)) warn(1)
+            warn(2)
+        }
+
+        private fun warn(feature: Int) {
+            val screen = stream ?: return
+            if (warnings.add(if (feature == 1) "Audio" else "Clipboard")) {
+                notice?.let { root.removeView(it) }
+                val v = text(warnings.joinToString(" and ") + " unavailable", 14, Color.WHITE)
+                v.background = shape(0xe6202b3a.toInt())
+                v.setOnClickListener { root.removeView(v) }
+                v.pad(14, 10)
+                v.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> v.translationY = screen.noticeY }
+                root.addView(v, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, TOP or CENTER_HORIZONTAL))
+                notice = v
+                v.postDelayed({ root.removeView(v) }, 4500)
+            }
+        }
+    }
+
+    private val landscape get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    private val night get() = stream != null || resources.configuration.isNightModeActive
+    private fun tone(light: Int, dark: Int) = (if (night) dark else light) or Color.BLACK
+    private val fg get() = tone(0x111c2b, 0xf2f6fc)
+    private val sub get() = tone(0x596574, 0xb0bccb)
+    private val blue get() = tone(0x115ccc, 0x9ac4ff)
+    private val neutral get() = tone(0xedf1f6, 0x283344)
+    private val panel get() = tone(0xffffff, 0x19212c)
+    private val border get() = tone(0xdde4ec, 0x293440)
+    private val triangle = "M12 3L22 21H2ZM12 10V14M12 17v.3"
+    private val red get() = tone(0xb32627, 0xffb0ab)
+    private val danger = 0xffb3292c.toInt()
+    private val amber get() = tone(0x994f02, 0xffd293)
+    private val warning get() = tone(0xfff0d9, 0x39291a)
+    private val Int.dp get() = (this * resources.displayMetrics.density + .5f).toInt()
+    private fun View.pad(x: Int, y: Int) = setPadding(x.dp, y.dp, x.dp, y.dp)
+    private fun shape(color: Int, radius: Int = 14) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = radius.dp.toFloat()
+    }
+    private fun box(horizontal: Boolean = false) = LinearLayout(this).apply {
+        orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        gravity = CENTER_VERTICAL
+    }
+    private fun text(value: CharSequence, sp: Int = 16, color: Int = fg, bold: Boolean = false) = TextView(this).apply {
+        text = value
+        textSize = sp.toFloat()
+        setTextColor(color)
+        setLineSpacing(0f, 1.12f)
+        if (bold) typeface = Typeface.create(Typeface.DEFAULT, 620, false)
+    }
+    private fun LinearLayout.put(v: View, gap: Int = 0, width: Int = MATCH_PARENT, weight: Float = 0f) {
+        addView(v, LinearLayout.LayoutParams(width, WRAP_CONTENT, weight).apply { topMargin = gap.dp })
+    }
+    private fun button(title: String, bg: Int = blue, action: () -> Unit) =
+        text(title, 15, when (bg) {
+            danger -> Color.WHITE
+            blue -> tone(0xffffff, 0x002f65)
+            neutral -> fg
+            else -> blue
+        }, true).apply {
+            gravity = CENTER
+            minHeight = 52.dp
+            pad(15, 8)
+            background = shape(bg)
+            setOnClickListener { action() }
+        }
+
+    private fun bars() {
+        val video = stream != null
+        window.insetsController?.apply {
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            setSystemBarsAppearance(if (night || video) 0 else mask, mask)
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (video && landscape)
+                hide(WindowInsets.Type.systemBars())
+            else show(WindowInsets.Type.systemBars())
+        }
+    }
+    override fun onConfigurationChanged(config: Configuration) {
+        super.onConfigurationChanged(config)
+        bars()
+        if (guide?.isShowing == true) gestures()
+        if (editing && call == null && dialog == null) entry()
+    }
+
+    private fun page(): LinearLayout {
+        dialog?.dismiss()
+        dialog = null
+        bars()
+        root.removeAllViews()
+        root.setBackgroundColor(tone(0xf2f5f9, 0x0d121a))
+        val content = box().apply { gravity = TOP; pad(if (editing) 24 else 16, 24) }
+        val brand = box(true).apply {
+            pad(if (editing) 0 else 7, 12)
+            put(ImageView(this@Main).apply { setImageResource(R.drawable.lumen) }, width = WRAP_CONTENT)
+            put(text("Lumen", 33, fg, true).apply { letterSpacing = -.04f; pad(13, 0) })
+        }
+        content.put(brand)
+        root.addView(ScrollView(this).apply { addView(content) })
+        return content
+    }
+
+    private fun entry() {
+        editing = true
+        val content = page()
+        val field = EditText(this).apply {
+            hint = "Desktop name"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+            isSingleLine = true
+            setTextColor(fg)
+            setHintTextColor(sub)
+            setText(name)
+            setSelection(length())
+            pad(15, 16)
+        }
+        val caption = text("", 14)
+        val find = button("Find desktop") {
+            field.windowInsetsController?.hide(WindowInsets.Type.ime())
+            start(5, name)
+        }
+        fun validate() {
+            name = field.text.toString().trim()
+            val valid = validName(name)
+            val bad = name.isNotEmpty() && !valid
+            field.background = shape(panel).apply { setStroke(if (field.hasFocus() || bad) 2.dp else 1.dp,
+                if (bad) red else if (field.hasFocus()) blue else border) }
+            find.isEnabled = valid
+            find.alpha = if (valid) 1f else .48f
+            if (!valid) find.background = shape(neutral)
+            else find.background = shape(blue)
+            find.setTextColor(if (valid) tone(0xffffff, 0x002f65) else sub)
+            caption.text = if (bad) "Use the desktop’s Tailscale name. IP addresses aren’t accepted."
+                else "Use the name shown in Tailscale on your desktop."
+            caption.setTextColor(if (bad) red else sub)
+        }
+        validate()
+        field.doAfterTextChanged { validate() }
+        field.setOnFocusChangeListener { _, _ -> validate() }
+        field.setOnEditorActionListener { _, _, _ -> find.isEnabled && find.performClick() }
+        content.put(text("Pair a desktop", 23, fg, true), 21)
+        content.put(text("Tailscale name", 14, sub, true), 26)
+        content.put(field, 10)
+        content.put(caption, 8)
+        content.put(find, 20)
+        if (devices.isNotEmpty()) content.put(button("Cancel", neutral) { home() }, 10)
+    }
+
+    private fun identity(title: String, status: String, color: Int? = null) = box(true).apply {
+        pad(12, 17)
+        put(ImageView(this@Main).apply { setImageResource(R.drawable.desktop) }, width = WRAP_CONTENT)
+        put(box().apply {
+            pad(11, 0)
+            put(text(title, 17, fg, true))
+            put(text(status, 14, sub).apply {
+                if (color != null) {
+                    setCompoundDrawablesWithIntrinsicBounds(shape(color,4).apply { setSize(8.dp,8.dp) },null,null,null)
+                    compoundDrawablePadding = 5.dp
+                }
+            }, 3)
+        }, width = 0, weight = 1f)
+    }
+
+    private fun list(device: Device? = null, reason: Int = 0, takeover: Call? = null) {
+        editing = false
+        val content = page()
+        if (device != null && reason != 0) {
+            val busy = reason == 3
+            val (title, message) = issue(reason)
+            content.put(box().apply {
+                background = shape(if (busy) warning else tone(0xffebeb, 0x412325), 18)
+                pad(16, 14)
+                val tint = if (busy) amber else red
+                put(text(if (busy) "${device.name} is in use" else title, 17, tint, true).apply {
+                    setCompoundDrawablesWithIntrinsicBounds(icon(this@Main,triangle,tint,22),null,null,null)
+                    compoundDrawablePadding = 9.dp
+                })
+                put(text(if (takeover != null) "Wait for the other stream to end, or disconnect it to use this phone." else message, 15), 6)
+                val actions = box(true).apply { gravity = END }
+                if (takeover != null) {
+                    actions.put(button("Wait", neutral) { home() }, width = WRAP_CONTENT)
+                    actions.put(button("Take over…", 0) { confirm(takeover) }.apply { setTextColor(amber) }, width = WRAP_CONTENT)
+                } else if (reason != 4) {
+                    actions.put(button("Check again", 0) { home() }, width = WRAP_CONTENT)
+                }
+                put(actions, 6)
+            }, 16)
+        }
+        content.put(text("Paired", 14, sub, true).apply { pad(6, 0) }, 20)
+        val rows = box().apply { background = shape(panel, 19).apply { setStroke(1.dp,border) } }
+        for (d in devices) {
+            val state = if (d.pending) 13 else if (d == device) reason else states[d.id]
+            val status = when (state) {
+                null -> if (device == null) "Checking…" else "Status unknown"
+                0 -> "Ready"
+                2 -> "Not responding"
+                3 -> "In use"
+                4 -> "Blocked · identity changed or access revoked"
+                13 -> "Pairing unconfirmed"
+                else -> issue(state).first
+            }
+            val color = when (state) {
+                0 -> tone(0x078559, 0x56dbac)
+                3 -> amber
+                4, 13 -> red
+                else -> sub
+            }
+            rows.put(identity(d.name, status, color).apply {
+                if ((state != null || device != null) && !d.pending && state != 4 && d != device) {
+                    val check = state == null || state in listOf(1, 3, 11, 12)
+                    put(button(if (check) "Check" else "Connect") { start(2, d.name, d, checking = check) }, width = WRAP_CONTENT)
+                }
+                put(button("⋮", 0) { menu(d) }.apply {
+                    textSize = 25f
+                    setTextColor(sub)
+                    pad(8, 0)
+                    minWidth = 44.dp
+                    contentDescription = "Options for ${d.name}"
+                }, width = WRAP_CONTENT)
+            })
+        }
+        content.put(rows, 12)
+        if (reason == 4) content.put(button("Back to devices", 0) { home() }, 12)
+        else content.put(button("＋  Pair another desktop", 0) { clear(); name = ""; entry() }, 12)
+    }
+
+    private fun sheet(title: String, cancel: () -> Unit = { home() }, warningIcon: Boolean = false, tips: Boolean = false,
+                      build: LinearLayout.() -> Unit) {
+        dialog?.dismiss()
+        val wide = tips && landscape
+        val body = box().apply {
+            background = shape(if (tips) 0xff1a212d.toInt() else panel).apply { cornerRadii = FloatArray(8) { if (it < 4) 28.dp.toFloat() else 0f } }
+            setOnApplyWindowInsetsListener { view, insets ->
+                val nav = insets.getInsets(WindowInsets.Type.navigationBars())
+                val side = if (wide) 22.dp else 20.dp
+                if (tips) view.setPadding(side+nav.left, if (wide) 19.dp else 22.dp, side+nav.right,
+                    maxOf(if (wide) 23.dp else 28.dp, nav.bottom))
+                else view.setPadding(23.dp + nav.left,24.dp,23.dp + nav.right,20.dp + nav.bottom)
+                insets
+            }
+            if (warningIcon) put(ImageView(this@Main).apply {
+                setImageDrawable(icon(this@Main,triangle,amber,30))
+                background = shape(warning,18); pad(12,12)
+            }, width = WRAP_CONTENT)
+            put(if (tips) text(title,22,0xfff3f6fc.toInt(),true).apply {
+                typeface = Typeface.DEFAULT_BOLD; includeFontPadding = false; minHeight = 28.dp; gravity = CENTER_VERTICAL
+            } else text(title, 23, fg, true))
+            build()
+        }
+        dialog = Dialog(this).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setContentView(ScrollView(this@Main).apply { addView(body) })
+            setOnCancelListener { cancel() }
+            window!!.apply {
+                setBackgroundDrawableResource(android.R.color.transparent)
+                setDecorFitsSystemWindows(false)
+                attributes = attributes.apply { setFitInsetsTypes(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()) }
+                setGravity(BOTTOM)
+                setDimAmount(.46f)
+            }
+            show()
+            window!!.setLayout(if (wide) minOf(689.dp,resources.displayMetrics.widthPixels) else MATCH_PARENT, WRAP_CONTENT)
+        }
+    }
+
+    private fun menu(device: Device) {
+        clear()
+        sheet(device.name) {
+            if (states[device.id] != 4) put(button("Pair again…", neutral) { start(5, device.name, device) }, 20)
+            put(button("Forget…", neutral) {
+                sheet("Forget ${device.name}?") {
+                    put(text("This removes the saved pairing from this phone only. To revoke access, remove the pairing on the host."), 14)
+                    put(button("Forget on this phone", danger) { home(device.id) }, 22)
+                    put(button("Cancel", neutral) { home() }, 12)
+                }
+            }.apply { setTextColor(red) }, 12)
+            put(button("Cancel", 0) { home() }, 10)
+        }
+    }
+
+    private fun pair(host: String, d: Device?) {
+        sheet(if (d == null) "Pair this phone?" else "Pair this phone again?") {
+            put(identity(host, "Found via VPN").apply { background = shape(neutral) }, 14)
+            put(text("This phone can view and control the desktop and hear audio.", color = sub), 14)
+            put(text(buildSpannedString {
+                bold { append("Your Mac stays paired.") }; append(" Only one device can stream at a time.")
+            }, color = sub), 12)
+            put(button("Request pairing") { start(1, host, d) }, 22)
+            put(button("Cancel", neutral) { home() }, 12)
+        }
+    }
+
+    private fun approval(pending: Call, code: String) {
+        val match = pending.comparison
+        fun cancel() { if (call === pending && !pending.staging) home() }
+        sheet("Compare codes on ${pending.host}", ::cancel) {
+            put(text(code.chunked(3).joinToString(" "), 38, fg, true).apply {
+                fontFeatureSettings = "tnum"
+                letterSpacing = .07f
+                gravity = CENTER
+                background = shape(neutral)
+                pad(12, 15)
+            }, 15)
+            val prompt = text("Check the phone name and all six digits on your desktop. Tap Codes match here first, then click Allow there.")
+            put(prompt, 16)
+            put(text("Cancel if the desktop prompt is missing or the codes differ.", 15, sub), 10)
+            val time = text("", 15, blue)
+            put(time, 14)
+            fun tick() {
+                if (call !== pending || pending.staging) return
+                val s = (match.remaining + 999) / 1000
+                if (s == 0L) { clear(); problem(6); return }
+                time.text = "%d:%02d left".format(s / 60, s % 60)
+                if (s > 0) time.postDelayed(::tick, 1000)
+            }
+            tick()
+            put(box(true).apply {
+                put(button("Cancel", neutral, ::cancel), width = WRAP_CONTENT)
+                put(Space(this@Main), width = 10.dp)
+                put(button("Codes match") {
+                    if (call === pending && !match.valid) {
+                        match.decide(true)
+                        if (match.valid) prompt.text = "Now click Allow on your desktop."
+                    }
+                }.apply { filterTouchesWhenObscured = true }, width = 0, weight = 1f)
+            }, 16)
+        }
+    }
+
+    private fun confirm(c: Call) {
+        sheet("Disconnect the other viewer?", warningIcon = true) {
+            put(text(buildSpannedString {
+                append("Taking over "); bold { append(c.host) }
+                append(" will end its current stream immediately. Both devices stay paired.")
+            }, color = sub), 14)
+            put(button("Keep waiting") { home() }, 22)
+            put(button("Disconnect and take over", danger, c::confirm), 12)
+        }
+    }
+
+    private var guide: Dialog? = null
+    private fun gestures() {
+        val wide = landscape
+        val labels = listOf("Move" to "One-finger drag", "Click" to "Tap once or twice", "Right-click" to "Two-finger tap",
+            "Select text" to "Double-tap & drag", "Drag" to "Hold, then move", "Scroll" to "Two-finger slide",
+            "Zoom" to "Pinch or spread", "Pan" to "Pinch, then slide", "Controls" to "Swipe from right")
+        sheet("Touch gestures", { dialog = null }, tips = true) {
+            val tiles = List(9) { Gesture(this@Main,it).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                background = shape(0xff1b3857.toInt(),if (wide) 15 else 18)
+                clipToOutline = true
+            } }
+            fun label(s: String, title: Boolean) = text(s.replace("-", "-\u200b")).apply {
+                textSize = (if (title) 15f else 13f) - (if (wide) .5f else 0f)
+                setTextColor(if (title) 0xfff3f6fc.toInt() else 0xffaab6c8.toInt())
+                if (title) typeface = Typeface.DEFAULT_BOLD
+                includeFontPadding = false
+                minHeight = if (title) 20.dp else 17.dp
+                gravity = if (wide) CENTER_VERTICAL else CENTER
+            }
+            repeat(3) { row ->
+                val line = box(true).apply { gravity = TOP }
+                repeat(3) { col ->
+                    val i = row*3+col
+                    if (col>0) line.put(Space(this@Main),width=if (wide) 16.dp else 10.dp)
+                    line.put(box(wide).apply {
+                        put(tiles[i],width=if (wide) 87.dp else MATCH_PARENT)
+                        put(box().apply {
+                            if (wide) setPadding(11.dp,0,0,0)
+                            put(label(labels[i].first,true)); put(label(labels[i].second,false))
+                        },if (wide) 0 else 7)
+                    },width=0,weight=1f)
+                }
+                put(line,if (row==0) 14 else if (wide) 10 else 16)
+            }
+            put(button("Done") { dialog?.dismiss(); dialog = null }.apply {
+                minHeight = if (wide) 42.dp else 48.dp
+                textSize = 15.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(0xff0a2c5c.toInt())
+                background = shape(0xff9cc4ff.toInt(),15)
+            },if (wide) 13 else 18)
+            if (ValueAnimator.areAnimatorsEnabled()) doOnAttach {
+                val ticker = ValueAnimator.ofFloat(0f,1f).apply {
+                    duration = 3400
+                    interpolator = null
+                    repeatCount = ValueAnimator.INFINITE
+                    addUpdateListener { frame -> tiles.forEach { tile ->
+                        tile.phase = (frame.animatedFraction+1-tile.index*.04f)%1
+                        tile.invalidate()
+                    } }
+                }
+                doOnDetach { ticker.cancel() }
+                ticker.start()
+            }
+        }
+        guide = dialog
+        guide?.setOnDismissListener { if (guide === it) guide = null }
+    }
+
+    private fun disconnect() {
+        stream?.release()
+        sheet("Disconnect?", { dialog = null }) {
+            put(button("Keep streaming") { dialog?.dismiss(); dialog = null }, 18)
+            put(button("Disconnect", danger) { home() }, 12)
+        }
+    }
+
+    private fun progress(op: Int, host: String) {
+        val title = when (op) {
+            1 -> "Requesting pairing…"
+            5 -> "Looking for $host…"
+            11 -> "Finishing pairing…"
+            4 -> "Requesting access…"
+            else -> "Connecting…"
+        }
+        page().apply {
+            gravity = CENTER_HORIZONTAL
+            put(ProgressBar(this@Main).apply { indeterminateTintList = ColorStateList.valueOf(blue) }, 86, WRAP_CONTENT)
+            put(text(title, 23, fg, true), 20, WRAP_CONTENT)
+            if (op != 5) put(text(host, 16, sub), 10, WRAP_CONTENT)
+            if (op != 11) put(button("Cancel", neutral) { if (call?.staging == false) home() }, 20, WRAP_CONTENT)
+        }
+    }
+
+    private fun issue(reason: Int) = when (reason) {
+        1 -> "Turn on Tailscale" to "Connect this phone to Tailscale, then try again."
+        3 -> "Another session is open" to "End the other stream before connecting."
+        4 -> "Connection blocked" to "The desktop identity no longer matches or access was revoked. Check the desktop directly."
+        5 -> "Pairing declined" to "The desktop declined the request. Existing pairings are unchanged."
+        6 -> "Pairing expired" to "The two-minute request ended. Unlock the desktop before trying again."
+        7 -> "Display unavailable" to "Check the monitor on the desktop before trying again."
+        8 -> "Pairing cancelled" to "Confirm matching codes on this phone before clicking Allow on the desktop."
+        9 -> "Pairing wasn’t saved" to "This phone couldn’t save the pairing securely. The host kept its existing pairings."
+        10 -> "Pairing stopped" to "Couldn’t confirm support for multiple viewers. Check the desktop version."
+        11 -> "Pairing in progress" to "Finish or cancel pairing on the other device, then try again."
+        12 -> "Desktop offline" to "Reconnect the desktop to Tailscale."
+        13 -> "Pairing unconfirmed" to "The desktop may have paired this phone. Use Pair again to restore access."
+        14 -> "Video unavailable" to "The HEVC decoder stopped or couldn’t start."
+        15 -> "Secure storage unavailable" to "Unlock your phone and try again."
+        16 -> "Unsupported device" to "Streaming requires a hardware HEVC decoder for this desktop resolution."
+        else -> "Desktop unreachable" to "Check the name and that both devices are connected to Tailscale."
+    }
+
+    private fun problem(reason: Int, host: String = "") {
+        editing = false
+        val (title, message) = issue(reason)
+        page().apply {
+            gravity = CENTER_HORIZONTAL
+            val warn = reason == 1
+            put(ImageView(this@Main).apply {
+                setImageDrawable(icon(this@Main, triangle, if (warn) amber else red, 29))
+                background = shape(if (warn) warning else tone(0xffebeb, 0x412325), 22)
+                pad(19, 19)
+            }, 105, WRAP_CONTENT)
+            put(text(title, 23, fg, true).apply { gravity = CENTER }, 17)
+            put(text(message, 15, sub).apply { gravity = CENTER; pad(18, 0) }, 8)
+            put(button(if (reason == 1 || reason == 15 || devices.isEmpty() && reason != 13) "Try again" else "Back to devices") {
+                if (reason == 1 && host.isNotEmpty() && devices.isEmpty()) entry() else home()
+            }, 22, WRAP_CONTENT)
+        }
+    }
+}

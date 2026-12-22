@@ -1,0 +1,194 @@
+package org.lumen
+
+import android.content.res.Configuration
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.MotionEvent.*
+import android.view.SurfaceView
+import android.view.View
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Test
+
+class StreamTest {
+    private val runner = InstrumentationRegistry.getInstrumentation()
+    private val commands = mutableListOf<List<Int>>()
+    private val leftDown = mutableListOf<Long>()
+    private val kinds get() = commands.map { it.first() }
+    private lateinit var stream: Stream
+    private var touched = false
+    private var downTime = 0L
+
+    private fun start(land: Boolean = false) {
+        val context = runner.targetContext.createConfigurationContext(Configuration().apply {
+            orientation = if (land) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        })
+        stream = Stream(context,{ k,a,b,c ->
+            assertTrue(touched)
+            if (k == 2 && c == 257) leftDown.add(android.os.SystemClock.uptimeMillis())
+            commands += listOf(k,a,b,c)
+        },{ touched = true },{ fail() },{ fail() },{ fail() })
+        stream.size(2560,1440)
+        val d = context.resources.displayMetrics.density
+        val w = ((if (land) 860 else 412)*d).toInt()
+        val h = ((if (land) 412 else 860)*d).toInt()
+        stream.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY))
+        stream.layout(0,0,w,h)
+    }
+    private fun touch(action: Int, time: Long, x: Int, y: Int = 200, second: Int? = null, offsetPx: Int = 0) {
+        val points = listOfNotNull(x, second)
+        val scale = stream.resources.displayMetrics.density
+        val props = Array(points.size) { MotionEvent.PointerProperties().apply { id = it; toolType = TOOL_TYPE_FINGER } }
+        val coords = Array(points.size) { MotionEvent.PointerCoords().apply { this.x = points[it]*scale + offsetPx; this.y = y*scale } }
+        val code = if (action == ACTION_POINTER_DOWN || action == ACTION_POINTER_UP) action or (1 shl ACTION_POINTER_INDEX_SHIFT) else action
+        if (action == ACTION_DOWN) downTime = time
+        val event = MotionEvent.obtain(downTime,time,code,points.size,props,coords,0,0,1f,1f,0,0,0,0)
+        try { stream.dispatchTouchEvent(event) } finally { event.recycle() }
+    }
+    private fun tap(x: Int, duration: Long = 70) {
+        touch(ACTION_DOWN,0,x); touch(ACTION_UP,duration,x)
+    }
+    @Test fun admissionAndRelativeMotion() = runner.runOnMainSync {
+        start()
+        assertFalse(stream.keepScreenOn)
+        tap(100); assertTrue(commands.isEmpty())
+        stream.live()
+        assertTrue(stream.keepScreenOn)
+        tap(110,420); assertTrue(commands.isEmpty())
+        tap(100); tap(220)
+        assertEquals(listOf(257,1,257,1),commands.map { it.last() })
+        assertEquals(commands[0],commands[2])
+        commands.clear()
+        touch(ACTION_DOWN,0,100,500)
+        repeat(5) { i ->
+            touched = false
+            touch(ACTION_MOVE,i*4L+4,130+i*60,500)
+            assertEquals(i+1,commands.size)
+            assertEquals(1,kinds.last())
+        }
+        assertEquals(65535,commands.last()[1])
+        touch(ACTION_UP,32,370,500)
+        assertEquals(5,commands.size)
+        stream.close()
+        assertFalse(stream.keepScreenOn)
+    }
+    @Test fun tapThenDrag() {
+        val pending = mutableListOf<Stream>()
+        runner.runOnMainSync {
+            for ((delay, x, next) in listOf(Triple(300L,102,"lift"),Triple(120L,100,"cancel"),
+                Triple(120L,100,"focus"),Triple(120L,100,"finger"),Triple(301L,100,"move"),
+                Triple(180L,125,"move"),Triple(180L,100,"slop"),Triple(300L,100,"tap"),Triple(300L,102,"select"))) {
+                start(); stream.live(); tap(100)
+                assertEquals(listOf(257,1),commands.map { it.last() })
+                val at = 70 + delay
+                touch(ACTION_DOWN,at,x)
+                if (next == "slop") touch(ACTION_MOVE,at+10,x,offsetPx=android.view.ViewConfiguration.get(stream.context).scaledTouchSlop)
+                else if (next != "tap") touch(ACTION_MOVE,at+10,x+22)
+                when (next) {
+                    "cancel" -> touch(ACTION_CANCEL,at+20,x+22)
+                    "focus" -> stream.onWindowFocusChanged(false)
+                    "finger" -> touch(ACTION_POINTER_DOWN,at+20,x+22,second=200)
+                    "select" -> touch(ACTION_MOVE,at+20,x+60)
+                    else -> touch(ACTION_UP,at+20,if (next == "tap") x else x+22)
+                }
+                when (next) {
+                    "tap","slop" -> assertEquals(listOf(257,1,257,1),commands.map { it.last() })
+                    "move" -> assertEquals(listOf(2,2,1),kinds)
+                    else -> assertEquals(listOf(2,2),kinds)
+                }
+                if (next != "select") { pending.add(stream); commands.clear() }
+            }
+        }
+        android.os.SystemClock.sleep(550)
+        runner.runOnMainSync {
+            assertEquals(listOf(2,2,2,1),kinds)
+            assertTrue(leftDown.last() - leftDown[leftDown.lastIndex-1] >= 500)
+            assertEquals(commands.first(),commands[2])
+            assertTrue(commands[3][1] > commands[2][1])
+            touch(ACTION_UP,650,162)
+            assertEquals(listOf(2,commands[3][1],commands[3][2],1),commands.last())
+            stream.close(); pending.forEach { it.close() }
+        }
+    }
+    @Test fun cancelDragAndReleaseHeldKey() = runner.runOnMainSync {
+        start(); stream.live()
+        touch(ACTION_DOWN,0,120); touch(ACTION_MOVE,420,140)
+        assertEquals(257,commands.first().last())
+        touch(ACTION_POINTER_DOWN,450,140,second=200); touch(ACTION_UP,460,140)
+        assertEquals(listOf(2,1,5),kinds)
+        touch(ACTION_DOWN,0,120); stream.release(); touch(ACTION_UP,80,120)
+        assertEquals(3,commands.size)
+        touch(ACTION_DOWN,0,100); touch(ACTION_MOVE,420,150); touch(ACTION_CANCEL,450,150)
+        assertEquals(listOf(2,1,5),kinds.takeLast(3))
+        commands.clear()
+        stream.dispatchKeyEvent(KeyEvent(0,0,KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_CTRL_LEFT,0,0,1,29))
+        stream.close()
+        assertEquals(listOf(3,29,1,0),commands.first())
+        assertEquals(5,kinds.last())
+    }
+    @Test fun virtualKeysPreserveLinuxModifierGaps() = runner.runOnMainSync {
+        start(); stream.live()
+        for ((key, scan) in listOf(KeyEvent.KEYCODE_A to 30, KeyEvent.KEYCODE_S to 31,
+            KeyEvent.KEYCODE_BACKSLASH to 43, KeyEvent.KEYCODE_Z to 44, KeyEvent.KEYCODE_SLASH to 53)) {
+            commands.clear()
+            stream.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
+            assertEquals(listOf(listOf(3, scan, 1, 0), listOf(3, scan, 0, 0)), commands)
+        }
+        stream.close()
+    }
+    @Test fun twoFingerLock() = runner.runOnMainSync {
+        start(); stream.live()
+        fun begin() { touch(ACTION_DOWN,0,100); touch(ACTION_POINTER_DOWN,20,100,second=150) }
+        fun end() { touch(ACTION_POINTER_UP,80,100,second=150); touch(ACTION_UP,90,100) }
+        begin(); end()
+        assertEquals(listOf(259,3),commands.map { it.last() })
+        commands.clear()
+        begin(); touch(ACTION_MOVE,40,120,second=170); touch(ACTION_MOVE,60,130,second=270); end()
+        assertEquals(listOf(4,4),kinds)
+        assertTrue(commands.all { it[1] == 0 && it[2] < 0 })
+        commands.clear()
+        begin(); touch(ACTION_MOVE,50,100,y=240,second=150); end()
+        assertEquals(4,kinds.single())
+        assertTrue(commands.single()[1] > 0 && commands.single()[2] == 0)
+        commands.clear()
+        val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
+        val initial = picture.width
+        begin(); touch(ACTION_MOVE,40,100,second=350)
+        assertTrue(kotlin.math.abs(initial*4-picture.width) <= 4)
+        val offset = picture.left
+        touch(ACTION_MOVE,60,130,second=380); end()
+        assertTrue(picture.left > offset)
+        assertTrue(commands.isEmpty())
+        touch(ACTION_DOWN,100,100)
+        assertTrue(picture.left+picture.width/2 in 0 until stream.width)
+        assertTrue(commands.isEmpty())
+        touch(ACTION_UP,150,100)
+        assertEquals(listOf(257,1),commands.map { it.last() })
+        stream.close()
+    }
+    @Test fun revealStaysLocal() = runner.runOnMainSync {
+        start(true); stream.live()
+        touch(ACTION_DOWN,0,100)
+        touch(ACTION_POINTER_DOWN,20,100,second=810)
+        touch(ACTION_POINTER_UP,40,100,second=810)
+        touch(ACTION_UP,60,100)
+        assertTrue(commands.isEmpty())
+        val rail = ArrayList<View>().also { stream.findViewsWithText(it,"Keyboard",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION) }.single().parent as View
+        val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
+        touch(ACTION_DOWN,100,200); touch(ACTION_POINTER_DOWN,120,200,second=300)
+        touch(ACTION_MOVE,140,150,second=450)
+        touch(ACTION_POINTER_UP,160,150,second=450); touch(ACTION_UP,180,150)
+        val left = picture.left
+        rail.visibility = View.GONE
+        stream.measure(View.MeasureSpec.makeMeasureSpec(stream.width,View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(stream.height,View.MeasureSpec.EXACTLY))
+        stream.layout(0,0,stream.width,stream.height)
+        assertEquals(left,picture.left)
+        tap(850)
+        assertEquals(View.GONE,rail.visibility)
+        touch(ACTION_DOWN,0,850); touch(ACTION_MOVE,40,755); touch(ACTION_UP,50,755)
+        assertTrue(commands.isEmpty())
+        assertEquals(View.VISIBLE,rail.visibility)
+        stream.close()
+    }
+}
