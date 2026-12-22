@@ -169,7 +169,12 @@ def ambiguous(profile, workload, pairs):
         for tail, (key, limit) in latency_tails(profile).items():
             if all(median(row[key] for row in arm) > limit for arm in zip(*first)):
                 metrics.append(tail)
-    return any(paired([(a[k], b[k]) for a, b in first], k, scheduling=True)[2] == 2 for k in metrics)
+    for k in metrics:
+        values = [(a[k], b[k]) for a, b in first]
+        adverse = paired(values, k, scheduling=True)[2]
+        if adverse == 2 or (adverse == 3 and paired(values, k)[2] < 3):
+            return True
+    return False
 
 
 def matrices(runs, audio, arm, *, initial=False, planned_pairs=None):

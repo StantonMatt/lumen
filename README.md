@@ -97,9 +97,11 @@ after changing settings.
 Each viewer has its own approval. Re-pairing replaces only that device’s
 grant. For code-based pairing, check the phone name and all six digits on
 the unlocked desktop. You can do this through an active stream from another
-paired viewer when adding a new phone. If they match, tap **Codes match** on the phone,
-then click **Allow** on the desktop. Cancel if either prompt is missing or
-the codes differ. The digits help the desktop user identify the requesting
+paired viewer when adding a new phone. Open the notification bell on the
+streamed screen to find the pairing request. If the name and code match,
+tap **Codes match** on the phone, then click **Allow** on the desktop.
+Cancel if either prompt is missing or the codes differ.
+The digits help the desktop user identify the requesting
 phone and check that both screens show the same pairing session. They cannot
 authenticate a host on their own. Trust still depends on Tailscale, binding
 the phone’s connections to the VPN and pinning both certificates. Terminal and

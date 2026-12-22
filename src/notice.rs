@@ -6,13 +6,18 @@ use zbus::{Proxy, connection::Builder, fdo::DBusProxy, zvariant::Value};
 
 pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) -> bool {
 	let (reply, decision) = oneshot::channel();
+	let mut body = String::new();
 	let title = match code {
-		Some(digits) => format!("Allow {name} only if {} matches", String::from_utf8_lossy(&digits)),
+		Some(digits) => {
+			let code = String::from_utf8_lossy(&digits);
+			body = format!("<b>{} {}</b>\n{name}\n", &code[..3], &code[3..]);
+			"Allow only if the codes match".into()
+		},
 		None => format!("Allow pairing with {name}?"),
 	};
 	// If cancelled during Notify, finish reading the ID so we can still dismiss it.
 	tokio::spawn(async move {
-		if let Err(error) = prompt(title, replacing, reply).await {
+		if let Err(error) = prompt(&title, body, replacing, reply).await {
 			tracing::warn!("Desktop approval unavailable: {error}");
 		}
 	});
@@ -22,7 +27,7 @@ pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) 
 	}
 }
 
-async fn prompt(title: String, replacing: bool, mut reply: oneshot::Sender<bool>) -> zbus::Result<()> {
+async fn prompt(title: &str, mut body: String, replacing: bool, mut reply: oneshot::Sender<bool>) -> zbus::Result<()> {
 	const SCREEN: &str = "org.freedesktop.ScreenSaver";
 	const NOTIFY: &str = "org.freedesktop.Notifications";
 	let bus = Builder::session()?
@@ -41,13 +46,12 @@ async fn prompt(title: String, replacing: bool, mut reply: oneshot::Sender<bool>
 		return Ok(());
 	}
 
-	let mut body =
-		String::from("This device will be able to view and control your desktop, hear audio and share clipboard text.");
+	body.push_str("This device will be able to view and control your desktop, hear audio and share clipboard text.");
 	if replacing {
 		body.push_str(" This replaces this device’s previous approval.");
 	}
 	let actions = vec!["deny", "Deny", "allow", "Allow"];
-	let hints = HashMap::from([("transient", Value::Bool(true))]);
+	let hints = HashMap::from([("desktop-entry", Value::from("lumen"))]);
 	let issued = service
 		.call_method("Notify", &("Lumen", 0u32, "", title, body, actions, hints, 120_000i32))
 		.await?;

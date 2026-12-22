@@ -247,11 +247,16 @@ class Scorecard(unittest.TestCase):
             self.assertFalse(failures())  # A single miss leaves the median on the limit.
             for a, b in pairs:
                 b[k] = ceiling + 1
+            with self.assertRaisesRegex(ValueError, "exactly 4"):
+                failures()
+            pairs.append([row.copy() for row in pairs[0]])
             self.assertIn(f"{p} scroll median {k}", failures())
             for a, b in pairs:
                 a[k] = ceiling + 0.5
             self.assertFalse(failures())  # Both medians miss, small change.
+            pairs.pop()
             for a, b in pairs:
+                a[k] = b[k]
                 b[tail] = 2
             self.assertIn(f"{p} scroll {tail}", failures())
             pairs[2][1][tail] = 1
@@ -302,6 +307,19 @@ class Scorecard(unittest.TestCase):
         pairs.append(pairs[0])
         with self.assertRaisesRegex(ValueError, "exactly 4"):
             failures()
+
+    def test_fourth_pair_at_effect_floor(self):
+        for workload, key, step in [("anim-cont", "p95_ms", 2), ("static", "static_vmaf", -0.5)]:
+            base = dict.fromkeys(WORKLOADS[workload], 50)
+            for shifts, repeat in [
+                ((-2, -2, -2), False), ((0, 0, 2), False), ((0, 1, 1), True),
+                ((0.5, 0.5, 0.5), True), ((1, 1, 1), True), ((1, 1, 2), True),
+                ((1, 2, 2), True), ((2, 2, 2), False),
+            ]:
+                with self.subTest(metric=key, shifts=shifts):
+                    pairs = [(base, base | {key: 50 + step * delta}) for delta in shifts]
+                    self.assertEqual(ambiguous("lan", workload, pairs), repeat)
+                    self.assertEqual(ambiguous("lan", workload, pairs + [pairs[0]]), repeat)
 
     def test_owner_exceptions(self):
         import hashlib
