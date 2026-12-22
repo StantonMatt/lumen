@@ -73,7 +73,8 @@ It can use an `IdentityFile` under `~/.ssh/` for a literal matching host in
 `~/.ssh/config`. It ignores proxies, agent forwarding and other SSH settings.
 If SSH is unavailable, click **Allow** on the desktop or run `lumen pair` in an
 interactive terminal on the desktop (including over SSH) and type `yes`
-only for the device you expect. End an active Lumen stream before pairing.
+only for the device you expect. End the stream before approving a device
+without a code or replacing a device’s grant.
 
 First pairing trusts Tailscale and the local operating systems to identify
 both devices. Any process on an eligible machine can request access. Only
@@ -93,12 +94,24 @@ exact Tailscale IP as a quoted string. A specific `address` must be the
 desktop’s Tailscale address in the same family. Restart the idle service
 after changing settings.
 
-Only one viewer can be paired at a time. Allowing a new one replaces the old
-pairing. Lumen pins both certificates and checks them for each session.
-Protect the keys in `~/.local/state/lumen/native/`. Run `lumen unpair` on
-the running host to revoke the viewer and end any native stream or pending
-request. The host permits one stream at a time. The paired viewer can replace
-its own stale connection.
+Each viewer has its own approval. Re-pairing replaces only that device’s
+grant. For code-based pairing, check the phone name and all six digits on
+the unlocked desktop. You can do this through an active stream from another
+paired viewer when adding a new phone. If they match, tap **Codes match** on the phone,
+then click **Allow** on the desktop. Cancel if either prompt is missing or
+the codes differ. The digits help the desktop user identify the requesting
+phone and check that both screens show the same pairing session. They cannot
+authenticate a host on their own. Trust still depends on Tailscale, binding
+the phone’s connections to the VPN and pinning both certificates. Terminal and
+SSH approval are unavailable for these requests. Lumen checks both pins for each
+session. One viewer can stream at a time. A different viewer sees Busy and
+must explicitly confirm a takeover if its client offers one.
+
+Protect the keys in `~/.local/state/lumen/native/`. On the running host,
+use `lumen unpair NODE` with the viewer’s stable Tailscale node ID to revoke
+that device and end its stream. Other viewers keep their grants. With a
+single paired viewer, `lumen unpair` also works. Use `lumen unpair --all`
+to revoke every viewer.
 
 Both ends allow ten seconds of QUIC inactivity so a brief network outage
 can recover in the same session. The viewer keeps the last picture visible

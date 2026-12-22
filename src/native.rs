@@ -1,4 +1,4 @@
-//! Native QUIC session listener. Authenticates a single enrolled peer before any display access or input.
+//! Native QUIC session listener. Authenticates each enrolled peer before any display access or input.
 use std::io::{self, Error, ErrorKind};
 use std::net::IpAddr;
 use std::sync::{
@@ -69,16 +69,14 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 				result = start => result,
 			};
 			match server {
-				Ok((local, (identity, mut listener, mut node, mut pins))) => {
+				Ok((_, (identity, mut listener, mut pins))) => {
 					tracing::info!("lumen is ready. Streaming output {}.", config.output);
 					reported = None;
 					retry = 1;
 					while let Some((grant, applied)) =
-						sessions(&listener, node.as_deref(), &config, &desktop, &shutdown, &mut pins).await
+						sessions(&mut listener, &identity, &config, &desktop, &shutdown, &mut pins).await
 					{
-						node = grant.as_ref().map(|g| g.node.clone());
-						let peer = grant.as_ref().map_or(local, |g| g.ip);
-						let result = listener.set_pin(&identity, peer, grant.map(|g| g.certificate.into()));
+						let result = grant.apply(&mut listener, &identity, config.native_peer);
 						if let Err(error) = &result {
 							tracing::error!("Native pairing could not be enabled: {error}");
 						}
@@ -101,18 +99,18 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 	Ok(())
 }
 
-// A new pin cancels pending admission and drains the old stream before the
-// listener accepts the new peer.
+// Every grant update invalidates pending admission. Keep an unaffected stream alive.
 async fn sessions(
-	listener: &Listener,
-	node: Option<&str>,
+	listener: &mut Listener,
+	identity: &lumen_protocol::Identity,
 	config: &Config,
 	desktop: &Desktop,
 	shutdown: &ShutdownManager<ShutdownReason>,
 	pins: &mut tokio::sync::mpsc::Receiver<crate::enrollment::Update>,
 ) -> Option<crate::enrollment::Update> {
-	let mut waiting = std::pin::pin!(authorized(listener, node, desktop));
+	let mut waiting = Box::pin(authorized(listener, None, desktop));
 	let mut next = None;
+	let mut drained = false;
 	loop {
 		let request = match next.take() {
 			Some(request) => request,
@@ -123,7 +121,7 @@ async fn sessions(
 				request = &mut waiting => request,
 			},
 		};
-		waiting.set(authorized(listener, node, desktop));
+		waiting.set(authorized(listener, None, desktop));
 		let _owner = match desktop.reserve(Activity::Streaming) {
 			Ok(owner) => owner,
 			Err(busy) => {
@@ -131,15 +129,22 @@ async fn sessions(
 				continue;
 			},
 		};
+		let ip = request.address().ip();
+		let node = request.node.clone();
+		let pin = request.peer_certificate().clone();
 		let connection = tokio::select! {
 			biased;
 			_ = shutdown.wait_shutdown_triggered() => return None,
 			update = pins.recv() => return update,
-			res = request.admit() => match res {
+			res = async {
+				if std::mem::take(&mut drained) { verify(listener, &request).await?; }
+				request.admit().await
+			} => match res {
 				Ok(connection) => connection,
 				Err(_) => continue,
 			},
 		};
+		waiting.set(authorized(listener, Some(ip), desktop));
 		tracing::info!("Native session launched");
 		let started = Instant::now();
 		let telemetry = Arc::new(video::NativeTelemetry::default());
@@ -147,25 +152,44 @@ async fn sessions(
 		let mut video_handle = None;
 		let mut audio_handle = None;
 		let mut change = None;
-		let reason: u32 = tokio::select! {
-			biased;
-			_ = shutdown.wait_shutdown_triggered() => 0,
-			update = pins.recv() => { change = update; 3 },
-			_ = stop.wait_shutdown_triggered() => 2,
-			// Keep this future across teardown if the old session ends mid-handshake.
-			replacement = &mut waiting => {
-				next = Some(replacement);
-				4
-			},
-			// Quinn can still yield buffered input after peer closure.
-			_ = connection.closed() => 0,
-			_ = log_rates(&connection, &telemetry), if tracing::enabled!(tracing::Level::DEBUG) => unreachable!(),
-			result = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle, telemetry.clone()) => {
-				if let Err(error) = result && connection.close_reason().is_none() {
-					tracing::warn!("Native stream stopped: {error}");
-				}
-				2
-			},
+		let reason: u32 = {
+			let stats = telemetry.clone();
+			let media = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle, stats);
+			tokio::pin!(media);
+			loop {
+				break tokio::select! {
+					biased;
+					_ = shutdown.wait_shutdown_triggered() => 0,
+					update = pins.recv() => {
+						if let Some((grants, applied)) = update {
+							if grants.devices.iter().any(|g| g.ip == ip && g.node == node && g.certificate == pin.as_ref()) {
+								drop(waiting);
+								let result = grants.apply(listener, identity, config.native_peer);
+								waiting = Box::pin(authorized(listener, Some(ip), desktop));
+								let _ = applied.send(result);
+								continue;
+							} else {
+								change = Some((grants, applied));
+							}
+						}
+						3
+					},
+					_ = stop.wait_shutdown_triggered() => 2,
+					_ = connection.closed() => 0,
+					// Keep this future across teardown if the old session ends mid-handshake.
+					replacement = &mut waiting => {
+						next = Some(replacement);
+						4
+					},
+					_ = log_rates(&connection, &telemetry), if tracing::enabled!(tracing::Level::DEBUG) => unreachable!(),
+					result = &mut media => {
+						if let Err(error) = result && connection.close_reason().is_none() {
+							tracing::warn!("Native stream stopped: {error}");
+						}
+						2
+					},
+				};
+			}
 		};
 		connection.close(reason.into(), b"session ended");
 		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
@@ -176,6 +200,7 @@ async fn sessions(
 			audio.stop();
 		}
 		stop.wait_shutdown_complete().await;
+		drained = true;
 		log_summary(&connection, &telemetry, started.elapsed());
 		tracing::info!("Native session stopped");
 		if reason == 3 {
@@ -184,25 +209,26 @@ async fn sessions(
 	}
 }
 
-async fn authorized<'a>(listener: &'a Listener, node: Option<&str>, desktop: &Desktop) -> Request<'a> {
+async fn verify(listener: &Listener, request: &Request) -> io::Result<()> {
+	if !request.node.is_empty() || (request.is_status() && !request.address().ip().is_loopback()) {
+		let peer = tailnet::identify(listener.local_addr()?.ip(), request.address(), "udp").await?;
+		if !request.node.is_empty() && peer.id != request.node {
+			return Err(ErrorKind::PermissionDenied.into());
+		}
+	}
+	Ok(())
+}
+
+async fn authorized(listener: &Listener, active: Option<IpAddr>, desktop: &Desktop) -> Request {
+	let mut offers = lumen_protocol::Offers::new();
 	loop {
-		if let Ok(request) = listener.request().await {
-			if node.is_some() || (request.is_status() && !request.address().ip().is_loopback()) {
-				let Ok(local) = listener.local_addr() else { continue };
-				let Ok(peer) = tailnet::identify(local.ip(), request.address(), "udp").await else {
-					continue;
-				};
-				if node.is_some_and(|id| peer.id != id) {
-					continue;
-				}
+		if let Ok(request) = listener.request().await
+			&& verify(listener, &request).await.is_ok()
+		{
+			let busy = desktop.activity().map(|a| a == Activity::Pairing);
+			if let Some(request) = request.resolve(active.filter(|_| busy == Some(false)), busy, &mut offers) {
+				return request;
 			}
-			// Only the paired Mac learns whether the desktop is busy. A status request never
-			// reaches admission, so it cannot replace or stop a session.
-			if request.is_status() {
-				request.answer(desktop.activity().map(|a| a == Activity::Pairing));
-				continue;
-			}
-			return request;
 		}
 	}
 }

@@ -17,8 +17,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
 	Identity, connect,
 	media::{self, Event, QUALITY, Receiver},
-	pair, status,
-	tailnet::{self, Device, Network, PORT},
+	pair,
+	tailnet::{self, PORT},
 };
 use quinn::{
 	Connection, ConnectionError,
@@ -29,11 +29,16 @@ use tokio::{
 	runtime::Builder,
 	select,
 	sync::{mpsc, watch},
-	task::JoinSet,
 	time::{sleep, timeout},
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(not(target_os = "android"))]
+use lumen_protocol::status;
+#[cfg(not(target_os = "android"))]
+use lumen_protocol::tailnet::{Device, Network};
+#[cfg(any(target_os = "android", test))]
+mod android;
 mod audio;
 use audio::{Arrival, Playout};
 
@@ -47,6 +52,7 @@ const DECLINED: u32 = 5;
 const EXPIRED: u32 = 6;
 const DISPLAY: u32 = 7;
 const PAIRING: u32 = 11;
+#[cfg(not(target_os = "android"))]
 const OFFLINE: u32 = 12;
 
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
@@ -167,6 +173,7 @@ impl Output {
 /// Provide a NUL-terminated address and readable credentials for the given length.
 /// The callback and context must stay valid for worker use until lumen_stop returns.
 #[unsafe(no_mangle)]
+#[cfg(not(target_os = "android"))]
 pub unsafe extern "C" fn lumen_start(
 	address: *const c_char,
 	credentials: *const u8,
@@ -180,6 +187,7 @@ pub unsafe extern "C" fn lumen_start(
 /// # Safety
 /// As lumen_start, with credentials. Reports one status and never opens a session.
 #[unsafe(no_mangle)]
+#[cfg(not(target_os = "android"))]
 pub unsafe extern "C" fn lumen_check(
 	address: *const c_char,
 	credentials: *const u8,
@@ -193,6 +201,7 @@ pub unsafe extern "C" fn lumen_check(
 	unsafe { start(address, credentials, length, event, context, true) }
 }
 
+#[cfg(not(target_os = "android"))]
 unsafe fn start(
 	address: *const c_char,
 	credentials: *const u8,
@@ -215,7 +224,15 @@ unsafe fn start(
 	let credentials = (length != 0)
 		.then(|| Peer::parse(unsafe { slice::from_raw_parts(credentials, length) }).ok_or(IDENTITY))
 		.transpose();
-	let sink = Sink { callback, context };
+	launch(Sink { callback, context }, length, (address, credentials, check))
+}
+
+fn launch(
+	sink: Sink,
+	length: usize,
+	#[cfg(not(target_os = "android"))] (address, credentials, check): (String, Result<Option<Peer>, u32>, bool),
+	#[cfg(target_os = "android")] operation: android::Operation,
+) -> *mut Session {
 	let commands = Arc::new(OnceLock::new());
 	let outbox = commands.clone();
 	let (packets, queued) = sync_channel(64);
@@ -230,18 +247,20 @@ unsafe fn start(
 		};
 		let result = runtime.block_on(async {
 			let mut active = None;
+			#[cfg(not(target_os = "android"))]
 			let mut resolved = None;
-			let attempt = async {
+			#[cfg(not(target_os = "android"))]
+			let setup = async {
 				let peer = credentials?;
 				let net = Network::read().await.map_err(|_| NO_TAILNET)?;
 				if address.is_empty() {
-					return discover(net, &sink).await;
+					return discover(net, &sink).await.map(|_| None);
 				}
 				let device = destination(&net, &address, peer.is_some()).await;
 				let device = device.ok_or(if check { OFFLINE } else { LOST })?;
 				let host = SocketAddr::new(device.ip, PORT);
 				let Some(peer) = peer else {
-					return enroll(device, host, &sink).await;
+					return enroll(device, host, &sink).await.map(|_| None);
 				};
 				if check {
 					let answer = timeout(Duration::from_secs(3), status(device.local, &peer.0, host, &peer.1));
@@ -255,14 +274,18 @@ unsafe fn start(
 					{
 						resolved = Some(device.token());
 					}
-					return result;
+					return result.map(|_| None);
 				}
-				let conn = active.insert(
-					connect(device.local, &peer.0, host, &peer.1)
-						.await
-						.map_err(connect_error)?,
-				);
-				drop(peer);
+				connect(device.local, &peer.0, host, &peer.1)
+					.await
+					.map(Some)
+					.map_err(connect_error)
+			};
+			#[cfg(target_os = "android")]
+			let setup = operation.begin(&sink);
+			let attempt = async {
+				let Some(conn) = setup.await? else { return Ok(()) };
+				let conn = active.insert(conn);
 				let reason = match stream(conn, &outbox, &sink, &output, packets).await {
 					Err(e) if e.kind() == ErrorKind::InvalidData => DISPLAY,
 					_ => LOST,
@@ -274,6 +297,7 @@ unsafe fn start(
 				_ = stop.changed() => if *stop.borrow() { Err(LOST) } else { Ok(()) },
 				// A check reports exactly one status unless cancelled.
 				result = attempt => match result {
+					#[cfg(not(target_os = "android"))]
 					result if check => {
 						sink.emit(12, result.err().unwrap_or(0), resolved.as_deref().unwrap_or_default().as_bytes());
 						Ok(())
@@ -403,7 +427,7 @@ pub unsafe extern "C" fn lumen_audio(session: *mut Session, frames: u32, left: *
 	{
 		let elapsed = audio.epoch.elapsed();
 		playout.render(packets.try_iter(), left, right, elapsed.as_secs_f64());
-		if cfg!(target_os = "macos") {
+		if cfg!(any(target_os = "macos", target_os = "android")) {
 			let sample = playout.audible_delay(left, right).map_or(0, |delay| {
 				((elapsed.as_millis() as u64) << 32) | (delay * 1e6) as u32 as u64
 			});
@@ -458,6 +482,7 @@ pub unsafe extern "C" fn lumen_stop(session: *mut Session) {
 	}
 }
 
+#[cfg(not(target_os = "android"))]
 async fn destination<'a>(net: &'a Network, address: &str, saved: bool) -> Option<&'a Device> {
 	let legacy = saved && !address.contains('/');
 	let selected = net
@@ -477,10 +502,11 @@ async fn destination<'a>(net: &'a Network, address: &str, saved: bool) -> Option
 	addrs.find_map(|addr| net.peers.iter().find(|d| d.ip == addr.ip()))
 }
 
+#[cfg(not(target_os = "android"))]
 async fn discover(net: Network, sink: &Sink) -> Result<(), u32> {
 	let mut found = Vec::new();
 	let mut peers = net.peers.into_iter().filter(|p| p.linux);
-	let mut probes = JoinSet::new();
+	let mut probes = tokio::task::JoinSet::new();
 	loop {
 		for device in peers.by_ref().take(8 - probes.len()) {
 			probes.spawn(async move {
@@ -531,6 +557,7 @@ fn connect_error(error: io::Error) -> u32 {
 	}
 }
 
+#[cfg(not(target_os = "android"))]
 async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u32> {
 	let tcp = pair::dial(device.local, host).await.map_err(|_| LOST)?;
 	let remote = tcp.peer_addr().map_err(|_| LOST)?;
