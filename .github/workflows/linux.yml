@@ -60,7 +60,7 @@ jobs:
       - run: |
           rustup target add aarch64-linux-android x86_64-linux-android
           cargo install bindgen-cli --version 0.72.1 --locked
-          sdkmanager 'ndk;27.1.12297006'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;27.1.12297006'
       - run: |
           cc -Wall -Werror client/tests/android.c -o "$RUNNER_TEMP/contract"
           "$RUNNER_TEMP/contract"
