@@ -259,12 +259,13 @@ class Main : Activity() {
         }
 
         private fun failed(reason: Int) {
+            val taken = stream != null && reason == 3
             val result = if (staging && reason != 9) 13 else reason
             clear()
             if (!running) return
             if (result == 15 || op == 1 || op == 5) return problem(result, host)
             states[device!!.id] = result
-            if (silent || result == 0) checkNext() else list(device, result)
+            if (silent || result == 0) checkNext() else list(device, result, taken = taken)
         }
 
         private fun send(kind: Int, a: Int, b: Int, c: Int) {
@@ -455,7 +456,7 @@ class Main : Activity() {
         }, width = 0, weight = 1f)
     }
 
-    private fun list(device: Device? = null, reason: Int = 0, takeover: Call? = null) {
+    private fun list(device: Device? = null, reason: Int = 0, takeover: Call? = null, taken: Boolean = false) {
         editing = false
         val content = page()
         if (device != null && reason != 0) {
@@ -465,11 +466,12 @@ class Main : Activity() {
                 background = shape(if (busy) warning else tone(0xffebeb, 0x412325), 18)
                 pad(16, 14)
                 val tint = if (busy) amber else red
-                put(text(if (busy) "${device.name} is in use" else title, 17, tint, true).apply {
+                val heading = if (taken) "Taken over by another device" else if (busy) "${device.name} is in use" else title
+                put(text(heading, 17, tint, true).apply {
                     setCompoundDrawablesWithIntrinsicBounds(icon(this@Main,triangle,tint,22),null,null,null)
                     compoundDrawablePadding = 9.dp
                 })
-                put(text(if (takeover != null) "Wait for the other stream to end, or disconnect it to use this phone." else message, 15), 6)
+                if (!taken) put(text(if (takeover != null) "Wait for the other stream to end, or disconnect it to use this phone." else message, 15), 6)
                 val actions = box(true).apply { gravity = END }
                 if (takeover != null) {
                     actions.put(button("Wait", neutral) { home() }, width = WRAP_CONTENT)
@@ -637,7 +639,7 @@ class Main : Activity() {
         val wide = landscape
         val labels = listOf("Move" to "One-finger drag", "Click" to "Tap once or twice", "Right-click" to "Two-finger tap",
             "Select text" to "Double-tap & drag", "Drag" to "Hold, then move", "Scroll" to "Two-finger slide",
-            "Zoom" to "Pinch or spread", "Pan" to "Pinch, then slide", "Controls" to "Swipe from right")
+            "Zoom" to "Pinch or spread", "Pan" to "Slide when zoomed", "Controls" to "Swipe from right")
         sheet("Touch gestures", { dialog = null }, tips = true) {
             val tiles = List(9) { Gesture(this@Main,it).apply {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO

@@ -159,12 +159,86 @@ class StreamTest {
         touch(ACTION_MOVE,60,130,second=380); end()
         assertTrue(picture.left > offset)
         assertTrue(commands.isEmpty())
+        val panned = picture.left
         touch(ACTION_DOWN,100,100)
-        assertTrue(picture.left+picture.width/2 in 0 until stream.width)
+        assertEquals(panned,picture.left)
         assertTrue(commands.isEmpty())
         touch(ACTION_UP,150,100)
-        assertEquals(listOf(257,1),commands.map { it.last() })
+        assertEquals(listOf(1),kinds)
+        assertEquals(panned,picture.left)
+        tap(100)
+        assertEquals(listOf(1,2,2),kinds)
+        assertEquals(listOf(257,1),commands.takeLast(2).map { it.last() })
         stream.close()
+    }
+    @Test fun zoomedPicturePansBeforePinching() = runner.runOnMainSync {
+        for ((zoomed, y, pinch) in listOf(Triple(true,200,false), Triple(true,710,false),
+            Triple(false,200,false), Triple(true,200,true))) {
+            start(); stream.live()
+            val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
+            if (zoomed) ArrayList<View>().also {
+                stream.findViewsWithText(it,"Zoom",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+            }.single().performClick()
+            fun begin(at: Int = y) { touch(ACTION_DOWN,0,100,at); touch(ACTION_POINTER_DOWN,20,100,at,200) }
+            fun end(at: Int = y) { touch(ACTION_POINTER_UP,100,100,at,200); touch(ACTION_UP,110,100,at) }
+            begin(); end()
+            assertEquals(listOf(259,3),commands.map { it.last() })
+            commands.clear()
+            begin()
+            val width = picture.width
+            val left = picture.left
+            touch(ACTION_MOVE,40,132,y,232)
+            touch(ACTION_MOVE,55,145,y,248)
+            assertEquals(width,picture.width)
+            if (zoomed && y == 200) {
+                assertTrue(picture.left > left)
+                if (pinch) {
+                    touch(ACTION_MOVE,70,150,y,262)
+                    assertEquals(width,picture.width)
+                    touch(ACTION_MOVE,80,155,y,274)
+                    assertEquals(width,picture.width)
+                    touch(ACTION_MOVE,90,160,y,290)
+                    assertTrue(picture.width > width)
+                } else {
+                    touch(ACTION_MOVE,85,310,y,410)
+                    end()
+                    val panned = picture.left
+                    assertTrue(panned+width/2 > stream.width)
+                    begin()
+                    assertEquals(panned,picture.left)
+                    touch(ACTION_MOVE,40,132,y,232)
+                    assertTrue(picture.left > panned)
+                }
+                assertTrue(commands.isEmpty())
+            } else {
+                assertEquals(listOf(4,4),kinds)
+                assertEquals(left,picture.left)
+            }
+            end()
+            if (zoomed && y == 200 && !pinch) {
+                val center = stream.width/2f
+                val anchor = (center-picture.left)/picture.width
+                begin(710); touch(ACTION_MOVE,40,80,710,220); end(710)
+                assertEquals(center,picture.left+anchor*picture.width,2f)
+                val panned = picture.left
+                touch(ACTION_DOWN,150,110); touch(ACTION_MOVE,180,127); touch(ACTION_UP,190,127)
+                assertEquals(panned,picture.left)
+                assertTrue(kinds.all { it == 1 })
+                val x = panned + commands.first()[1]*picture.width/65535f
+                assertEquals(stream.width/2f,x,2f)
+                commands.clear()
+                touch(ACTION_DOWN,0,310); touch(ACTION_POINTER_DOWN,20,310,y,410)
+                touch(ACTION_MOVE,50,20,y,120); end()
+                val returned = picture.left
+                assertTrue(commands.isEmpty())
+                begin(); end()
+                assertEquals(listOf(1),kinds)
+                assertEquals(returned,picture.left)
+                begin(); end()
+                assertEquals(listOf(259,3),commands.takeLast(2).map { it.last() })
+            }
+            stream.close(); commands.clear()
+        }
     }
     @Test fun revealStaysLocal() = runner.runOnMainSync {
         start(true); stream.live()
