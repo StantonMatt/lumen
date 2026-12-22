@@ -212,9 +212,33 @@ pub async fn identify(local: IpAddr, remote: SocketAddr, protocol: &str) -> io::
 	Ok(peer)
 }
 
+#[cfg(any(target_os = "android", test))]
+tokio::task_local! { static VPN: Box<dyn Fn(i32, i32) -> bool>; }
+
+/// Scope the selected Android Network to this operation. A missing scope fails closed.
+#[cfg(any(target_os = "android", test))]
+pub async fn with_vpn<T>(bind: impl Fn(i32, i32) -> bool + 'static, f: impl Future<Output = T>) -> T {
+	VPN.scope(Box::new(bind), f).await
+}
+
+#[cfg(any(target_os = "android", test))]
+fn bind_vpn(socket: &Socket, kind: Type) -> io::Result<()> {
+	use std::os::fd::AsRawFd;
+	let protocol = if kind == Type::STREAM { 6 } else { 17 };
+	if VPN.try_with(|bind| bind(socket.as_raw_fd(), protocol)) != Ok(true) {
+		return Err(ErrorKind::NetworkUnreachable.into());
+	}
+	Ok(())
+}
+
 /// The shared CGNAT range and source address alone do not establish tunnel ingress.
 pub(crate) fn socket(local: SocketAddr, kind: Type) -> io::Result<Socket> {
 	let socket = Socket::new(Domain::for_address(local), kind, None)?;
+	#[cfg(any(target_os = "android", test))]
+	if cfg!(target_os = "android") || VPN.try_with(|_| ()).is_ok() {
+		bind_vpn(&socket, kind)?;
+	}
+	#[cfg(not(target_os = "android"))]
 	if !local.ip().is_loopback() {
 		#[cfg(target_os = "linux")]
 		socket.bind_device(Some(b"tailscale0"))?;
@@ -245,6 +269,34 @@ pub(crate) fn socket(local: SocketAddr, kind: Type) -> io::Result<Socket> {
 mod tests {
 	use super::*;
 	use serde_json::json;
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn android_requires_the_selected_network_before_tcp_or_udp() {
+		use std::os::fd::AsRawFd;
+		for (ty, protocol) in [(Type::STREAM, 6), (Type::DGRAM, 17)] {
+			let socket = Socket::new(Domain::IPV4, ty, None).unwrap();
+			let fd = socket.as_raw_fd();
+			let denied = || assert_eq!(bind_vpn(&socket, ty).unwrap_err().kind(), ErrorKind::NetworkUnreachable);
+			denied();
+			let selected = move |actual, transport| (actual, transport) == (fd, protocol);
+			with_vpn(selected, async {
+				bind_vpn(&socket, ty).unwrap();
+				with_vpn(|_, _| false, async {
+					denied();
+					let local = ([127, 0, 0, 1], 0).into();
+					let error = super::socket(local, ty).unwrap_err();
+					assert_eq!(error.kind(), ErrorKind::NetworkUnreachable);
+				})
+				.await;
+				tokio::task::yield_now().await;
+				bind_vpn(&socket, ty).unwrap();
+			})
+			.await;
+			denied();
+			assert!(socket.peer_addr().is_err());
+			assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().port(), 0);
+		}
+	}
 
 	#[test]
 	fn only_a_personal_peer_with_matching_live_attribution_is_eligible() {

@@ -6,7 +6,8 @@ hardware comparison on trusted machines for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-See [the refinement arming results and owner exceptions](#refinement-arming-and-input-priority).
+See [the device grants comparison](#device-grants-and-android-core) and
+[the earlier refinement results](#refinement-arming-and-input-priority).
 
 ## Release rule
 
@@ -292,17 +293,58 @@ to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
 
+## Device grants and Android core
+
+The [December 22 card](media.json) compares source `abf477c0` with
+`1184790` (source `d64c8a83`). All required comparisons passed without
+exceptions. Audio remains the only qualification. The synthetic audio
+results matched the base. All 2,112 text views showed the correct page.
+Two of 1,056 base views and no candidate views missed the 500 ms
+deadline. Text and FEC qualification remain open.
+
+The 18 workloads produced 120 Linux captures with zero queue drops.
+Fourth pairs covered LAN and 0.2% motion, 0.2% static, 3% text, and
+steady and Starlink scrolling. Motion pairs shared 50,301 source updates.
+The 34 transparent Metal replays skipped 500 of 110,374 submissions.
+The table shows medians from base to candidate, including scheduled outages.
+
+| Motion | Pairs | Presented fps | Frozen (%) | p95 latency (ms) | VMAF |
+|---|---:|---:|---:|---:|---:|
+| LAN | 4 | 55.78 → 55.48 | 0 → 0 | 41.16 → 41.14 | 63.48 → 63.44 |
+| WAN25 | 3 | 55.92 → 56.10 | 0 → 0 | 60.83 → 60.82 | 63.22 → 63.22 |
+| 0.2% loss | 4 | 52.97 → 52.90 | 1.59 → 1.66 | 77.71 → 77.72 | 52.12 → 51.65 |
+| 1.2% loss | 3 | 51.57 → 51.87 | 1.74 → 2.07 | 77.52 → 75.86 | 50.15 → 50.17 |
+| 3% loss | 3 | 52.18 → 52.58 | 2.27 → 1.88 | 74.19 → 78.13 | 50.31 → 50.10 |
+
+At 3% loss, motion p95 increased by 1.48, 5.53 and 3.94 ms. All three
+exceeded the 1.15 ms band, so the two-pair repeat trigger did not fire.
+Only two exceeded the 2 ms floor. This passes the paired rule but leaves
+a latency question. A separate diagnostic is excluded from this card.
+At 0.2% loss the fourth candidate replay had a 1,198 ms presentation gap
+overlapping a 1,178 ms Linux decode gap near the 42 s outage.
+The candidate missed the open FEC freeze target in every 0.2% and 1.2%
+run, and the fps target in 0.2% runs 1, 2 and 4 and all 1.2% runs.
+
+Two base text captures at 0.2% and 1.2% missed a whole scheduled link
+interval at 27 s. The collector rejected them before scoring. Each was
+replaced once. The private lab moved its blocking idle probe off the
+replay thread and kept all valid captures. Across 2,486 retained events,
+maximum lateness was 94.77 ms on base and 108.26 ms on candidate.
+None missed its entire interval. Input interrupted one Mac presentation.
+It resumed from the identical recorded arrivals after fresh admission.
+
 ## Refinement arming and input priority
 
-The [recorded card](media.json) compares 16c3557 with 186f776a. The new host
+The earlier PR #23 card compared 16c3557 with 186f776a. That host
 lets input interrupt optional sharpening. In a separate click test, responses
 over 100 ms fell from 45 to 4 out of 820 on each build. At 3% replay loss,
 text sharpened more slowly even without input.
 
 ### Owner exceptions
 
-On December 20, 2026 the release owner accepted **two failures on this
-card**. The first was a scrolling freeze on both builds. The second was a
+On December 20, 2026 the release owner accepted **two failures on the
+PR #23 card only**. The first was a scrolling freeze on both builds.
+The second was a
 [known regression](#known-regressions) in text settling. All raw scores,
 limits and required repeats stand.
 
@@ -318,15 +360,15 @@ result for that run. The paired comparison passed with a noise band of
 | Candidate (%) | 0.941 | 0.935 | 0.693 | 1.098 |
 | Change (percentage points) | +0.025 | +0.038 | −0.209 | −0.026 |
 
-To reproduce the Linux comparison with a local base checkout, run
+To reproduce that comparison from the PR #23 tree with its original base, run
 `python3 bench/release.py --base "$BASE_CHECKOUT/bench/media.json"`.
 The original evaluator reports every failure. The release check then
 labels each exact match `EXCEPTED (owner)`. It checks a digest of the
 entire reviewed card, including both build manifests, the measured source,
 the trials and the decisions. An unlisted failure, a stale entry or carrying
 an entry to a different card fails the comparison. An unchanged card needs
-no new decision. The release check requires a base to verify this card's
-exceptions. Use `python3 bench/scorecard.py` for a standalone report or
+no new decision. The release check requires a base to verify the PR #23
+card's exceptions. Use `python3 bench/scorecard.py` for a standalone report or
 pass it the same base to see the original verdict.
 
 ### Known regressions
@@ -455,5 +497,5 @@ and final sharpness in those applications remain unmeasured.
    counters read zero despite 4,304,257 bytes already handed to the
    transport in aggregate. None selected a bonus or began a measured
    click response. These counters cannot establish network queue depth.
-3. Include `bench/release.py` in `SOURCES` at the next measured card. This
-   card used the original measured scorer and a separate decision step.
+3. Include `bench/release.py` in `SOURCES` on a later measured change.
+   The PR #23 card used the original scorer and a separate decision step.

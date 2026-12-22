@@ -24,7 +24,7 @@ use crate::session::manager::Desktop;
 
 const USAGE: &str = "Usage: lumen [--config <path>]   run the host (default config: ~/.config/lumen/config.toml)
        lumen pair                 approve a waiting device from a terminal
-       lumen unpair               revoke the paired device";
+       lumen unpair [NODE|--all]  revoke one device (only if unique without NODE), or all";
 
 /// Reasons for initiating a global shutdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,8 +36,9 @@ pub enum ShutdownReason {
 fn main() -> ExitCode {
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	let config_path = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-		["pair"] => return enrollment::command(false),
-		["unpair"] => return enrollment::command(true),
+		["pair"] => return enrollment::command(None),
+		["unpair"] => return enrollment::command(Some("")),
+		["unpair", id] if !id.is_empty() => return enrollment::command(Some(id)),
 		["pair", "--approve"] => return enrollment::approve(),
 		[] => dirs::config_dir().unwrap_or_default().join("lumen/config.toml"),
 		["--config", path] => PathBuf::from(path),

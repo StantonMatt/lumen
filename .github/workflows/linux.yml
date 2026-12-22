@@ -20,7 +20,9 @@ jobs:
           sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libclang-dev libopus-dev python3-pil \
             qt6-base-dev qt6-qpa-plugins libqt6opengl6-dev libavcodec-dev libavutil-dev libgl1-mesa-dri xvfb xauth \
             dbus-daemon python3-dbus python3-gi desktop-file-utils
-      - run: cargo fmt --all --check
+      - run: |
+          rustup toolchain install 1.93.1 --profile minimal --component rustfmt
+          cargo +1.93.1 fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
       - name: Build and test the Kubuntu viewer
@@ -48,3 +50,19 @@ jobs:
           fi
           python3 bench/release.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
+
+  android-core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install bindgen-cli --version 0.72.1 --locked
+          sdkmanager 'ndk;27.1.12297006'
+      - run: |
+          cc -Wall -Werror client/tests/android.c -o "$RUNNER_TEMP/contract"
+          "$RUNNER_TEMP/contract"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
+          bash .github/android-core.sh aarch64-linux-android x86_64-linux-android

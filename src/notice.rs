@@ -4,9 +4,12 @@ use futures_util::StreamExt;
 use tokio::sync::oneshot;
 use zbus::{Proxy, connection::Builder, fdo::DBusProxy, zvariant::Value};
 
-pub(crate) async fn approve(name: &str, replacing: bool) -> bool {
+pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) -> bool {
 	let (reply, decision) = oneshot::channel();
-	let title = format!("Allow pairing with {name}?");
+	let title = match code {
+		Some(digits) => format!("Allow {name} only if {} matches", String::from_utf8_lossy(&digits)),
+		None => format!("Allow pairing with {name}?"),
+	};
 	// If cancelled during Notify, finish reading the ID so we can still dismiss it.
 	tokio::spawn(async move {
 		if let Err(error) = prompt(title, replacing, reply).await {
@@ -41,7 +44,7 @@ async fn prompt(title: String, replacing: bool, mut reply: oneshot::Sender<bool>
 	let mut body =
 		String::from("This device will be able to view and control your desktop, hear audio and share clipboard text.");
 	if replacing {
-		body.push_str(" This replaces the paired device.");
+		body.push_str(" This replaces this device’s previous approval.");
 	}
 	let actions = vec!["deny", "Deny", "allow", "Allow"];
 	let hints = HashMap::from([("transient", Value::Bool(true))]);

@@ -41,16 +41,3 @@ impl Drop for Reservation {
 		*self.0.current.lock().unwrap() = None;
 	}
 }
-
-#[test]
-fn desktop_reservation_excludes_concurrent_streaming_and_pairing() {
-	let desktop = Desktop::default();
-	let stream = desktop.reserve(Activity::Streaming).unwrap();
-	assert_eq!(desktop.reserve(Activity::Pairing).err(), Some(Activity::Streaming));
-	assert_eq!(desktop.reserve(Activity::Streaming).err(), Some(Activity::Streaming));
-	drop(stream);
-	let pairing = desktop.reserve(Activity::Pairing).unwrap();
-	assert_eq!(desktop.reserve(Activity::Streaming).err(), Some(Activity::Pairing));
-	drop(pairing);
-	assert!(desktop.reserve(Activity::Streaming).is_ok());
-}

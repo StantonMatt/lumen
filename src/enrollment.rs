@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
 use lumen_protocol::{Identity, Listener, pair, tailnet};
-use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
@@ -23,14 +23,53 @@ use crate::{
 };
 
 #[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Grant {
 	pub ip: IpAddr,
 	pub node: String,
 	pub certificate: Vec<u8>,
 }
-type Pin = Option<Grant>;
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pin {
+	pub devices: Vec<Grant>,
+}
+
+impl Pin {
+	fn validate(&self) -> io::Result<()> {
+		for (i, g) in self.devices.iter().enumerate() {
+			if !(1..=96).contains(&g.node.len())
+				|| !g.node.bytes().all(|c| c.is_ascii_alphanumeric())
+				|| g.certificate.is_empty()
+				|| g.ip.is_loopback()
+				|| lumen_protocol::check_path(g.ip, g.ip).is_err()
+				|| self.devices[..i]
+					.iter()
+					.any(|p| p.node == g.node || p.ip == g.ip || p.certificate == g.certificate)
+			{
+				return Err(ErrorKind::InvalidData.into());
+			}
+		}
+		Ok(())
+	}
+
+	pub fn apply(self, listener: &mut Listener, host: &Identity, allowed: Option<IpAddr>) -> io::Result<()> {
+		let grants = self.devices.into_iter().filter(|g| allowed.is_none_or(|ip| ip == g.ip));
+		listener.set_pins(host, grants.map(|g| (g.ip, g.certificate.into(), g.node)))
+	}
+
+	fn revoke(&mut self, id: &[u8]) -> io::Result<()> {
+		if id == b"--all" || id.is_empty() && self.devices.len() == 1 {
+			self.devices.clear();
+		} else {
+			let index = self.devices.iter().position(|g| g.node.as_bytes() == id);
+			self.devices.remove(index.ok_or(ErrorKind::InvalidInput)?);
+		}
+		Ok(())
+	}
+}
 pub(crate) type Update = (Pin, oneshot::Sender<io::Result<()>>);
-type Registration = (Arc<Identity>, Listener, Option<String>, mpsc::Receiver<Update>);
+type Registration = (Arc<Identity>, Listener, mpsc::Receiver<Update>);
 
 fn socket_path() -> io::Result<PathBuf> {
 	dirs::runtime_dir()
@@ -56,21 +95,26 @@ fn identity(dir: &Path) -> io::Result<Identity> {
 fn load(path: &Path, allowed: Option<IpAddr>) -> io::Result<Pin> {
 	match fs::read_to_string(path) {
 		Ok(data) => {
-			let grant: Grant = toml::from_str(&data).map_err(Error::other)?;
-			Ok(Some(grant).filter(|g| allowed.is_none_or(|ip| ip == g.ip)))
+			let pin: Pin = toml::from_str(&data)
+				.or_else(|_| toml::from_str(&data).map(|grant| Pin { devices: vec![grant] }))
+				.map_err(|_| ErrorKind::InvalidData)?;
+			pin.validate()?;
+			Ok(pin)
 		},
 		Err(e) if e.kind() == ErrorKind::NotFound => {
 			let legacy = path.with_file_name("client.der");
 			if let Some(ip) = allowed
 				&& legacy.try_exists()?
 			{
-				return Ok(Some(Grant {
-					ip,
-					node: String::new(),
-					certificate: fs::read(legacy)?,
-				}));
+				return Ok(Pin {
+					devices: vec![Grant {
+						ip,
+						node: String::new(),
+						certificate: fs::read(legacy)?,
+					}],
+				});
 			}
-			Ok(None)
+			Ok(Pin::default())
 		},
 		Err(e) => Err(e),
 	}
@@ -89,19 +133,8 @@ pub fn serve(
 	let path = dir.join("paired.toml");
 	let host = Arc::new(identity(&dir)?);
 	let pin = load(&path, allowed)?;
-	let peer = pin.as_ref().map_or(local.ip(), |g| g.ip);
-	let mut node = None;
-	let quic = Listener::bind(
-		local,
-		&host,
-		peer,
-		pin.map(|grant| {
-			if !grant.node.is_empty() {
-				node = Some(grant.node);
-			}
-			CertificateDer::from(grant.certificate)
-		}),
-	)?;
+	let mut quic = Listener::bind(local, &host, local.ip(), None)?;
+	pin.apply(&mut quic, &host, allowed)?;
 	let delay = shutdown.delay_shutdown_token().map_err(|_| ErrorKind::Interrupted)?;
 	if fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
 		&& std::os::unix::net::UnixStream::connect(&socket).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
@@ -134,30 +167,21 @@ pub fn serve(
 		}
 		let _ = fs::remove_file(socket);
 	});
-	Ok((host, quic, node, updates))
+	Ok((host, quic, updates))
 }
 
-// The desktop and viewer must not see success until the listener has drained
-// the old session and applied the durable pin, including on revocation.
-async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin) -> io::Result<()> {
+async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin, adding: bool) -> io::Result<()> {
 	let slot = pins.reserve().await.map_err(|_| ErrorKind::BrokenPipe)?;
 	let dir = fs::File::open(path.parent().unwrap())?;
 	let legacy = path.with_file_name("client.der");
-	if let Some(grant) = &pin {
-		write_private(path, toml::to_string(grant).map_err(Error::other)?.as_bytes())?;
-		if legacy.exists() {
-			let _ = fs::remove_file(legacy);
-		}
-	} else {
-		for file in [legacy.as_path(), path] {
-			if let Err(e) = fs::remove_file(file)
-				&& e.kind() != ErrorKind::NotFound
-			{
-				return Err(e);
-			}
-		}
-	}
+	pin.validate()?;
+	write_private(path, toml::to_string(&pin).map_err(Error::other)?.as_bytes())?;
+	let _ = fs::remove_file(legacy);
 	let synced = dir.sync_all();
+	if adding && synced.is_err() {
+		return synced;
+	}
+	let pin = if synced.is_ok() { pin } else { Pin::default() };
 	let (applied, done) = oneshot::channel();
 	slot.send((pin, applied));
 	done.await.map_err(Error::other)??;
@@ -175,10 +199,10 @@ async fn accept(listener: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
 	}
 }
 
-async fn reserve_pairing(desktop: &Desktop) -> Reservation {
-	// A busy desktop must look like an unanswered prompt until cancellation or expiry.
+async fn reserve_pairing(desktop: &Desktop, adding_by_code: bool) -> Option<Reservation> {
 	match desktop.reserve(Activity::Pairing) {
-		Ok(slot) => slot,
+		Ok(slot) => Some(slot),
+		Err(Activity::Streaming) if adding_by_code => None,
 		Err(_) => std::future::pending().await,
 	}
 }
@@ -196,6 +220,7 @@ async fn run(
 	loop {
 		let (offer, mut waiting) = oneshot::channel();
 		let binding = OnceLock::new();
+		let requester = OnceLock::new();
 		let (remote, approval) = oneshot::channel::<UnixStream>();
 		let mut remote = Some(remote);
 		let mut prompt = None;
@@ -210,20 +235,32 @@ async fn run(
 					return Err(ErrorKind::PermissionDenied.into());
 				}
 				let peer = tailnet::identify(local, addr, "tcp").await?;
-				if !pair::enrolling(&mut tcp).await? {
+				let _ = requester.set(peer.id.clone());
+				let Some(code) = pair::enrolling(&mut tcp).await? else {
 					return Ok(());
+				};
+				if !path.try_exists()? && path.with_file_name("client.der").try_exists()? {
+					return Err(Error::other("Revoke the legacy pin before adding a device"));
 				}
-				let replacing = path.try_exists()? || path.with_file_name("client.der").try_exists()?;
+				let mut pin = load(path, allowed)?;
+				let replacing = pin.devices.iter().any(|g| g.node == peer.id);
 				let mut reservation = None;
 				pair::request(
 					tcp,
 					host,
 					replacing,
+					code,
 					async |proof| {
-						reservation = Some(reserve_pairing(desktop).await);
-						let _ = binding.set(proof);
+						reservation = reserve_pairing(desktop, code && !replacing).await;
 						let (tx, rx) = oneshot::channel::<UnixStream>();
-						let _ = offer.send(tx);
+						let digits = match proof {
+							pair::Approval::Legacy(key) => {
+								let _ = binding.set(key);
+								let _ = offer.send(tx);
+								None
+							},
+							pair::Approval::Compare(digits) => Some(digits),
+						};
 						let terminal = async {
 							let mut cli = rx.await.map_err(Error::other)?;
 							cli.write_u8(peer.name.len() as u8).await?;
@@ -233,15 +270,15 @@ async fn run(
 						};
 						let input = tokio::select! {
 							biased;
-							allow = crate::notice::approve(&peer.name, replacing) => {
+							allow = crate::notice::approve(&peer.name, replacing, digits) => {
 								if !allow { return Ok(None); }
 								None
 							}
-							cli = terminal => match cli? {
+							cli = terminal, if !code => match cli? {
 								Some(cli) => Some(cli),
 								None => return Ok(None),
 							},
-							cli = approval => Some(cli.map_err(Error::other)?),
+							cli = approval, if !code => Some(cli.map_err(Error::other)?),
 						}
 						.map(|cli| {
 							let (read, write) = cli.into_split();
@@ -268,7 +305,11 @@ async fn run(
 							node: peer.id.clone(),
 							certificate: cert,
 						};
-						change(path, &pins, Some(grant)).await
+						pin.devices.retain(|g| g.node != grant.node);
+						pin.devices.push(grant);
+						change(path, &pins, pin, !replacing)
+							.await
+							.inspect_err(|e| tracing::error!("Could not commit pairing: {}", e.kind()))
 					},
 				)
 				.await
@@ -294,12 +335,30 @@ async fn run(
 						},
 					},
 					Ok(Ok(b'A')) => forward_approval(cli, binding.get(), &mut remote).await,
-					Ok(Ok(b'U')) => {
-						let result = change(path, &pins, None).await;
+					Ok(Ok(op @ (b'U' | b'R'))) => {
+						let mut id = Vec::new();
+						let result = async {
+							if op == b'R' {
+								tokio::time::timeout(Duration::from_secs(1), (&mut cli).take(97).read_to_end(&mut id))
+									.await??;
+								if id.is_empty() {
+									return Err(ErrorKind::InvalidInput.into());
+								}
+							}
+							let mut pin = load(path, allowed)?;
+							pin.revoke(&id)?;
+							change(path, &pins, pin, false).await
+						}
+						.await;
 						if let Err(e) = &result {
 							tracing::error!("Could not revoke the native client: {e}")
 						}
 						let _ = cli.write_u8(if result.is_ok() { b'Y' } else { b'N' }).await;
+						if result.is_err_and(|e| e.kind() == ErrorKind::InvalidInput)
+							&& requester.get().is_none_or(|node| node.as_bytes() != id)
+						{
+							continue;
+						}
 						break Err(ErrorKind::ConnectionAborted.into());
 					},
 					_ => {},
@@ -358,7 +417,8 @@ pub fn approve() -> ExitCode {
 	}
 }
 
-fn invoke(unpair: bool) -> io::Result<()> {
+fn invoke(target: Option<&str>) -> io::Result<()> {
+	let unpair = target.is_some();
 	let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
 	if !unpair && !interactive {
 		return Err(Error::other("Run lumen pair in an interactive terminal"));
@@ -369,7 +429,14 @@ fn invoke(unpair: bool) -> io::Result<()> {
 	let mut waiting = false;
 	let mut cli = loop {
 		let mut cli = std::os::unix::net::UnixStream::connect(&path)?;
-		cli.write_all(if unpair { b"U" } else { b"P" })?;
+		match target {
+			Some("") => cli.write_all(b"U")?,
+			Some(id) => {
+				cli.write_all(format!("R{id}").as_bytes())?;
+				cli.shutdown(std::net::Shutdown::Write)?;
+			},
+			None => cli.write_all(b"P")?,
+		}
 		cli.read_exact(&mut reply)?;
 		if unpair || reply[0] != 0 || std::time::Instant::now() >= deadline {
 			break cli;
@@ -387,7 +454,7 @@ fn invoke(unpair: bool) -> io::Result<()> {
 			return Err(ErrorKind::InvalidData.into());
 		}
 		eprintln!(
-			"Allow {} to view and control your desktop, hear audio and share clipboard text? Type yes to pair and replace any previous device.",
+			"Allow {} to view and control your desktop, hear audio and share clipboard text? Type yes to pair and replace only this device’s previous approval.",
 			String::from_utf8_lossy(&name)
 		);
 		// The command exits on cancellation or expiry even while waiting for input.
@@ -407,12 +474,12 @@ fn invoke(unpair: bool) -> io::Result<()> {
 }
 
 /// `lumen pair` or `lumen unpair`.
-pub fn command(unpair: bool) -> ExitCode {
-	match invoke(unpair) {
+pub fn command(target: Option<&str>) -> ExitCode {
+	match invoke(target) {
 		Ok(()) => {
 			println!(
 				"{}",
-				if unpair {
+				if target.is_some() {
 					"Native pairing removed."
 				} else {
 					"Device paired."
@@ -431,15 +498,18 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn busy_pairing_stays_unanswered_even_after_disconnect() {
+	async fn pairing_preserves_the_stream_reservation() {
 		let desktop = Desktop::default();
-		let stream = desktop.reserve(Activity::Streaming).unwrap();
-		let mut attempt = std::pin::pin!(reserve_pairing(&desktop));
-		assert!(futures_util::poll!(&mut attempt).is_pending());
-		drop(stream);
-		assert!(futures_util::poll!(&mut attempt).is_pending());
-		let _fresh = reserve_pairing(&desktop).await;
-		assert_eq!(desktop.activity(), Some(Activity::Pairing));
+		for active in [None, Some(Activity::Streaming)] {
+			let _stream = active.map(|a| desktop.reserve(a).unwrap());
+			let pairing = futures_util::FutureExt::now_or_never(reserve_pairing(&desktop, true)).unwrap();
+			assert_eq!(
+				desktop.reserve(Activity::Streaming).err(),
+				active.or(Some(Activity::Pairing))
+			);
+			drop(pairing);
+			assert_eq!(desktop.activity(), active);
+		}
 	}
 
 	#[tokio::test]
@@ -471,34 +541,71 @@ mod tests {
 		let host = identity(&root).unwrap();
 		let ip = "100.64.0.3".parse().unwrap();
 		write_private(&root.join("client.der"), b"old").unwrap();
-		assert!(load(&path, None).unwrap().is_none());
-		assert_eq!(load(&path, Some(ip)).unwrap().unwrap().certificate, b"old");
+		assert!(load(&path, None).unwrap().devices.is_empty());
+		let mut legacy = load(&path, Some(ip)).unwrap();
+		assert_eq!(legacy.devices[0].certificate, b"old");
+		assert!(legacy.validate().is_err());
+		legacy.revoke(b"--all").unwrap();
 		let (tx, mut updates) = mpsc::channel(1);
-		for pin in [
-			Some(Grant {
-				ip,
-				node: "node".into(),
-				certificate: b"new".to_vec(),
-			}),
-			None,
-		] {
-			let revoke = pin.is_none();
-			let mut operation = std::pin::pin!(change(&path, &tx, pin));
+		let grant = |id: &str, n| Grant {
+			ip: IpAddr::from([100, 64, 0, n]),
+			node: id.into(),
+			certificate: vec![n],
+		};
+		for (action, ids) in [("--all", ""), ("add", "AB"), ("A", "B"), ("", "")] {
+			if action == "add" {
+				// Prior single-table format. Adding B must leave A intact.
+				write_private(&path, toml::to_string(&grant("A", 3)).unwrap().as_bytes()).unwrap();
+			}
+			let mut pin = load(&path, Some(ip)).unwrap();
+			if action == "add" {
+				pin.devices.push(grant("B", 4));
+			} else {
+				pin.revoke(action.as_bytes()).unwrap();
+			}
+			let mut operation = std::pin::pin!(change(&path, &tx, pin, action == "add"));
 			let (grant, applied) = tokio::select! {
 				change = &mut operation => panic!("finished before listener update: {change:?}"),
 				update = updates.recv() => update.unwrap(),
 			};
-			assert_eq!(grant.is_none(), revoke);
-			let saved = load(&path, Some(ip)).unwrap();
-			assert_eq!(saved.is_none(), revoke);
-			if let Some(saved) = saved {
-				assert_eq!(saved.certificate, b"new");
-				assert!(load(&path, Some("100.64.0.4".parse().unwrap())).unwrap().is_none());
+			write_private(&root.join("client.der"), b"stale").unwrap();
+			for pin in [grant, load(&path, Some(ip)).unwrap()] {
+				assert_eq!(pin.devices.iter().map(|g| g.node.as_str()).collect::<String>(), ids);
+				for g in pin.devices {
+					assert_eq!(g.certificate, [if g.node == "A" { 3 } else { 4 }]);
+				}
 			}
 			applied.send(Ok(())).unwrap();
 			operation.await.unwrap();
 		}
+		let mut pair = Pin {
+			devices: vec![grant("A", 3), grant("B", 4)],
+		};
+		assert!(pair.revoke(b"").is_err() && pair.revoke(b"Z").is_err());
+		pair.revoke(b"B").unwrap();
+		assert_eq!(pair.devices[0].node, "A");
+		for invalid in [
+			grant("A", 4),
+			grant("B", 3),
+			Grant {
+				certificate: vec![3],
+				..grant("B", 4)
+			},
+			grant("", 4),
+		] {
+			let pin = Pin {
+				devices: vec![grant("A", 3), invalid],
+			};
+			assert!(change(&path, &tx, pin, true).await.is_err());
+			assert!(updates.try_recv().is_err() && load(&path, None).unwrap().devices.is_empty());
+		}
+		let missing = root.join("missing/paired.toml");
+		assert!(change(&missing, &tx, pair, true).await.is_err());
+		assert!(updates.try_recv().is_err());
 		assert_eq!(identity(&root).unwrap().certificate, host.certificate);
+		write_private(&path, b"certificate = [bad-field]").unwrap();
+		let problem = load(&path, None).err().unwrap();
+		assert!(!problem.to_string().contains("bad-field"));
 		fs::remove_dir_all(root).unwrap();
 	}
 }
