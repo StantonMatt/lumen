@@ -1,0 +1,455 @@
+package org.lumen
+
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.*
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.ShapeDrawable
+import android.graphics.drawable.shapes.PathShape
+import android.os.Handler
+import android.os.SystemClock
+import android.view.*
+import android.view.MotionEvent.*
+import android.view.accessibility.AccessibilityManager
+import android.view.inputmethod.*
+import android.widget.*
+import androidx.core.graphics.PathParser
+import java.nio.ByteBuffer
+import kotlin.math.*
+
+fun icon(context: Context, path: String, tint: Int, dp: Int = 24): Drawable =
+    ShapeDrawable(PathShape(PathParser.createPathFromPathData(path), 24f, 24f)).apply {
+        intrinsicWidth = (dp * context.resources.displayMetrics.density).roundToInt()
+        intrinsicHeight = intrinsicWidth
+        paint.apply { color = tint; style = Paint.Style.STROKE; strokeWidth = 1.8f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+    }
+
+private enum class Stroke { STOP, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PINCH, H, V, EDGE }
+class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, private val input: () -> Unit,
+             disconnect: () -> Unit, lostSurface: () -> Unit, help: () -> Unit) : FrameLayout(context) {
+    private val unitPx = resources.displayMetrics.density
+    private fun dp(n: Int) = (n * unitPx).roundToInt()
+    private val land get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // The zoomed surface extends past the viewport. Punch through only the clipped area.
+    private val movie = SurfaceView(context).apply { setWillNotDraw(false) }
+    private var closed = false
+    private var active = false
+    private var focused = true
+    private val allowed get() = active && focused
+    private var pending: ((SurfaceView) -> Unit)? = null
+    val surface get() = movie.takeIf { !closed && it.holder.surface.isValid }
+    fun ready(action: (SurfaceView) -> Unit) { surface?.let(action) ?: run { if (!closed) pending = action } }
+    private var w = 2560
+    private var h = 1440
+    private var rx = 1280f
+    private var ry = 720f
+    private val nx get() = (65535f * rx / (w - 1)).roundToInt()
+    private val ny get() = (65535f * ry / (h - 1)).roundToInt()
+    private val frame = Rect()
+    val noticeY get() = if (land) 0f else (frame.bottom+dp(12)).toFloat()
+    private var scale = 1f
+    private var zoom = 1f
+    private var savedZoom = 1f
+    private val savedOrigin = PointF()
+    private var ox = 0f
+    private var oy = 0f
+    private var keys = false
+
+    private fun label(title: String, sp: Float = 14f) = TextView(context).apply {
+        text = title; gravity = Gravity.CENTER; textSize = sp; setTextColor(0xffd9e3f2.toInt())
+    }
+    private val host = label("", 17f).apply {
+        gravity = Gravity.CENTER_VERTICAL; compoundDrawablePadding = dp(10); isSingleLine = true
+        typeface = Typeface.create(Typeface.DEFAULT,620,false)
+        setCompoundDrawables(context.getDrawable(R.drawable.desktop)?.apply { setBounds(0,0,dp(28),dp(21)) },null,null,null)
+    }
+    private val quality = label("").apply { setCompoundDrawablesWithIntrinsicBounds(icon(context,"M4 19v-2M9 19v-6M14 19V9M19 19V5",currentTextColor,16),null,null,null) }
+    fun header(name: String, milliseconds: Int?) {
+        host.text = name
+        quality.visibility = if (milliseconds == null) INVISIBLE else VISIBLE
+        quality.text = milliseconds?.let { " $it ms" } ?: ""
+    }
+    private val tools = LinearLayout(context)
+    private val row = LinearLayout(context).apply { setBackgroundColor(0xff161e28.toInt()) }
+    private val mods = mutableSetOf<Int>()
+    private val ime = WindowInsets.Type.ime()
+    private val hide = Runnable {
+        if (land && !keys && !tools.hasFocus() && !context.getSystemService(AccessibilityManager::class.java)!!.isTouchExplorationEnabled)
+            tools.visibility = GONE
+    }
+    private fun idle() { removeCallbacks(hide); if (!closed && land) postDelayed(hide, 3500) }
+    private fun tool(name: String, path: String, action: () -> Unit) = label(name, 13f).apply {
+        contentDescription = name
+        isFocusable = true
+        if (name == "Disconnect") setTextColor(0xffffafaa.toInt())
+        setCompoundDrawablesWithIntrinsicBounds(null,icon(context,path,currentTextColor),null,null)
+        compoundDrawablePadding = dp(6)
+        setOnClickListener { input(); release(); action(); idle() }
+        tools.addView(this, LinearLayout.LayoutParams(-1,-1,1f))
+    }
+    private val keyboard = tool("Keyboard","M3 5H21Q23 5 23 7V17Q23 19 21 19H3Q1 19 1 17V7Q1 5 3 5M6 9h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M6 12h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M8 15h8") {
+        if (keys) back() else { this@Stream.requestFocus(); windowInsetsController?.show(ime) }
+    }
+    private val plus = "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6M7 10h6M10 7v6"
+    private val fit = "M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4M7 9h10v6H7z"
+    private val magnify = tool("Zoom",plus) {
+        zoom = if (zoom > 1) 1f else 3f; viewport(true)
+    }
+    init {
+        isFocusableInTouchMode = true; isMotionEventSplittingEnabled = false
+        setBackgroundColor(0xff0a0f15.toInt())
+        addView(movie); addView(host); addView(quality); addView(tools); addView(row)
+        tool("Gestures","M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0M9 9a3 3 0 1 1 4 3q-1 .4-1 2m0 3v.1") { windowInsetsController?.hide(ime); help() }
+        tool("Disconnect","M12 2v10m-6-6a9 9 0 1 0 12 0",disconnect)
+        listOf("Esc","Tab","Ctrl","Alt","←","↑","↓","→").forEachIndexed { i, name ->
+            row.addView(label(name,15f).apply {
+                val code = intArrayOf(1,15,29,56,105,103,108,106)[i]
+                setOnClickListener {
+                    if (allowed) {
+                        input()
+                        if (code == 29 || code == 56) {
+                            if (!mods.add(code)) mods.remove(code)
+                            setBackgroundColor(if (code in mods) 0xff265285.toInt() else 0)
+                        } else press(code)
+                    }
+                }
+            }, LinearLayout.LayoutParams(0,-1,1f))
+        }
+        movie.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) { val action = pending; pending = null; action?.invoke(movie) }
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+            override fun surfaceDestroyed(holder: SurfaceHolder) { if (!closed) { release(); active = false; lostSurface() } }
+        })
+    }
+    fun size(w: Int, h: Int) {
+        this.w = w; this.h = h; rx = w / 2f; ry = h / 2f
+        movie.holder.setFixedSize(w,h); requestLayout()
+    }
+    fun live() { if (!closed) { active = true; keepScreenOn = true; idle(); invalidate() } }
+    fun close() {
+        release(); closed = true; active = false; keepScreenOn = false; pending = null
+        removeCallbacks(hide); windowInsetsController?.hide(ime)
+    }
+    fun back(): Boolean {
+        if (keys) windowInsetsController?.hide(ime)
+        return keys
+    }
+    private val pad = Rect()
+    private fun View.place(l: Int, t: Int, w: Int, h: Int) {
+        measure(MeasureSpec.makeMeasureSpec(w,MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(h,MeasureSpec.EXACTLY))
+        layout(l,t,l+w,t+h)
+    }
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        val open = rootWindowInsets?.isVisible(ime) == true
+        val restoring = keys && !open
+        val center = changed || keys != open
+        if (center) {
+            release()
+            if (keys != open) {
+                if (open) {
+                    savedZoom = zoom; savedOrigin.set(ox,oy); zoom = max(zoom, 3f)
+                } else {
+                    zoom = savedZoom; ox = savedOrigin.x; oy = savedOrigin.y
+                }
+                keys = open; keyboard.contentDescription = if (open) "Hide keys" else "Keyboard"
+                keyboard.background = if (!open) null else android.graphics.drawable.GradientDrawable().apply {
+                    setColor(0xff22436a.toInt()); cornerRadius = dp(14).toFloat()
+                }
+            }
+            tools.visibility = VISIBLE; idle()
+        }
+        val side = if (!land || tools.visibility == GONE) 0 else if (keys) dp(64)
+            else ((width - height * w / h) / 2).coerceIn(dp(74),dp(97))
+        val bar = if (land) 0 else dp(if (keys) 68 else 84)
+        val head = if (land) 0 else dp(62)
+        val extra = if (keys) dp(48) else 0
+        val area = max(1,height - extra - bar - head)
+        row.place(0,height-extra,width,extra)
+        host.place(dp(18),0,max(0,width-dp(114)),head); quality.place(width-dp(90),0,dp(74),head)
+        tools.orientation = if (land) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        for (i in 0..3) (tools.getChildAt(i) as TextView).apply {
+            (layoutParams as LinearLayout.LayoutParams).apply { width = if (land) -1 else 0; height = if (land) 0 else -1 }
+            val title = if (land && area < dp(260)) "" else contentDescription
+            textSize = if (land) 12f else 13f
+            if (text != title) text = title
+            val content = dp(24) + if (title.isNullOrEmpty()) 0 else compoundDrawablePadding + lineHeight
+            val inset = max(0, ((if (land) area / 4 else bar) - content) / 2)
+            setPadding(0,inset,0,inset)
+        }
+        tools.place(if (land) width-side else 0,head+if (land) 0 else area,if (land) side else width,if (land) area else bar)
+        pad.set(0,head,max(1,width-side),head+area)
+        viewport(center && !restoring)
+    }
+    private fun viewport(center: Boolean = false) {
+        scale = min(pad.width().toFloat()/w,pad.height().toFloat()/h) * zoom
+        val fw = min(pad.width(),(w*scale).roundToInt())
+        val fh = min((h*scale).roundToInt(),if (land || zoom == 1f) pad.height() else (pad.height() * .84f).toInt())
+        val top = if (land) pad.centerY()-fh/2 else pad.top
+        val cutout = rootWindowInsets?.getInsets(WindowInsets.Type.displayCutout()) ?: Insets.NONE
+        val left = ((width-fw+cutout.right-cutout.left)/2).coerceIn(0,pad.right-fw)
+        frame.set(left,top,left+fw,top+fh)
+        if (center) { ox = frame.centerX()-rx*scale; oy = frame.centerY()-ry*scale }
+        ox = ox.coerceIn(min(frame.left.toFloat(), frame.right-w*scale),frame.left.toFloat())
+        oy = oy.coerceIn(min(frame.top.toFloat(), frame.bottom-h*scale),frame.top.toFloat())
+        val l = ox.roundToInt(); val t = oy.roundToInt()
+        movie.place(l,t,(w*scale).roundToInt(),(h*scale).roundToInt())
+        movie.clipBounds = Rect(frame.left-l,frame.top-t,frame.right-l,frame.bottom-t)
+        val title = if (zoom > 1) "Fit" else "Zoom"
+        if (magnify.contentDescription != title) {
+            magnify.contentDescription = title
+            magnify.setCompoundDrawablesWithIntrinsicBounds(null,icon(context,if (zoom > 1) fit else plus,magnify.currentTextColor),null,null)
+        }
+        invalidate()
+    }
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; textSize = dp(15).toFloat() }
+    private val arrow = PathParser.createPathFromPathData("M0 0L16 13H9L13 20L9 22L5 14L0 19Z")
+    private var bitmap: Bitmap? = null
+    private var hx = 0
+    private var hy = 0
+    fun cursor(bytes: ByteArray) {
+        bitmap = if (bytes.size < 8) null else ByteBuffer.wrap(bytes).run {
+            val bw = short.toInt(); val bh = short.toInt(); hx = short.toInt(); hy = short.toInt()
+            if (bw !in 1..256 || bh !in 1..256 || hx !in 0 until bw || hy !in 0 until bh || remaining() != bw*bh*4) return@run null
+            Bitmap.createBitmap(bw,bh,Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(this@run) }
+        }
+        invalidate()
+    }
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        if (!active) return
+        val drag = stroke == Stroke.DRAG
+        if (!land) with(canvas) {
+            val cx = pad.exactCenterX(); val cy = (frame.bottom+pad.bottom)/2f
+            paint.color = 0x445b83b8
+            for (i in dp(14) until width step dp(16)) for (j in frame.bottom+dp(16) until pad.bottom-dp(8) step dp(16))
+                drawCircle(i.toFloat(),j.toFloat(),unitPx,paint)
+            if (drag || (!keys && zoom == 1f && cy > frame.bottom+dp(48))) {
+                paint.color = 0xffa4b4cb.toInt()
+                drawText(if (drag) "Left button held" else "Drag to move · Tap to click",cx,cy+dp(if (drag) 5 else 32),paint)
+                if (!drag) {
+                    save(); translate(cx-dp(21),cy-dp(14)); scale(unitPx,unitPx)
+                    paint.color = 0xff22436a.toInt(); drawCircle(0f,0f,17f,paint)
+                    paint.color = 0xffa6cdfb.toInt(); drawCircle(0f,0f,8f,paint)
+                    paint.strokeWidth = 2f
+                    for (x in 12..48 step 8) drawLine(x.toFloat(),0f,x+3f,0f,paint)
+                    drawLine(48f,-6f,55f,0f,paint); drawLine(48f,6f,55f,0f,paint); restore()
+                }
+            }
+        }
+        with(canvas) {
+            save(); clipRect(frame); translate(ox+rx*scale,oy+ry*scale)
+            if (drag) { paint.color = 0x884c9bff.toInt(); drawCircle(0f,0f,dp(22).toFloat(),paint) }
+            val factor = unitPx * if (zoom > 1) 1.2f else 1f
+            val bmp = bitmap
+            if (bmp != null) {
+                val ratio = factor * 24 / max(bmp.width,bmp.height)
+                scale(ratio,ratio); drawBitmap(bmp,-hx.toFloat(),-hy.toFloat(),null)
+            } else {
+                scale(factor,factor); paint.color = Color.BLACK; paint.style = Paint.Style.STROKE; paint.strokeWidth = 2f
+                drawPath(arrow,paint); paint.style = Paint.Style.FILL; paint.color = Color.WHITE; drawPath(arrow,paint)
+            }
+            restore()
+        }
+    }
+
+    private fun key(code: Int, down: Boolean) = send(3,code,if (down) 1 else 0,0)
+    private fun clearMods() { mods.clear(); for (i in 2..3) row.getChildAt(i).setBackgroundColor(0) }
+    private fun press(code: Int, shifted: Boolean = false) {
+        if (shifted) mods.add(42)
+        mods.forEach { key(it,true) }; key(code,true); key(code,false)
+        mods.forEach { key(it,false) }; clearMods()
+    }
+    private fun type(c: Char, emit: Boolean = true): Boolean {
+        val plain = "1234567890-=\b\tqwertyuiop[]\n\u0000asdfghjkl;'`\u0000\\zxcvbnm,./"
+        val upper = "!@#\$%^&*()_+\b\tQWERTYUIOP{}\n\u0000ASDFGHJKL:\"~\u0000|ZXCVBNM<>?"
+        val i = max(plain.indexOf(c),upper.indexOf(c))
+        if (c != ' ' && (i < 0 || c == '\u0000')) return false
+        if (emit) { if (c == ' ') press(57) else press(i+2,c != plain[i]) }
+        return true
+    }
+    override fun onCheckIsTextEditor() = true
+    override fun onCreateInputConnection(info: EditorInfo): InputConnection {
+        info.inputType = android.text.InputType.TYPE_NULL
+        info.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        return object : BaseInputConnection(this,false) {
+            override fun commitText(text: CharSequence, pos: Int): Boolean {
+                if (!allowed || !keys || !text.all { type(it,false) }) return false
+                input(); return text.all { type(it) }
+            }
+            override fun deleteSurroundingText(before: Int, after: Int) = before == 1 && after == 0 && commitText("\b",1)
+        }
+    }
+    private val held = mutableSetOf<Int>()
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!allowed || event.isSystem || tools.hasFocus()) return super.dispatchKeyEvent(event)
+        input()
+        if (event.scanCode in 1..127) {
+            val down = event.action == KeyEvent.ACTION_DOWN
+            if (if (down) event.repeatCount == 0 && held.add(event.scanCode) else held.remove(event.scanCode)) key(event.scanCode,down)
+            return true
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)
+            return type(if (event.keyCode == KeyEvent.KEYCODE_DEL) '\b' else event.unicodeChar.toChar())
+        return super.dispatchKeyEvent(event)
+    }
+
+    private var stroke = Stroke.STOP
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private var px = 0f
+    private var py = 0f
+    private var span = 0f
+    private var time = 0L
+    private var onPad = false
+    private var tapAt = -301L
+    private var selectAt = 0L
+    private val delayed = Handler(context.mainLooper)
+    private val catchUp = PointF()
+    private val select = Runnable {
+        if (allowed && stroke == Stroke.SELECT) {
+            input()
+            stroke = Stroke.DRAG
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            send(2,nx,ny,257)
+            move(catchUp.x,catchUp.y)
+            postDelayed(travel,120)
+        }
+    }
+    private val buzz = Runnable { if (stroke == Stroke.TAP) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+    private val travel = object : Runnable {
+        override fun run() {
+            if (stroke != Stroke.DRAG) return
+            fun step(p: Float, end: Int) = when { p < dp(18) -> -2f; p > end-dp(18) -> 2f; else -> 0f }
+            val dx = step(px,pad.right); val dy = step(py-pad.top,pad.height())
+            if (dx != 0f || dy != 0f) { input(); move(dx,dy); postDelayed(this,20) }
+        }
+    }
+    fun release() {
+        tapAt = -301L; delayed.removeCallbacks(select)
+        removeCallbacks(buzz); removeCallbacks(travel)
+        val down = stroke == Stroke.DRAG || held.isNotEmpty()
+        stroke = Stroke.STOP; held.clear(); clearMods(); invalidate()
+        if (active && down) send(5,0,0,0)
+    }
+    override fun onWindowFocusChanged(focus: Boolean) {
+        super.onWindowFocusChanged(focus)
+        focused = focus
+        if (!focus) release()
+    }
+    private fun move(dx: Float, dy: Float) {
+        rx = (rx+dx).coerceIn(0f,w-1f); ry = (ry+dy).coerceIn(0f,h-1f)
+        send(1,nx,ny,0)
+        val margin = min(dp(24),min(frame.width(),frame.height()) / 3).toFloat()
+        ox = (ox+rx*scale).coerceIn(frame.left + margin,frame.right - margin) - rx*scale
+        oy = (oy+ry*scale).coerceIn(frame.top + margin,frame.bottom - margin) - ry*scale
+        viewport()
+    }
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        val action = e.actionMasked
+        val a = e.x; val b = e.y
+        if (action == ACTION_DOWN) {
+            removeCallbacks(hide)
+            val nearby = e.eventTime-tapAt in 0L..300L && hypot(a-px,b-py) <= slop
+            tapAt = -301L
+            if (!nearby) selectAt = 0L
+            if (active) input()
+            if (!pad.contains(a.toInt(),b.toInt())) return super.dispatchTouchEvent(e)
+            if (!allowed) return true
+            requestUnbufferedDispatch(e); movie.requestUnbufferedDispatch(e)
+            val edges = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
+            stroke = when {
+                land && tools.visibility == GONE && a > width - edges.right - dp(28) -> Stroke.EDGE
+                a < edges.left || a > width-edges.right || b < edges.top || b > height-edges.bottom -> Stroke.STOP
+                else -> Stroke.TAP
+            }
+            px = a; py = b; time = e.eventTime
+            if (stroke == Stroke.TAP && !frame.contains((ox+rx*scale).toInt(),(oy+ry*scale).toInt())) viewport(true)
+            if (stroke == Stroke.TAP && !nearby) postDelayed(buzz,400)
+        }
+        if (action == ACTION_UP || action == ACTION_CANCEL) {
+            delayed.removeCallbacks(select); removeCallbacks(buzz); removeCallbacks(travel); idle()
+        }
+        if (action == ACTION_CANCEL) release()
+        if (stroke == Stroke.STOP) return super.dispatchTouchEvent(e)
+        if (action != ACTION_DOWN) input()
+        val heldLong = e.eventTime - e.downTime >= 400
+        when {
+            e.pointerCount > 2 -> release()
+            action == ACTION_POINTER_DOWN -> {
+                val x = e.getX(e.actionIndex); val y = e.getY(e.actionIndex)
+                val edges = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
+                if (stroke != Stroke.TAP || heldLong || !pad.contains(x.toInt(),y.toInt()) ||
+                    x < edges.left || x > width-edges.right || y < edges.top || y > height-edges.bottom ||
+                    land && tools.visibility == GONE && x > width-edges.right-dp(28)) { release(); return true }
+                stroke = Stroke.TWO
+                px = (a+e.getX(1))/2; py = (b+e.getY(1))/2
+                span = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
+                onPad = !frame.contains(px.toInt(),py.toInt())
+            }
+            action == ACTION_POINTER_UP -> {
+                px = e.getX(1-e.actionIndex); py = e.getY(1-e.actionIndex)
+                stroke = if (stroke == Stroke.TWO) Stroke.RIGHT else Stroke.STOP
+            }
+            action == ACTION_UP -> {
+                val click = if (stroke == Stroke.RIGHT) 3 else 1
+                if (stroke == Stroke.DRAG) send(2,nx,ny,1)
+                else if (!heldLong && (stroke == Stroke.RIGHT || stroke == Stroke.TAP)) {
+                    send(2,nx,ny,click or 256); send(2,nx,ny,click)
+                    if (click == 1) {
+                        px = a; py = b; tapAt = e.eventTime
+                        selectAt = SystemClock.uptimeMillis() + 500
+                    }
+                }
+                stroke = Stroke.STOP; invalidate()
+            }
+            action != ACTION_MOVE -> return true
+            stroke == Stroke.EDGE -> if (px-a > dp(24)) { tools.visibility = VISIBLE; stroke = Stroke.STOP }
+            e.pointerCount == 2 -> {
+                val cx = (a+e.getX(1))/2; val cy = (b+e.getY(1))/2
+                val gap = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
+                val dx = cx-px; val dy = cy-py
+                if (stroke == Stroke.TWO) stroke = when {
+                    abs(gap-span) >= slop -> Stroke.PINCH
+                    hypot(dx,dy) < slop -> return true
+                    abs(dy) >= abs(dx) -> Stroke.V
+                    else -> Stroke.H
+                }
+                if (stroke == Stroke.PINCH) {
+                    val next = (zoom*gap/span).coerceIn(1f,4f)
+                    ox += dx + (if (onPad) rx*scale else px-ox) * (1-next/zoom)
+                    oy += dy + (if (onPad) ry*scale else py-oy) * (1-next/zoom)
+                    zoom = next; viewport()
+                } else send(4,if (stroke == Stroke.V) (dy*4/unitPx).roundToInt() else 0,
+                    if (stroke == Stroke.H) (-dx*4/unitPx).roundToInt() else 0,(nx shl 16) or ny)
+                px = cx; py = cy; span = gap
+            }
+            stroke == Stroke.RIGHT -> if (hypot(a-px,b-py) >= slop) stroke = Stroke.STOP
+            else -> {
+                val distance = hypot(a-px,b-py)
+                val starting = stroke == Stroke.TAP
+                if (starting) {
+                    if (distance <= slop) return true
+                    stroke = when {
+                        selectAt != 0L -> Stroke.SELECT
+                        heldLong -> Stroke.DRAG
+                        else -> Stroke.MOVE
+                    }
+                    if (stroke == Stroke.DRAG) send(2,nx,ny,257)
+                }
+                val speed = distance / unitPx / max(1L,e.eventTime-time)
+                val gain = min(2f/scale,1f/unitPx+speed/scale) * if (starting) 1f-slop/distance else 1f
+                val dx = (a-px)*gain; val dy = (b-py)*gain
+                if (stroke == Stroke.SELECT) {
+                    if (starting) catchUp.set(0f,0f)
+                    catchUp.offset(dx,dy)
+                } else move(dx,dy)
+                px = a; py = b; time = e.eventTime
+                removeCallbacks(travel)
+                if (starting && stroke == Stroke.SELECT) {
+                    if (SystemClock.uptimeMillis() >= selectAt) select.run() else delayed.postAtTime(select,selectAt)
+                } else if (stroke == Stroke.DRAG) postDelayed(travel,120)
+            }
+        }
+        return true
+    }
+}
