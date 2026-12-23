@@ -6,7 +6,8 @@ from pathlib import Path
 from scorecard import CARD, evaluate
 
 APPROVED_CARD = "fbf5e67ec4e27b22c11aca595a1e9c9f16873c6850e94a589bb9bf9536e577c9"
-FAILURE = {"absolute": "{profile} {workload} run {run} {metric}", "paired": "{profile}/{workload} {metric}"}
+FAILURE = {"absolute": "{profile} {workload} run {run} {metric}", "paired": "{profile}/{workload} {metric}",
+           "all": "all rows {metric}"}
 
 def check(card, base):
     failures = evaluate(card, base)

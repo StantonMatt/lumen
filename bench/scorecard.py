@@ -1,7 +1,9 @@
 """Compile locally measured native media trials and compare each row in PR CI."""
 import argparse
+from collections import Counter
 import csv
 import hashlib
+from itertools import combinations
 import json
 import math
 import re
@@ -10,7 +12,7 @@ from statistics import median
 import subprocess
 import sys
 
-from gates import FLOORS, HIGHER, paired
+from gates import ALL_ROWS, HIGHER, MAX_PAIRS, NOISE, P80, excess, judge, smallest, spread
 
 PROFILES = ("lan", "wan25", "replay-0.2", "replay-1.2", "replay-3.0")
 METRICS = ("presented_fps", "jitter_p95_ms", "jitter_p99_ms", "freeze_pct",
@@ -23,14 +25,20 @@ CARD = Path("bench/media.json")
 SOURCES = ("src", "protocol/src", "protocol/examples/native.rs", "client/src", "client/examples/audio.rs",
            "mac/App.swift", "mac/Link.swift", "mac/Media.swift", "mac/Lumen.h", "mac/build.sh",
            "Cargo.toml", "Cargo.lock", "protocol/Cargo.toml", "client/Cargo.toml",
-           "bench/measure.py", "bench/scorecard.py", "bench/gates.py", "bench/link.py", "bench/run.py", "bench/present.swift",
+           "bench/measure.py", "bench/scorecard.py", "bench/gates.py", "bench/noise.json", "bench/link.py",
+           "bench/present.swift",  # Deleted. Drop this entry once no base checkout has the file.
            "linux", "bench/present-linux.cpp", "bench/fast.py",
            "bench/probe.c", "bench/pattern.c", "bench/barcode.h", "bench/Makefile")
+# How the video rows of a card were measured. Add a line when a workload, the link, the scoring or a metric changes.
+# Rows from an older method are not kept. Cards without a number are method 1.
+METHODS = {1: "timed on a Mac, which adds about 5 ms and skips about 0.5 pictures a second",
+           2: "timed at the Linux decoder"}
+METHOD = max(METHODS)
 AUDIO_SECONDS = 120
 SCROLL_LIMITS = {"steady": {"p99_ms": 50}, "starlink": {"p95_ms": 46, "p99_ms": 55, "freeze_pct": 1.05},
                  "slow": {"p95_ms": 52, "p99_ms": 160, "freeze_pct": 1.1}}
-# Every motion replay includes four 80 ms handovers. Use unrounded Metal measurements.
-FEC_LIMITS = {"replay-0.2": (1.0, 54), "replay-1.2": (1.5, 54), "replay-3.0": (3.0, 50)}
+# Every motion replay includes four 80 ms handovers. The rates include 1 fps for pictures a Mac display skipped.
+FEC_LIMITS = {"replay-0.2": (1.0, 55), "replay-1.2": (1.5, 55), "replay-3.0": (3.0, 51)}
 QUALIFICATIONS = ("audio", "text", "fec")
 AUDIO = tuple(k for k in METRICS if k.endswith("_min"))
 WORKLOADS = {"anim-cont": METRICS[:6] + ("motion_vmaf",), "static": ("static_vmaf",),
@@ -102,12 +110,12 @@ def frames(folder, run):
 
 
 def presentation(updates, output, duration):
-    # Replay decoder arrivals against Metal. A zero timestamp is a skipped drawable.
+    # Each line holds the time shown and the time submitted. A zero marks a picture that was never shown.
     times, latencies, error = [], [], []
     for (arrival, commit), row in zip(updates, output.splitlines(), strict=True):
         shown, submitted = map(float, row.split())
         if not math.isfinite(shown + submitted) or shown < 0 or (shown and shown < submitted):
-            raise ValueError("missing or invalid Metal callback")
+            raise ValueError("missing or invalid presentation time")
         error.append(abs(arrival - submitted))
         if 0 < shown < duration:
             times.append(shown)
@@ -130,7 +138,9 @@ def read_video(folder, profile, workload, build):
     run = read_run(folder, profile, workload, build)
     quality = run["quality"]
     if workload == "anim-cont":
-        row = presentation(frames(folder, run), (folder / "present.txt").read_text(), run["seconds"])
+        # Only these arrivals can differ between the arms. A Mac replay of them added 5 ms and its own noise.
+        updates = frames(folder, run)
+        row = presentation(updates, "".join(f"{t} {t}\n" for t, _ in updates), run["seconds"])
         row["motion_vmaf"] = quality["vmaf"]
     elif workload == "scroll":
         from link import metrics
@@ -162,49 +172,48 @@ def rates(sound):
     return row
 
 
-def ambiguous(profile, workload, pairs):
-    first = pairs[:3]
-    metrics = list(WORKLOADS[workload])
-    if workload == "scroll":
-        for tail, (key, limit) in latency_tails(profile).items():
-            if all(median(row[key] for row in arm) > limit for arm in zip(*first)):
-                metrics.append(tail)
-    for k in metrics:
-        values = [(a[k], b[k]) for a, b in first]
-        adverse = paired(values, k, scheduling=True)[2]
-        if adverse == 2 or (adverse == 3 and paired(values, k)[2] < 3):
-            return True
-    return False
+def verdicts(profile, workload, pairs, least=1):
+    return {k: judge([(a[k], b[k]) for a, b in pairs], k, noise, least)
+            for k, noise in NOISE[f"{profile}/{workload}"].items()}
 
 
-def matrices(runs, audio, arm, *, initial=False, planned_pairs=None):
+def over_limits(profile, pairs):
+    """Scroll limits missed by the candidate's median. Yield whether the base also misses them."""
+    for key, limit in SCROLL_LIMITS.get(profile, {}).items():
+        before, after = (median(row[key] for row in arm) for arm in zip(*pairs))
+        if after > limit:
+            yield key, before > limit
+
+
+def decided(profile, workload, pairs, least=1):
+    if len(pairs) < least:
+        return False
+    found = [verdict for verdict, _ in verdicts(profile, workload, pairs, least).values()]
+    if "regression" in found or len(pairs) >= MAX_PAIRS:
+        return True
+    # One unlucky run must not decide a limit.
+    return None not in found and (len(pairs) >= 3 or not any(over_limits(profile, pairs)))
+
+
+def matrices(runs, audio, arm, least={}):
     scores = {p: rates(audio[p]) for p in PROFILES}
     scroll = {}
     if set(runs) != {f"{p}/{w}" for p, w in JOBS}:
         raise ValueError("incomplete trial matrix")
-    if planned_pairs is not None and (initial or not isinstance(planned_pairs, dict) or planned_pairs.keys() - runs.keys()):
-        raise ValueError("invalid trial plan")
     for p, w in JOBS:
         key = f"{p}/{w}"
         pairs = runs[key]
-        expected = 1 if initial else 3 + (len(pairs) >= 3 and ambiguous(p, w, pairs))
-        if planned_pairs and key in planned_pairs:
-            count = planned_pairs[key]
-            if type(count) is not int or count < expected:
-                raise ValueError(f"{key} requires at least {expected} pairs")
-            expected = count
-        if len(pairs) != expected:
-            raise ValueError(f"{key} requires exactly {expected} pairs")
-        fields = {*WORKLOADS[w], "queue_drops"}
-        if w == "scroll" and not initial:
-            fields.update(latency_tails(p))
+        fields = {*NOISE[key], "queue_drops"}
         for pair in pairs:
-            if len(pair) != (1 if initial else 2):
+            if len(pair) != 2:
                 raise ValueError(f"incomplete {key} pair")
             for sample in pair:
                 if set(sample) != fields or type(sample["queue_drops"]) is not int:
                     raise ValueError(f"invalid {key} row")
                 validate_values(sample)
+        n = least.get(key, 1)
+        if not decided(p, w, pairs, n) or decided(p, w, pairs[:-1], n):
+            raise ValueError(f"{key} needs every pair up to its verdict and none after it")
         row = scroll.setdefault(p, {}) if w == "scroll" else scores[p]
         row.update({k: median(pair[arm][k] for pair in pairs) for k in WORKLOADS[w]})
         row["queue_drops"] = row.get("queue_drops", 0) + sum(pair[arm]["queue_drops"] for pair in pairs)
@@ -259,10 +268,7 @@ def compare(scores, previous, profiles=PROFILES, metrics=METRICS):
 def targets(p, w, row):
     if row["queue_drops"]:
         yield "queue", "queue_drops"
-    if w == "scroll":
-        if "freeze_pct" in SCROLL_LIMITS[p] and row["freeze_pct"] > SCROLL_LIMITS[p]["freeze_pct"]:
-            yield "scroll", "freeze_pct"
-    elif w == "anim-cont" and p in FEC_LIMITS:
+    if w == "anim-cont" and p in FEC_LIMITS:
         max_freeze, min_fps = FEC_LIMITS[p]
         if row["freeze_pct"] > max_freeze:
             yield "fec", "freeze_pct"
@@ -274,52 +280,113 @@ def targets(p, w, row):
             yield "text", "500 ms deadline"
 
 
-def confirmations(pairs):
-    return math.ceil(3 * len(pairs) / 4)
+def suspicious(p, w, pairs, least=1):
+    return any(verdict is None and evidence > 0 for verdict, evidence in verdicts(p, w, pairs, least).values())
 
 
-def scroll_latency(profile, pairs):
-    for tail, (key, limit) in latency_tails(profile).items():
-        before, after = (median(row[key] for row in arm) for arm in zip(*pairs))
-        print(f"\n{profile} {key} · median {before:g} → {after:g} ms · limit {limit} ms")
-        print("\n|Pair|Base ms|Candidate ms|Base above limit (%)|Candidate above limit (%)|")
-        print("|---|---:|---:|---:|---:|")
-        for i, (a, b) in enumerate(pairs, 1):
-            print(f"|{i}|{a[key]}|{b[key]}|{a[tail]}|{b[tail]}|")
-        if after <= limit:
-            continue
-        if before <= limit:
-            yield f"{profile} scroll median {key}"
-        else:
-            # The paired comparison below always checks the percentile itself.
-            _, band, worse = paired([(a[tail], b[tail]) for a, b in pairs], tail)
-            print(f"\nBoth medians exceed the limit. The noise band for the share above it is {band:g} percentage "
-                  f"points. {worse} pairs exceeded the band in the wrong direction.")
-            if worse >= confirmations(pairs):
-                yield f"{profile} scroll {tail}"
+def row_failures(p, w, pairs, least=1):
+    """Everything in one workload that stops a release, whatever areas are qualified."""
+    for k, (verdict, _) in verdicts(p, w, pairs, least).items():
+        if verdict == "regression":
+            yield f"{p}/{w} {k}"
+    for i, (_, row) in enumerate(pairs, 1):
+        if row["queue_drops"]:
+            yield f"{p} {w} run {i} queue_drops"
+    if w == "scroll" and decided(p, w, pairs, least):
+        # When the base misses a latency limit too, the paired share above the limit decides.
+        yield from (f"{p} scroll median {k}" for k, shared in over_limits(p, pairs)
+                    if k == "freeze_pct" or not shared)
+
+
+def card_failures(runs, regressed):
+    """What no single row shows: a stall now and then, and a candidate that scatters more without being worse."""
+    total, beyond, count = Counter(), [0, 0], 0
+    for key, pairs in runs.items():
+        for k, noise in NOISE[key].items():
+            if f"{key} {k}" not in regressed:
+                total[k] += sum(excess(a[k], b[k], k, noise) for a, b in pairs)
+            for first, second in combinations(pairs, 2) if noise else ():
+                count += 1
+                for arm in (0, 1):
+                    beyond[arm] += abs(first[arm][k] - second[arm][k]) > P80 * noise
+    base, candidate = (n / max(count, 1) for n in beyond)
+    print("\n## All rows together\n\nWorse minus better changes in rows without a regression of their own. "
+          f"More than {ALL_ROWS} is a regression.\n")
+    print(" · ".join(f"{k} {v:+.1f}" for k, v in total.most_common()))
+    print(f"\nScatter: {base:.0%} of the differences within the base and {candidate:.0%} within the candidate exceed "
+          "the noise table's 80th percentile. Unchanged code on a normal night gives 20%.")
+    if base > 0.35:
+        print("**This night was noisier than the table. Repeat the card before you believe a regression.**")
+    yield from (f"all rows {k}" for k, v in total.items() if v > ALL_ROWS)
+    if candidate > 0.38 and candidate - base > 0.10:
+        yield "all rows scatter"
+
+
+def candidate_exited(rejected):
+    """Whether the candidate's host ended by itself, however busy the machine was. Only rows of this check count."""
+    return any(r["arm"] == "candidate" and r["host_exited"] and r["row"] in NOISE for r in rejected)
+
+
+def run_failures(rejected):
+    """What the runs that broke by themselves mean for a finished card."""
+    arms = Counter(r["arm"] for r in rejected if not r["disturbed"] and r["row"] in NOISE)
+    if arms["candidate"] - arms["base"] >= 2:
+        yield "candidate runs that failed"
+    if candidate_exited(rejected):
+        yield "candidate host exited"
+
+
+def may_keep(build, base, prior):
+    """Equal host and receiver code cannot change a video row, so rows measured the same way still hold.
+
+    The last Mac card has no number yet. Its rows may be kept once.
+    """
+    return (all(build[k] == base[k] for k in ("lumen", "native"))
+            and all(build[k] == prior["build"][k] for k in ("pattern", "probe"))
+            and prior.get("method", METHOD) == METHOD)
+
+
+def kept(prior):
+    """What a card says about rows that it keeps."""
+    return dict(method=prior.get("method", 1), kept_from=prior.get("kept_from", prior["build"]["source"]))
+
+
+def video(card):
+    return card["scroll"], {p: {k: v for k, v in row.items() if k not in AUDIO} for p, row in card["scores"].items()}
 
 
 def evaluate(card, prior):
     check_build(card["build"])
     scores, scroll, goals = card["scores"], card["scroll"], set(card["goals"])
+    runs, least = card.get("runs"), card.get("least", {})
     changed = prior is not None and card != prior
     failures = set()
     if changed:
         check_build(card["base"], prior["build"]["source"])
         if not set(prior["goals"]) <= goals <= set(QUALIFICATIONS):
             raise ValueError("invalid qualification or removed limit")
-        runs = card["runs"]
-        plan = card.get("planned_pairs")
-        if matrices(runs, card["audio"], 1, planned_pairs=plan) != (scores, scroll):
-            raise ValueError("published scores disagree with trials")
-        base_scores, base_scroll = matrices(runs, card["audio"], 0, planned_pairs=plan)
+        if runs is None:
+            if (not may_keep(card["build"], card["base"], prior) or video(card) != video(prior)
+                    or any(card.get(k) != v for k, v in kept(prior).items())):
+                raise ValueError("only identical programs can keep the previous rows")
+            if goals - set(prior["goals"]) - {"audio"}:
+                raise ValueError("a new video qualification needs its own runs")
+            base_scores, base_scroll = {p: row.copy() for p, row in prior["scores"].items()}, prior["scroll"]
+        else:
+            if card.get("method") != METHOD:
+                raise ValueError("measured with another method")
+            if matrices(runs, card["audio"], 1, least) != (scores, scroll):
+                raise ValueError("published scores disagree with trials")
+            base_scores, base_scroll = matrices(runs, card["audio"], 0, least)
         for p in PROFILES:
             for k in AUDIO:
                 base_scores[p][k] = prior["scores"][p][k]
     print("## Native media")
+    if "kept_from" in card:
+        print(f"\nThe host and receiver are identical to the base. The video rows are kept from {card['kept_from'][:8]}.")
     deltas = compare(scores, base_scores if changed else None)
     failures.update(d for d in deltas if d.split()[-1] in AUDIO)
-    print("\nLinux decode arrivals replayed on a transparent Mac Metal layer. Latency combines the two stages.")
+    print(f"\nMotion was {METHODS[card.get('method', 1)]}.")
     print("Static measures paused animation at 800 ms. Text shows mean and worst VMAF at 500 ms.")
     print("Settling requires VMAF ≥95 on clean links or ≥90 on replay. 800 ms is the observation limit.")
     print("Audio uses synthetic arrivals. Steady underruns exclude scripted outages. Glitches count discontinuities.")
@@ -332,17 +399,14 @@ def evaluate(card, prior):
     print(" · ".join(f"{scores[p]['concealed_or_missing_min'] - scores[p]['missing_min']:.3f}" for p in PROFILES))
     print("\n## Matched 5 Mbps scrolling to Linux NVDEC")
     compare(scroll, base_scroll if changed else None, SCROLL, SCROLL_METRICS)
-    if "runs" in card:
-        for p in SCROLL:
-            failures.update(scroll_latency(p, card["runs"][f"{p}/scroll"]))
     print(Path("bench/reference.md").read_text())
     print("## Release limits")
     print("Qualified areas", ", ".join(sorted(goals)) or "none yet")
-    print("Scroll latency uses matched medians. Every canonical trial must have zero queue drops.")
+    print("Scroll limits use matched medians. Every canonical trial must have zero queue drops.")
     print("Report stress trials separately. Large gains may ship with targets open if all required limits and comparisons pass.")
     print("\nMotion limits include all scheduled outages. Each run must meet both limits once FEC qualifies.")
     for p, (freeze, fps) in FEC_LIMITS.items():
-        print(f"- {p} · frozen ≤{freeze:g}% · presented ≥{fps} fps")
+        print(f"- {p} · frozen ≤{freeze:g}% · decoded ≥{fps} fps")
     misses = set()
     for p in PROFILES:
         for k in ("steady_underruns_min", "glitches_min"):
@@ -351,42 +415,60 @@ def evaluate(card, prior):
         if "audio" in card and card["audio"][p]["steady_glitches"]:
             misses.add(("audio", f"{p} steady_glitches"))
     for p, w in JOBS:
-        rows = ([b for _, b in card["runs"][f"{p}/{w}"]] if "runs" in card
-                else [(scroll if w == "scroll" else scores)[p]])
+        rows = [b for _, b in runs[f"{p}/{w}"]] if runs else [(scroll if w == "scroll" else scores)[p]]
         for i, row in enumerate(rows):
             for area, reason in targets(p, w, row):
-                misses.add((area, f"{p} {w} run {i+1} {reason}" if "runs" in card else f"{p} {reason}"))
+                misses.add((area, f"{p} {w} run {i+1} {reason}" if runs else f"{p} {reason}"))
     for area, item in sorted(misses):
-        strict = area in goals or area in ("scroll", "queue")
+        strict = area in goals or area == "queue"
         print(f"- {'Required' if strict else 'Open'} · {area} · {item}")
         if changed and strict:
             failures.add(item)
-    if changed:
-        print("\n## Individual paired changes\n\n|Trial|Metric|Candidate − base|Noise band|Minimum effect|Result|")
-        print("|---|---|---|---:|---:|---|")
-        for key, pairs in runs.items():
-            for k in pairs[0][0]:
-                if k.startswith("over_"):
-                    continue  # Conditional comparison in scroll_latency.
-                delta, band, worse = paired([(a[k], b[k]) for a, b in pairs], k)
-                if k == "queue_drops":
-                    result = "absolute limit"
-                elif worse >= confirmations(pairs):
-                    result = "**regression**"
-                    failures.add(f"{key} {k}")
-                elif sum(d > band if k in HIGHER else d < -band for d in delta) >= confirmations(pairs):
-                    result = "gain beyond noise"
-                else:
-                    result = "pass"
-                print(f"|{key}|{k}|{' · '.join(f'{d:+.6g}' for d in delta)}|{band:.6g}|{FLOORS.get(k, 0):g}|{result}|")
+    if changed and runs:
+        print("\n## Individual paired changes\n")
+        print("|Trial|Metric|Candidate − base|Noise|Smallest that counts|Evidence|Result|")
+        print("|---|---|---|---:|---:|---:|---|")
+        for p, w in JOBS:
+            key = f"{p}/{w}"
+            failures.update(row_failures(p, w, runs[key], least.get(key, 1)))
+            for k, (verdict, evidence) in verdicts(p, w, runs[key], least.get(key, 1)).items():
+                changes, noise = [b[k] - a[k] for a, b in runs[key]], NOISE[key][k]
+                delta = " · ".join(f"{d:+.6g}" for d in changes)
+                gain = median(changes) * (1 if k in HIGHER else -1)
+                better = len(changes) > 1 and gain > max(smallest(k, noise), 3 * noise / math.sqrt(len(changes)))
+                result = "**regression**" if verdict == "regression" else "better" if better else verdict
+                print(f"|{key}|{k}|{delta}|{noise:.6g}|{smallest(k, noise):.6g}|{evidence:+.1f}|{result}|")
+        failures.update(card_failures(runs, failures))
+        if card.get("rejected"):
+            print("\n## Runs that were repeated\n")
+            for r in card["rejected"]:
+                state = "**Broke**" if r["host_exited"] or not r["disturbed"] else "Disturbed"
+                print(f"- {state} · {r['row']} pair {r['pair']} {r['arm']} · {r['reason']}")
+            failures.update(run_failures(card["rejected"]))
     return failures
+
+
+def noise(labs):
+    """Spread of unchanged code, from finished measurement directories. Compare runs within one arm only."""
+    table = {}
+    for p, w in JOBS:
+        arms = [[read_video(run, p, w, json.loads((run / "summary.json").read_text())["build"])
+                 for run in sorted((lab / p / w).glob(f"*-{side}")) if (run / "summary.json").exists()]
+                for lab in labs for side in ("base", "candidate")]
+        table[f"{p}/{w}"] = {k: round(spread(arms, k), 4) for k in arms[0][0] if k != "queue_drops"}
+    return table
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record", type=Path)
     parser.add_argument("--base", type=Path)
+    parser.add_argument("--noise", type=Path, nargs="+", metavar="LAB",
+                        help="print noise.json from measurement directories")
     args = parser.parse_args()
+    if args.noise:
+        print(json.dumps(noise(args.noise), indent=1))
+        sys.exit()
     if args.record and not args.base:
         parser.error("recording needs the PR base card")
     current = json.loads(((args.record / "trials.json") if args.record else CARD).read_text())

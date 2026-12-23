@@ -1,0 +1,121 @@
+{
+ "lan/anim-cont": {
+  "presented_fps": 0.8843,
+  "jitter_p95_ms": 0.4504,
+  "jitter_p99_ms": 1.0416,
+  "freeze_pct": 0.0,
+  "p50_ms": 0.2933,
+  "p95_ms": 0.2336,
+  "motion_vmaf": 0.2738
+ },
+ "lan/static": {
+  "static_vmaf": 0.0
+ },
+ "lan/text": {
+  "text_vmaf": 0.0,
+  "text_min_vmaf": 0.0,
+  "settle_p95_ms": 1.6114,
+  "miss_pct": 0.0
+ },
+ "wan25/anim-cont": {
+  "presented_fps": 1.3265,
+  "jitter_p95_ms": 0.6345,
+  "jitter_p99_ms": 1.3426,
+  "freeze_pct": 0.0,
+  "p50_ms": 0.3232,
+  "p95_ms": 0.3572,
+  "motion_vmaf": 0.3899
+ },
+ "wan25/static": {
+  "static_vmaf": 0.0058
+ },
+ "wan25/text": {
+  "text_vmaf": 0.0129,
+  "text_min_vmaf": 0.1933,
+  "settle_p95_ms": 2.1192,
+  "miss_pct": 0.0
+ },
+ "replay-0.2/anim-cont": {
+  "presented_fps": 1.1054,
+  "jitter_p95_ms": 1.0816,
+  "jitter_p99_ms": 1.9938,
+  "freeze_pct": 0.3933,
+  "p50_ms": 0.7242,
+  "p95_ms": 2.0458,
+  "motion_vmaf": 1.2248
+ },
+ "replay-0.2/static": {
+  "static_vmaf": 0.0549
+ },
+ "replay-0.2/text": {
+  "text_vmaf": 0.1704,
+  "text_min_vmaf": 2.886,
+  "settle_p95_ms": 32.946,
+  "miss_pct": 1.1822
+ },
+ "replay-1.2/anim-cont": {
+  "presented_fps": 0.8453,
+  "jitter_p95_ms": 1.1122,
+  "jitter_p99_ms": 3.0116,
+  "freeze_pct": 0.6149,
+  "p50_ms": 0.9111,
+  "p95_ms": 2.5046,
+  "motion_vmaf": 1.322
+ },
+ "replay-1.2/static": {
+  "static_vmaf": 0.081
+ },
+ "replay-1.2/text": {
+  "text_vmaf": 0.1223,
+  "text_min_vmaf": 1.8469,
+  "settle_p95_ms": 29.4895,
+  "miss_pct": 0.0
+ },
+ "replay-3.0/anim-cont": {
+  "presented_fps": 1.2094,
+  "jitter_p95_ms": 1.5995,
+  "jitter_p99_ms": 6.8684,
+  "freeze_pct": 0.7672,
+  "p50_ms": 1.0513,
+  "p95_ms": 3.3525,
+  "motion_vmaf": 1.5117
+ },
+ "replay-3.0/static": {
+  "static_vmaf": 0.0962
+ },
+ "replay-3.0/text": {
+  "text_vmaf": 0.1722,
+  "text_min_vmaf": 1.6101,
+  "settle_p95_ms": 35.1578,
+  "miss_pct": 1.1822
+ },
+ "steady/scroll": {
+  "updates_s": 2.4709,
+  "freeze_pct": 0.0,
+  "vmaf": 0.0143,
+  "p50_ms": 0.4816,
+  "p95_ms": 0.312,
+  "p99_ms": 0.4304,
+  "over_50ms_pct": 0.0225
+ },
+ "starlink/scroll": {
+  "updates_s": 1.5215,
+  "freeze_pct": 0.039,
+  "vmaf": 0.1394,
+  "p50_ms": 0.2912,
+  "p95_ms": 0.2937,
+  "p99_ms": 0.4806,
+  "over_46ms_pct": 0.2668,
+  "over_55ms_pct": 0.0225
+ },
+ "slow/scroll": {
+  "updates_s": 1.5085,
+  "freeze_pct": 0.0565,
+  "vmaf": 2.095,
+  "p50_ms": 0.4403,
+  "p95_ms": 2.3281,
+  "p99_ms": 18.4977,
+  "over_52ms_pct": 1.1171,
+  "over_160ms_pct": 0.2251
+ }
+}
