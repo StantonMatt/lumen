@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -220,6 +220,8 @@ pub(crate) struct Native {
 	pub runtime: tokio::runtime::Handle,
 	pub audio: bool,
 	pub datagram_capacity: usize,
+	/// Dropped with the first captured picture, or at once if that takes a while.
+	pub capturing: Option<mpsc::Sender<()>>,
 }
 
 /// Start capturing `output`, encoding and sending to the client, on threads of their

@@ -123,5 +123,7 @@ async fn run(config: Arc<Config>) -> Result<(), ()> {
 	});
 	let _ = shutdown.wait_shutdown_triggered().await;
 	shutdown.wait_shutdown_complete().await;
+	// The runtime waits for its threads. None may be inside the graphics driver when the process ends.
+	gpu::cool();
 	Ok(())
 }
