@@ -53,6 +53,114 @@ pub struct Network {
 }
 
 async fn query(args: &[&str]) -> io::Result<Value> {
+	#[cfg(target_os = "linux")]
+	let direct = service::ask(service::SOCKET, 0, args);
+	#[cfg(not(target_os = "linux"))]
+	let direct = std::future::ready(Err(ErrorKind::Unsupported.into()));
+	either(direct, command(args)).await
+}
+
+/// One limit for both, so that a silent service makes a refusal no slower than the command alone.
+async fn either(
+	direct: impl Future<Output = io::Result<Value>>,
+	command: impl Future<Output = io::Result<Value>>,
+) -> io::Result<Value> {
+	timeout(Duration::from_secs(3), async {
+		match direct.await {
+			Ok(answer) => Ok(answer),
+			Err(_) => command.await,
+		}
+	})
+	.await?
+}
+
+/// `tailscale` asks tailscaled over this socket and prints the answer. Starting it takes 8 ms, or 100
+/// to 300 on a busy machine. Everything unusual here is an error, and then the command is asked.
+#[cfg(target_os = "linux")]
+mod service {
+	use std::path::Path;
+
+	use tokio::{
+		io::{AsyncReadExt, AsyncWriteExt},
+		net::UnixStream,
+	};
+
+	use super::*;
+
+	pub const SOCKET: &str = "/run/tailscale/tailscaled.sock";
+	/// 31 devices take 38 kB.
+	pub const LIMIT: usize = 4 << 20;
+
+	/// `owner` must be the user behind the socket: root, as for the command's file.
+	pub async fn ask(socket: impl AsRef<Path>, owner: u32, args: &[&str]) -> io::Result<Value> {
+		let path = match args {
+			["status", "--json"] => "status".into(),
+			["whois", "--json", "--proto", protocol, tuple] => format!("whois?proto={protocol}&addr={tuple}"),
+			_ => return Err(ErrorKind::Unsupported.into()),
+		};
+		timeout(Duration::from_secs(1), async {
+			let mut stream = UnixStream::connect(socket).await?;
+			if stream.peer_cred()?.uid() != owner {
+				return Err(DENY.into());
+			}
+			let request = format!("GET /localapi/v0/{path} HTTP/1.0\r\nHost: local-tailscaled.sock\r\n\r\n");
+			stream.write_all(request.as_bytes()).await?;
+			let mut reply = Vec::new();
+			stream.take(LIMIT as u64 + 1).read_to_end(&mut reply).await?;
+			parse(&reply, path == "status").ok_or(ErrorKind::InvalidData.into())
+		})
+		.await?
+	}
+
+	fn parse(reply: &[u8], status: bool) -> Option<Value> {
+		let end = reply.windows(4).position(|w| w == b"\r\n\r\n")?;
+		let (head, body) = (
+			str::from_utf8(&reply[..end]).ok()?.to_ascii_lowercase(),
+			&reply[end + 4..],
+		);
+		let mut head = head.split("\r\n");
+		// Only plain names, or a space or a stray line break could hide a header.
+		let plain = |line: &str| {
+			line.split_once(':').is_some_and(|(name, value)| {
+				name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+					&& !value.contains(['\r', '\n'])
+					&& !name.ends_with("-encoding")
+					&& (name != "content-length" || value.trim().parse() == Ok(body.len()))
+			})
+		};
+		if reply.len() > LIMIT || head.next()? != "http/1.0 200 ok" || !head.all(plain) {
+			return None;
+		}
+		serde_json::from_slice(body)
+			.ok()
+			.filter(|answer| complete(answer, status))
+	}
+
+	/// The fields we judge by that are always there. Others, such as tags, are left out when empty.
+	fn complete(answer: &Value, status: bool) -> bool {
+		let has = |node: &Value, fields: &[&str]| fields.iter().all(|f| !node[*f].is_null());
+		if !status {
+			return has(&answer["Node"], &["StableID", "Name", "User", "Addresses"])
+				&& has(&answer["UserProfile"], &["ID"]);
+		}
+		let device = [
+			"ID",
+			"UserID",
+			"DNSName",
+			"OS",
+			"TailscaleIPs",
+			"Online",
+			"InNetworkMap",
+		];
+		has(answer, &["BackendState"])
+			&& has(&answer["Self"], &device)
+			&& answer["Peer"]
+				.as_object()
+				.is_some_and(|peers| peers.values().all(|p| has(p, &device)))
+	}
+}
+
+async fn command(args: &[&str]) -> io::Result<Value> {
 	#[cfg(target_os = "macos")]
 	let cli = [
 		"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
@@ -64,15 +172,12 @@ async fn query(args: &[&str]) -> io::Result<Value> {
 	.ok_or(ErrorKind::NotFound)?;
 	#[cfg(not(target_os = "macos"))]
 	let cli = "/usr/bin/tailscale";
-	let out = timeout(
-		Duration::from_secs(3),
-		Command::new(cli)
-			.env("TAILSCALE_BE_CLI", "1")
-			.args(args)
-			.kill_on_drop(true)
-			.output(),
-	)
-	.await??;
+	let out = Command::new(cli)
+		.env("TAILSCALE_BE_CLI", "1")
+		.args(args)
+		.kill_on_drop(true)
+		.output()
+		.await?;
 	if !out.status.success() {
 		return Err(DENY.into());
 	}
@@ -296,6 +401,132 @@ mod tests {
 			assert!(socket.peer_addr().is_err());
 			assert_eq!(socket.local_addr().unwrap().as_socket().unwrap().port(), 0);
 		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "current_thread")]
+	async fn only_a_plain_complete_answer_from_the_right_user_replaces_the_command() {
+		use std::os::unix::fs::MetadataExt;
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let dir = std::env::temp_dir().join(format!("lumen-service-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let (path, me) = (dir.join("socket"), std::fs::metadata(&dir).unwrap().uid());
+		let (status, whois) = (
+			["status", "--json"],
+			["whois", "--json", "--proto", "udp", "100.64.0.2:5"],
+		);
+		assert!(service::ask(&path, me, &status).await.is_err(), "no socket");
+		let listener = tokio::net::UnixListener::bind(&path).unwrap();
+		let node = json!({"ID":"n","UserID":1,"DNSName":"n.","OS":"linux","TailscaleIPs":[],"Online":true,"InNetworkMap":true});
+		let good = json!({"BackendState":"Running","Self":node,"Peer":{"k":node}});
+		let mut partial = good.clone();
+		partial["Peer"]["k"].as_object_mut().unwrap().remove("Online");
+		let who = json!({"Node":{"StableID":"n","Name":"n.","User":1,"Addresses":[]},"UserProfile":{"ID":1}});
+		let mut nameless = who.clone();
+		nameless["Node"].as_object_mut().unwrap().remove("Name");
+		let [good, partial, who, nameless] = [good, partial, who, nameless].map(|v| v.to_string());
+		let (length, ok) = (
+			format!("200 OK\r\nContent-Length: {}", good.len()),
+			"200 OK\r\nX-Frame-Options: DENY",
+		);
+		for (case, args, head, body, used) in [
+			("plain", &status[..], ok, good.clone(), true),
+			("plain whois", &whois[..], ok, who.clone(), true),
+			("its length", &status, &length, good.clone(), true),
+			("another length", &status, &length, format!("{good} "), false),
+			("another status", &status, "404 Not Found", good.clone(), false),
+			(
+				"chunks",
+				&status,
+				"200 OK\r\nTransfer-Encoding: chunked",
+				good.clone(),
+				false,
+			),
+			(
+				"compressed",
+				&status,
+				"200 OK\r\nContent-Encoding: gzip",
+				good.clone(),
+				false,
+			),
+			(
+				"a space in a name",
+				&status,
+				"200 OK\r\nContent-Encoding : gzip",
+				good.clone(),
+				false,
+			),
+			(
+				"a stray line break",
+				&status,
+				"200 OK\r\nX: 1\nContent-Encoding: gzip",
+				good.clone(),
+				false,
+			),
+			("no JSON", &status, ok, good[..good.len() - 1].into(), false),
+			("two answers", &status, ok, format!("{good}{good}"), false),
+			("a field missing", &status, ok, partial, false),
+			("a whois field missing", &whois, ok, nameless, false),
+			(
+				"too large",
+				&status,
+				ok,
+				format!("{good}{}", " ".repeat(service::LIMIT)),
+				false,
+			),
+			("no end of headers", &status, "200 OK", String::new(), false),
+		] {
+			let reply = match body.as_str() {
+				"" => format!("HTTP/1.0 {head}\r\n{good}"),
+				_ => format!("HTTP/1.0 {head}\r\n\r\n{body}"),
+			};
+			let (answer, request) = tokio::join!(service::ask(&path, me, args), async {
+				let mut stream = listener.accept().await.unwrap().0;
+				let mut request = [0; 256];
+				let n = stream.read(&mut request).await.unwrap();
+				let _ = stream.write_all(reply.as_bytes()).await;
+				String::from_utf8_lossy(&request[..n]).into_owned()
+			});
+			let asked = if args.len() == 2 {
+				"status"
+			} else {
+				"whois?proto=udp&addr=100.64.0.2:5"
+			};
+			assert!(
+				request.starts_with(&format!("GET /localapi/v0/{asked} HTTP/1.0\r\nHost: ")),
+				"{request}"
+			);
+			assert_eq!(
+				answer.ok(),
+				used.then(|| serde_json::from_str(&body).unwrap()),
+				"{case}"
+			);
+		}
+		assert!(
+			service::ask(&path, me + 1, &status).await.is_err(),
+			"another user's socket"
+		);
+		tokio::time::pause();
+		let silent = service::ask(&path, me, &status).await.unwrap_err();
+		assert_eq!(silent.kind(), ErrorKind::TimedOut);
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	async fn the_command_answers_when_the_service_does_not_within_one_limit() {
+		let answer = |n: u64, seconds| async move {
+			tokio::time::sleep(Duration::from_secs(seconds)).await;
+			if n == 0 { Err(DENY.into()) } else { Ok(json!(n)) }
+		};
+		assert_eq!(either(answer(1, 0), answer(2, 0)).await.unwrap(), 1);
+		assert_eq!(either(answer(0, 1), answer(2, 1)).await.unwrap(), 2);
+		assert!(either(answer(0, 1), answer(0, 0)).await.is_err());
+		let start = tokio::time::Instant::now();
+		assert_eq!(
+			either(answer(0, 1), answer(2, 9)).await.unwrap_err().kind(),
+			ErrorKind::TimedOut
+		);
+		assert_eq!(start.elapsed(), Duration::from_secs(3));
 	}
 
 	#[test]
