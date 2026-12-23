@@ -12,6 +12,8 @@ use quinn_proto::RttEstimator;
 
 const INITIAL: u64 = 96 * 1024;
 const BURST: u64 = 48 * 1024;
+/// Without an ACK, let two more packets out each time this passes.
+const KNOCK: Duration = Duration::from_millis(100);
 
 pub(super) struct Media;
 
@@ -26,7 +28,7 @@ struct Window {
 	mtu: u16,
 	cwnd: u64,
 	last_ack: Instant,
-	probe_window: u64,
+	outstanding: u64,
 	since: Instant,
 	acked: u64,
 	lost: u64,
@@ -45,7 +47,7 @@ impl Window {
 			mtu,
 			cwnd: INITIAL,
 			last_ack: now,
-			probe_window: 0,
+			outstanding: 0,
 			since: now,
 			acked: 0,
 			lost: 0,
@@ -103,19 +105,7 @@ impl Window {
 
 impl Controller for Window {
 	fn on_end_acks(&mut self, now: Instant, in_flight: u64, _: bool, _: Option<u64>) {
-		// A delayed ACK can reset PTO without freeing a datagram. Quinn bundles our
-		// reply with queued media, so let one packet through to restart the ACK clock.
-		let full = in_flight + u64::from(self.mtu);
-		if now.duration_since(self.last_ack) >= Duration::from_secs(1) && full >= self.cwnd {
-			self.probe_window = full + 1; // Quinn blocks at equality.
-		} else {
-			self.probe_window = self.probe_window.min(full + 1);
-		}
-		self.last_ack = now;
-	}
-
-	fn on_sent(&mut self, _: Instant, _: u64, _: u64) {
-		self.probe_window = 0;
+		(self.last_ack, self.outstanding) = (now, in_flight);
 	}
 
 	fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, _: bool, _: &RttEstimator) {
@@ -123,7 +113,6 @@ impl Controller for Window {
 	}
 
 	fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
-		self.probe_window = 0;
 		if persistent {
 			*self = Self::new(now, self.mtu);
 			self.cwnd = 4 * u64::from(self.mtu);
@@ -142,8 +131,15 @@ impl Controller for Window {
 		self.cwnd = self.cwnd.max(4 * u64::from(mtu));
 	}
 
+	// When a peer's address moves, Tailscale searches for it only while something is sent. A full
+	// window would leave that to Quinn's probes, which come half as often each time.
+	// Don't count sent bytes: Quinn skips on_sent when a batch of unequal packets ends early.
 	fn window(&self) -> u64 {
-		self.cwnd.max(self.probe_window)
+		// Quinn gives up after 10 s. An idle host gets no ACKs, so don't let its window keep growing.
+		match (self.last_ack.elapsed().as_millis() / KNOCK.as_millis()).min(100) {
+			0 => self.cwnd,
+			n => self.cwnd.max(self.outstanding) + n as u64 * 2 * u64::from(self.mtu),
+		}
 	}
 
 	fn initial_window(&self) -> u64 {
@@ -165,7 +161,8 @@ mod tests {
 
 	#[test]
 	fn paced_delivery_bounds_the_window_and_ages_out_peaks() {
-		let mut now = Instant::now();
+		// Ahead of the real clock, so a slow test machine doesn't look like missing ACKs.
+		let mut now = Instant::now() + Duration::from_secs(60);
 		let mut w = Window::new(now, 1200);
 		w.delivered(now, 500_000, Duration::from_millis(22));
 		for _ in 0..80 {
@@ -190,34 +187,25 @@ mod tests {
 	}
 
 	#[test]
-	fn one_probe_on_the_first_ack_after_silence_with_a_full_window() {
-		let start = Instant::now();
-		let mut w = Window::new(start, 1200);
-		let full = INITIAL + 12_000;
-		for (ms, flight, probe) in [
-			(999, full, false),
-			(1999, INITIAL - 1201, false),
-			(2000, full, false),
-			(3000, full, true),
-			(3001, full, false),
-			(5000, INITIAL - 1200, true),
+	fn a_full_window_opens_further_the_longer_no_ack_arrives() {
+		let now = Instant::now();
+		for (silent, outstanding, least) in [
+			(150, 0, INITIAL + 2400),
+			(150, INITIAL * 2, INITIAL * 2 + 2400),
+			(1050, 0, INITIAL + 24_000),
+			(60_000, 0, INITIAL + 240_000),
 		] {
-			let now = start + Duration::from_millis(ms);
-			w.on_end_acks(now, flight, false, Some(ms));
-			assert_eq!(w.window(), if probe { flight + 1201 } else { INITIAL });
-			if probe {
-				// Quinn can process a second ACK before it polls for a transmit.
-				w.on_end_acks(now, flight - 2400, false, Some(ms + 1));
-				assert_eq!(w.window(), INITIAL.max(flight - 2400 + 1201));
-			}
-			w.on_sent(now, 1200, ms);
+			let mut w = Window::new(now, 1200);
+			w.on_end_acks(now - Duration::from_millis(silent), outstanding, false, None);
+			assert!((least..=INITIAL * 2 + 240_000).contains(&w.window()));
+			w.on_end_acks(now + Duration::from_secs(60), outstanding, false, None);
 			assert_eq!(w.window(), INITIAL);
 		}
 	}
 
 	#[test]
 	fn back_off_on_sustained_loss_ecn_and_persistent_congestion() {
-		let start = Instant::now();
+		let start = Instant::now() + Duration::from_secs(60);
 		let mut w = Window::new(start, 1200);
 		w.delivered(start, 100_000, Duration::from_millis(22));
 		for i in 1..=2 {

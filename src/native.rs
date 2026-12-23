@@ -305,9 +305,12 @@ async fn stream(
 	let mut leased = false;
 	let mut renewed = Instant::now();
 	let expiry = Duration::from_millis(300);
+	let mut wake = tokio::time::interval(Duration::from_millis(100));
 	loop {
 		tokio::select! {
 			_ = &mut pointers, if sync_pointer => sync_pointer = false,
+			// Quinn looks at a full window only when woken. Repeating a limit does that and sends nothing.
+			_ = wake.tick() => connection.set_max_concurrent_uni_streams(100u32.into()),
 			// Don't inspect new selections until the client has decoded a fresh picture.
 			result = &mut clipboard, if sync_text && decoded.load(Ordering::Relaxed) != 0 => {
 				sync_text = false;
