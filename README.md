@@ -101,6 +101,7 @@ paired viewer when adding a new phone. Open the notification bell on the
 streamed screen to find the pairing request. If the name and code match,
 tap **Codes match** on the phone, then click **Allow** on the desktop.
 Cancel if either prompt is missing or the codes differ.
+After **Deny**, that device can ask again in a minute.
 The digits help the desktop user identify the requesting
 phone and check that both screens show the same pairing session. They cannot
 authenticate a host on their own. Trust still depends on Tailscale, binding

@@ -1,5 +1,6 @@
 //! Native client enrollment and revocation over a local Unix control socket.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Error, ErrorKind, IsTerminal, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -7,7 +8,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use lumen_protocol::{Identity, Listener, pair, tailnet};
@@ -209,7 +210,11 @@ async fn run(
 	desktop: &Desktop,
 ) -> io::Result<()> {
 	let local = listener.local_addr()?.ip();
+	// After the user refused a device, it can't ask again for this long, and others can.
+	const DENIED: Duration = Duration::from_secs(60);
+	let mut denied = HashMap::<IpAddr, Instant>::new();
 	loop {
+		let refused = OnceLock::new();
 		let (offer, mut waiting) = oneshot::channel();
 		let binding = OnceLock::new();
 		let requester = OnceLock::new();
@@ -223,7 +228,8 @@ async fn run(
 					return Ok(());
 				};
 				let _ = started.send(());
-				if allowed.is_some_and(|ip| ip != addr.ip()) {
+				let paused = denied.get(&addr.ip()).is_some_and(|at| at.elapsed() < DENIED);
+				if paused || allowed.is_some_and(|ip| ip != addr.ip()) {
 					return Err(ErrorKind::PermissionDenied.into());
 				}
 				let peer = tailnet::identify(local, addr, "tcp").await?;
@@ -269,13 +275,21 @@ async fn run(
 						let input = tokio::select! {
 							biased;
 							_ = viewers.changed(), if alone => return Ok(None),
-							allow = crate::notice::approve(&peer.name, replacing, digits) => {
-								if !allow { return Ok(None); }
+							answer = crate::notice::approve(&peer.name, replacing, digits) => {
+								if answer == Some(false) {
+									let _ = refused.set(addr.ip());
+								}
+								if answer != Some(true) {
+									return Ok(None);
+								}
 								None
 							}
 							cli = terminal, if !code => match cli? {
 								Some(cli) => Some(cli),
-								None => return Ok(None),
+								None => {
+									let _ = refused.set(addr.ip());
+									return Ok(None);
+								},
 							},
 							cli = approval, if !code => Some(cli.map_err(Error::other)?),
 						}
@@ -370,6 +384,9 @@ async fn run(
 		};
 		if let Some(mut cli) = prompt {
 			let _ = cli.write_u8(if result.is_ok() { b'Y' } else { b'N' }).await;
+		}
+		if let Some(ip) = refused.into_inner() {
+			denied.insert(ip, Instant::now());
 		}
 	}
 }
