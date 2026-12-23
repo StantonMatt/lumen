@@ -10,8 +10,10 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Bundle
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
+import android.os.Process
 import android.view.Choreographer
 import android.view.Surface
 import android.view.SurfaceControl
@@ -57,6 +59,8 @@ internal class Watching<T>(
         watching = false
         delay = 0.0
     }
+
+    fun idle(now: Double) = now - activity
 
     fun input(now: Double) {
         activity = now
@@ -106,6 +110,7 @@ internal class Watching<T>(
 }
 
 private fun now() = System.nanoTime() / 1e9
+private const val FAST = 32767 // As fast as it can. On the S25+ 120 and 240 change nothing.
 
 internal fun hardwareDecoder(format: MediaFormat,
     codecs: Array<MediaCodecInfo> = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos): MediaCodecInfo? {
@@ -123,8 +128,10 @@ class Video(
 ) : MediaCodec.Callback(), Choreographer.FrameCallback {
     private class Picture(val image: Image, val received: Double)
     private val history = Watching<Picture>(now(), timing) { it.image.close() }
-    private val main = Handler(Looper.getMainLooper())
-    private val clock = Choreographer.getInstance()
+    // Pictures have a thread of their own. The main thread holds back messages while a redraw is pending, so a moving finger would delay them.
+    private val thread = HandlerThread("Video", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+    private val own = Handler(thread.looper)
+    private val clock by lazy { Choreographer.getInstance() }
     private val fences = ForkJoinPool.commonPool()
     private val pending = ConcurrentHashMap<Int, Double>()
     private val packets = ArrayDeque<Pair<Int, ByteArray>>()
@@ -135,14 +142,23 @@ class Video(
     private var newest = 0u
     private var scheduled = false
     private var shown = false
-    private var closed = false
+    @Volatile private var closed = false
     var decoderEvidence = ""
         private set
+    // Full clock saves 4 ms a picture, and a whole refresh of the display after a pause. It costs about 1 W, so it ends
+    // ten seconds after the last touch or key.
+    private var fast = true
+    private val calm = object : Runnable {
+        override fun run() = guard {
+            val left = 10 - history.idle(now())
+            if (left > 0) own.postDelayed(this, (left * 1000).toLong() + 1) else hurry(false)
+        }
+    }
 
     init {
         var failure = 14
         try {
-            history.foreground(view.hasWindowFocus() && view.isShown)
+            foreground(view.hasWindowFocus() && view.isShown)
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height)
             val decoder = hardwareDecoder(format)
             if (decoder == null) failure = 16
@@ -152,6 +168,7 @@ class Video(
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             format.setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 0)
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, FAST)
             codec = MediaCodec.createByCodecName(decoder.name)
             val vendor = "vendor.qti-ext-dec-low-latency.enable"
             if (vendor in codec.supportedVendorParameters) format.setInteger(vendor, 1)
@@ -160,20 +177,21 @@ class Video(
             // Hold decoded images, never the codec's limited output slots.
             reader = ImageReader.newInstance(width, height, ImageFormat.PRIVATE, 24,
                 HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_COMPOSER_OVERLAY)
-            reader.setOnImageAvailableListener({ guard { receive() } }, main)
-            codec.setCallback(this, main)
+            reader.setOnImageAvailableListener({ guard { receive() } }, own)
+            codec.setCallback(this, own)
             codec.configure(format, reader.surface, null, 0)
             codec.start()
             verify(codec.inputFormat)
+            own.post(calm)
         } catch (_: Exception) {
-            main.post { abort(failure) }
+            own.post { abort(failure) }
         }
     }
 
     @Synchronized fun submit(id: Int, bytes: ByteArray): Boolean {
         if (closed || pending.size >= 8 || bytes.isEmpty() || pending.putIfAbsent(id, now()) != null) return false
-        main.post { guard { packets.addLast(id to bytes); feed() } }
-        main.postDelayed({ if (pending.containsKey(id)) abort() }, 1000)
+        own.post { guard { packets.addLast(id to bytes); feed() } }
+        own.postDelayed({ if (pending.containsKey(id)) abort() }, 1000)
         return true
     }
 
@@ -230,8 +248,16 @@ class Video(
 
     private fun show() { history.tick(now())?.let { present(it, history.held) } }
 
-    fun input() = history.input(now())
-    fun foreground(active: Boolean) = history.foreground(active)
+    fun input() { own.post { guard {
+        history.input(now())
+        if (!fast) { hurry(true); own.postDelayed(calm, 10_000) }
+    } } }
+    fun foreground(active: Boolean) { own.post { history.foreground(active) } }
+
+    private fun hurry(on: Boolean) {
+        fast = on
+        codec.setParameters(Bundle().apply { putInt(MediaFormat.KEY_OPERATING_RATE, if (on) FAST else 60) })
+    }
 
     private fun schedule() {
         if (!scheduled) clock.postFrameCallback(this)
@@ -257,7 +283,7 @@ class Video(
                     tx.setBuffer(layer, buffer, acquire) { release ->
                         fences.execute {
                             release?.use { if (it.isValid) it.awaitForever() }
-                            main.post { if (!closed) image.close() }
+                            own.post { if (!closed) image.close() }
                         }
                     }
                 }
@@ -267,7 +293,7 @@ class Video(
                     val time = stats.presentFence?.use {
                         if (it.isValid && it.awaitForever()) it.signalTime else null
                     } ?: SyncFence.SIGNAL_TIME_INVALID
-                    main.post {
+                    own.post {
                         if (!closed) {
                             if (time > 0 && time != SyncFence.SIGNAL_TIME_PENDING)
                                 history.presented(time / 1e9, picture.received, held)
@@ -289,23 +315,24 @@ class Video(
 
     private fun abort(reason: Int = 14) {
         if (closed) return
-        close()
+        closed = true
         failed(reason)
     }
 
     /** The last picture can stay on screen until [clear]. */
     fun close(keep: Boolean = false) {
-        synchronized(this) {
-            if (closed) return
-            closed = true
+        if (!thread.isAlive) return
+        synchronized(this) { closed = true }
+        own.removeCallbacksAndMessages(null)
+        own.post {
+            clock.removeFrameCallback(this)
+            if (::codec.isInitialized) codec.release()
+            history.clear()
+            if (::reader.isInitialized) reader.close()
+            thread.quit()
         }
-        main.removeCallbacksAndMessages(null)
-        clock.removeFrameCallback(this)
-        if (::codec.isInitialized) codec.release()
+        thread.join() // From here on nothing uses the layer or the session.
         if (!keep) clear()
-        history.clear()
-        if (::reader.isInitialized) reader.close()
-        packets.clear()
         pending.keys.forEach { decoded(it, false) }
         pending.clear()
     }

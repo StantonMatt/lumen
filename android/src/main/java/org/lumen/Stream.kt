@@ -7,6 +7,8 @@ import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.shapes.PathShape
+import android.hardware.HardwareBuffer
+import android.media.ImageReader
 import android.os.Handler
 import android.os.SystemClock
 import android.text.TextUtils
@@ -71,18 +73,20 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private fun label(title: String, sp: Float = 14f) = TextView(context).apply {
         text = title; gravity = Gravity.CENTER; textSize = sp; setTextColor(0xffd9e3f2.toInt())
     }
+    // The header has a fixed height, so its texts don't grow with the font size either.
+    private fun TextView.fixed(dp: Float) = setTextSize(TypedValue.COMPLEX_UNIT_DIP,dp)
     private val host = label("").apply {
         isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; setTextColor(0xfff2f6fc.toInt())
         typeface = Typeface.create(Typeface.DEFAULT,620,false); setShadowLayer(3*unitPx,0f,0f,Color.BLACK)
     }
     val mark = ImageView(context)
     /** Shown while the picture is live. */
-    val state = label("Connected", 13f).apply {
-        gravity = Gravity.CENTER_VERTICAL; visibility = INVISIBLE; setTextColor(0xff56dbac.toInt()); compoundDrawablePadding = dp(7)
+    val state = label("Connected").apply {
+        gravity = Gravity.CENTER_VERTICAL; visibility = INVISIBLE; setTextColor(0xff56dbac.toInt()); compoundDrawablePadding = dp(7); fixed(13f)
         setCompoundDrawablesWithIntrinsicBounds(android.graphics.drawable.GradientDrawable().apply {
             setColor(currentTextColor); cornerRadius = dp(4).toFloat(); setSize(dp(8),dp(8)) },null,null,null)
     }
-    private val quality = label("").apply { setCompoundDrawablesWithIntrinsicBounds(icon(context,"M4 19v-2M9 19v-6M14 19V9M19 19V5",currentTextColor,16),null,null,null) }
+    private val quality = label("").apply { fixed(14f); setCompoundDrawablesWithIntrinsicBounds(icon(context,"M4 19v-2M9 19v-6M14 19V9M19 19V5",currentTextColor,16),null,null,null) }
     fun header(name: String, milliseconds: Int?) {
         host.text = name
         quality.visibility = if (milliseconds == null) INVISIBLE else VISIBLE
@@ -146,9 +150,9 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             }, LinearLayout.LayoutParams(0,-1,1f))
         }
         movie.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) { val action = pending; pending = null; action?.invoke(movie) }
+            override fun surfaceCreated(holder: SurfaceHolder) { point(); val action = pending; pending = null; action?.invoke(movie) }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-            override fun surfaceDestroyed(holder: SurfaceHolder) { if (!closed) { hold(); lostSurface() } }
+            override fun surfaceDestroyed(holder: SurfaceHolder) { if (!closed) { hold(); lostSurface() }; pointer?.release(); pointer = null; redraws = 0 }
         })
     }
     fun size(w: Int, h: Int) {
@@ -156,12 +160,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         this.w = w; this.h = h; rx = w / 2f; ry = h / 2f
         movie.holder.setFixedSize(w,h); requestLayout()
     }
-    fun live() { if (!closed) { active = true; shown = true; connected(); keepScreenOn = true; idle(); teach(); invalidate() } }
+    fun live() { if (!closed) { active = true; shown = true; connected(); keepScreenOn = true; idle(); teach(); invalidate(); point() } }
     fun connected() { state.visibility = if (active) VISIBLE else INVISIBLE }
     /** Keep the last picture without control while the connection comes back. */
-    fun hold() { release(); active = false; state.visibility = INVISIBLE; teach() }
+    fun hold() { release(); active = false; state.visibility = INVISIBLE; teach(); point() }
     fun close() {
-        release(); closed = true; active = false; keepScreenOn = false; pending = null
+        release(); active = false; point(); closed = true; keepScreenOn = false; pending = null
         removeCallbacks(hide); windowInsetsController?.hide(ime)
     }
     fun back(): Boolean {
@@ -227,12 +231,11 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         // On its side the name runs up the free margin, and stays on the edge of a zoomed picture.
         host.rotation = if (land) -90f else 0f
         host.gravity = if (land) Gravity.CENTER else Gravity.CENTER_VERTICAL
-        host.textSize = if (land) 12f else 20f
+        host.fixed(if (land) 12f else 20f)
         if (land) host.place(max(left/2,dp(10))-pad.height()/2,pad.centerY()-dp(9),pad.height(),dp(18))
         else host.place(dp(69),dp(10),max(0,width-dp(165)),dp(28))
         if (center) { ox = frame.centerX()-rx*scale; oy = frame.centerY()-ry*scale }
-        ox = ox.coerceIn(min(frame.left.toFloat(), frame.right-w*scale),frame.left.toFloat())
-        oy = oy.coerceIn(min(frame.top.toFloat(), frame.bottom-h*scale),frame.top.toFloat())
+        inside()
         val l = ox.roundToInt(); val t = oy.roundToInt()
         movie.place(l,t,(w*scale).roundToInt(),(h*scale).roundToInt())
         movie.clipBounds = Rect(frame.left-l,frame.top-t,frame.right-l,frame.bottom-t)
@@ -242,7 +245,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             magnify.setCompoundDrawablesWithIntrinsicBounds(null,icon(context,if (zoom > 1) fit else plus,magnify.currentTextColor),null,null)
             teach()
         }
+        point(true)
         invalidate()
+    }
+    private fun inside() {
+        ox = ox.coerceIn(min(frame.left.toFloat(), frame.right-w*scale),frame.left.toFloat())
+        oy = oy.coerceIn(min(frame.top.toFloat(), frame.bottom-h*scale),frame.top.toFloat())
     }
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; textSize = dp(15).toFloat() }
@@ -256,7 +264,50 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             if (bw !in 1..256 || bh !in 1..256 || hx !in 0 until bw || hy !in 0 until bh || remaining() != bw*bh*4) return@run null
             Bitmap.createBitmap(bw,bh,Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(this@run) }
         }
-        invalidate()
+        painted = 0f; point()
+    }
+    // The pointer is a small layer above the picture. It moves without a redraw of the app, so it is on screen a refresh sooner.
+    private var pointer: SurfaceControl? = null
+    private var painted = 0f
+    private var redraws = 0 // Moves on their way with a redraw. A later one must not overtake them.
+    private val hot = PointF()
+    /** As large as on screen, so that nothing scales it. */
+    private fun paintPointer(factor: Float): HardwareBuffer {
+        val side = ceil(27*factor).toInt()
+        return ImageReader.newInstance(side,side,PixelFormat.RGBA_8888,1,
+            HardwareBuffer.USAGE_COMPOSER_OVERLAY or HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_CPU_WRITE_RARELY).use { reader ->
+            val canvas = reader.surface.lockCanvas(null)
+            canvas.drawColor(0,PorterDuff.Mode.CLEAR)
+            val bmp = bitmap
+            if (bmp != null) {
+                val ratio = factor*24/max(bmp.width,bmp.height)
+                hot.set(hx*ratio,hy*ratio)
+                canvas.scale(ratio,ratio); canvas.drawBitmap(bmp,0f,0f,null)
+            } else {
+                hot.set(2*factor,2*factor)
+                canvas.translate(hot.x,hot.y); canvas.scale(factor,factor)
+                paint.color = Color.BLACK; paint.style = Paint.Style.STROKE; paint.strokeWidth = 2f; canvas.drawPath(arrow,paint)
+                paint.style = Paint.Style.FILL; paint.color = Color.WHITE; canvas.drawPath(arrow,paint)
+            }
+            reader.surface.unlockCanvasAndPost(canvas)
+            reader.acquireNextImage().hardwareBuffer!!
+        }
+    }
+    /** Its place in the picture. When the picture itself moves ([along]), both go with the next redraw. */
+    private fun point(along: Boolean = false) {
+        val parent = surface?.surfaceControl ?: return
+        val layer = pointer ?: SurfaceControl.Builder().setParent(parent).setName("Pointer").build().also { pointer = it; painted = 0f }
+        SurfaceControl.Transaction().use { tx ->
+            val factor = unitPx * if (zoom > 1) 1.2f else 1f
+            if (factor != painted) { paintPointer(factor).use { tx.setBuffer(layer,it) }; painted = factor }
+            tx.setLayer(layer,2).setVisibility(layer,active).setScale(layer,1/scale,1/scale).setPosition(layer,rx-hot.x/scale,ry-hot.y/scale)
+            val root = rootSurfaceControl
+            if (root == null || !along && redraws == 0) return tx.apply()
+            redraws++
+            tx.addTransactionCommittedListener(context.mainExecutor) { if (pointer === layer) redraws-- }
+            root.applyTransactionOnDraw(tx)
+            invalidate()
+        }
     }
     private var pulseAt: Long? = null
     private fun dragFeedback() {
@@ -298,20 +349,11 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             paint.color = 0xff9ac4ff.toInt()
             canvas.drawText("Left button held",pad.exactCenterX(),(frame.bottom+pad.bottom)/2f+dp(5),paint)
         }
-        with(canvas) {
+        if (drag || stroke == Stroke.TAP) pulseAt?.let { with(canvas) {
             save(); clipRect(frame); translate(ox+rx*scale,oy+ry*scale)
-            if (drag || stroke == Stroke.TAP) pulseAt?.let { if (pulse(SystemClock.uptimeMillis()-it)) postInvalidateOnAnimation() }
-            val factor = unitPx * if (zoom > 1) 1.2f else 1f
-            val bmp = bitmap
-            if (bmp != null) {
-                val ratio = factor * 24 / max(bmp.width,bmp.height)
-                scale(ratio,ratio); drawBitmap(bmp,-hx.toFloat(),-hy.toFloat(),null)
-            } else {
-                scale(factor,factor); paint.color = Color.BLACK; paint.style = Paint.Style.STROKE; paint.strokeWidth = 2f
-                drawPath(arrow,paint); paint.style = Paint.Style.FILL; paint.color = Color.WHITE; drawPath(arrow,paint)
-            }
+            if (pulse(SystemClock.uptimeMillis()-it)) postInvalidateOnAnimation()
             restore()
-        }
+        } }
     }
 
     private fun key(code: Int, down: Boolean) = send(3,code,if (down) 1 else 0,0)
@@ -436,16 +478,19 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         rx = ((frame.exactCenterX()-ox)/scale).coerceIn(0f,w-1f)
         ry = ((frame.exactCenterY()-oy)/scale).coerceIn(0f,h-1f)
         send(1,nx,ny,0)
-        invalidate()
+        point()
         return true
     }
     private fun move(dx: Float, dy: Float) {
         rx = (rx+dx).coerceIn(0f,w-1f); ry = (ry+dy).coerceIn(0f,h-1f)
         send(1,nx,ny,0)
         val margin = min(dp(24),min(frame.width(),frame.height()) / 3).toFloat()
-        ox = (ox+rx*scale).coerceIn(frame.left + margin,frame.right - margin) - rx*scale
-        oy = (oy+ry*scale).coerceIn(frame.top + margin,frame.bottom - margin) - ry*scale
-        viewport()
+        val x = ox; val y = oy
+        // Exactly 0 away from the edges. Rounding would redraw for nothing.
+        ox += (ox+rx*scale).let { it.coerceIn(frame.left + margin,frame.right - margin) - it }
+        oy += (oy+ry*scale).let { it.coerceIn(frame.top + margin,frame.bottom - margin) - it }
+        inside()
+        if (ox != x || oy != y) viewport() else point()
     }
     override fun dispatchTouchEvent(e: MotionEvent) = touch(e).also { hint?.finger(e.actionMasked) }
     private fun touch(e: MotionEvent): Boolean {
@@ -568,7 +613,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                         heldLong -> Stroke.DRAG
                         else -> Stroke.MOVE
                     }
-                    if (stroke == Stroke.DRAG) send(2,nx,ny,257)
+                    if (stroke == Stroke.DRAG) { send(2,nx,ny,257); invalidate() }
                 }
                 val speed = distance / unitPx / max(1L,e.eventTime-time)
                 val gain = min(2f/scale,1f/unitPx+speed/scale) * if (starting) 1f-slop/distance else 1f

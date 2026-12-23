@@ -82,6 +82,9 @@ class Main : Activity() {
     private var away = false
     private var trouble = 0
     private val leaveFor = Runnable { clear() }
+    // The page over the picture until there is one. "Connecting…" only if that takes a while.
+    private var cover: View? = null
+    private val connecting = Runnable { call?.run { progress(op, host) } }
     private val show = Runnable {
         if (sign != null) return@Runnable
         signAt = SystemClock.elapsedRealtime()
@@ -104,7 +107,7 @@ class Main : Activity() {
         setContentView(root)
         onBackInvokedDispatcher.registerOnBackInvokedCallback(0) {
             when {
-                stream != null -> if (!stream!!.back()) disconnect()
+                stream?.shown == true -> if (!stream!!.back()) disconnect()
                 call?.staging == true -> Unit
                 call?.silent == false || editing && devices.isNotEmpty() -> home()
                 else -> finish()
@@ -127,7 +130,7 @@ class Main : Activity() {
         dialog?.dismiss()
         dialog = null
         val old = call
-        for (task in listOf(show, hide, expire, recheck, leaveFor)) main.removeCallbacks(task)
+        for (task in listOf(show, hide, expire, recheck, leaveFor, connecting)) main.removeCallbacks(task)
         checks.forEach { it.close() }
         checks.clear()
         lostAt = 0L
@@ -138,6 +141,7 @@ class Main : Activity() {
         frozen?.clear()
         frozen = null
         stream?.close()
+        root.removeView(stream) // Under a list that stays, it would end up above the next one.
         stream = null
         notice = null
         call = null
@@ -190,11 +194,13 @@ class Main : Activity() {
     }
 
     private fun start(op: Int, host: String, d: Device? = null, checking: Boolean = false) {
+        // The desktop makes a second attempt wait while it still hears a first one from this phone.
+        val before = checks.filter { it.device == d && it.asking }
         clear()
         val c = Call(op, host, d, silent = false, checking)
         call = c
-        progress(op, host)
-        c.begin()
+        if (op == 2 || op == 3) main.postDelayed(connecting, 500) else progress(op, host)
+        c.begin(before)
     }
 
     private inner class Call(var op: Int, val host: String, val device: Device?, val silent: Boolean, val checking: Boolean) : Callbacks {
@@ -203,6 +209,7 @@ class Main : Activity() {
         private var route: Route? = null
         private var id = ""
         private var handle = 0L
+        val asking get() = handle != 0L
         private var offer = byteArrayOf()
         private var expires = 0L
         @Volatile private var prepared = CountDownLatch(1)
@@ -221,9 +228,10 @@ class Main : Activity() {
 
         fun post(block: () -> Unit) = main.post { if (current) block() }
 
-        fun begin() {
+        fun begin(before: List<Call> = emptyList()) {
             io.execute {
                 try {
+                    before.forEach { it.io.awaitTermination(1, TimeUnit.SECONDS) }
                     if (closed) return@execute
                     val r = route ?: Route(applicationContext, host) { post { if (!finalizing) failed(1) } }.also { route = it }
                     if (closed) return@execute
@@ -338,11 +346,14 @@ class Main : Activity() {
 
         fun failed(reason: Int) {
             if (silent) return checked(this, reason)
+            // Someone else is connected. Only now ask whether this phone may take over.
+            if (op == 3 && reason == 3 && stream == null) { retire(); op = 2; return begin() }
             if (away) { trouble = reason; Keep.stop(); return }
             if (reason in 1..2 && stream?.shown == true && (lostAt == 0L || SystemClock.elapsedRealtime() - lostAt < 10_000))
                 return recover(reason)
-            val taken = stream != null && reason == 3
-            val result = if (staging && reason != 9) 13 else reason
+            val taken = stream?.shown == true && reason == 3
+            // An older desktop that is in use can't offer a takeover.
+            val result = if (staging && reason != 9) 13 else if (op == 2 && !checking && reason == 10) 3 else reason
             clear()
             if (!running) return
             if (result == 15 || op == 1 || op == 5) return problem(result, host)
@@ -370,6 +381,13 @@ class Main : Activity() {
         private fun live() {
             if (video == null) return
             stream!!.live()
+            if (cover != null) {
+                main.removeCallbacks(connecting)
+                root.removeView(cover)
+                cover = null
+                root.setBackgroundColor(0xff0a0f15.toInt())
+                bars()
+            }
             val notify = Manifest.permission.POST_NOTIFICATIONS // For the notification while away.
             if (pausable && checkSelfPermission(notify) != PERMISSION_GRANTED && !once.contains(notify)) {
                 once.edit().putBoolean(notify, true).apply()
@@ -412,6 +430,7 @@ class Main : Activity() {
             pauses = pauses or 1
             stream!!.hold()
             send(5, 1, 0, 0)
+            prepared.countDown() // Let go of a picture that still waits. It's refused.
             prepared = CountDownLatch(1)
             video?.close()
             video = null
@@ -448,10 +467,7 @@ class Main : Activity() {
             val screen = stream ?: Stream(this@Main, { k, x, y, z -> call?.send(k, x, y, z) }, { call?.video?.input() }, ::disconnect,
                 { call?.run { post { lostSurface() } } }, ::gestures) { call?.clips?.paste(it) == true }.also {
                 stream = it
-                root.removeAllViews()
-                root.setBackgroundColor(0xff0a0f15.toInt())
-                root.addView(it)
-                bars()
+                root.addView(it, 0)
             }
             screen.header(host, null)
             screen.mark.setImageResource(icon(device))
@@ -506,7 +522,7 @@ class Main : Activity() {
     }
 
     private val landscape get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    private val night get() = stream != null || resources.configuration.isNightModeActive
+    private val night get() = stream?.shown == true || resources.configuration.isNightModeActive
     private fun tone(light: Int, dark: Int) = (if (night) dark else light) or Color.BLACK
     private val fg get() = tone(0x111c2b, 0xf2f6fc)
     private val sub get() = tone(0x596574, 0xb0bccb)
@@ -554,7 +570,7 @@ class Main : Activity() {
         }
 
     private fun bars() {
-        val video = stream != null
+        val video = stream?.shown == true
         window.insetsController?.apply {
             val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             setSystemBarsAppearance(if (night || video) 0 else mask, mask)
@@ -577,8 +593,10 @@ class Main : Activity() {
         dialog?.dismiss()
         dialog = null
         bars()
-        root.removeAllViews()
-        root.setBackgroundColor(tone(0xf2f5f9, 0x0d121a))
+        main.removeCallbacks(connecting)
+        if (stream == null) root.removeAllViews() else root.removeView(cover)
+        val color = tone(0xf2f5f9, 0x0d121a)
+        root.setBackgroundColor(color)
         val content = box().apply { gravity = TOP; pad(if (editing) 24 else 16, 24) }
         val brand = box(true).apply {
             pad(if (editing) 0 else 7, 12)
@@ -586,7 +604,8 @@ class Main : Activity() {
             put(text("Lumen", 33, fg, true).apply { letterSpacing = -.04f; pad(13, 0) })
         }
         content.put(brand)
-        root.addView(ScrollView(this).apply { addView(content) })
+        cover = ScrollView(this).apply { setBackgroundColor(color); addView(content) }
+        root.addView(cover)
         return content
     }
 
@@ -650,6 +669,7 @@ class Main : Activity() {
             pad(11, 0)
             put(text(title, 17, fg, true))
             put(text(status, 14, sub).apply {
+                tag = "status"
                 if (color != null) {
                     setCompoundDrawablesWithIntrinsicBounds(shape(color,4).apply { setSize(8.dp,8.dp) },null,null,null)
                     compoundDrawablePadding = 7.dp
@@ -707,10 +727,15 @@ class Main : Activity() {
             }
             if (d != devices.first()) rows.addView(View(this).apply { setBackgroundColor(border) },
                 LinearLayout.LayoutParams(MATCH_PARENT, 1.dp).apply { leftMargin = 66.dp })
-            rows.put(identity(d.name, status, color, d).apply {
+            rows.put(identity(d.name, status, color, d).apply row@{
                 if ((state != null || device != null) && !d.pending && state != 4 && d != device) {
                     val check = state == null || state in listOf(1, 3, 11, 12)
-                    put(button(if (check) "Check" else "Connect") { start(2, d.name, d, checking = check) }, width = WRAP_CONTENT)
+                    put(button(if (check) "Check" else "Connect") {}.apply { setOnClickListener {
+                        // The row answers at once. The page for it comes only if this takes a while.
+                        this@row.findViewWithTag<TextView>("status").text = if (check) "Checking…" else "Connecting…"
+                        isEnabled = false; alpha = .45f
+                        start(if (check) 2 else 3, d.name, d, checking = check)
+                    } }, width = WRAP_CONTENT)
                 }
                 put(button("⋮", 0) { menu(d) }.apply {
                     textSize = 25f
@@ -932,7 +957,7 @@ class Main : Activity() {
         7 -> "Display unavailable" to "Check the monitor on the desktop before trying again."
         8 -> "Pairing cancelled" to "Confirm matching codes on this phone before clicking Allow on the desktop."
         9 -> "Pairing wasn’t saved" to "This phone couldn’t save the pairing securely. The host kept its existing pairings."
-        10 -> "Pairing stopped" to "Couldn’t confirm support for multiple viewers. Check the desktop version."
+        10 -> "Pairing stopped" to "The desktop didn’t accept this request. Try again in a minute, or check its version."
         11 -> "Pairing in progress" to "Finish or cancel pairing on the other device, then try again."
         12 -> "Desktop offline" to "Reconnect the desktop to Tailscale."
         13 -> "Pairing unconfirmed" to "The desktop may have paired this phone. Use Pair again to restore access."

@@ -107,7 +107,8 @@ struct Clipboard {
 	device: Option<Device>,
 	ready: bool,
 	finished: bool,
-	paste_synced: bool,
+	/// Syncs KWin hasn't answered. After a timeout, a late answer must not count for the next one.
+	unanswered: usize,
 	/// Only for `lend`: keep the offer unread, and know which source is ours.
 	lending: bool,
 	offer: Option<(Copy, Format)>,
@@ -209,7 +210,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for Clipboard {
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
-		state.paste_synced = true;
+		state.unanswered -= 1;
 	}
 }
 
@@ -359,7 +360,7 @@ async fn run(
 		if state.finished {
 			return Err("Wayland clipboard unavailable".into());
 		}
-		if state.paste_synced
+		if state.unanswered == 0
 			&& state.read.is_empty()
 			&& let Some(reply) = paste.take()
 		{
@@ -381,7 +382,7 @@ async fn run(
 			Some(reply) = async { pastes.as_mut().unwrap().requests.recv().await },
 				if pastes.is_some() && state.ready && paste.is_none() => {
 				paste = Some(reply);
-				state.paste_synced = false;
+				state.unanswered += 1;
 				conn.display().sync(&qh, ());
 			},
 			next = from_client.recv(), if state.ready => {
@@ -411,9 +412,9 @@ pub type Order = (Option<String>, mpsc::Sender<Step>);
 
 /// What the session must do for its order.
 pub enum Step {
-	/// The clipboard holds the text. Press Ctrl+V.
-	Paste,
-	/// The program took the text, or it is skipped. Or the user's copy is back.
+	/// The clipboard holds the text. Press Ctrl+V, and say whether you did.
+	Paste(oneshot::Sender<bool>),
+	/// Whether the program took the text, or whether the user's copy is back.
 	Done(bool),
 }
 
@@ -462,11 +463,9 @@ pub async fn lend(mut orders: mpsc::Receiver<Order>) -> Result<(), String> {
 			order = orders.recv() => match order {
 				None => return Ok(()),
 				Some((None, steps)) => {
-					if !lender.silent {
-						lender.settle(usize::MAX).await?;
-						lender.give_back().await?;
-					}
-					let _ = steps.send(Step::Done(true)).await;
+					lender.settle(usize::MAX).await?;
+					let back = lender.silent || lender.give_back().await?;
+					let _ = steps.send(Step::Done(back)).await;
 				},
 				Some((Some(text), steps)) => {
 					let taken = lender.paste(text, &steps).await?;
@@ -499,25 +498,29 @@ impl Lender<'_> {
 	/// False if the text can't be lent or no program took it.
 	async fn paste(&mut self, text: String, steps: &mpsc::Sender<Step>) -> Result<bool, String> {
 		self.settle(self.usual).await?;
-		self.sync().await?;
+		if !self.sync().await? {
+			return Ok(false);
+		}
 		if self.state.ours.is_none() {
 			let Ok(Some(kept)) = timeout(TAKEN, self.keep()).await else {
 				return Ok(false);
 			};
-			drop(self.state.offer.take());
-			self.sync().await?;
-			if self.state.offer.is_some() {
-				return Ok(false); // The user copied something else meanwhile.
+			let read = self.state.offer.take();
+			if !self.sync().await? || self.state.offer.is_some() {
+				self.state.offer = self.state.offer.take().or(read);
+				return Ok(false); // The user copied something else meanwhile, or may have.
 			}
 			self.copy = kept;
 		}
 		self.state.own(hidden(text_only(text)), &self.queue.handle());
-		self.sync().await?;
+		let placed = self.sync().await?;
 		let hangs = self.silent || self.lent.is_some() && self.state.reads.is_empty();
 		self.state.reads.clear();
 		(self.lent, self.silent) = (Some(Instant::now()), false);
-		if steps.send(Step::Paste).await.is_err() {
-			// The session is over and nobody will paste it. But a program that hangs can still read.
+		let (pressed, answer) = oneshot::channel();
+		if !placed || steps.send(Step::Paste(pressed)).await.is_err() || answer.await != Ok(true) {
+			// Nobody pastes it: KWin stands still, the session is over, or another window is active. But a program that
+			// hangs can still read.
 			if !hangs {
 				self.state.reads.push(Instant::now());
 			}
@@ -548,15 +551,18 @@ impl Lender<'_> {
 	}
 
 	/// Put the user's copy back, unless they have copied something else. If no program has read the text, one may hang
-	/// and still will: then only the names of the formats go back for now, without content.
-	async fn give_back(&mut self) -> Result<(), String> {
-		if self.lent.take().is_none() {
-			return Ok(());
+	/// and still will: then only the names of the formats go back for now, without content. False if KWin stands still.
+	async fn give_back(&mut self) -> Result<bool, String> {
+		if self.lent.is_none() {
+			return Ok(true);
 		}
-		self.sync().await?;
+		if !self.sync().await? {
+			return Ok(false); // The user may have copied something. Try again later.
+		}
+		self.lent = None;
 		self.silent = !self.silent && self.state.reads.is_empty() && self.state.ours.is_some();
 		if self.state.ours.is_none() {
-			return Ok(());
+			return Ok(true);
 		}
 		let mut copy = self.copy.clone();
 		if self.silent {
@@ -599,12 +605,11 @@ impl Lender<'_> {
 		}
 	}
 
-	async fn sync(&mut self) -> Result<(), String> {
-		self.state.paste_synced = false;
+	/// False if KWin doesn't answer in time. Then nobody knows what is on the clipboard.
+	async fn sync(&mut self) -> Result<bool, String> {
+		self.state.unanswered += 1;
 		self.conn.display().sync(&self.queue.handle(), ());
-		self.until(Instant::now() + TIMEOUT, |c| c.paste_synced)
-			.await
-			.map(|_| ())
+		self.until(Instant::now() + TIMEOUT, |c| c.unanswered == 0).await
 	}
 
 	/// All of the user's copy, or None if it must stay as it is. Nothing at all is a copy too.

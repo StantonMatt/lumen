@@ -1,7 +1,7 @@
 //! Native keyboard and mouse input, injected through KWin's `org_kde_kwin_fake_input`.
 
 use fake::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, backend::ObjectId};
 use wayland_protocols_plasma::keystate::client::org_kde_kwin_keystate::{self as keystate, OrgKdeKwinKeystate};
 
 use crate::capture::{self, Wayland};
@@ -118,6 +118,8 @@ pub(crate) struct Injector {
 	focus: Option<(EventQueue<focus::Focus>, focus::Focus)>,
 	/// The active app ignored a character since the last look.
 	refused: bool,
+	/// The window that got the last character, if its app ignores some.
+	picky: Option<ObjectId>,
 }
 
 impl Injector {
@@ -143,6 +145,7 @@ impl Injector {
 			buttons: Vec::new(),
 			focus,
 			refused: false,
+			picky: None,
 		})
 	}
 
@@ -159,6 +162,16 @@ impl Injector {
 
 	pub fn refused(&mut self) -> bool {
 		std::mem::take(&mut self.refused)
+	}
+
+	/// Paste what the app ignored. False if another window is active by now.
+	pub fn paste(&mut self) -> bool {
+		let active = self.focus.as_mut().and_then(|(queue, state)| state.active(queue));
+		let same = active == self.picky;
+		if same {
+			self.native(6, 47, 0, 0);
+		}
+		same
 	}
 
 	pub fn dragging(&self) -> bool {
@@ -197,7 +210,8 @@ impl Injector {
 				// KWin finds the character in the keyboard layout, or adds it for one press of a spare key.
 				if let Some(symbol) = keysym(u32::from(c - 2) << 16 | u32::from(a)) {
 					// Chromium ignores that spare key.
-					let picky = self.focus.as_mut().is_some_and(|(queue, state)| state.chromium(queue));
+					self.picky = self.focus.as_mut().and_then(|(queue, state)| state.chromium(queue));
+					let picky = self.picky.is_some();
 					if picky && symbol == 0x20ac {
 						self.refused = true; // It may sit on a key of its own that Chromium ignores too.
 						return;
