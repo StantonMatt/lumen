@@ -108,6 +108,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Clipboard {
 }
 
 type Applied = watch::Sender<u16>;
+pub type Streams = (quinn::SendStream, quinn::RecvStream);
 
 impl Dispatch<wl_callback::WlCallback, Option<Applied>> for Clipboard {
 	fn event(
@@ -206,11 +207,11 @@ impl Dispatch<Source, Arc<String>> for Clipboard {
 	}
 }
 
-pub async fn host(conn: &quinn::Connection, applied: Applied) -> io::Result<()> {
-	let (output, mut input) = conn.accept_bi().await?;
-	if input.read_u8().await? != b'C' {
-		return Err(ErrorKind::InvalidData.into());
-	}
+/// The viewer's stream arrives through `opened`, after its first byte.
+pub async fn host(conn: &quinn::Connection, opened: oneshot::Receiver<Streams>, applied: Applied) -> io::Result<()> {
+	let Ok((output, input)) = opened.await else {
+		return Ok(());
+	};
 	exchange(conn, output, input, applied, None).await
 }
 

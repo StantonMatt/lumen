@@ -1,6 +1,7 @@
 // Internal host startup helpers report errors as `Result<_, ()>` after logging them.
 #![allow(clippy::result_unit_err)]
 
+mod apps;
 mod capture;
 mod config;
 mod enrollment;
@@ -12,6 +13,7 @@ mod notice;
 mod session;
 mod state;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -43,6 +45,11 @@ fn main() -> ExitCode {
 		["unpair", id] if !id.is_empty() => return enrollment::command(Some(id)),
 		["pair", "--approve"] => return enrollment::approve(),
 		["paired"] => return enrollment::paired(),
+		["icon", file] => {
+			let icon = apps::draw(Path::new(file)).unwrap_or_default();
+			let written = std::io::stdout().write_all(&icon);
+			return written.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+		},
 		[] => dirs::config_dir().unwrap_or_default().join("lumen/config.toml"),
 		["--config", path] => PathBuf::from(path),
 		_ => {

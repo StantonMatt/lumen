@@ -9,13 +9,17 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use lumen_protocol::{
-	Listener, Request,
+	Listener, Request, apps,
+	clipboard::wayland::Streams,
+	features,
 	media::{self, Feedback},
 	tailnet::{self, PORT},
 };
 use quinn::Connection;
-use tokio::sync::watch;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{oneshot, watch};
 
 use crate::session::{
 	manager::{Activity, Desktop, SessionShutdownReason},
@@ -125,7 +129,7 @@ async fn sessions(
 	let mut next = None;
 	let mut ended = None;
 	// Outlives a session, so windows stay while a lost viewer reconnects.
-	let mut windows: Option<follow::Follow> = None;
+	let mut windows: Option<(IpAddr, follow::Follow)> = None;
 	let mut windows_until = Instant::now();
 	loop {
 		let (request, checked) = match next.take() {
@@ -168,8 +172,10 @@ async fn sessions(
 		waiting.set(authorized(listener, Some(ip), desktop));
 		let started = Instant::now();
 		tracing::info!("Native session launched");
+		// Another device doesn't get the windows of the one before.
+		windows = windows.filter(|(device, _)| *device == ip);
 		if config.input {
-			let windows = windows.get_or_insert_with(|| follow::Follow::new(config.output.clone()));
+			let (_, windows) = windows.get_or_insert_with(|| (ip, follow::Follow::new(config.output.clone())));
 			windows.record(5, 0, 0, 0);
 		}
 		let telemetry = Arc::new(video::NativeTelemetry::default());
@@ -186,7 +192,7 @@ async fn sessions(
 				&mut video_handle,
 				&mut audio_handle,
 				(started, stats),
-				windows.as_ref(),
+				windows.as_ref().map(|(_, windows)| windows),
 			);
 			let rates = log_rates(&connection, &telemetry);
 			tokio::pin!(media, rates);
@@ -311,7 +317,8 @@ async fn stream(
 	};
 	// Clipboard and cursor shapes are available only during interactive sessions.
 	let flags = u8::from(config.audio) | if config.input { 2 | 4 | media::INPUT_LEASE } else { 0 };
-	media::display(connection, width as u16, height as u16, flags | media::FEC).await?;
+	let flags = flags | media::FEC | features::ASK;
+	media::display(connection, width as u16, height as u16, flags).await?;
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
 	let (cursor, shapes) = watch::channel(None);
@@ -346,7 +353,9 @@ async fn stream(
 	let mut pointers = std::pin::pin!(send_cursors(connection, shapes));
 	let mut sync_pointer = config.input;
 	let (applied, copies) = watch::channel(0);
-	let mut clipboard = std::pin::pin!(lumen_protocol::clipboard::wayland::host(connection, applied));
+	let (opened, text) = oneshot::channel();
+	let mut streams = std::pin::pin!(sort_streams(connection, opened, windows));
+	let mut clipboard = std::pin::pin!(lumen_protocol::clipboard::wayland::host(connection, text, applied));
 	let mut sync_text = config.input;
 	let mut pointer = Pointer::default();
 	let mut floor = (Instant::now(), i32::MAX, i32::MAX);
@@ -360,6 +369,7 @@ async fn stream(
 	loop {
 		tokio::select! {
 			_ = &mut pointers, if sync_pointer => sync_pointer = false,
+			() = &mut streams => unreachable!(),
 			// Quinn looks at a full window only when woken. Repeating a limit does that and sends nothing.
 			_ = wake.tick() => connection.set_max_concurrent_uni_streams(100u32.into()),
 			// Don't inspect new selections until the client has decoded a fresh picture.
@@ -450,6 +460,55 @@ async fn stream(
 			}
 		}
 	}
+}
+
+/// The viewer's two-way streams, told apart by their first byte. Each is read by itself, so a lost packet in one never
+/// holds up another. Unknown ones are reset.
+async fn sort_streams(connection: &Connection, clipboard: oneshot::Sender<Streams>, windows: Option<&follow::Follow>) {
+	let programs = crate::apps::Programs::new();
+	let mut clipboard = Some(clipboard);
+	let mut open = FuturesUnordered::new();
+	loop {
+		tokio::select! {
+			streams = connection.accept_bi() => match streams {
+				Ok(streams) => open.push(serve_stream(streams, windows, &programs)),
+				Err(_) => std::future::pending().await, // The session is ending.
+			},
+			Some(text) = open.next() => {
+				if let Some(text) = text && let Some(clipboard) = clipboard.take() {
+					let _ = clipboard.send(text);
+				}
+			},
+		}
+	}
+}
+
+/// Hands back the clipboard's stream and serves all others to their end.
+async fn serve_stream(
+	(output, mut input): Streams,
+	windows: Option<&follow::Follow>,
+	programs: &crate::apps::Programs,
+) -> Option<Streams> {
+	match (input.read_u8().await.ok()?, windows) {
+		(b'C', _) => return Some((output, input)),
+		(features::QUESTION, _) => {
+			let ready = match windows {
+				Some(windows) => windows.order("").await.is_some(),
+				None => false,
+			};
+			let offer: &[u8] = if ready {
+				&[features::APPS, 1, apps::WINDOWS | apps::STARTS | apps::ICONS]
+			} else {
+				&[]
+			};
+			let _ = features::answer(output, input, offer).await;
+		},
+		(apps::STREAM, Some(windows)) => {
+			let _ = crate::apps::show(windows, programs, output, input).await;
+		},
+		_ => {},
+	}
+	None
 }
 
 async fn log_rates(connection: &Connection, t: &video::NativeTelemetry) {

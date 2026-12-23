@@ -16,6 +16,11 @@
 // name/id/ip token for legacy records), 13 path quality
 // when sampled (seq = round trip ms << 16 | desktop-to-Mac loss per mille).
 // 15 takeover offer (32 opaque bytes). Never log or persist it.
+// 19 what the desktop offers (seq 1 its open windows, 2 starting programs, 4 icons, added together), once.
+// None from an older desktop. 20 from the list of windows while it is open (seq 1 windows, 2 programs,
+// 3 icon, 4 result, 0 ended by the desktop), checked, in the layout of protocol/src/apps.rs.
+// After an ended list, a later seq 1 means that it's open again.
+// Titles are private. Never log or persist them.
 // Return zero to accept video submission (4) or authorize the pairing commit (11).
 // Return 9 on Keychain failure to abort before the host changes the pairing.
 // After accepting 11, wait for 2 or 7 before stopping.
@@ -43,6 +48,8 @@ void *lumen_offer(const char *address, const uint8_t *credentials, size_t length
 // 7 clipboard (UTF-8 data up to 64 KiB), 8 decoded (a = frame number,
 // b 0 success or 1 decoder error). Wayland builds use kind 9 to begin native
 // clipboard sync once the first frame is displayed, in place of 7 and event 6.
+// 11 list of windows after event 19 (a = 5 open, 0 close, 1 bring window b, 2 start program b,
+// 3 send icon of program b, 4 send the programs that can be started). Ignored while the list is closed.
 // Empty data for other kinds.
 // Serialize kinds 1-7 on one thread.
 // If kind 7 fails, skip its paste shortcut. Only accepted copies count.

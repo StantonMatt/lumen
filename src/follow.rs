@@ -1,11 +1,16 @@
-//! A window the viewer activates on another monitor comes to the streamed one, and returns afterwards.
+//! Windows on other monitors come to the streamed one and return afterwards: those the viewer activates by itself, and
+//! those it picks in "Open apps". A script inside KWin does both.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zbus::{Connection, Proxy, connection::Builder};
+use futures_util::StreamExt;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{timeout, timeout_at};
+use zbus::{Connection, Proxy, connection::Builder, fdo::DBusProxy};
 
-/// Only log what would move, until real sessions show that windows of other programs never do.
+/// For windows the viewer activates: only log what would move, until real sessions show that windows of other programs
+/// never do. "Open apps" doesn't depend on it.
 const LOG_ONLY: bool = true;
 /// How long moved windows wait for a lost viewer to come back.
 pub(crate) const GRACE: Duration = Duration::from_secs(20);
@@ -97,7 +102,16 @@ impl Input {
 	}
 }
 
-struct Script(Arc<Mutex<Input>>);
+const KWIN: &str = "org.kde.KWin";
+
+/// An order for the script, and who waits for its answer.
+type Order = (String, oneshot::Sender<String>);
+
+struct Script {
+	input: Arc<Mutex<Input>>,
+	/// Orders to come, and who waits for the one the script has.
+	orders: tokio::sync::Mutex<(mpsc::Receiver<Order>, Option<oneshot::Sender<String>>)>,
+}
 
 #[zbus::interface(name = "org.lumen.Follow")]
 impl Script {
@@ -125,7 +139,7 @@ impl Script {
 			opened: opened as u64,
 		};
 		let ((bring, why), input) = {
-			let mut input = self.0.lock().unwrap();
+			let mut input = self.input.lock().unwrap();
 			(input.decide(activated, now), *input)
 		};
 		let (clicked, shortcut) = (input.clicked, input.shortcut);
@@ -139,25 +153,70 @@ impl Script {
 		);
 		bring && !LOG_ONLY
 	}
+
+	/// The script brings the answer to its last order and waits for the next one. An empty order means "ask again",
+	/// because KWin gives up after 25 seconds.
+	async fn next(&self, answer: String, #[zbus(connection)] bus: &Connection) -> String {
+		let until = tokio::time::Instant::now() + Duration::from_secs(10);
+		let mut orders = self.orders.lock().await;
+		if let Some(waiting) = orders.1.take() {
+			let _ = waiting.send(answer);
+		}
+		while let Ok(Some((order, waiting))) = timeout_at(until, orders.0.recv()).await {
+			if waiting.is_closed() {
+				continue;
+			}
+			if locked(bus).await {
+				let _ = waiting.send("locked".into());
+				continue;
+			}
+			orders.1 = Some(waiting);
+			return order;
+		}
+		String::new()
+	}
+}
+
+/// Whether the desktop is locked. If nobody can tell, take it as locked.
+async fn locked(bus: &Connection) -> bool {
+	const SCREEN: &str = "org.freedesktop.ScreenSaver";
+	let answer = bus
+		.call_method(Some(SCREEN), "/ScreenSaver", Some(SCREEN), "GetActive", &())
+		.await;
+	answer.map_or(true, |answer| answer.body().deserialize().unwrap_or(true))
 }
 
 /// Dropping it closes the D-Bus connection, and the script in KWin returns the windows.
 pub(crate) struct Follow {
 	input: Arc<Mutex<Input>>,
+	orders: mpsc::Sender<Order>,
 	task: tokio::task::JoinHandle<()>,
 }
 
 impl Follow {
 	pub fn new(output: String) -> Self {
 		let input = Arc::<Mutex<Input>>::default();
-		let script = Script(input.clone());
+		let (orders, queue) = mpsc::channel(8);
+		let script = Script {
+			input: input.clone(),
+			orders: (queue, None).into(),
+		};
 		let task = tokio::spawn(async move {
-			match load(script, &output).await {
-				Ok(_bus) => std::future::pending().await,
-				Err(error) => tracing::warn!("Windows on other monitors will not follow: {error}"),
+			if let Err(error) = run(script, &output).await {
+				tracing::warn!("Windows on other monitors cannot come here: {error}");
 			}
 		});
-		Self { input, task }
+		Self { input, orders, task }
+	}
+
+	/// The script's answer to an order. `None` means the script isn't running.
+	pub async fn order(&self, order: impl Into<String>) -> Option<String> {
+		let (reply, answer) = oneshot::channel();
+		let answer = async {
+			self.orders.send((order.into(), reply)).await.ok()?;
+			answer.await.ok()
+		};
+		timeout(Duration::from_secs(5), answer).await.ok()?
 	}
 
 	/// A native input record. Kind 5 forgets held keys.
@@ -172,10 +231,25 @@ impl Drop for Follow {
 	}
 }
 
-async fn load(script: Script, output: &str) -> Result<Connection, Box<dyn std::error::Error + Send + Sync>> {
-	const KWIN: &str = "org.kde.KWin";
-	const NAME: &str = "lumen-follow";
+/// Loads the script, and again whenever KWin restarts. Windows that came before a restart no longer know their way back.
+async fn run(script: Script, output: &str) -> zbus::Result<()> {
 	let bus = Builder::session()?.serve_at("/", script)?.build().await?;
+	let dbus = DBusProxy::new(&bus).await?;
+	let mut kwin = dbus.receive_name_owner_changed_with_args(&[(0, KWIN)]).await?;
+	loop {
+		if let Err(error) = load(&bus, output).await {
+			tracing::warn!("Windows on other monitors cannot come here: {error}");
+		}
+		while let Some(change) = kwin.next().await {
+			if change.args()?.new_owner().is_some() {
+				break;
+			}
+		}
+	}
+}
+
+async fn load(bus: &Connection, output: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+	const NAME: &str = "lumen-follow";
 	let host = bus.unique_name().ok_or("no D-Bus name")?;
 	let code = format!(
 		"const HOST = {:?}, TARGET = {output:?};\n{}",
@@ -184,23 +258,18 @@ async fn load(script: Script, output: &str) -> Result<Connection, Box<dyn std::e
 	);
 	let path = format!("{}/lumen-follow.js", std::env::var("XDG_RUNTIME_DIR")?);
 	std::fs::write(&path, code)?;
-	let scripting = Proxy::new(&bus, KWIN, "/Scripting", "org.kde.kwin.Scripting").await?;
-	// The previous script may still be returning windows. Remove it if it never finishes.
-	let mut id = -1;
+	let scripting = Proxy::new(bus, KWIN, "/Scripting", "org.kde.kwin.Scripting").await?;
 	for attempt in 0..30 {
+		// The previous script may still be returning windows. Remove it if it never finishes.
 		if attempt == 29 {
 			scripting.call::<_, _, bool>("unloadScript", &NAME).await?;
 		}
-		id = scripting.call::<_, _, i32>("loadScript", &(&path, NAME)).await?;
-		if id >= 0 {
-			break;
+		// A KWin that has just started has no scripting yet.
+		if scripting.call("loadScript", &(&path, NAME)).await.unwrap_or(-1) >= 0 {
+			// Not the script's own `run`: KWin numbers scripts by their count, so an older one can have the same number.
+			return Ok(scripting.call("start", &()).await?);
 		}
 		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
-	Proxy::new(&bus, KWIN, format!("/Scripting/Script{id}"), "org.kde.kwin.Script")
-		.await?
-		.call::<_, _, ()>("run", &())
-		.await?;
-	let _ = std::fs::remove_file(path);
-	Ok(bus)
+	Err("KWin did not take the script".into())
 }

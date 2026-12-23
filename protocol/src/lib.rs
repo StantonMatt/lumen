@@ -19,9 +19,11 @@ use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, ServerConfig, T
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
+pub mod apps;
 pub mod audio;
 pub mod clipboard;
 mod congestion;
+pub mod features;
 pub mod pair;
 pub mod tailnet;
 

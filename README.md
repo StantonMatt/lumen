@@ -150,8 +150,11 @@ logs per-frame latency summaries.
 
 The viewer draws the pointer locally using cursor shapes from KWin.
 An empty image restores the arrow.
+A viewer can list the desktop's open windows, bring one to the streamed monitor
+until it disconnects, and start programs. Window titles are sent only while the
+viewer shows the list, never while the desktop is locked, and are never logged.
 Setting `input = false` disables native input, clipboard
-sync and cursor metadata.
+sync, cursor metadata and this list.
 
 ## Kubuntu viewer
 
