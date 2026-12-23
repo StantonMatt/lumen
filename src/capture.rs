@@ -5,12 +5,12 @@
 //! `X-KDE-Wayland-Interfaces` (see the README). The same goes for `org_kde_kwin_fake_input`, which
 //! [`crate::input`] uses on a connection of its own.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pw::spa;
@@ -624,6 +624,7 @@ pub fn run<H: Handler + 'static>(
 	let handler = Rc::new(RefCell::new(handler));
 	let buffers: Rc<RefCell<Vec<*mut pw::sys::pw_buffer>>> = Rc::default();
 	let failure: Rc<RefCell<Option<String>>> = Rc::default();
+	let started = Rc::new(Cell::new(false));
 	let _listener = stream
 		.add_local_listener_with_user_data(VideoInfoRaw::default())
 		.state_changed({
@@ -736,7 +737,7 @@ pub fn run<H: Handler + 'static>(
 		.process({
 			let cursor = screencast.cursor.clone();
 			let mut hidden = None;
-			let handler = handler.clone();
+			let (handler, started) = (handler.clone(), started.clone());
 			// KWin's number of the last buffer that arrived.
 			let mut last = None;
 			// What changed since the last picture handed on, `None` if unknown.
@@ -790,6 +791,7 @@ pub fn run<H: Handler + 'static>(
 					handler.missed(why, 1);
 				}
 				if let Some((mut buffer, hold)) = newest {
+					started.set(true);
 					// A later buffer that nobody could read may hold changes that only the next picture shows.
 					buffer.damage = std::mem::replace(&mut damage, unread.is_none().then(Vec::new));
 					handler.frame(&buffer);
@@ -822,6 +824,24 @@ pub fn run<H: Handler + 'static>(
 			&mut params,
 		)
 		.map_err(error)?;
+
+	// KWin draws the whole screen when a stream starts, and on a still screen no other picture follows. If
+	// that one is lost on the way, start the stream again until one arrives.
+	let retry = main_loop.loop_().add_timer({
+		let (stream, waited) = (stream.clone(), Cell::new(false));
+		move |_| {
+			let streaming = matches!(stream.state(), pw::stream::StreamState::Streaming);
+			if waited.replace(streaming) && streaming && !started.get() {
+				tracing::info!("No picture from KWin yet, starting the capture again");
+				waited.set(false);
+				if let Err(e) = stream.set_active(false).and_then(|()| stream.set_active(true)) {
+					tracing::warn!("Failed to start the capture again: {e}");
+				}
+			}
+		}
+	});
+	let round = Some(Duration::from_millis(250));
+	let _ = retry.update_timer(round, round);
 
 	// PipeWire's channel holds its lock while its callback runs, and other threads wait for that
 	// lock to send. So commands only queue up there, and run from a second channel that no other
