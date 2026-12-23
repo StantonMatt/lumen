@@ -333,6 +333,10 @@ async fn stream(
 						handler.native(4, arg(6), arg(8), 0);
 					} else {
 						handler.native(record[4], arg(6), arg(8), arg(10));
+						// Never push media out of a full queue for this.
+						if handler.refused() && connection.datagram_send_buffer_space() > 64 {
+							let _ = connection.send_datagram(media::REFUSED.to_vec().into());
+						}
 					}
 					leased = record[5] != 0 && handler.holding();
 					renewed = Instant::now();

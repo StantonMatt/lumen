@@ -18,6 +18,7 @@ struct Status {
 	ready: bool,
 	active: bool,
 	terminal: bool,
+	pid: u32,
 }
 
 #[derive(Default)]
@@ -49,6 +50,18 @@ impl Focus {
 			return false;
 		}
 		self.windows.values().any(|status| status.active && status.terminal)
+	}
+
+	/// Chrome, Chromium and Electron apps ship this file beside their program.
+	pub(super) fn chromium(&mut self, queue: &mut EventQueue<Self>) -> bool {
+		self.terminal(queue); // Brings the windows up to date.
+		let active = self.windows.values().find(|status| status.active);
+		let pid = active.map_or(0, |status| status.pid);
+		std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+			let beside = exe.with_file_name("chrome_100_percent.pak");
+			// A Flatpak app has its own file system.
+			std::path::Path::new(&format!("/proc/{pid}/root{}", beside.display())).exists()
+		})
 	}
 }
 
@@ -88,6 +101,7 @@ impl Dispatch<Window, ()> for Focus {
 		match event {
 			window::Event::AppIdChanged { app_id } => status.terminal = terminal_app(&app_id),
 			window::Event::StateChanged { flags } => status.active = flags & manager::State::Active as u32 != 0,
+			window::Event::PidChanged { pid } => status.pid = pid,
 			window::Event::InitialState => status.ready = true,
 			window::Event::Unmapped => {
 				state.windows.remove(&window.id());

@@ -12,6 +12,7 @@ object Native {
                        credentials: ByteArray, offer: ByteArray, callbacks: Callbacks): Long
     // Main thread owns active handles and serializes input and decoder feedback.
     external fun send(handle: Long, kind: Int, a: Int, b: Int, c: Int): Int
+    external fun copy(handle: Long, text: ByteArray): Int
     external fun audio(handle: Long): Boolean
     external fun delays(handle: Long): DoubleArray
     // Transfer ownership to the shutdown executor after the last call on main.

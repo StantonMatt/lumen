@@ -11,6 +11,9 @@ extern "C" {
 // Return 9 on failed storage. Interrupted after staging means unresolved.
 // 12 reports Find capability or Check status (0 OK). Only Busy may carry a 32-byte
 // offer. Discard on dismissal, network change or expiry (30 s). Never log payloads.
+// Key (kind 3) with b = 0 and c = 2..18 types the character (c - 2) << 16 | a. Older desktops ignore it.
+// 17 says whether the link is silent (seq 1, after 0.5 s) or back (seq 0).
+// 18: the active app on the desktop ignored a typed character.
 // Extra reasons: 8 cancelled, 9 storage, 10 unsupported, 13 unresolved save.
 typedef int32_t (*LumenEvent)(void *, uint32_t, uint32_t, const uint8_t *, size_t);
 enum { LUMEN_PAIR = 1, LUMEN_CHECK, LUMEN_OPEN, LUMEN_TAKE_OVER, LUMEN_FIND };

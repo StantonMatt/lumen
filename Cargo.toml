@@ -25,6 +25,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
+wayland-scanner = "0.31.11"
 zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 
 [workspace]

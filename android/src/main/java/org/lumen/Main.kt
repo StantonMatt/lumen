@@ -8,6 +8,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.*
 import android.text.InputType
 import android.view.*
@@ -54,13 +56,37 @@ class Main : Activity() {
     private var generation = 0
     private var devices = emptyList<Device>()
     private val states = mutableMapOf<String, Int>()
+    // Checks run side by side, again after 15 s or a network change, while the list is on screen.
+    private val checks = mutableListOf<Call>()
+    private var listed = false
+    private var banner: Triple<Device?, Int, Boolean> = Triple(null, 0, false)
+    private val recheck = Runnable { check() }
+    private val networks by lazy { getSystemService(ConnectivityManager::class.java)!! }
+    private val network = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(n: Network) = recheck(500)
+        override fun onLost(n: Network) = recheck(500)
+    }
     private var editing = false
     private var name = ""
-    private var notice: TextView? = null
+    private var notice: View? = null
+    // Reconnecting as the desktop viewers do: a sign after 0.3 s, a new attempt every 0.5 s, for 10 s.
+    private var lostAt = 0L
+    private var cause = 2
+    private var sign: View? = null
+    private var signAt = 0L
+    private var frozen: Video? = null
+    private val show = Runnable {
+        if (sign != null) return@Runnable
+        signAt = SystemClock.elapsedRealtime()
+        sign = pill("Reconnecting to ${call?.host}…") { signY }
+    }
+    private val hide = Runnable { root.removeView(sign); sign = null }
+    private val expire = Runnable { call?.failed(cause) }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         setRecentsScreenshotEnabled(false)
+        networks.registerDefaultNetworkCallback(network, main)
         root = FrameLayout(this)
         root.setOnApplyWindowInsetsListener { v, insets ->
             val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
@@ -80,11 +106,12 @@ class Main : Activity() {
 
     override fun onStart() { super.onStart(); running = true; if (call?.staging != true) home() }
     override fun onStop() { running = false; if (call?.staging != true) clear(); super.onStop() }
-    override fun onDestroy() { storage.shutdown(); if (call == null) io.shutdown(); super.onDestroy() }
+    override fun onDestroy() { networks.unregisterNetworkCallback(network); storage.shutdown(); if (call == null) io.shutdown(); super.onDestroy() }
     override fun onWindowFocusChanged(focus: Boolean) {
         super.onWindowFocusChanged(focus)
         if (!focus) stream?.release()
         call?.video?.foreground(focus)
+        if (focus) call?.clips?.poll()
     }
 
     private fun clear() {
@@ -92,6 +119,13 @@ class Main : Activity() {
         dialog?.dismiss()
         dialog = null
         val old = call
+        for (task in listOf(show, hide, expire, recheck)) main.removeCallbacks(task)
+        checks.forEach { it.close() }
+        checks.clear()
+        lostAt = 0L
+        sign = null
+        frozen?.clear()
+        frozen = null
         stream?.close()
         stream = null
         notice = null
@@ -117,26 +151,44 @@ class Main : Activity() {
                 if (token != generation) return@post
                 if (list == null) return@post problem(15)
                 devices = list
-                if (list.isEmpty()) entry() else checkNext()
+                if (list.isEmpty()) entry() else { list(); check() }
             }
         }
     }
 
-    private fun checkNext() {
-        list()
-        val d = devices.firstOrNull { !it.pending && it.id !in states } ?: return
-        start(2, d.name, d, silent = true)
+    private fun recheck(ms: Long) {
+        main.removeCallbacks(recheck)
+        main.postDelayed(recheck, ms)
     }
 
-    private fun start(op: Int, host: String, d: Device? = null, silent: Boolean = false, checking: Boolean = false) {
+    private fun check() {
+        if (!running || !listed || call != null) return
+        for (d in devices) if (!d.pending && checks.none { it.device == d })
+            Call(2, d.name, d, silent = true, checking = false).also { checks += it }.begin()
+        recheck(15_000)
+    }
+
+    private fun checked(c: Call, result: Int) {
+        checks.remove(c)
+        c.close()
+        val d = c.device!!
+        if (states.put(d.id, result) == result || !listed || dialog != null) return
+        // A check clears the reasons a check can give. Other problems stay until the user acts.
+        val (about, reason, taken) = banner
+        if (about == d && reason in listOf(1, 2, 3, 11, 12)) list() else list(about, reason, taken = taken)
+    }
+
+    private fun start(op: Int, host: String, d: Device? = null, checking: Boolean = false) {
         clear()
-        val c = Call(op, host, d, silent, checking)
+        val c = Call(op, host, d, silent = false, checking)
         call = c
-        if (!silent) progress(op, host)
+        progress(op, host)
         c.begin()
     }
 
     private inner class Call(var op: Int, val host: String, val device: Device?, val silent: Boolean, val checking: Boolean) : Callbacks {
+        private val io = if (silent) Executors.newSingleThreadExecutor() else this@Main.io
+        private val current get() = !closed && (call === this || this in checks)
         private var route: Route? = null
         private var id = ""
         private var handle = 0L
@@ -147,11 +199,13 @@ class Main : Activity() {
             private set
         private val warnings = mutableSetOf<String>()
         @Volatile var video: Video? = null
+        var clips: Clips? = null
+            private set
         @Volatile var staging = false
         @Volatile private var finalizing = false
         @Volatile private var closed = false
 
-        fun post(block: () -> Unit) = main.post { if (call === this && !closed) block() }
+        fun post(block: () -> Unit) = main.post { if (current) block() }
 
         fun begin() {
             io.execute {
@@ -162,7 +216,7 @@ class Main : Activity() {
                     val key = if (op in 2..4) vault.credentials(device!!.id) else byteArrayOf()
                     main.post {
                         try {
-                            if (call !== this || closed) return@post
+                            if (!current) return@post
                             if (!r.valid()) return@post failed(1)
                             if (op == 4 && SystemClock.elapsedRealtime() >= expires) return@post failed(3)
                             if (op == 1) comparison = Comparison()
@@ -211,6 +265,8 @@ class Main : Activity() {
                 9 -> post { stream?.cursor(bytes) }
                 12 -> post { status(seq, bytes) }
                 13 -> post { stream?.header(host, seq ushr 16) }
+                17 -> post { silent(seq == 1) }
+                18 -> post { say("This app doesn’t accept that character") }
             }
             return 0
         }
@@ -221,15 +277,18 @@ class Main : Activity() {
             if (old != 0L) io.execute { Native.stop(old) }
         }
 
-        fun close() {
+        fun close(keep: Boolean = false) {
             closed = true
             if (::comparison.isInitialized) comparison.decide(false)
             prepared.countDown()
-            video?.close()
+            video?.close(keep)
+            clips?.close()
+            clips = null
             video = null
             offer.fill(0)
             retire()
             io.execute { route?.close() }
+            if (silent) io.shutdown()
         }
 
         private fun status(code: Int, bytes: ByteArray) {
@@ -258,55 +317,101 @@ class Main : Activity() {
             begin()
         }
 
-        private fun failed(reason: Int) {
+        fun failed(reason: Int) {
+            if (silent) return checked(this, reason)
+            if (reason in 1..2 && stream?.shown == true && (lostAt == 0L || SystemClock.elapsedRealtime() - lostAt < 10_000))
+                return recover(reason)
             val taken = stream != null && reason == 3
             val result = if (staging && reason != 9) 13 else reason
             clear()
             if (!running) return
             if (result == 15 || op == 1 || op == 5) return problem(result, host)
             states[device!!.id] = result
-            if (silent || result == 0) checkNext() else list(device, result, taken = taken)
+            if (result == 0) { list(); check() } else { list(device, result, taken = taken); recheck(15_000) }
         }
 
-        private fun send(kind: Int, a: Int, b: Int, c: Int) {
+        private fun recover(reason: Int) {
+            cause = reason
+            val first = lostAt == 0L
+            if (first) {
+                lostAt = SystemClock.elapsedRealtime()
+                stream!!.hold()
+                frozen = video
+                main.removeCallbacks(hide)
+                main.postDelayed(show, 300)
+                main.postDelayed(expire, 10_000)
+            }
+            val next = Call(3, host, device, silent = false, checking = false)
+            call = next
+            close(keep = first)
+            main.postDelayed({ if (call === next) next.begin() }, if (first) 0 else 500)
+        }
+
+        private fun live() {
+            stream!!.live()
+            if ("Clipboard" !in warnings) clips = Clips(this@Main) { Native.copy(handle, it) == 0 }
+            if (lostAt == 0L) return
+            main.removeCallbacks(show)
+            main.removeCallbacks(expire)
+            if (sign != null) say("Reconnected after ${(SystemClock.elapsedRealtime() - signAt + 500) / 1000} s", 3000)
+            hide.run()
+            lostAt = 0L
+            frozen?.clear()
+            frozen = null
+        }
+
+        // Without a flicker when packets return at once.
+        private fun silent(on: Boolean) {
+            if (lostAt != 0L || stream?.shown != true) return
+            main.removeCallbacks(hide)
+            if (on) show.run() else main.postDelayed(hide, 600)
+        }
+
+        fun send(kind: Int, a: Int, b: Int, c: Int) {
             if (handle != 0L) Native.send(handle, kind, a, b, c)
         }
 
         private fun admitted(w: Int, h: Int) {
             if (w < 2 || h < 2) return failed(7)
-            val screen = Stream(this@Main, ::send, { video?.input() }, ::disconnect, { post { failed(7) } }, ::gestures)
-            stream = screen
-            root.removeAllViews()
-            root.setBackgroundColor(0xff0a0f15.toInt())
-            root.addView(screen)
-            bars()
+            val screen = stream ?: Stream(this@Main, { k, x, y, z -> call?.send(k, x, y, z) }, { call?.video?.input() }, ::disconnect,
+                { call?.run { post { failed(7) } } }, ::gestures) { call?.clips?.paste(it) == true }.also {
+                stream = it
+                root.removeAllViews()
+                root.setBackgroundColor(0xff0a0f15.toInt())
+                root.addView(it)
+                bars()
+            }
             screen.header(host, null)
             screen.size(w, h)
             screen.ready { view ->
                 if (!closed) {
                     video = Video(view, w, h, { Native.delays(handle) },
                         { frame, ok -> send(8, frame, if (ok) 0 else 1, 0) },
-                        screen::live, { error -> post { failed(error) } })
+                        { post { live() } }, { error -> post { failed(error) } })
                     prepared.countDown()
                 }
             }
             if (!Native.audio(handle)) warn(1)
-            warn(2)
         }
 
         private fun warn(feature: Int) {
-            val screen = stream ?: return
-            if (warnings.add(if (feature == 1) "Audio" else "Clipboard")) {
-                notice?.let { root.removeView(it) }
-                val v = text(warnings.joinToString(" and ") + " unavailable", 14, Color.WHITE)
-                v.background = shape(0xe6202b3a.toInt())
-                v.setOnClickListener { root.removeView(v) }
-                v.pad(14, 10)
-                v.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> v.translationY = screen.noticeY }
-                root.addView(v, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, TOP or CENTER_HORIZONTAL))
-                notice = v
-                v.postDelayed({ root.removeView(v) }, 4500)
-            }
+            if (feature == 2) { clips?.close(); clips = null }
+            if (warnings.add(if (feature == 1) "Audio" else "Clipboard")) say(warnings.joinToString(" and ") + " unavailable")
+        }
+    }
+
+    private fun pill(message: String, y: Stream.() -> Float) = text(message, 14, Color.WHITE).apply {
+        background = shape(0xe6202b3a.toInt())
+        pad(14, 10)
+        addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> translationY = stream?.y() ?: 0f }
+        root.addView(this, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, TOP or CENTER_HORIZONTAL))
+    }
+
+    private fun say(message: String, ms: Long = 4500) {
+        root.removeView(notice)
+        notice = pill(message) { noticeY }.apply {
+            setOnClickListener(root::removeView)
+            postDelayed({ root.removeView(this) }, ms)
         }
     }
 
@@ -377,6 +482,7 @@ class Main : Activity() {
     }
 
     private fun page(): LinearLayout {
+        listed = false
         dialog?.dismiss()
         dialog = null
         bars()
@@ -459,6 +565,8 @@ class Main : Activity() {
     private fun list(device: Device? = null, reason: Int = 0, takeover: Call? = null, taken: Boolean = false) {
         editing = false
         val content = page()
+        listed = takeover == null
+        banner = Triple(device, reason, taken)
         if (device != null && reason != 0) {
             val busy = reason == 3
             val (title, message) = issue(reason)
@@ -577,7 +685,7 @@ class Main : Activity() {
     private fun pair(host: String, d: Device?) {
         sheet(if (d == null) "Pair this phone?" else "Pair this phone again?") {
             put(identity(host, "Found via VPN").apply { background = shape(neutral) }, 14)
-            put(text("This phone can view and control the desktop and hear audio.", color = sub), 14)
+            put(text("This phone can view and control the desktop, hear audio and share clipboard text.", color = sub), 14)
             put(text(buildSpannedString {
                 bold { append("Your Mac stays paired.") }; append(" Only one device can stream at a time.")
             }, color = sub), 12)
