@@ -13,7 +13,7 @@ import tempfile
 import link
 from measure import arrivals, prepare
 from gates import paired
-from scorecard import AUDIO_SECONDS, ambiguous, percentile, presentation, rates, read_run, read_video
+from scorecard import AUDIO_SECONDS, percentile, presentation, rates, read_run, read_video
 
 
 def shown(folder, run, records):
@@ -80,14 +80,15 @@ def replay(build, folder, gpu):
 
 def repeat(pairs, workload):
     if workload != "anim-cont":
-        return ambiguous("wan200", workload, pairs)
+        pairs = [({"": a}, {"": b}) for a, b in pairs]
     return any(paired([(a[gpu][k], b[gpu][k]) for a, b in pairs], k, scheduling=True)[2] == 2
                for gpu, row in pairs[0][0].items() for k in row if k != "queue_drops")
 
 
 def measure(directory, base):
     plan = directory / "build.json"
-    lab = prepare(directory, base, json.loads(plan.read_text())["goals"] if plan.exists() else [])
+    saved = json.loads(plan.read_text()) if plan.exists() else dict(goals=[], least={})
+    lab = prepare(directory, base, saved["goals"], saved["least"])
     build = directory / "build"
     player = build / "present-linux"
     sp.run(["make", "-C", "bench", f"BUILD={build}", player], check=True)

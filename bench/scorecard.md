@@ -1,8 +1,8 @@
 # Native media scorecard
 
 The Linux PR job checks the committed measurements against the media sources
-and the PR base. Hosted runners cannot reach the capture GPU or Mac. Run the
-hardware comparison on trusted machines for media changes and commit
+and the PR base. Hosted runners cannot reach the capture GPU. Run the
+hardware comparison on a trusted machine for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
@@ -13,29 +13,81 @@ See [the current card](#pairing-notifications-and-rate-counters),
 ## Release rule
 
 Compare every metric on every profile separately. The report shows median
-changes, every paired delta and the noise band for each metric. Bold numbers
+changes, every paired delta and the noise of each metric. Bold numbers
 show movement in the wrong direction, even below the release threshold.
 Audio is deterministic. A worse value than the previous card fails.
 
-For video, interleave the base (A) and candidate (B) as AB, BA, AB under
-the same workload and network schedule. For each metric, pool all pairwise
-differences within A and within B. The median absolute difference is the
-noise band. A regression requires at least `ceil(3n/4)` of the n matched
-pairs to move in the wrong direction, each strictly beyond both the band
-and the minimum effect below. This takes 3 of 3, 3 of 4 or 7 of 9 pairs.
+For video, run the base and candidate in matched pairs under the same workload
+and network schedule, alternating which goes first. Each metric collects
+evidence from its pairs until it settles (`judge` in `gates.py`).
 
-Add a fourth BA pair if a metric worsens beyond noise in exactly two of the first
-three pairs, or in all three with at least one change at or below the floor.
-For longer series, set each workload’s total in `planned_pairs` before taking
-additional measurements. Continue alternating the order. Include every
-valid run and recompute the band and medians on the full series. The scorer
-checks the exact count and enforces the usual minimum of three or four.
+- **Noise** is how far one pair of equal programs differs. `noise.json` holds it
+  for every workload and metric, measured on about 1,030 recorded runs. It is the
+  80th percentile of the differences within one arm, scaled to a standard
+  deviation. Print a new table with `python3 bench/scorecard.py --noise LAB...`
+  after changing a workload, the link model or the capture machine.
+- **The smallest change that counts** is the minimum effect below or 0.9 times
+  the noise, whichever is larger.
+- **Evidence** is a log likelihood ratio between no change and twice the smallest
+  change that counts. At −3 the metric passes. At +7.5 it is a regression. One pair
+  adds at most 1.25, so a regression takes at least six pairs and a single bad
+  run cannot cause one. A settled metric stays settled.
+- A workload ends when all its metrics have passed or one has regressed. At
+  16 pairs, any metric still open is a regression if its evidence is above zero.
 
-For a longer series, keep the collector’s original trials and build hashes.
-Append each extra pair in base, candidate order using `scorecard.read_video`
-on both run directories. Save the declared counts (e.g. `{"slow/scroll": 9}`)
-in `trials.json` under `planned_pairs` and recompute `scores` and `scroll`
-with `scorecard.matrices(runs, audio, 1, planned_pairs=planned_pairs)` before recording.
+Two verdicts use all rows together, because no single row can show them.
+
+- **Sum of changes.** For each metric, add up over all pairs how far the change
+  exceeds the smallest one that counts, worse minus better, at most 3 units per
+  pair. More than 14 is a regression. This finds a stall that happens now and then.
+- **Scatter.** By construction 20% of the differences within an arm exceed the
+  80th percentile of the noise table. A candidate above 38%, and 10 points above
+  the base, is a regression even if its average is unchanged. A base above
+  35% means that the night was noisier than the table. Then repeat the card
+  before you believe a regression.
+
+The report marks a metric as better when its median gain over at least two pairs
+exceeds both the smallest change that counts and three standard errors.
+
+The scorer rejects a workload with a missing pair or with pairs after its
+verdict. Keep every valid run. To ask for more pairs of one row, declare them
+before the first capture with `--least replay-3.0/anim-cont=8`.
+
+When the base and candidate host and receiver are byte for byte equal, no video
+row can change. The collector then keeps the previous rows and only runs the
+audio checks. It builds both arms at the same paths, so equal code gives
+equal files. A card that keeps its rows says which card they come from and how
+they were measured, and it cannot qualify text or FEC.
+
+Rows are only kept if they were measured the same way. Add a line to `METHODS` in
+`scorecard.py` when a workload, the link, the scoring or a metric changes. The
+next card then measures again even if the programs are equal. The last card timed
+on a Mac has no method number. Its rows may be kept once.
+
+### What the rule finds, and what it misses
+
+Measured by drawing cards from the recorded runs. The earlier rule used three or four
+pairs, each beyond the median difference of the same few runs.
+
+| Candidate | Earlier rule fails it | This rule fails it |
+|---|---:|---:|
+| Unchanged code | 66–75% | 0.8% |
+| Unchanged code, noise table from other cards than the runs | | 1.4–1.9% |
+| p50 and p95 2.5 ms slower in every row | 100% | 100% |
+| A 0.9 s stall in 40%, 20%, 10% and 5% of the runs | 99, 90, 73, 70% | 100, 75, 25, 6% |
+| Run to run scatter doubled, same average | 78% | 96% |
+| Run to run scatter 1.5 times as large, same average | 69% | 37% |
+
+The smallest regression found 8 times in 10 is equal or smaller for 51 of 78 metrics, and
+for 70 within the 5% that these draws can resolve. Five of the
+others are the missed deadline share, where both rules find one page per run. The rest are the worst text page at 0.2% loss (4.4 instead of 3.6 VMAF),
+static VMAF at 0.2% loss (0.57 instead of 0.54) and LAN settling (12.0 instead of 11.3 ms).
+
+- **A card is about 45 minutes of streaming per arm.** It rarely notices a stall
+  that happens less than once in ten minutes.
+- **The noise table is the main assumption.** It describes the host versions, this
+  machine and mostly quiet hours up to 23 December 2026. When both arms are 1.5 times as noisy as the
+  table, 12% of unchanged cards fail.
 
 | Noisy metric | Minimum adverse change |
 |---|---:|
@@ -46,25 +98,24 @@ with `scorecard.matrices(runs, audio, 1, planned_pairs=planned_pairs)` before re
 | Latency and jitter, p99 | 5 ms |
 | Time frozen | 0.1 percentage points |
 | Time to settle | 10 ms |
+| Missed text deadline | 0.7 percentage points, less than one page |
+| Scroll updates over a latency limit | 0.1 percentage points |
 | Audio underruns in noisy trials | 1 per minute |
 
-Other noisy metrics use the measured band alone. These floors apply only
+Other noisy metrics use the measured noise alone. These floors apply only
 to matched regression decisions. The current synthetic audio rows are
 deterministic and remain exact. The report keeps every raw change,
 including small ones.
 
-The standard budget is 18 workloads × 6 runs, up to 8 per workload. That is 108–144
-video trials, 105–140 minutes of measured Linux time and 30–40 minutes of
-Mac presentation, plus setup and scoring. Only an incomplete or invalid
-measurement can be retried. Retain the same output directory.
+Unchanged code takes about 47 pairs, or an hour and three quarters, plus the builds.
+Retain the same output directory.
 
 The 18 canonical workloads decide the release. Keep additional stress runs
 and report their failures separately as diagnostics. They cannot replace a
 canonical run or change its result.
 
-Every canonical candidate run must have zero sender bottleneck queue drops
-and meet the applicable scroll freeze limit. Deliberately injected link
-loss and the audio player's queue are counted separately.
+Every canonical candidate run must have zero sender bottleneck queue drops.
+Deliberately injected link loss and the audio player's queue are counted separately.
 
 | Scroll profile | p95 ms | p99 ms | Frozen |
 |---|---:|---:|---:|
@@ -72,17 +123,13 @@ loss and the audio player's queue are counted separately.
 | Starlink | ≤46 | ≤55 | ≤1.05% |
 | Slow | ≤52 | ≤160 | ≤1.1% |
 
-Apply each scrolling latency ceiling to the median of all
-matched runs per arm. If only the candidate median exceeds the ceiling,
-the release fails. If both medians exceed it, also compare the percentage
-of distinct updates over that ceiling in each run. Count the first decode
-of each update, timed from its actual source commit. This additional check
-uses the measured noise band alone. If both medians miss after three pairs,
-two adverse changes in that percentage beyond the band require a fourth
-pair. The same `ceil(3n/4)` rule applies to this share. The ordinary
-paired regression checks on the percentiles always apply, including
-when both medians meet the ceiling.
-Report the raw latencies and percentages from every run.
+Apply each scroll limit to the median of the candidate's runs. A median over a
+limit is confirmed with at least three pairs. Two of 58 recorded Starlink runs
+of accepted builds froze for more than 1.05%, so judging every single run failed about one
+card in ten by chance. If the base median misses a latency limit as well,
+the candidate may not have more distinct updates over it. That share is an
+ordinary metric with its own noise. Count the first decode of each update,
+timed from its actual source commit.
 
 A release may make a large improvement on an open target while still
 missing its final threshold. Every hard limit must pass and every other
@@ -105,18 +152,20 @@ Include the miss count and the worst views in the release notes.
 - `--qualify text` requires every view to reach and hold the text threshold
   by 500 ms. Inspect the unscaled examples as well.
 - `--qualify fec` requires each 60-second motion replay to meet both limits
-  below, including all four 80 ms outages. Use the unrounded Mac presentation
-  results. Motion VMAF remains subject to the paired noise rule on every link.
+  below, including all four 80 ms outages. Use unrounded results. Motion VMAF remains subject to the paired noise rule on every link.
   A first FEC release with large confirmed gains may leave these targets open.
   In that case omit the new flag and record each remaining miss. You can
   add or omit this first FEC qualification on resume with the same builds.
   Keep the directory and every valid trial. Existing qualifications still apply.
 
-| Replay loss | Maximum frozen | Minimum presented fps | Baseline frozen | Baseline fps |
+| Replay loss | Maximum frozen | Minimum fps | Baseline frozen | Baseline fps |
 |---|---:|---:|---:|---:|
-| 0.2% | 1.0% | 54 | 9.66% | 46.98 |
-| 1.2% | 1.5% | 54 | 17.46% | 37.02 |
-| 3.0% | 3.0% | 50 | 25.27% | 33.02 |
+| 0.2% | 1.0% | 55 | 9.66% | 46.98 |
+| 1.2% | 1.5% | 55 | 17.46% | 37.02 |
+| 3.0% | 3.0% | 51 | 25.27% | 33.02 |
+
+The frame rates rose by 1 when the Mac replay was dropped, because a Mac skipped
+about 0.5 pictures a second. With that margin no recorded run passes here that failed on the Mac.
 
 The imported `bbb1637` baseline passes all three scroll controls. Its p99
 times were 43.544, 45.177 and 140.618 ms respectively. The 0.2% motion
@@ -129,9 +178,7 @@ these misses without treating the baseline as a new candidate.
 
 Use the [link benchmark prerequisites](README.md) on the Linux host, including
 the NVIDIA encoder and decoder, Wayland protocol XML, DejaVu Sans Mono, Pillow,
-and VMAF 3.0.0. Use a Mac with Xcode, a previously verified SSH host key, and
-an awake, unlocked 60 Hz display. Keep Lumen closed during presentation.
-Only benchmark trusted changes. The link harness uses sudo for private network
+VMAF 3.0.0 and bubblewrap. Only benchmark trusted changes. The link harness uses sudo for private network
 namespaces.
 
 From the repository root, use an empty measurement directory outside the
@@ -142,19 +189,35 @@ applicable `--qualify` flags on the first invocation.
 ```bash
 make -C bench deps
 out=$(mktemp -d "$HOME/.cache/agent-scratch/lumen/scorecard-XXXXXXXX")
-heavy python3 bench/measure.py "$out" --base "$BASE_CHECKOUT" --mac "$TEST_MAC"
+heavy python3 bench/measure.py "$out" --base "$BASE_CHECKOUT"
 ```
+
+The collector stops at the first settled regression. Resume with `--keep-going`
+to finish the card anyway. `status.md` in the directory always says what it does
+and how far each row is.
+
+It works unattended. Every capture runs in its own process.
+
+- It starts a capture only below a one minute load average of 8 and while nobody
+  is connected to this desktop. In recorded cards, 10% of timing values
+  taken at load 8 to 16 strayed from their arm by more than twice the noise, against
+  1% below load 4.
+- When someone connects, it stops the capture at once and repeats it later. It also repeats
+  one that ends above load 12, before anything reads the result.
+- **A candidate host that ends by itself fails the card,** in any phase from its start to
+  the end of the session, and even while the machine is busy.
+- Any other run that breaks on a quiet machine is repeated, but it counts. The card fails
+  if the candidate breaks two runs more than the base. A run that breaks three
+  times ends its row. The card lists every repeated run.
+- `--until 2026-12-24T07:30` stops then and reports which rows are settled (exit code 3).
+  The same command continues where it stopped.
+- Do not edit either checkout while it runs. It refuses to mix versions.
 
 The runner builds both hosts and receivers with one common pattern and probe.
 Each trial uses an ephemeral identity, a virtual 2560×1440 KWin output,
 private network namespaces and synthetic content. The runner hashes the
 sources, measurement scripts and binaries before collection and checks
-them again for each run. Only relative arrival times and a transparent
-Metal test driver go to the Mac. The driver refuses a sleeping or locked
-display and stops if Lumen opens. Once warmup finishes, the transparent
-window must remain visible on the active Space. Losing visibility interrupts
-the replay with status 3. Keep interrupted output outside the scored directory
-and retry the same decoded arrivals. Record the reason in the release notes.
+them again for each run.
 
 Once the run finishes, record and compare the complete matrix.
 
@@ -225,14 +288,15 @@ software fallback on any sampled frame and record one hash per binary.
   an unreached target. The miss rate counts every view taking over 500 ms,
   including unreached targets. Each text run saves the worst 500 ms crop
   and its reference at native resolution. Inspect both before releasing.
-- **Presentation** replays the first NVDEC decode of each distinct update.
-  FPS counts positive Metal presentation timestamps inside the window.
+- **Presentation** times the first NVDEC decode of each distinct update.
   Jitter is absolute deviation from a 60 Hz interval, including stalls.
   Freeze time counts entire gaps of at least 100 ms, including both edges.
-  Latency spans source commit through Linux decode plus Mac presentation.
-  This measures compositor scheduling under the recorded arrival pattern.
-  It excludes VideoToolbox decoding, full-resolution Mac rendering, audio
-  contention and the real WAN. The app's session log covers actual playback.
+  Latency spans source commit through Linux decode. Earlier cards replayed
+  these arrivals on a Mac. Over 328 recorded replays the frozen time matched
+  (median difference 0.02 points or less) and the Mac added about 5 ms, skipped pictures
+  and slow spells of its own, which cannot differ between the arms.
+  No card covers Mac decoding, rendering or display, audio contention or
+  the real WAN. The app's session log covers actual playback.
 - **Scrolling** repeats the [historical comparison](reference.md) with one
   matched workload per link. Its fixed 5 Mbps ceiling, workload and Linux decode endpoint
   are independent of the five automatic-rate presentation trials.
