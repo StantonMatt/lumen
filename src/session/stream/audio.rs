@@ -5,7 +5,10 @@
 //! it never changes the graph's quantum; it gets the sink's buffers at that quantum.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
@@ -40,9 +43,11 @@ impl AudioStreamHandle {
 }
 
 /// Send 10 ms of stereo Opus per QUIC datagram until stopped. A failure ends only the audio.
+/// `picture` closes with the first captured picture, or at once if that takes a while.
 pub(crate) fn start(
 	connection: quinn::Connection,
 	stop: ShutdownManager<SessionShutdownReason>,
+	picture: mpsc::Receiver<()>,
 ) -> Result<AudioStreamHandle, ()> {
 	let on_failure = connection.clone();
 	let on_thread_failure = connection.clone();
@@ -50,7 +55,7 @@ pub(crate) fn start(
 		let mut native = Native::new(connection);
 		Encoder::new()
 			.and_then(|encoder| {
-				capture(commands, encoder, move |encoder, data| {
+				capture(commands, encoder, picture, move |encoder, data| {
 					let distance = encoder.copy_distance(data);
 					encoder.encode(data, |opus| native.send(opus, distance))
 				})
@@ -199,9 +204,20 @@ impl Encoder {
 	}
 }
 
+/// Whether any sound card is open for playback. Bluetooth is not listed there and counts as asleep.
+fn card_open() -> bool {
+	let inside = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+	inside("/proc/asound".into())
+		.flat_map(inside)
+		.filter(|pcm| pcm.to_string_lossy().ends_with('p'))
+		.flat_map(inside)
+		.any(|sub| std::fs::read_to_string(sub.join("status")).is_ok_and(|s| !s.starts_with("closed")))
+}
+
 fn capture(
 	commands: pw::channel::Receiver<()>,
 	encoder: Encoder,
+	picture: mpsc::Receiver<()>,
 	mut process: impl FnMut(&mut Encoder, &[u8]) -> Result<(), String> + 'static,
 ) -> Result<(), String> {
 	pw::init();
@@ -275,6 +291,11 @@ fn capture(
 	.expect("serializing to memory does not fail")
 	.0
 	.into_inner();
+	// PipeWire opens a sleeping sound card on its main thread. That takes about 150 ms, and the first
+	// picture would wait behind it. Nothing is playing then, so let the picture go first, if one comes soon.
+	if !card_open() {
+		let _ = picture.recv_timeout(Duration::from_millis(250));
+	}
 	stream
 		.connect(
 			spa::utils::Direction::Input,

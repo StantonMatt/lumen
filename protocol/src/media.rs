@@ -25,7 +25,8 @@ const HEADER: usize = 21;
 const WIRE_OVERHEAD: usize = HEADER + 38 + 48;
 const FEEDBACK: u8 = 0x91;
 const FEEDBACK_FEC: u8 = 0x93;
-/// Offer parity in the display flags. Only a peer returning FEEDBACK_FEC may receive it.
+/// Offer parity in the display flags. A peer gets it once it returns FEEDBACK_FEC, and before that
+/// only with the first picture. Peers without parity ignore those packets.
 pub const FEC: u8 = 1 << 3;
 pub const QUALITY: u8 = 0x92;
 const MAX_FRAME: usize = 16 << 20;

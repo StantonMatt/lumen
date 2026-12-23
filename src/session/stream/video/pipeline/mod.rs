@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
-use pixelforge::{Codec, DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
+use pixelforge::{DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
 
 use super::{Native, NativeTelemetry};
 use crate::capture::{self, Buffer, Screencast};
@@ -148,7 +148,7 @@ struct Submitted {
 pub(super) fn run(
 	output: &str,
 	ctx: VideoStreamContext,
-	destination: Native,
+	mut destination: Native,
 	commands_tx: pw::channel::Sender<Command>,
 	commands_rx: pw::channel::Receiver<Command>,
 	stop: &ShutdownManager<SessionShutdownReason>,
@@ -156,6 +156,8 @@ pub(super) fn run(
 	let max_wire = ctx.configured_bitrate.max(ctx.bitrate);
 	let rate_init = AdaptiveRate::new(max_wire, ctx.bitrate, ctx.fps, Instant::now());
 	let cursor = destination.cursor.clone();
+	// Creating a device takes longer than waking the sound card, so the sound needn't wait then.
+	let capturing = destination.capturing.take().filter(|_| crate::gpu::is_ready());
 	let telemetry = destination.telemetry.clone();
 	let initial_bitrate = rate_init.encoder_bps();
 	let adaptive = Arc::new(Mutex::new(rate_init));
@@ -169,8 +171,13 @@ pub(super) fn run(
 		})
 		.map_err(|e| format!("Failed to start the send thread: {e}"))?;
 
-	let context = crate::gpu::video_context(Codec::H265)?;
-	let mut encoder = StreamEncoder::new(&context, &ctx)?;
+	let open = || {
+		let context = crate::gpu::video_context()?;
+		let encoder = StreamEncoder::new(&context, &ctx).inspect_err(|_| crate::gpu::forget())?;
+		Ok::<_, String>((context, encoder))
+	};
+	// The kept device can fail long after its last stream. Try once more with a new one.
+	let (context, mut encoder) = open().or_else(|_| open())?;
 	encoder.set_bitrate(initial_bitrate, false);
 	telemetry.sync_rate(lock_rate(&adaptive).snapshot());
 	telemetry
@@ -188,6 +195,7 @@ pub(super) fn run(
 	let encoding = Encoding {
 		copy: FrameCopy::new(&context, ctx.width, ctx.height)?,
 		held: None,
+		capturing,
 		capture_pause: Duration::ZERO,
 		dirty: vec![0; ctx.width.div_ceil(32) as usize * ctx.height.div_ceil(32) as usize],
 		imports: HashMap::new(),
@@ -232,6 +240,7 @@ struct Encoding {
 	copy: FrameCopy,
 	/// The newest picture, if it had to wait.
 	held: Option<Picture>,
+	capturing: Option<mpsc::Sender<()>>,
 	capture_pause: Duration,
 	dirty: Vec<u8>,
 	/// The stream's buffers, imported. Dropped before the encoder, waiting for the frames that
@@ -318,6 +327,7 @@ impl Encoding {
 	fn failed(&self, what: &str, error: PixelForgeError) {
 		if matches!(error, PixelForgeError::DeviceLost) {
 			tracing::error!("{what}: the GPU was lost");
+			crate::gpu::forget();
 			let _ = self.stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 		} else {
 			tracing::warn!("{what}: {error}");
@@ -447,6 +457,7 @@ impl capture::Handler for Encoding {
 	type Command = Command;
 
 	fn captured(&mut self, coalesced: bool) {
+		self.capturing = None;
 		self.capture_pause = self.telemetry.priority.borrow().pause(Instant::now());
 		self.telemetry.captured.fetch_add(1, Ordering::Relaxed);
 		if coalesced {
@@ -629,7 +640,7 @@ fn run_sender(
 	// The oversized frame thrown away last, until a frame that doesn't need it arrives.
 	let mut again = None;
 
-	let mut static_refine = StaticRefine::new(Instant::now());
+	let mut static_refine = StaticRefine::opening(Instant::now());
 	loop {
 		let deadline = static_refine.deadline(last_sent.saturating_sub(native.ack()));
 		let frame = if let Some(at) = deadline {
@@ -803,6 +814,13 @@ impl Native {
 			} else {
 				Duration::ZERO
 			};
+			// Losing one packet of the first picture would cost a second one, and no loss is known yet.
+			// Viewers that can't use parity ignore it.
+			let parity = if picture.id > 1 {
+				parity
+			} else {
+				(picture.data_shards(mtu) / 10).max(2)
+			};
 			// The first keyframe has no earlier media to protect.
 			let pace = (picture.id > 1).then_some((if is_key { bps.max(1_000_000) } else { bps }, burst));
 			(parity, bytes, pace, delay)
@@ -890,6 +908,8 @@ impl Stats {
 
 const REFINE_START: Duration = Duration::from_millis(40);
 const REFINE_DONE_BYTES: usize = 4_096;
+/// For a session's first picture. Desktop screens take 0.2 to 0.6 MB to VMAF 95, a dense page of text 0.9.
+const OPENING_BYTES: usize = 1_000_000;
 
 /// Progressive static convergence schedule and ACK timeout tracker for native streams.
 struct StaticRefine {
@@ -905,6 +925,8 @@ struct StaticRefine {
 	ack_floor: u32,
 	last_cap: Option<Instant>,
 	start: Duration,
+	/// The screen has not changed since the session began.
+	opening: bool,
 }
 
 impl StaticRefine {
@@ -920,13 +942,27 @@ impl StaticRefine {
 			ack_floor: 0,
 			last_cap: None,
 			start: REFINE_START,
+			opening: false,
+		}
+	}
+
+	/// Sharpen a session's first picture at once and until it is sharp. Nobody could have used it yet.
+	fn opening(now: Instant) -> Self {
+		Self {
+			start: Duration::ZERO,
+			opening: true,
+			..Self::new(now)
 		}
 	}
 
 	fn arm(&mut self, allowance: Option<usize>, recovery: bool, now: Instant) {
 		let fallback = self.step > 0 && now < self.stop_at && self.remaining.is_none();
 		let left = self.remaining.unwrap_or(0);
-		self.remaining = allowance.filter(|_| !recovery && !fallback).map(|n| n.max(left));
+		let opening = self.remaining.unwrap_or(OPENING_BYTES);
+		self.remaining = allowance
+			.filter(|_| !recovery && !fallback)
+			.map(|n| n.max(left))
+			.or((self.opening && recovery && opening > 0).then_some(opening));
 	}
 
 	fn on_frame(
@@ -946,6 +982,7 @@ impl StaticRefine {
 			&& let Some(prev) = self.last_cap.replace(cap)
 			&& cap > prev
 		{
+			self.opening = false;
 			let (gap, ms) = (cap.saturating_duration_since(prev), Duration::from_millis);
 			let target = if gap <= ms(85) {
 				(gap + ms(20)).max(REFINE_START)
@@ -961,21 +998,25 @@ impl StaticRefine {
 		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
 		let wait = pace.max(Duration::from_millis(4));
 		let stop = if arm {
-			cap + Duration::from_millis(500) + self.paused.saturating_sub(self.capture_pause)
+			let round = Duration::from_millis(if self.opening { 3000 } else { 500 });
+			cap + round + self.paused.saturating_sub(self.capture_pause)
 		} else {
 			self.stop_at
 		};
 		if refine && !arm && sent_ok {
 			self.remaining = self.remaining.map(|left| left.saturating_sub(bytes));
+			// Once the opening's bytes are spent, a loss gets the usual schedule.
+			self.opening &= self.remaining != Some(0);
 		}
 		let done = REFINE_DONE_BYTES.min(budget / 4);
-		let cont = sent_ok && now < stop && (arm || (refine && self.step < 8)) && !(refine && bytes <= done);
+		let more = self.step < 8 || self.opening;
+		let cont = sent_ok && now < stop && (arm || (refine && more)) && !(refine && bytes <= done);
 		if !cont || self.remaining == Some(0) {
 			self.step = 0;
 		} else if arm {
 			(self.step, self.due, self.stop_at) = (1, (cap + self.start).max(now + wait), stop);
 		} else {
-			(self.step, self.due) = (self.step + 1, now + wait);
+			(self.step, self.due) = (self.step.saturating_add(1), now + wait);
 		}
 	}
 
@@ -1101,6 +1142,54 @@ mod tests {
 			r.arm(Some(0), false, if recovery { r.stop_at } else { t + ms(1550) });
 			assert_eq!(r.remaining.is_none(), step > 0 && !recovery);
 		}
+	}
+
+	#[test]
+	fn the_first_picture_is_sharpened_at_once_and_until_sharp_but_the_second_as_usual() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let frame = |r: &mut StaticRefine, arm: bool, bytes, cap, at| {
+			let timing = (Duration::ZERO, ms(20));
+			r.on_frame(
+				(!arm, arm),
+				(bytes, 32_000),
+				true,
+				None,
+				timing,
+				(t + ms(cap), t + ms(at)),
+			)
+		};
+		let mut r = StaticRefine::opening(t);
+		r.arm(None, true, t);
+		frame(&mut r, true, 40_000, 0, 10);
+		assert_eq!(r.due, t + ms(14));
+		for i in 1..=15 {
+			frame(&mut r, false, 60_000, 0, i * 100);
+			assert!(r.step > 0, "stopped after {i}");
+		}
+		let mut spent = StaticRefine { ..r };
+		frame(&mut spent, false, 100_000, 0, 1600);
+		assert_eq!((spent.step, spent.remaining), (0, Some(0)));
+		// A loss after that is repaired, but starts no new round without a byte limit.
+		let mut lost = StaticRefine { ..spent };
+		lost.arm(None, true, t + ms(1700));
+		frame(&mut lost, true, 40_000, 0, 1700);
+		assert_eq!(lost.step, 0);
+		// A change of unknown extent gets the usual schedule, not what the first picture left over.
+		spent.arm(None, false, t + ms(1700));
+		assert_eq!(spent.remaining, None);
+		let mut sharp = StaticRefine { ..r };
+		frame(&mut sharp, false, REFINE_DONE_BYTES, 0, 2100);
+		assert_eq!(sharp.step, 0);
+		let mut late = StaticRefine { ..r };
+		frame(&mut late, false, 60_000, 0, 3000);
+		assert_eq!(late.step, 0);
+		r.arm(Some(0), false, t + ms(2110));
+		frame(&mut r, true, 2_000, 2100, 2110);
+		assert_eq!((r.due, r.stop_at), (t + ms(2140), t + ms(2600)));
+		for i in 1..=8 {
+			frame(&mut r, false, 10_000, 2100, 2110 + i * 50);
+		}
+		assert_eq!((r.step, r.remaining), (0, Some(20_000)));
 	}
 
 	#[test]

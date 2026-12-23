@@ -88,6 +88,8 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 						sessions(&mut listener, &identity, &config, &desktop, &shutdown, &mut pins).await
 					{
 						let result = grant.apply(&mut listener, &identity, config.native_peer);
+						// The removed device may be the one we got ready for. Others ask again within seconds.
+						crate::gpu::cool();
 						if let Err(error) = &result {
 							tracing::error!("Native pairing could not be enabled: {error}");
 						}
@@ -121,12 +123,12 @@ async fn sessions(
 ) -> Option<crate::enrollment::Update> {
 	let mut waiting = Box::pin(authorized(listener, None, desktop));
 	let mut next = None;
-	let mut drained = false;
+	let mut ended = None;
 	// Outlives a session, so windows stay while a lost viewer reconnects.
 	let mut windows: Option<follow::Follow> = None;
 	let mut windows_until = Instant::now();
 	loop {
-		let request = match next.take() {
+		let (request, checked) = match next.take() {
 			Some(request) => request,
 			None => tokio::select! {
 				biased;
@@ -155,7 +157,8 @@ async fn sessions(
 			_ = shutdown.wait_shutdown_triggered() => return None,
 			update = pins.recv() => return update,
 			res = async {
-				if std::mem::take(&mut drained) { verify(listener, &request).await?; }
+				// Ending the last session takes a while. Check a viewer that waited for it again.
+				if ended.is_some_and(|at| checked < at) { verify(listener, &request).await?; }
 				request.admit().await
 			} => match res {
 				Ok(connection) => connection,
@@ -238,7 +241,8 @@ async fn sessions(
 			audio.stop();
 		}
 		stop.wait_shutdown_complete().await;
-		drained = true;
+		ended = Some(Instant::now());
+		crate::gpu::warm();
 		log_summary(&connection, &telemetry, started.elapsed());
 		tracing::info!("Native session stopped");
 		if reason == 3 {
@@ -257,15 +261,22 @@ async fn verify(listener: &Listener, request: &Request) -> io::Result<()> {
 	Ok(())
 }
 
-async fn authorized(listener: &Listener, active: Option<IpAddr>, desktop: &Desktop) -> Request {
+/// The request and when its check began.
+async fn authorized(listener: &Listener, active: Option<IpAddr>, desktop: &Desktop) -> (Request, Instant) {
 	let mut offers = lumen_protocol::Offers::new();
 	loop {
-		if let Ok(request) = listener.request().await
-			&& verify(listener, &request).await.is_ok()
-		{
+		let Ok(request) = listener.request().await else {
+			continue;
+		};
+		let checked = Instant::now();
+		if verify(listener, &request).await.is_ok() {
 			let busy = desktop.activity().map(|a| a == Activity::Pairing);
+			// A viewer that asks for the state shows its list of desktops, and may connect next.
+			if request.is_status() && busy.is_none() {
+				crate::gpu::warm();
+			}
 			if let Some(request) = request.resolve(active.filter(|_| busy == Some(false)), busy, &mut offers) {
-				return request;
+				return (request, checked);
 			}
 		}
 	}
@@ -304,6 +315,7 @@ async fn stream(
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
 	let (cursor, shapes) = watch::channel(None);
+	let (capturing, picture) = std::sync::mpsc::channel();
 	let destination = video::Native {
 		cursor: config.input.then_some(cursor),
 		sent: sent.clone(),
@@ -313,12 +325,13 @@ async fn stream(
 		runtime: tokio::runtime::Handle::current(),
 		audio: config.audio,
 		datagram_capacity: connection.datagram_send_buffer_space(),
+		capturing: Some(capturing),
 	};
 	let video = video::start(config.output.clone(), context, destination, stop.clone())
 		.map_err(|_| Error::other("failed to start video"))?;
 	*video_handle = Some(video.clone());
 	if config.audio {
-		*audio_handle = audio::start(connection.clone(), stop.clone()).ok();
+		*audio_handle = audio::start(connection.clone(), stop.clone(), picture).ok();
 	}
 	let mut injector = if config.input {
 		let output = config.output.clone();
@@ -625,10 +638,12 @@ mod tests {
 			assert_eq!(answer.err().map(|e| e.kind()), expected);
 		}
 		let (admitted, session) = tokio::join!(
-			async { waiting.await.admit().await },
+			async { waiting.await.0.admit().await },
 			connect(ip, &client, addr, &host.certificate)
 		);
 		assert!(admitted.is_ok() && session.is_ok());
+		// The question made a graphics device ready. Without this, the test would wait for a minute.
+		crate::gpu::cool();
 	}
 
 	#[tokio::test]
