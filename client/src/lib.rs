@@ -870,6 +870,15 @@ async fn play(
 	if !audio {
 		sink.emit(8, 1, &[]);
 	}
+	// The app queues these for its main thread, so a host must not be able to flood it.
+	let (mut quality, mut refused) = (Instant::now(), Instant::now());
+	let due = |last: &mut Instant| {
+		let due = last.elapsed() >= Duration::from_millis(400);
+		if due {
+			*last = Instant::now();
+		}
+		due
+	};
 	loop {
 		let frame = select! {
 			biased;
@@ -887,12 +896,13 @@ async fn play(
 			},
 			Event::Audio { seq, data } if audio => output.admit(&packets, seq, &data),
 			Event::Audio { .. } => {},
-			Event::Quality { rtt_ms, loss_per_mille } => {
+			Event::Quality { rtt_ms, loss_per_mille } if due(&mut quality) => {
 				sink.emit(13, u32::from(rtt_ms) << 16 | u32::from(loss_per_mille), &[]);
 			},
-			Event::Refused => {
+			Event::Refused if due(&mut refused) => {
 				sink.emit(18, 0, &[]);
 			},
+			Event::Quality { .. } | Event::Refused => {},
 			Event::AudioUnavailable => {
 				if std::mem::take(&mut audio) {
 					sink.emit(8, 1, &[]);
