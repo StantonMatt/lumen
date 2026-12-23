@@ -6,7 +6,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
@@ -15,6 +14,7 @@ use spa::param::ParamType;
 use spa::param::audio::{AudioFormat, AudioInfoRaw};
 use spa::pod::{Object, Pod, Value, serialize::PodSerializer};
 
+use crate::native::try_send;
 use crate::session::manager::SessionShutdownReason;
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -97,7 +97,8 @@ impl Native {
 		latest.extend_from_slice(opus);
 		self.sequence = self.sequence.wrapping_add(1);
 		self.packets += 1;
-		self.blocked += u64::from(!try_send(&self.connection, packet)?);
+		let sent = try_send(&self.connection, packet).map_err(|e| format!("Failed to send audio: {e}"))?;
+		self.blocked += u64::from(!sent);
 		Ok(())
 	}
 }
@@ -109,17 +110,6 @@ impl Drop for Native {
 			self.packets,
 			self.blocked
 		);
-	}
-}
-
-// Poll once: a full shared queue costs one audio packet, never queued video or capture time.
-// Video leaves a 1200-byte reserve for audio, so this only happens when Quinn cannot send at all.
-fn try_send(connection: &quinn::Connection, packet: Vec<u8>) -> Result<bool, String> {
-	let send = std::pin::pin!(connection.send_datagram_wait(packet.into()));
-	match send.poll(&mut Context::from_waker(Waker::noop())) {
-		Poll::Ready(Err(e)) => Err(format!("Failed to send audio: {e}")),
-		Poll::Ready(Ok(())) => Ok(true),
-		Poll::Pending => Ok(false),
 	}
 }
 
@@ -306,6 +296,7 @@ fn capture(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::task::{Context, Waker};
 
 	#[tokio::test]
 	async fn native_audio_fits_the_video_reserve_carries_copies_and_never_evicts_video() {

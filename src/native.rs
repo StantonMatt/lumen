@@ -5,6 +5,7 @@ use std::sync::{
 	Arc,
 	atomic::{AtomicU32, Ordering},
 };
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -21,6 +22,16 @@ use crate::session::{
 	stream::{audio, video},
 };
 use crate::{ShutdownReason, capture, config::Config, input::Injector};
+
+/// Poll once: a full shared queue costs this packet, never queued video or capture time.
+/// With audio on, video leaves it a 1200-byte reserve, so this only happens when Quinn cannot send at all.
+pub(crate) fn try_send(connection: &Connection, packet: Vec<u8>) -> Result<bool, quinn::SendDatagramError> {
+	let send = std::pin::pin!(connection.send_datagram_wait(packet.into()));
+	match send.poll(&mut Context::from_waker(Waker::noop())) {
+		Poll::Ready(sent) => sent.map(|()| true),
+		Poll::Pending => Ok(false),
+	}
+}
 
 pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<ShutdownReason>) -> Result<(), ()> {
 	let dir = crate::config::state_dir()?;
@@ -336,9 +347,8 @@ async fn stream(
 						handler.native(4, arg(6), arg(8), 0);
 					} else {
 						handler.native(record[4], arg(6), arg(8), arg(10));
-						// Never push media out of a full queue for this.
-						if handler.refused() && connection.datagram_send_buffer_space() > 64 {
-							let _ = connection.send_datagram(media::REFUSED.to_vec().into());
+						if handler.refused() {
+							let _ = try_send(connection, media::REFUSED.to_vec());
 						}
 					}
 					leased = record[5] != 0 && handler.holding();
