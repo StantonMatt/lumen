@@ -194,6 +194,15 @@ extern "C" JNIEXPORT jint JNICALL Java_org_lumen_Native_send(
     return s ? lumen_send(s->core, kind, a, b, c, nullptr, 0) : -1;
 }
 
+extern "C" JNIEXPORT jint JNICALL Java_org_lumen_Native_copy(JNIEnv* env, jobject, jlong handle, jbyteArray text) {
+    auto* s = reinterpret_cast<Session*>(handle);
+    auto* bytes = s ? env->GetByteArrayElements(text, nullptr) : nullptr;
+    if (!bytes) return -1;
+    int result = lumen_send(s->core, 7, 0, 0, 0, reinterpret_cast<const uint8_t*>(bytes), env->GetArrayLength(text));
+    env->ReleaseByteArrayElements(text, bytes, JNI_ABORT);
+    return result;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL Java_org_lumen_Native_audio(JNIEnv*, jobject, jlong handle) {
     auto* s = reinterpret_cast<Session*>(handle);
     if (!s || s->monitorStarted) return false;

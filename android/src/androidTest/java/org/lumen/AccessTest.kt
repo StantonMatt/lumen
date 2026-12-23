@@ -1,6 +1,12 @@
 package org.lumen
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
+import android.os.PersistableBundle
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.nio.ByteBuffer
@@ -76,5 +82,41 @@ class VaultTest {
             store.deleteEntry(dir.name)
             dir.deleteRecursively()
         }
+    }
+}
+
+class ClipsTest {
+    private val runner = InstrumentationRegistry.getInstrumentation()
+
+    @Test fun onlyFreshPlainTextLeavesThePhone() {
+        val app = runner.startActivitySync(Intent(runner.targetContext,Main::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        while (!app.hasWindowFocus()) Thread.sleep(20)
+        val board = app.getSystemService(ClipboardManager::class.java)
+        val sent = mutableListOf<String>()
+        fun main(work: () -> Unit) { runner.runOnMainSync(work); Thread.sleep(80); runner.waitForIdleSync() }
+        lateinit var clips: Clips
+        main { board.setPrimaryClip(ClipData.newPlainText("","before")) }
+        var swap: ClipData? = null // Copied after Lumen looked at the marks, before it reads the text.
+        main { clips = Clips(app,{ swap?.let(it::setPrimaryClip); swap = null; it.primaryClip }) { sent.add(it.decodeToString()) } }
+        main { clips.poll() }
+        main { board.setPrimaryClip(ClipData.newPlainText("","ñ 1")) }
+        val secret = ClipData.newPlainText("","secret").apply {
+            description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE,true) } }
+        main { board.setPrimaryClip(secret) }
+        main { assertFalse(clips.paste("secret")) }
+        main { swap = secret; board.setPrimaryClip(ClipData.newPlainText("","harmless")) }
+        assertNull(swap)
+        main { board.setPrimaryClip(ClipData.newPlainText("","harmless")); swap = secret; assertFalse(clips.paste("secret")) }
+        assertEquals(listOf("ñ 1"),sent)
+        main { swap = ClipData.newPlainText("","newer"); board.setPrimaryClip(ClipData.newPlainText("","older")) }
+        assertEquals(listOf("ñ 1","newer"),sent)
+        sent.remove("newer")
+        main { board.setPrimaryClip(ClipData.newRawUri("",Uri.parse("content://x"))) }
+        assertEquals(listOf("ñ 1"),sent)
+        main { board.setPrimaryClip(ClipData.newPlainText("","again")) }
+        main { assertTrue(clips.paste("again")); assertFalse(clips.paste("typed")); clips.close() }
+        main { board.setPrimaryClip(ClipData.newPlainText("","after")) }
+        assertEquals(listOf("ñ 1","again","again"),sent)
+        app.finish()
     }
 }

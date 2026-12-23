@@ -443,6 +443,7 @@ pub unsafe extern "C" fn lumen_send(
 		(2, 0..=65535, 0..=65535, 1..=3 | 0x101..=0x103)
 		| (3, 1..=65535, 0 | 1, 0)
 		| (3, 58, 0 | 1, 1)
+		| (3, 0..=65535, 0, 2..=18)
 		| (4, -32768..=32767, -32768..=32767, _)
 		| (5, 0, 0, 0)
 		| (6, 30 | 44..=47, 0, 0)
@@ -820,6 +821,7 @@ async fn stream(
 	select! {
 		biased;
 		_ = conn.closed() => Ok(()),
+		() = silence(conn, sink), if cfg!(target_os = "android") => unreachable!(),
 		_ = stopped => Ok(()),
 		result = keys => result,
 		_ = pointer => Ok(()),
@@ -833,6 +835,25 @@ async fn stream(
 		} => unreachable!(),
 		result = play(receiver, feedback, flags, sink, output, packets) => result,
 		() = quality => unreachable!(),
+	}
+}
+
+/// Report event 17 when nothing arrives for half a second, and when packets return. A still picture
+/// can be silent too, so ask for an acknowledgement first. Hosts ignore the empty datagram.
+async fn silence(conn: &Connection, sink: &Sink) {
+	let (mut seen, mut last, mut silent) = (0, Instant::now(), false);
+	loop {
+		sleep(Duration::from_millis(100)).await;
+		let received = conn.stats().udp_rx.datagrams;
+		if received != seen {
+			(seen, last) = (received, Instant::now());
+		} else if last.elapsed() >= Duration::from_millis(150) {
+			let _ = conn.send_datagram(Bytes::new());
+		}
+		if silent != (last.elapsed() >= Duration::from_millis(500)) {
+			silent = !silent;
+			sink.emit(17, silent.into(), &[]);
+		}
 	}
 }
 
@@ -868,6 +889,9 @@ async fn play(
 			Event::Audio { .. } => {},
 			Event::Quality { rtt_ms, loss_per_mille } => {
 				sink.emit(13, u32::from(rtt_ms) << 16 | u32::from(loss_per_mille), &[]);
+			},
+			Event::Refused => {
+				sink.emit(18, 0, &[]);
 			},
 			Event::AudioUnavailable => {
 				if std::mem::take(&mut audio) {
@@ -1067,6 +1091,9 @@ mod tests {
 			&keys.try_recv().unwrap()[6..],
 			&[0xff, 0x88, 0, 120, 0x12, 0x34, 0x56, 0x78]
 		);
+		assert_eq!(send(3, 0xf600, 0, 3), 0);
+		assert_eq!(&keys.try_recv().unwrap()[4..], &[3, 0, 0xf6, 0, 0, 0, 0, 3]);
+		assert_eq!(send(3, 0, 0, 19), -1);
 		assert_eq!(send(6, 47, 0, 0), 0);
 		assert_eq!(send(8, -1, 1, 0), 0);
 		assert_eq!(feedback.try_recv().unwrap(), (u32::MAX, false));
@@ -1076,5 +1103,38 @@ mod tests {
 		assert_eq!(&keys.try_recv().unwrap()[10..], &[0, u8::from(!NATIVE_CLIPBOARD)]); // Starting sync is not a copy.
 		assert_eq!(send(3, 30, 1, 0), -1);
 		unsafe { lumen_stop(session) };
+	}
+
+	#[tokio::test]
+	async fn a_still_picture_is_not_a_silent_link() {
+		unsafe extern "C" fn event(ctx: *mut c_void, kind: u32, seq: u32, _: *const u8, _: usize) -> i32 {
+			unsafe { &mut *ctx.cast::<Vec<(u32, u32)>>() }.push((kind, seq));
+			0
+		}
+		let ip = "127.0.0.1".parse().unwrap();
+		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let (pin, guest) = (host.certificate.clone(), viewer.certificate.clone());
+		let (bound, address) = std::sync::mpsc::channel();
+		let server = thread::spawn(move || {
+			let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+			runtime.block_on(async {
+				let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, guest).unwrap();
+				bound.send(listener.local_addr().unwrap()).unwrap();
+				let _session = listener.request().await.unwrap().admit().await.unwrap();
+				sleep(Duration::from_millis(1200)).await; // Sends no media, but answers.
+				thread::sleep(Duration::from_millis(900)); // Answers nothing.
+				sleep(Duration::from_millis(700)).await;
+			});
+		});
+		let conn = lumen_protocol::connect(ip, &viewer, address.recv().unwrap(), &pin).await;
+		let mut events: Vec<(u32, u32)> = Vec::new();
+		let sink = Sink {
+			callback: event,
+			context: ptr::from_mut(&mut events).cast(),
+		};
+		let _ = timeout(Duration::from_millis(2600), silence(&conn.unwrap(), &sink)).await;
+		server.join().unwrap();
+		// Only the 0.9 s without answers counts.
+		assert_eq!(events, [(17, 1), (17, 0)]);
 	}
 }

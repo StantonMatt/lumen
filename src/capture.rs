@@ -20,10 +20,9 @@ use spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value, seriali
 use spa::sys;
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
 use tokio::sync::watch;
-use wayland_client::protocol::{wl_output, wl_registry};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
-use wayland_protocols_plasma::fake_input::client::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
 use wayland_protocols_plasma::keystate::client::org_kde_kwin_keystate::OrgKdeKwinKeystate;
 use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1::{self, KdeOutputOrderV1};
 use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_stream_unstable_v1::{
@@ -32,6 +31,8 @@ use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_stream_uns
 use wayland_protocols_plasma::screencast::v1::client::zkde_screencast_unstable_v1::{
 	Pointer, ZkdeScreencastUnstableV1,
 };
+
+use crate::input::fake::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
 
 /// KWin supplies tightly packed premultiplied RGBA8 and a hotspot in output pixels.
 #[derive(Clone, PartialEq)]
@@ -132,6 +133,9 @@ pub(crate) struct Wayland {
 	/// Lock key states, bound with fake input, and its last reported Caps Lock state.
 	pub keystate: Option<OrgKdeKwinKeystate>,
 	pub caps: Option<u32>,
+	/// Keyboard layouts KWin has announced. It switches for a character the layout lacks.
+	pub layouts: u32,
+	keyboard: Option<wl_keyboard::WlKeyboard>,
 	xdg_outputs: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
 	pub outputs: Vec<Output>,
 	primary: Option<String>,
@@ -170,7 +174,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Wayland {
 				},
 				"zkde_screencast_unstable_v1" => state.screencast = Some(registry.bind(name, version.min(4), qh, ())),
 				"org_kde_kwin_fake_input" if version >= 4 && state.bind_fake_input => {
-					state.fake_input = Some(registry.bind(name, version.min(5), qh, ()))
+					state.fake_input = Some(registry.bind(name, version.min(6), qh, ()))
+				},
+				// Older versions make KWin copy the layout for each client.
+				"wl_seat" if version >= 7 && state.bind_fake_input => {
+					registry.bind::<wl_seat::WlSeat, _, _>(name, 7, qh, ());
 				},
 				"org_kde_kwin_keystate" if state.bind_fake_input => {
 					state.keystate = Some(registry.bind(name, 1, qh, ()))
@@ -178,6 +186,41 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Wayland {
 				"zxdg_output_manager_v1" if version >= 2 => state.xdg_outputs = Some(registry.bind(name, 2, qh, ())),
 				_ => {},
 			}
+		}
+	}
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for Wayland {
+	fn event(
+		state: &mut Self,
+		seat: &wl_seat::WlSeat,
+		event: wl_seat::Event,
+		_: &(),
+		_: &Connection,
+		qh: &QueueHandle<Self>,
+	) {
+		// Asking a seat without a keyboard for one is a protocol error.
+		if let wl_seat::Event::Capabilities {
+			capabilities: WEnum::Value(has),
+		} = event && has.contains(wl_seat::Capability::Keyboard)
+			&& state.keyboard.is_none()
+		{
+			state.keyboard = Some(seat.get_keyboard(qh, ()));
+		}
+	}
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Wayland {
+	fn event(
+		state: &mut Self,
+		_: &wl_keyboard::WlKeyboard,
+		event: wl_keyboard::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let wl_keyboard::Event::Keymap { .. } = event {
+			state.layouts += 1;
 		}
 	}
 }

@@ -15,6 +15,9 @@ pub const INPUT_LEASE: u8 = 1 << 4;
 /// Renew existing holds only. A late datagram must never press anything.
 pub const HELD: &[u8] = &[0x94];
 
+/// The active app ignored a typed character. Older viewers ignore this.
+pub const REFUSED: &[u8] = &[0x95];
+
 const VIDEO: u8 = 1;
 const VIDEO_PARITY: u8 = 2;
 const HEADER: usize = 21;
@@ -367,6 +370,7 @@ pub enum Event<'a> {
 	Video { id: u32, data: &'a [u8] },
 	Audio { seq: u16, data: Bytes },
 	AudioUnavailable,
+	Refused,
 	Quality { rtt_ms: u16, loss_per_mille: u16 },
 }
 
@@ -437,6 +441,7 @@ impl Receiver {
 					});
 				},
 				0x81 => return Ok(Event::AudioUnavailable),
+				0x95 => return Ok(Event::Refused),
 				QUALITY if packet.len() == 4 => {
 					return Ok(Event::Quality {
 						rtt_ms: packet.get_u16(),

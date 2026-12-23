@@ -291,7 +291,8 @@ class Video(
         failed(reason)
     }
 
-    fun close() {
+    /** The last picture can stay on screen until [clear]. */
+    fun close(keep: Boolean = false) {
         synchronized(this) {
             if (closed) return
             closed = true
@@ -299,14 +300,17 @@ class Video(
         main.removeCallbacksAndMessages(null)
         clock.removeFrameCallback(this)
         if (::codec.isInitialized) codec.release()
-        if (::layer.isInitialized) {
-            SurfaceControl.Transaction().use { it.reparent(layer, null).apply() }
-            layer.release()
-        }
+        if (!keep) clear()
         history.clear()
         if (::reader.isInitialized) reader.close()
         packets.clear()
         pending.keys.forEach { decoded(it, false) }
         pending.clear()
+    }
+
+    fun clear() {
+        if (!::layer.isInitialized || !layer.isValid) return
+        SurfaceControl.Transaction().use { it.reparent(layer, null).apply() }
+        layer.release()
     }
 }
