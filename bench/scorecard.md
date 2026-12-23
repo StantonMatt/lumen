@@ -215,9 +215,11 @@ It works unattended. Every capture runs in its own process.
 
 The runner builds both hosts and receivers with one common pattern and probe.
 Each trial uses an ephemeral identity, a virtual 2560×1440 KWin output,
-private network namespaces and synthetic content. The runner hashes the
-sources, measurement scripts and binaries before collection and checks
-them again for each run.
+private network namespaces and synthetic content. Input is on, as in real
+sessions, so KWin sends the pointer apart from the picture. Up to method 2 the
+card measured view-only sessions, which the host captures differently. The
+runner hashes the sources, measurement scripts and binaries before collection
+and checks them again for each run.
 
 Once the run finishes, record and compare the complete matrix.
 

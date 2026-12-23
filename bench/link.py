@@ -203,7 +203,7 @@ def stop(proc):
 
 def host_config(kbps):
     settings = (
-        f'address = "{HOST}"\noutput = "Virtual-0"\ninput = false\naudio = false\n'
+        f'address = "{HOST}"\noutput = "Virtual-0"\ninput = true\naudio = false\n'
         f'native_peer = "{CLIENT}"\n'
     )
     if kbps != "auto":
