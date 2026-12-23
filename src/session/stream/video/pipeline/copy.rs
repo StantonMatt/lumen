@@ -11,41 +11,21 @@ use pixelforge::{Handoff, SourceImage, VideoContext};
 
 use crate::capture::Buffer;
 
-fn failed(what: &'static str) -> impl Fn(vk::Result) -> String {
+pub(super) fn failed(what: &'static str) -> impl Fn(vk::Result) -> String {
 	move |e| format!("{what}: {e}")
 }
 
-struct Image {
-	image: vk::Image,
-	memory: vk::DeviceMemory,
-	layout: vk::ImageLayout,
-}
-
-pub(super) struct FrameCopy {
-	context: VideoContext,
+/// One command buffer on the encoder's compute queue.
+pub(super) struct Commands {
+	pub context: VideoContext,
 	pool: vk::CommandPool,
-	commands: vk::CommandBuffer,
+	buffer: vk::CommandBuffer,
 	done: vk::Fence,
-	/// KWin's buffers, imported to copy from.
-	buffers: HashMap<usize, Image>,
-	target: Image,
-	/// `target` as the encoder reads it. Dropped first, which waits for the encoder.
-	source: Option<SourceImage>,
 }
 
-impl FrameCopy {
-	pub fn new(context: &VideoContext, width: u32, height: u32) -> Result<Self, String> {
+impl Commands {
+	pub fn new(context: &VideoContext) -> Result<Self, String> {
 		let device = context.device();
-		let target = image(context, width, height, None)?;
-		let source = SourceImage::new(
-			context,
-			target.image,
-			Handoff::Device {
-				layout: vk::ImageLayout::GENERAL,
-			},
-		)
-		.map_err(|e| e.to_string())?;
-		// The encoder's colour converter reads the image on this queue too, so it never changes owner.
 		let info = vk::CommandPoolCreateInfo::default().queue_family_index(context.compute_queue_family());
 		// SAFETY: plain creation on a live device. `drop` destroys what is made here.
 		unsafe {
@@ -58,21 +38,104 @@ impl FrameCopy {
 			Ok(Self {
 				context: context.clone(),
 				pool,
-				commands: device
+				buffer: device
 					.allocate_command_buffers(&info)
 					.map_err(failed("vkAllocateCommandBuffers"))?[0],
 				done: device
 					.create_fence(&vk::FenceCreateInfo::default(), None)
 					.map_err(failed("vkCreateFence"))?,
-				buffers: HashMap::new(),
-				target,
-				source: Some(source),
 			})
 		}
 	}
 
+	/// Run what `record` puts into the command buffer.
+	///
+	/// # Safety
+	/// The last run must have been waited for. Everything recorded must stay alive until this one is.
+	pub unsafe fn start(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<(), String> {
+		let device = self.context.device();
+		// SAFETY: the command buffer is idle, as the caller promises.
+		unsafe {
+			device
+				.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
+				.map_err(failed("vkResetCommandPool"))?;
+			let once = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+			device
+				.begin_command_buffer(self.buffer, &once)
+				.map_err(failed("vkBeginCommandBuffer"))?;
+			record(self.buffer);
+			device
+				.end_command_buffer(self.buffer)
+				.map_err(failed("vkEndCommandBuffer"))?;
+			device.reset_fences(&[self.done]).map_err(failed("vkResetFences"))?;
+			let commands = [self.buffer];
+			let submit = vk::SubmitInfo::default().command_buffers(&commands);
+			self.context
+				.submit(self.context.compute_queue(), &[submit], self.done)
+				.map_err(failed("vkQueueSubmit"))
+		}
+	}
+
+	/// Wait until the card is done.
+	pub fn wait(&self) -> Result<(), String> {
+		// SAFETY: a wait on a live fence.
+		unsafe { self.context.device().wait_for_fences(&[self.done], true, u64::MAX) }
+			.map_err(failed("Waiting for the graphics card"))
+	}
+}
+
+impl Drop for Commands {
+	fn drop(&mut self) {
+		let device = self.context.device();
+		// SAFETY: everything was waited for.
+		unsafe {
+			device.destroy_fence(self.done, None);
+			device.destroy_command_pool(self.pool, None);
+		}
+	}
+}
+
+struct Image {
+	image: vk::Image,
+	memory: vk::DeviceMemory,
+	layout: vk::ImageLayout,
+}
+
+pub(super) struct FrameCopy {
+	commands: Commands,
+	/// KWin's buffers, imported to copy from.
+	buffers: HashMap<usize, Image>,
+	target: Image,
+	/// `target` as the encoder reads it. Dropped first, which waits for the encoder.
+	source: Option<SourceImage>,
+}
+
+impl FrameCopy {
+	pub fn new(context: &VideoContext, width: u32, height: u32) -> Result<Self, String> {
+		let target = image(context, width, height, None)?;
+		let source = SourceImage::new(
+			context,
+			target.image,
+			Handoff::Device {
+				layout: vk::ImageLayout::GENERAL,
+			},
+		)
+		.map_err(|e| e.to_string())?;
+		Ok(Self {
+			// The encoder's colour converter reads the image on this queue too, so it never changes owner.
+			commands: Commands::new(context)?,
+			buffers: HashMap::new(),
+			target,
+			source: Some(source),
+		})
+	}
+
 	pub fn source(&self) -> &SourceImage {
 		self.source.as_ref().expect("kept until drop")
+	}
+
+	pub fn image(&self) -> vk::Image {
+		self.target.image
 	}
 
 	/// Copy `buffer` and wait until that is done.
@@ -81,9 +144,14 @@ impl FrameCopy {
 		self.source().wait_released().map_err(|e| e.to_string())?;
 		let from = match self.buffers.entry(buffer.key()) {
 			Entry::Occupied(entry) => entry.into_mut(),
-			Entry::Vacant(entry) => entry.insert(image(&self.context, buffer.width, buffer.height, Some(buffer))?),
+			Entry::Vacant(entry) => entry.insert(image(
+				&self.commands.context,
+				buffer.width,
+				buffer.height,
+				Some(buffer),
+			)?),
 		};
-		let family = self.context.compute_queue_family();
+		let family = self.commands.context.compute_queue_family();
 		let range = vk::ImageSubresourceRange::default()
 			.aspect_mask(vk::ImageAspectFlags::COLOR)
 			.level_count(1)
@@ -138,48 +206,31 @@ impl FrameCopy {
 				height: buffer.height,
 				depth: 1,
 			});
-		let (device, commands) = (self.context.device(), self.commands);
+		let device = self.commands.context.device();
 		let (transfer, all) = (vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS);
 		let flags = vk::DependencyFlags::empty();
-		// SAFETY: the fence below shows that the command buffer and both images are idle again
-		// before anything reuses them. The caller keeps `buffer` until this returns.
+		// SAFETY: both images are idle, and the caller keeps `buffer` until this returns.
 		unsafe {
-			device
-				.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
-				.map_err(failed("vkResetCommandPool"))?;
-			let once = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-			device
-				.begin_command_buffer(commands, &once)
-				.map_err(failed("vkBeginCommandBuffer"))?;
-			device.cmd_pipeline_barrier(commands, all, transfer, flags, &[], &[], &before);
-			device.cmd_copy_image(commands, from.image, src, self.target.image, dst, &[region]);
-			device.cmd_pipeline_barrier(commands, transfer, all, flags, &[], &[], &after);
-			device
-				.end_command_buffer(commands)
-				.map_err(failed("vkEndCommandBuffer"))?;
-			device.reset_fences(&[self.done]).map_err(failed("vkResetFences"))?;
-			let commands = [commands];
-			let submit = vk::SubmitInfo::default().command_buffers(&commands);
-			self.context
-				.submit(self.context.compute_queue(), &[submit], self.done)
-				.map_err(failed("vkQueueSubmit"))?;
-			from.layout = general;
-			device
-				.wait_for_fences(&[self.done], true, u64::MAX)
-				.map_err(failed("Waiting for the copy"))
+			self.commands.start(|commands| {
+				device.cmd_pipeline_barrier(commands, all, transfer, flags, &[], &[], &before);
+				device.cmd_copy_image(commands, from.image, src, self.target.image, dst, &[region]);
+				device.cmd_pipeline_barrier(commands, transfer, all, flags, &[], &[], &after);
+			})?;
 		}
+		from.layout = general;
+		self.commands.wait()
 	}
 
 	/// KWin no longer uses the buffer with this key.
 	pub fn forget(&mut self, key: usize) {
 		if let Some(image) = self.buffers.remove(&key) {
-			image.destroy(&self.context);
+			image.destroy(&self.commands.context);
 		}
 	}
 
 	pub fn forget_all(&mut self) {
 		for (_, image) in self.buffers.drain() {
-			image.destroy(&self.context);
+			image.destroy(&self.commands.context);
 		}
 	}
 }
@@ -188,13 +239,7 @@ impl Drop for FrameCopy {
 	fn drop(&mut self) {
 		self.source = None;
 		self.forget_all();
-		self.target.destroy(&self.context);
-		let device = self.context.device();
-		// SAFETY: every copy was waited for, and the encoder no longer reads the target.
-		unsafe {
-			device.destroy_fence(self.done, None);
-			device.destroy_command_pool(self.pool, None);
-		}
+		self.target.destroy(&self.commands.context);
 	}
 }
 

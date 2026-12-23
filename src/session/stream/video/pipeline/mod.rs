@@ -9,12 +9,15 @@ mod adaptive;
 mod copy;
 mod encoder;
 mod fec;
+mod known;
+mod tiles;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering, mpsc};
 use std::time::{Duration, Instant};
 
+use ash::vk;
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
 use pixelforge::{DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
@@ -27,6 +30,8 @@ use crate::session::stream::video::VideoStreamContext;
 use adaptive::AdaptiveRate;
 use copy::FrameCopy;
 use encoder::StreamEncoder;
+use known::Known;
+use tiles::TileHash;
 
 /// Two encoder slots and one frame of slack. Coalesce before encoding to keep the
 /// prediction chain valid and bound latency even when sending takes longer than capture.
@@ -36,10 +41,13 @@ const MAX_FRAMES_IN_FLIGHT: usize = 3;
 /// the client asked for, which aren't held back by the in-flight limit.
 const QUEUE_CAPACITY: usize = MAX_FRAMES_IN_FLIGHT + 2;
 
+/// 32-pixel tiles that make a change a large one: a new window, not typing.
+const LARGE_CHANGE: usize = 72;
+
 /// Messages from the session and video sender to capture.
 pub(crate) enum Command {
-	/// Make the next frame a key frame.
-	Idr,
+	/// This frame could not be read back and was not sent. Make the next one a key frame.
+	Idr(u32),
 	/// The client lost the frames `first..=last`.
 	Invalidate(u32, u32),
 	/// A send slot is available, even if KWin has no further damage.
@@ -195,13 +203,15 @@ pub(super) fn run(
 
 	let encoding = Encoding {
 		copy: FrameCopy::new(&context, ctx.width, ctx.height)?,
+		hash: None,
+		known: Known::default(),
 		held: None,
 		capturing,
 		capture_pause: Duration::ZERO,
 		dirty: vec![0; ctx.width.div_ceil(32) as usize * ctx.height.div_ceil(32) as usize],
 		imports: HashMap::new(),
 		fps: ctx.fps,
-		width: ctx.width,
+		size: (ctx.width, ctx.height),
 		encoder,
 		context,
 		frames: frames_tx,
@@ -241,6 +251,9 @@ struct Picture {
 /// The capture thread's state: KWin's frames go in, submitted frames go to the send thread.
 struct Encoding {
 	copy: FrameCopy,
+	/// `None` before the first picture, or if it doesn't work.
+	hash: Option<TileHash>,
+	known: Known,
 	/// The newest picture, if it had to wait.
 	held: Option<Picture>,
 	capturing: Option<mpsc::Sender<()>>,
@@ -251,7 +264,7 @@ struct Encoding {
 	imports: HashMap<usize, DmaBufImage>,
 	encoder: StreamEncoder,
 	fps: u32,
-	width: u32,
+	size: (u32, u32),
 	context: VideoContext,
 	frames: mpsc::SyncSender<Submitted>,
 	/// Frames submitted but not sent yet.
@@ -291,7 +304,7 @@ fn allowance(dirty: &mut [u8], width: u32, damage: Option<&[[u32; 4]]>) -> Optio
 		}
 	}
 	let tiles = dirty.iter().map(|&v| v as usize).sum::<usize>();
-	if tiles < 72 {
+	if tiles < LARGE_CHANGE {
 		return Some(0);
 	}
 	dirty.fill(0);
@@ -321,7 +334,7 @@ impl Encoding {
 			arm_refresh,
 			refine,
 			burst,
-			budget: (self.encoder.current_bitrate() / 8 / self.fps) as usize,
+			budget: self.budget(),
 			base,
 			future,
 		};
@@ -338,6 +351,52 @@ impl Encoding {
 			let _ = self.stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 		} else {
 			tracing::warn!("{what}: {error}");
+		}
+	}
+
+	/// Bytes for a picture at the encoder's bitrate.
+	fn budget(&self) -> usize {
+		(self.encoder.current_bitrate() / 8 / self.fps) as usize
+	}
+
+	/// Predict the next picture from the one before `first`.
+	fn without(&mut self, first: u64) {
+		let survives = self.encoder.invalidate_reference_frames(first);
+		self.last_invalidation = Some((first, self.submitted_count));
+		self.known.back_to(first, survives);
+	}
+
+	/// Wait for the hashes of `image`, KWin's or ours, and look its tiles up. If the picture was `sent`,
+	/// it is on its way already.
+	fn look(&mut self, image: vk::Image, kwin: bool, sent: bool, captured_at: Instant) {
+		if sent && self.submitted_count == 1 {
+			// Only now, because it can take 20 ms.
+			match TileHash::new(&self.context, self.size.0, self.size.1) {
+				Ok(hash) => self.hash.insert(hash).start(image, kwin),
+				Err(e) => tracing::warn!("No tile hashes: {e}"),
+			}
+		}
+		let start = Instant::now();
+		match self.hash.as_mut().and_then(TileHash::finish) {
+			Some(Ok(tiles)) if sent => {
+				self.known.log.hashing.push(known::micros(start));
+				let input = self.telemetry.priority.borrow().received;
+				let asked = input.is_some_and(|at| captured_at < at + Duration::from_millis(500));
+				self.known.log.scrolled = self.telemetry.scrolled.load(Ordering::Relaxed);
+				self.known.picture(
+					self.submitted_count - 1,
+					captured_at,
+					Some((tiles, asked)),
+					self.budget(),
+				);
+			},
+			// With one picture unseen, nothing it knows would be true any more.
+			Some(Err(e)) => {
+				tracing::warn!("No more tile hashes: {e}");
+				self.hash = None;
+				self.known = Known::default();
+			},
+			_ => {},
 		}
 	}
 
@@ -368,8 +427,7 @@ impl Encoding {
 				.last_invalidation
 				.filter(|&(_, answer)| answer + 1 >= n)
 				.map_or(n - 1, |(f, _)| f);
-			self.encoder.invalidate_reference_frames(first);
-			self.last_invalidation = Some((first, n));
+			self.without(first);
 		}
 		admitted
 	}
@@ -416,15 +474,19 @@ impl Encoding {
 		picture: Picture,
 		burst: bool,
 		now: Instant,
-	) {
+	) -> bool {
 		match result {
 			Ok(future) => {
 				self.last_capture = Some(picture.captured_at);
 				self.turns.sent(now);
-				let credit = allowance(&mut self.dirty, self.width, picture.damage.as_deref());
+				let credit = allowance(&mut self.dirty, self.size.0, picture.damage.as_deref());
 				self.send(picture.captured_at, future, [true, false, burst], credit);
+				true
 			},
-			Err(e) => self.failed("Failed to encode a frame", e),
+			Err(e) => {
+				self.failed("Failed to encode a frame", e);
+				false
+			},
 		}
 	}
 
@@ -436,7 +498,12 @@ impl Encoding {
 			&& let Some(picture) = self.held.take()
 		{
 			let submitted = self.encoder.submit(Frame::image(self.copy.source()));
-			self.submitted(submitted, picture, burst, now);
+			let image = self.copy.image();
+			if let Some(hash) = &mut self.hash {
+				hash.start(image, false);
+			}
+			let sent = self.submitted(submitted, picture, burst, now);
+			self.look(image, false, sent, at);
 		}
 	}
 
@@ -449,7 +516,11 @@ impl Encoding {
 			return;
 		}
 		match self.encoder.repeat() {
-			Ok(future) => self.send(captured_at, future, [arm_refresh, refine, false], None),
+			Ok(future) => {
+				self.send(captured_at, future, [arm_refresh, refine, false], None);
+				self.known
+					.picture(self.submitted_count - 1, Instant::now(), None, self.budget());
+			},
 			Err(e) => {
 				if !arm_refresh {
 					self.telemetry.priority.send_modify(|p| p.finish_optional(false));
@@ -521,11 +592,17 @@ impl capture::Handler for Encoding {
 			},
 		};
 		let submitted = self.encoder.submit(Frame::external(image));
-		// KWin draws into the buffer again once it's back, so the encoder must be done reading it.
+		// On the card this follows right behind the encoder's read, so there is hardly anything to wait for.
+		let raw = image.image();
+		if let Some(hash) = &mut self.hash {
+			hash.start(raw, true);
+		}
+		// KWin draws into the buffer again once it's back, so both must be done reading it.
 		if let Err(e) = encoder::wait_released(&self.context, image) {
 			tracing::warn!("{e}");
 		}
-		self.submitted(submitted, picture, burst, now);
+		let sent = self.submitted(submitted, picture, burst, now);
+		self.look(raw, true, sent, buffer.captured_at);
 	}
 
 	fn buffer_removed(&mut self, key: usize) {
@@ -561,6 +638,7 @@ impl Encoding {
 				self.stale = true;
 				self.held = None; // It shows the screen from before the pause.
 				self.encoder.request_idr();
+				self.known.forget(); // The app may have lost its pictures, and losses aren't reported meanwhile.
 				return true; // KWin sends a whole picture when its stream resumes.
 			},
 			_ if self.paused => return true,
@@ -580,15 +658,15 @@ impl Encoding {
 				rate.report_path(rtt, queue, Instant::now());
 				self.telemetry.sync_rate(rate.snapshot());
 			},
-			Command::Idr => {
+			Command::Idr(id) => {
 				tracing::debug!("IDR frame requested");
 				self.encoder.request_idr();
+				self.known.back_to(u64::from(id) - 1, false);
 				self.owes_frame = true;
 			},
 			Command::Again(id) => {
 				if let Some(first) = drop_from(self.last_invalidation, u64::from(id) - 1) {
-					self.encoder.invalidate_reference_frames(first);
-					self.last_invalidation = Some((first, self.submitted_count));
+					self.without(first);
 					self.owes_frame = true;
 				}
 			},
@@ -609,8 +687,7 @@ impl Encoding {
 				self.telemetry.invalidations.fetch_add(1, Ordering::Relaxed);
 				// When no reference from before the loss is left, the encoder makes the next frame
 				// a key frame itself.
-				self.encoder.invalidate_reference_frames(first);
-				self.last_invalidation = Some((first, self.submitted_count));
+				self.without(first);
 				self.owes_frame = true;
 			},
 		}
@@ -697,7 +774,7 @@ fn run_sender(
 				last_sent = frame_number;
 				native.telemetry.priority.send_modify(|p| p.optional = 0);
 				static_refine.await_recovery(Instant::now());
-				let _ = commands.send(Command::Idr);
+				let _ = commands.send(Command::Idr(frame_number));
 				continue;
 			},
 		};
