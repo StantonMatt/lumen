@@ -32,6 +32,8 @@ const ALPN: &[u8] = b"lumen/1";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: u32 = 1;
 const IDLE: u32 = 5;
+/// Reason for a disconnect at the desktop, with close code 2. Older viewers retry unknown codes.
+pub const HOST_DISCONNECTED: &[u8] = b"disconnected by host";
 
 pub struct Identity {
 	pub certificate: CertificateDer<'static>,
@@ -282,6 +284,11 @@ impl Request {
 	pub fn busy(self, pairing: bool) {
 		self.connection
 			.close(BUSY.into(), if pairing { b"pairing" } else { b"busy" });
+	}
+
+	/// Tell a viewer that came back by itself that somebody at the desktop had disconnected it.
+	pub fn dismiss(self) {
+		self.connection.close(2u32.into(), HOST_DISCONNECTED);
 	}
 
 	/// A status request asks only whether the desktop is busy. Answer it and never admit it.

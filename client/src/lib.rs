@@ -60,6 +60,7 @@ const PAIRING: u32 = 11;
 const OFFLINE: u32 = 12;
 #[cfg(not(target_os = "android"))]
 const OFFER_EXPIRED: u32 = 14;
+const HOST_DISCONNECTED: u32 = 17;
 
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
 
@@ -623,6 +624,7 @@ fn close_reason(error: &ConnectionError) -> u32 {
 		ConnectionError::ApplicationClosed(close) => match close.error_code.into_inner() {
 			1 => BUSY,
 			4 => TAKEN_OVER,
+			2 if close.reason == lumen_protocol::HOST_DISCONNECTED => HOST_DISCONNECTED,
 			2 => DISPLAY,
 			3 => IDENTITY,
 			_ => LOST,
@@ -1036,11 +1038,16 @@ mod tests {
 	use pair::generate_identity;
 
 	#[test]
-	fn takeover_and_busy_are_distinct_on_desktop() {
-		for (code, expected) in [(1u32, BUSY), (4, 13)] {
+	fn desktop_close_reasons() {
+		for (code, message, expected) in [
+			(1u32, "", BUSY),
+			(2, "session ended", DISPLAY),
+			(2, "disconnected by host", HOST_DISCONNECTED),
+			(4, "", 13),
+		] {
 			let close = quinn::ApplicationClose {
 				error_code: code.into(),
-				reason: Bytes::new(),
+				reason: Bytes::from_static(message.as_bytes()),
 			};
 			assert_eq!(close_reason(&ConnectionError::ApplicationClosed(close)), expected);
 		}

@@ -911,6 +911,7 @@ func issue(_ reason: UInt32) -> (String, String) {
     case 3: ("In use by another device", "")
     case 13: ("Taken over by another device", "")
     case 14: ("In use", "")
+    case 17: ("Disconnected at the desktop", "")
     case 11: ("Pairing in progress", "Finish or cancel pairing in Lumen on the other device, then try again.")
     case 4: ("Desktop identity changed", "Pair again only if you expected this change.")
     case 5: ("Pairing declined", "")

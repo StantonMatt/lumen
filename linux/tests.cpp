@@ -199,14 +199,14 @@ static void sessionTest(Home &home)
     pending->send(7, 14); // Expired. No automatic retry.
     settle();
     CHECK(!pending && !confirmed && !QApplication::activeModalWidget());
-    for (int reason : {13, 3}) {
+    for (int reason : {13, 3, 17}) {
         int before = requests;
         activate();
         auto dialog = QApplication::activeModalWidget();
         CHECK(dialog && pending);
         dialog->findChildren<QPushButton *>().last()->click();
         settle();
-        int accepted = reason == 13 ? 1 : 2;
+        int accepted = reason == 13 ? 1 : reason == 3 ? 2 : 3;
         CHECK(confirmed == accepted && offers == accepted + 5);
         picture();
         if (reason == 3) {
@@ -219,7 +219,7 @@ static void sessionTest(Home &home)
         pending->send(7, reason);
         settle();
         CHECK(!pending && offers == accepted + 5 && confirmed == accepted);
-        CHECK(requests == before + (reason == 13 ? 0 : 2));
+        CHECK(requests == before + (reason == 3 ? 2 : 0));
         CHECK(home.isVisible() && !stream.isVisible());
         CHECK(QSettings().value("A/last").toString().startsWith(issue(reason)));
     }

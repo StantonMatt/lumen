@@ -12,6 +12,7 @@ mod native;
 mod notice;
 mod session;
 mod state;
+mod tray;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

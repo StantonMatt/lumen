@@ -97,7 +97,7 @@ for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops:
 }
 
 let endings: [(UInt32, Bool, Outcome.Kind)] = [(13, false, .inUse), (13, true, .inUse),
-                                              (3, true, .inUse), (2, true, .failed), (11, true, .failed)]
+                                              (3, true, .inUse), (2, true, .failed), (11, true, .failed), (17, true, .ended)]
 for (code, retry, expected) in endings {
     check(Outcome.disconnected(code, retrying: retry) == expected)
 }
