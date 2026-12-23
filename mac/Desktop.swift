@@ -191,7 +191,7 @@ struct Outcome: Codable, Equatable {
     enum Kind: Int, Codable { case you, failed, stopped, ended, inUse }
     static func disconnected(_ reason: UInt32, retrying: Bool) -> Kind {
         if reason == 3 || reason == 13 { return .inUse }
-        return retrying && ![4, 7, 8, 10].contains(reason) ? .failed : .ended
+        return retrying && ![4, 7, 8, 10, 17].contains(reason) ? .failed : .ended
     }
     var kind: Kind
     var at: Date

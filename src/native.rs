@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use lumen_protocol::{
-	Listener, Request, apps,
+	HOST_DISCONNECTED, Listener, Request, apps,
 	clipboard::wayland::{Order, Step, Streams, lend},
 	features,
 	media::{self, Feedback},
@@ -25,7 +25,7 @@ use crate::session::{
 	manager::{Activity, Desktop, SessionShutdownReason},
 	stream::{audio, video},
 };
-use crate::{ShutdownReason, capture, config::Config, follow, input::Injector};
+use crate::{ShutdownReason, capture, config::Config, follow, input::Injector, tray};
 
 /// Poll once: a full shared queue costs this packet, never queued video or capture time.
 /// With audio on, video leaves it a 1200-byte reserve, so this only happens when Quinn cannot send at all.
@@ -141,8 +141,10 @@ async fn sessions(
 	// Outlives a session, so windows stay while a lost viewer reconnects.
 	let mut windows: Option<(IpAddr, follow::Follow)> = None;
 	let mut windows_until = Instant::now();
+	// A viewer that was out of reach when somebody pressed Disconnect, and how many packets it had sent.
+	let mut unaware: Option<(Connection, u64, Instant)> = None;
 	loop {
-		let (request, checked) = match next.take() {
+		let (request, checked, name) = match next.take() {
 			Some(request) => request,
 			None => tokio::select! {
 				biased;
@@ -164,6 +166,14 @@ async fn sessions(
 			},
 		};
 		let ip = request.address().ip();
+		// It doesn't know unless more packets came since, because Quinn answers those with the close.
+		if let Some((old, heard, at)) = unaware.take_if(|(old, ..)| old.remote_address().ip() == ip)
+			&& old.stats().udp_rx.datagrams == heard
+			&& at.elapsed() < RETRIES
+		{
+			request.dismiss();
+			continue;
+		}
 		let node = request.node.clone();
 		let pin = request.peer_certificate().clone();
 		let connection = tokio::select! {
@@ -193,7 +203,9 @@ async fn sessions(
 		let mut video_handle = None;
 		let mut audio_handle = None;
 		let mut change = None;
+		let mut message: &[u8] = b"session ended";
 		let reason: u32 = {
+			let mut disconnect = std::pin::pin!(tray::show(name));
 			let stats = telemetry.clone();
 			let media = stream(
 				config,
@@ -226,6 +238,24 @@ async fn sessions(
 					},
 					_ = stop.wait_shutdown_triggered() => 2,
 					_ = connection.closed() => 0,
+					() = &mut disconnect => {
+						tracing::info!("Disconnected at the desktop");
+						// Does the viewer still answer? It ignores an empty packet, but acknowledges it.
+						let heard = connection.stats().udp_rx.datagrams;
+						let _ = try_send(&connection, vec![]);
+						let answer = async {
+							while connection.stats().udp_rx.datagrams == heard {
+								tokio::time::sleep(Duration::from_millis(5)).await;
+							}
+						};
+						let silent = tokio::time::timeout(Duration::from_secs(1), answer).await.is_err();
+						unaware = silent.then(|| (connection.clone(), heard, Instant::now()));
+						// If the close gets lost, the answer to this makes Quinn repeat it.
+						let _ = try_send(&connection, vec![]);
+						tokio::time::sleep(Duration::from_millis(5)).await;
+						message = HOST_DISCONNECTED;
+						2
+					},
 					// Keep this future across teardown if the old session ends mid-handshake.
 					replacement = &mut waiting => {
 						next = Some(replacement);
@@ -241,14 +271,12 @@ async fn sessions(
 				};
 			}
 		};
-		if matches!(
-			connection.close_reason(),
-			Some(quinn::ConnectionError::ApplicationClosed(_))
-		) {
+		let closed = connection.close_reason();
+		if message == HOST_DISCONNECTED || matches!(closed, Some(quinn::ConnectionError::ApplicationClosed(_))) {
 			windows = None;
 		}
 		windows_until = Instant::now() + follow::GRACE;
-		connection.close(reason.into(), b"session ended");
+		connection.close(reason.into(), message);
 		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
 		if let Some(video) = video_handle {
 			video.stop();
@@ -267,14 +295,19 @@ async fn sessions(
 	}
 }
 
-async fn verify(listener: &Listener, request: &Request) -> io::Result<()> {
+/// How long a viewer tries by itself: 10 s until it notices, 10 s of attempts, and 5 s for the last one.
+const RETRIES: Duration = Duration::from_secs(25);
+
+/// The device's name, or its address if Tailscale isn't asked.
+async fn verify(listener: &Listener, request: &Request) -> io::Result<String> {
 	if !request.node.is_empty() || (request.is_status() && !request.address().ip().is_loopback()) {
 		let peer = tailnet::identify(listener.local_addr()?.ip(), request.address(), "udp").await?;
 		if !request.node.is_empty() && peer.id != request.node {
 			return Err(ErrorKind::PermissionDenied.into());
 		}
+		return Ok(peer.name);
 	}
-	Ok(())
+	Ok(request.address().ip().to_string())
 }
 
 /// One lender serves all sessions, because the user's copy can still be out when the next one starts.
@@ -303,22 +336,22 @@ impl Lending {
 	}
 }
 
-/// The request and when its check began.
-async fn authorized(listener: &Listener, active: Option<IpAddr>, desktop: &Desktop) -> (Request, Instant) {
+/// The request, when its check began, and the device's name.
+async fn authorized(listener: &Listener, active: Option<IpAddr>, desktop: &Desktop) -> (Request, Instant, String) {
 	let mut offers = lumen_protocol::Offers::new();
 	loop {
 		let Ok(request) = listener.request().await else {
 			continue;
 		};
 		let checked = Instant::now();
-		if verify(listener, &request).await.is_ok() {
+		if let Ok(name) = verify(listener, &request).await {
 			let busy = desktop.activity().map(|a| a == Activity::Pairing);
 			// A viewer that asks for the state shows its list of desktops, and may connect next.
 			if request.is_status() && busy.is_none() {
 				crate::gpu::warm();
 			}
 			if let Some(request) = request.resolve(active.filter(|_| busy == Some(false)), busy, &mut offers) {
-				return (request, checked);
+				return (request, checked, name);
 			}
 		}
 	}

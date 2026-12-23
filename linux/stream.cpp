@@ -142,7 +142,7 @@ void Stream::finish(int reason, bool quit)
         if (!reason && !dropped.isValid()) {
             summary = "Disconnected by you" + when + span;
             if (drops) summary += QString("   ·   %1 drop%2 recovered").arg(drops).arg(drops == 1 ? "" : "s");
-        } else if (reason == 3 || reason == 13) {
+        } else if (reason == 3 || reason == 13 || reason == 17) {
             summary = issue(reason) + when + span;
         } else if (lost || !reason) {
             summary = "Connection lost" + when + "after " + span

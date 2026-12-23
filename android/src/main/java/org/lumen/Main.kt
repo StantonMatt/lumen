@@ -939,6 +939,7 @@ class Main : Activity() {
         14 -> "Video unavailable" to "The HEVC decoder stopped or couldn’t start."
         15 -> "Secure storage unavailable" to "Unlock your phone and try again."
         16 -> "Unsupported device" to "Streaming requires a hardware HEVC decoder for this desktop resolution."
+        17 -> "Disconnected at the desktop" to "You can connect again."
         else -> "Desktop unreachable" to "Check the name and that both devices are connected to Tailscale."
     }
 

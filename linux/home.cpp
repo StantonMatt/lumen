@@ -16,6 +16,7 @@ QString issue(int code)
     case 3: return "In use by another device";
     case 13: return "Taken over by another device";
     case 14: return "In use   ·   Timed out";
+    case 17: return "Disconnected at the desktop";
     case 4: return "Desktop identity changed";
     case 5: return "Pairing declined";
     case 6: return "Pairing expired";

@@ -110,6 +110,10 @@ SSH approval are unavailable for these requests. Lumen checks both pins for each
 session. One viewer can stream at a time. A different viewer sees Busy and
 must explicitly confirm a takeover if its client offers one.
 
+While a viewer is connected, Lumen’s icon in the system tray shows its name.
+**Disconnect** in the icon’s menu ends the session, and the viewer may connect
+again. To keep a device out, use `lumen unpair`.
+
 Protect the keys in `~/.local/state/lumen/native/`. `lumen paired` lists the
 paired viewers with their stable Tailscale node IDs and when they were paired.
 On the running host, use `lumen unpair NODE` to revoke one of them and end its
