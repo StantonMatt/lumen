@@ -426,6 +426,7 @@ async fn log_rates(connection: &Connection, t: &video::NativeTelemetry) {
 fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Duration) {
 	let seconds = elapsed.as_secs_f64().max(0.001);
 	let [cap, coal, enc, sent, idr, inv, timeouts, _] = t.counts();
+	let [missed, rescued, refused, stale] = [0, 1, 2, 3].map(|i| t.missed[i].load(Ordering::Relaxed));
 	let stats = connection.stats();
 	let path = stats.path;
 	let avg = (stats.udp_tx.bytes as f64 * 0.008 / seconds).round() as u64;
@@ -433,7 +434,7 @@ fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Dur
 	tracing::info!(
 		"Native session summary: duration_s={seconds:.1} cap={cap} enc={enc} sent={sent} coal={coal} idr={idr} \
          inv={inv} timeouts={timeouts} avg_sent_kbps={avg} peak_target_kbps={peak} rtt_ms={} min_rtt_ms={} \
-         lost_pkts={} sent_pkts={} cong={}",
+         lost_pkts={} sent_pkts={} cong={} missed={missed} rescued={rescued} refused={refused} stale={stale}",
 		path.rtt.as_millis(),
 		path.min_rtt.as_millis(),
 		path.lost_packets,

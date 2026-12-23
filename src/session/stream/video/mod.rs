@@ -76,6 +76,8 @@ pub(crate) struct NativeTelemetry {
 	priority: tokio::sync::watch::Sender<Priority>,
 	pub captured: AtomicU64,
 	pub coalesced: AtomicU64,
+	/// Buffers of KWin that never arrived, indexed by `capture::Missed`.
+	pub missed: [AtomicU64; 4],
 	pub encoded: AtomicU64,
 	pub sent: AtomicU64,
 	pub keyframes: AtomicU64,
