@@ -1,13 +1,35 @@
 #include "stream.h"
+#include <linux/rtnetlink.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
-Link::Link(const Pairing &device, Handler callback) : handler(std::move(callback)), queue(new QObject)
+Link::Link(const Pairing &device, bool takeover, Handler callback) : handler(std::move(callback)), queue(new QObject)
 {
     queue->moveToThread(&worker);
     connect(&worker, &QThread::finished, queue, &QObject::deleteLater);
     worker.start();
+    if (takeover) {
+        int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
+        sockaddr_nl addr{};
+        addr.nl_family = AF_NETLINK;
+        addr.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+        if (fd < 0 || bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr))) {
+            if (fd >= 0) close(fd);
+            post(7, 1);
+            return;
+        }
+        network = new QSocketNotifier(fd, QSocketNotifier::Read, this);
+        connect(network, &QObject::destroyed, [fd] { close(fd); });
+        connect(network, &QSocketNotifier::activated, this, [this] {
+            network->setEnabled(false);
+            ended = true;
+            post(7, 0);
+        });
+    }
+    auto begin = takeover ? lumen_offer : lumen_start;
     if (!device.credentials.isEmpty())
-        handle = lumen_start(device.token.toUtf8(), reinterpret_cast<const uint8_t *>(device.credentials.constData()),
-                             device.credentials.size(), receive, this);
+        handle = begin(device.token.toUtf8(), reinterpret_cast<const uint8_t *>(device.credentials.constData()),
+                       device.credentials.size(), receive, this);
     if (!handle) post(7, 2);
 }
 
@@ -21,6 +43,10 @@ Link::~Link()
 
 bool Link::send(int kind, int a, int b, int c, const QByteArray &data)
 {
+    if (kind == 10) {
+        char byte;
+        if (!network || recv(network->socket(), &byte, 1, MSG_PEEK) >= 0 || errno != EAGAIN) return false;
+    }
     return !ended && handle && lumen_send(handle, kind, a, b, c,
         reinterpret_cast<const uint8_t *>(data.constData()), data.size()) == 0;
 }
@@ -34,6 +60,7 @@ void Link::post(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AVFrame
 {
     QMetaObject::invokeMethod(this, [this, fn = handler, kind, seq, data, image] {
         if (ended && kind != 7) return;
+        if (kind == 3) delete std::exchange(network, nullptr);
         if (kind == 4) {
             --inFlight;
             send(8, int(seq), !image);

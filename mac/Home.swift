@@ -1,5 +1,13 @@
 import AppKit
 
+extension NSColor {
+    static let inUse = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 1, green: 209/255, blue: 115/255, alpha: 1)
+            : NSColor(srgbRed: 114/255, green: 67/255, blue: 0, alpha: 1)
+    }
+}
+
 /// One desktop on Home, as the controller describes it.
 struct Row {
     enum Mark { case dot, ring, clock, dash, spin }
@@ -277,7 +285,7 @@ final class Home: Flipped {
         case .dash: symbol("minus", row.tint, size: 9)
         }
         lines.append(text([(row.status, .systemFont(ofSize: 12), row.tone),
-                           (row.detail.isEmpty ? "" : " · " + row.detail, .systemFont(ofSize: 12), .secondaryLabelColor)]))
+                           (row.detail.isEmpty ? "" : " · " + row.detail, .systemFont(ofSize: 12), row.tone == .inUse ? .inUse : .secondaryLabelColor)]))
         if let hint = row.hint { lines.append(text([(hint, .systemFont(ofSize: 12), .secondaryLabelColor)])) }
         var icon: NSView?
         if let last = row.last {
@@ -286,9 +294,10 @@ final class Home: Flipped {
             case .failed: ("exclamationmark.triangle.fill", .systemRed)
             case .stopped: ("exclamationmark.triangle.fill", .systemOrange)
             case .ended: ("xmark.circle.fill", .systemRed)
+            case .inUse: ("circle.fill", .inUse)
             }
             icon = symbol(name, tint, size: 10)
-            lines.append(text([(last.title, .systemFont(ofSize: 12, weight: .semibold), last.kind == .you ? .secondaryLabelColor : tint),
+            lines.append(text([(last.title, .systemFont(ofSize: 12, weight: last.kind == .inUse ? .regular : .semibold), tint),
                                (last.detail(), .systemFont(ofSize: 12), .secondaryLabelColor)]))
         }
         let heights = lines.map { $0 === lines[0] ? 18.0 : 16.0 }

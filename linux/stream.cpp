@@ -9,7 +9,7 @@
 
 Stream::Stream(Home &home) : home(home)
 {
-    home.start = [this](const Pairing &pairing) { begin(pairing); };
+    home.start = [this](Pairing pairing, bool takeover) { begin(std::move(pairing), takeover); };
     home.cancel = [this] { finish(); };
     setMinimumSize(480, 300);
     resize(settings.value("size", QSize(1280, 750)).toSize());
@@ -77,7 +77,7 @@ Stream::Stream(Home &home) : home(home)
     connect(&grace, &QTimer::timeout, this, &Stream::overlay);
     connect(&tick, &QTimer::timeout, this, &Stream::overlay);
     connect(&deadline, &QTimer::timeout, this, [this] { finish(failure); });
-    connect(&retry, &QTimer::timeout, this, &Stream::attempt);
+    connect(&retry, &QTimer::timeout, this, [this] { attempt(); });
     connect(&hideToast, &QTimer::timeout, toast, &QWidget::hide);
     connect(&hideMenu, &QTimer::timeout, this, [this] {
         if (isFullScreen() && !menu->isVisible()) {
@@ -91,18 +91,18 @@ Stream::Stream(Home &home) : home(home)
 
 Stream::~Stream() { stop(); }
 
-void Stream::begin(Pairing pairing)
+void Stream::begin(Pairing pairing, bool takeover)
 {
     device = std::move(pairing);
     drops = attempts = 0;
     setWindowTitle(device.token.section('/', 0, 0));
-    attempt();
+    attempt(takeover);
 }
 
-void Stream::attempt()
+void Stream::attempt(bool takeover)
 {
     ++attempts;
-    link = std::make_unique<Link>(device, [this](auto kind, auto seq, auto data, auto image) {
+    link = std::make_unique<Link>(device, takeover, [this](auto kind, auto seq, auto data, auto image) {
         receive(kind, seq, data, image);
     });
     if (shade->isVisible()) overlay();
@@ -133,7 +133,7 @@ static QString duration(qint64 seconds)
 
 void Stream::finish(int reason, bool quit)
 {
-    const bool lost = dropped.isValid() && (reason == 1 || reason == 2 || reason == 3 || reason == 11);
+    const bool lost = dropped.isValid() && (reason == 1 || reason == 2 || reason == 11);
     if (started.isValid()) {
         const auto end = dropped.isValid() ? dropped : QDateTime::currentDateTime();
         const QString when = "   ·   %1   ·   ";
@@ -142,6 +142,8 @@ void Stream::finish(int reason, bool quit)
         if (!reason && !dropped.isValid()) {
             summary = "Disconnected by you" + when + span;
             if (drops) summary += QString("   ·   %1 drop%2 recovered").arg(drops).arg(drops == 1 ? "" : "s");
+        } else if (reason == 3 || reason == 13) {
+            summary = issue(reason) + when + span;
         } else if (lost || !reason) {
             summary = "Connection lost" + when + "after " + span
                     + (reason ? "   ·   reconnect failed   ·   " + issue(reason) : "   ·   stopped by you");
@@ -149,7 +151,7 @@ void Stream::finish(int reason, bool quit)
             summary = "Ended   ·   " + (reason == 4 ? "pairing removed or changed" : issue(reason)) + when + span;
         }
         home.outcome(summary, end, lost);
-        if (reason != 4) reason = 0;
+        if (reason != 4 && reason != 3 && reason != 13) reason = 0;
         if (!isFullScreen() && !isMaximized()) settings.setValue("size", size());
         settings.setValue("full", isFullScreen());
     }
@@ -174,6 +176,7 @@ void Stream::closeEvent(QCloseEvent *e)
 
 void Stream::sleep(bool preparing)
 {
+    if (preparing && link && link->offering()) return finish();
     if (!started.isValid() || suspended == preparing) return;
     suspended = preparing;
     if (preparing) {
@@ -293,6 +296,19 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
     case 8: disable(int(seq)); break;
     case 9: cursor(data); break;
     case 13: if (input) quality(seq); break;
+    case 15: {
+        if (data.size() != 32) return finish(2);
+        auto dialog = home.question("Disconnect the other viewer?",
+            "Taking over " + windowTitle() + " will end its current stream immediately. Both devices stay paired.",
+            "Keep Waiting", "Disconnect and Take Over");
+        connect(link.get(), &QObject::destroyed, dialog, &QObject::deleteLater);
+        connect(dialog, &QDialog::finished, link.get(), [this, data](int result) {
+            if (result == QDialog::Accepted) link->send(10, 0, 0, 0, data);
+            else finish();
+        });
+        dialog->open();
+        break;
+    }
     }
 }
 

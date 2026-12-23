@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QElapsedTimer>
 #include <QMenu>
+#include <QSocketNotifier>
 #include <QThread>
 #include <QToolButton>
 
@@ -15,8 +16,9 @@
 class Link : public QObject {
 public:
     using Handler = std::function<void(int, uint32_t, QByteArray, std::shared_ptr<AVFrame>)>;
-    Link(const Pairing &device, Handler callback);
+    Link(const Pairing &device, bool takeover, Handler callback);
     ~Link() override;
+    bool offering() const { return network != nullptr; }
     bool send(int kind, int a = 0, int b = 0, int c = 0, const QByteArray &data = {});
     void sound();
     std::unique_ptr<Audio> audio;
@@ -25,6 +27,7 @@ private:
     void post(int kind, uint32_t seq, QByteArray data = {}, std::shared_ptr<AVFrame> image = {});
     Handler handler;
     void *handle = nullptr;
+    QSocketNotifier *network = nullptr;
     QThread worker;
     QObject *queue;
     std::unique_ptr<Decoder> decoder;
@@ -44,8 +47,8 @@ protected:
 private slots:
     void sleep(bool preparing);
 private:
-    void begin(Pairing device);
-    void attempt();
+    void begin(Pairing device, bool takeover);
+    void attempt(bool takeover = false);
     void stop();
     void finish(int reason = 0, bool quit = false);
     void receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AVFrame> frame);

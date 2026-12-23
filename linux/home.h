@@ -61,12 +61,13 @@ class Home : public QWidget {
 public:
     Home();
     ~Home() override;
-    std::function<void(Pairing)> start;
+    std::function<void(Pairing, bool)> start;
     std::function<void()> cancel;
     void open();
     void finished(int reason = 0);
     void connected(const QSize &size);
     void outcome(QString summary, QDateTime end, bool lost);
+    QDialog *question(QString title, QString message, QString cancel, QString action);
 protected:
     void closeEvent(QCloseEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
@@ -77,7 +78,7 @@ private:
     void inspect(const Pairing &device);
     void render();
     void activate(QString id);
-    void connectTo(QString id);
+    void connectTo(QString id, bool takeover = false);
     void pair(const QString &id);
     void menu(const QString &id, QPoint position);
     void forget(const QString &id);

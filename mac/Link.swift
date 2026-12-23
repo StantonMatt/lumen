@@ -12,6 +12,7 @@ final class Link {
     }
 
     enum Event {
+        case offer(Data)
         case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32), frame(UInt32, VideoFrame?)
         case submissionFailed, clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32), status(UInt32, Candidate?), quality(UInt32)
     }
@@ -33,7 +34,7 @@ final class Link {
     private let stats = OSAllocatedUnfairLock(initialState: VideoStats())
     private let receive: (Link, Event) -> Void
 
-    init?(_ request: Request, vault: Vault = Keychain(), receive: @escaping (Link, Event) -> Void) {
+    init?(_ request: Request, vault: Vault = Keychain(), takeover: Bool = false, receive: @escaping (Link, Event) -> Void) {
         self.vault = vault
         self.receive = receive
         self.request = request
@@ -47,7 +48,7 @@ final class Link {
             credentials = desktop.credentials
         }
         guard credentials?.isEmpty != true else { return nil }
-        let start = if case .check = request { lumen_check } else { lumen_start }
+        let start = if case .check = request { lumen_check } else { takeover ? lumen_offer : lumen_start }
         handle = (credentials ?? Data()).withUnsafeBytes { bytes in
             let pointer = bytes.isEmpty ? nil : bytes.bindMemory(to: UInt8.self).baseAddress
             return start(address, pointer, bytes.count, { raw, kind, seq, data, count in
@@ -132,6 +133,7 @@ final class Link {
             post(.committing)
         case 12: post(.status(seq, Candidate(String(decoding: bytes, as: UTF8.self))))
         case 13: post(.quality(seq))
+        case 15: post(.offer(Data(bytes)))
         default: return -1
         }
         return 0
