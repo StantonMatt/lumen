@@ -32,6 +32,9 @@ const QUANTILE: f64 = 0.9995;
 const COPY_QUANTILE: f64 = 0.99;
 /// Concealment waits for a late packet until the delay is this far past the target.
 const WAIT_S: f64 = 0.03;
+/// The source itself paused if this long after the first packet behind the timeline still none came at
+/// or after it. At the end of a stall of the network the newer ones follow within milliseconds.
+const PAUSE_S: f64 = 0.02;
 /// Arrival-to-playout telemetry in 1 ms bins.
 const BINS: usize = 512;
 
@@ -135,6 +138,9 @@ pub struct Playout {
 	dry: bool,
 	/// The last frame was concealed, so dropping packets now adds no discontinuity.
 	concealing: bool,
+	/// When the first packet behind the timeline came, while none has at or after it, and the lateness
+	/// known before.
+	behind: Option<(f64, Jitter)>,
 	/// Interleaved stereo with one frame of history before `pos`.
 	pcm: Vec<f32>,
 	pos: f64,
@@ -159,6 +165,7 @@ impl Playout {
 			playing: false,
 			dry: false,
 			concealing: true,
+			behind: None,
 			pcm,
 			pos: 1.0,
 			lossy_until: f64::MIN,
@@ -268,20 +275,29 @@ impl Playout {
 		}
 		self.concealing |= paused;
 		self.stats.last = now;
-		let late = self.stats.late;
+		let (late, known) = (self.stats.late, self.jitter);
 		for packet in queue {
 			self.push(packet, now);
 		}
 		// Originals came in only behind the timeline that ran on while dry: the source paused and
 		// resumed in sequence, so restart from what arrives next instead of discarding it as late.
-		if self.dry && self.stats.late > late && !self.buffered() {
-			self.stats.resyncs += 1;
-			self.flush(self.next);
+		// A stall can end that way for a moment too. Restarting then would measure the delay from a late
+		// packet and hold it that much too high. Until that is clear, the late ones don't count.
+		if !self.dry || self.buffered() {
+			self.behind = None;
+		} else if self.stats.late > late {
+			let (since, known) = *self.behind.get_or_insert((now, known));
+			if now - since > PAUSE_S {
+				self.stats.resyncs += 1;
+				self.jitter = known;
+				self.flush(self.next);
+			}
 		}
+		let lateness = self.behind.as_ref().map_or(&self.jitter, |(_, known)| known);
 		// A packet is in time if it arrives by the render before its frame starts: cover nearly all
 		// lateness plus one block and, while losses occur, the lateness of the copy that follows.
-		let jitter = self.jitter.quantile(QUANTILE);
-		let copy = self.jitter.quantile(COPY_QUANTILE) + f64::from(self.copy_distance) * PACKET_S;
+		let jitter = lateness.quantile(QUANTILE);
+		let copy = lateness.quantile(COPY_QUANTILE) + f64::from(self.copy_distance) * PACKET_S;
 		let need = jitter.max(if now < self.lossy_until { copy } else { 0.0 });
 		let start = if self.jitter.samples < 50.0 { START_TARGET } else { 0.0 };
 		let target = (need + left.len() as f64 / RATE + MARGIN).clamp(start, MAX_TARGET);
@@ -392,6 +408,7 @@ fn cubic(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
 }
 
 /// Arrival lateness relative to the fastest recent packet, as an exponentially forgotten histogram.
+#[derive(Clone, Copy)]
 struct Jitter {
 	/// The newest sequence number and its index since the start.
 	last: Option<(u16, i64)>,
@@ -577,15 +594,44 @@ mod tests {
 	}
 
 	#[test]
-	fn a_source_pause_restarts_rather_than_concealing_what_follows() {
-		// The sender stops for 200 ms and resumes in sequence, with no burst to catch up. Copies
-		// repair the very first packet and, after the restart, the two frames before it.
-		let delay = |n| (n > 0).then_some(if n < 300 { 0.02 } else { 0.22 });
-		let (playout, _) = run(&packets(0, 1500, true), RATE, delay);
+	fn a_stall_that_ends_in_portions_leaves_the_delay_on_target() {
+		// Packets are held up for 205 ms and then come in three output blocks, all of the first two too
+		// late to play. The second alone would do for a restart, 80 ms behind the packets in the third.
+		let delay = |n| {
+			let end = [3.205, 3.216, 3.227][usize::from(n > 304) + usize::from(n > 311)];
+			Some(if (300..321).contains(&n) {
+				end - n as f64 * PACKET_S
+			} else {
+				0.02
+			})
+		};
+		let (playout, _) = run(&packets(0, 500, true), RATE, delay);
 		let s = &playout.stats;
-		let counts = [s.resyncs, s.underruns, s.late, s.repaired, s.errors];
-		assert_eq!(counts, [1, 1, 1, 3, 0], "{}", s.summary());
-		assert!(s.played == s.received && s.concealed < 20, "{}", s.summary());
+		assert_eq!((s.resyncs, s.underruns, s.errors), (0, 1, 0), "{}", s.summary());
+		assert!(playout.delay(s.last) < s.target + 0.02, "{}", s.summary());
+	}
+
+	#[test]
+	fn a_source_pause_restarts_rather_than_concealing_what_follows() {
+		// The sender stops for a while and resumes in sequence, with no burst to catch up. The restart
+		// waits a moment for newer packets. What the late ones were late by must not stay in the delay.
+		for pause in [0.05, 0.06, 0.07, 0.1, 0.2] {
+			let delay = |n| Some(0.02 + if n < 1000 { 0.0 } else { pause });
+			let (playout, _) = run(&packets(0, 1500, true), RATE, delay);
+			let s = &playout.stats;
+			assert_eq!(
+				(s.resyncs, s.underruns, s.errors),
+				(1, 1, 0),
+				"{pause}: {}",
+				s.summary()
+			);
+			assert!(
+				s.late < 5 && s.concealed as f64 * PACKET_S < pause + 0.05,
+				"{pause}: {}",
+				s.summary()
+			);
+			assert!(playout.delay(s.last) < 0.04, "{pause}: {}", s.summary());
+		}
 	}
 
 	#[test]
