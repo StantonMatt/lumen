@@ -5,8 +5,10 @@
 use std::collections::HashMap;
 use std::io::{self, Error, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::task::Poll;
+use std::time::{Duration, Instant, SystemTime};
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls::{
@@ -14,6 +16,7 @@ use quinn::rustls::{
 	pki_types::{CertificateDer, PrivateKeyDer},
 };
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, ServerConfig, TransportConfig};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 pub mod audio;
@@ -114,7 +117,14 @@ fn endpoint(local: SocketAddr) -> io::Result<Endpoint> {
 pub struct Listener {
 	endpoint: Endpoint,
 	peers: HashMap<IpAddr, (CertificateDer<'static>, Arc<ServerConfig>, String)>,
+	arriving: Mutex<Vec<Arrival>>,
 }
+
+type Arrival = (
+	IpAddr,
+	Instant,
+	Pin<Box<dyn Future<Output = io::Result<Request>> + Send>>,
+);
 
 impl Listener {
 	pub fn bind(
@@ -127,6 +137,7 @@ impl Listener {
 		let mut listener = Self {
 			endpoint: endpoint(local)?,
 			peers: HashMap::new(),
+			arriving: Mutex::default(),
 		};
 		listener.set_pins(identity, pin.into().map(|p| (peer, p, String::new())))?;
 		Ok(listener)
@@ -144,6 +155,7 @@ impl Listener {
 		while let std::task::Poll::Ready(Some(stale)) = std::pin::pin!(self.endpoint.accept()).poll(&mut cx) {
 			stale.ignore();
 		}
+		self.arriving.get_mut().clear();
 		self.peers.clear();
 		for (peer, leaf, node) in pins {
 			check_path(self.local_addr()?.ip(), peer)?;
@@ -167,35 +179,69 @@ impl Listener {
 	}
 
 	/// Authenticate one attempt. The caller still owns the desktop and decides admission.
+	/// Each device has one attempt under way, so a silent device holds up only itself.
 	pub async fn request(&self) -> io::Result<Request> {
-		let incoming = self.endpoint.accept().await.ok_or(ErrorKind::NotConnected)?;
-		let Some((pin, config, node)) = self.peers.get(&incoming.remote_address().ip()) else {
-			incoming.ignore();
-			return Err(ErrorKind::PermissionDenied.into());
-		};
-		timeout(SETUP_TIMEOUT, async {
-			let connection = incoming.accept_with(config.clone())?.await?;
-			check_leaf(&connection, pin)?;
-			let message = receive(&connection, 33).await?;
-			if !(matches!(message.as_slice(), b"open" | b"status" | b"offer")
-				|| message.len() == 33 && message[0] == b'T')
-			{
-				return Err(ErrorKind::InvalidData.into());
+		let mut arriving = self.arriving.lock().await;
+		loop {
+			let done = std::future::poll_fn(|cx| {
+				for (i, (.., attempt)) in arriving.iter_mut().enumerate() {
+					if let Poll::Ready(result) = attempt.as_mut().poll(cx) {
+						return Poll::Ready((i, result));
+					}
+				}
+				Poll::Pending
+			});
+			let incoming = tokio::select! {
+				biased;
+				(i, result) = done => {
+					drop(arriving.remove(i));
+					return result;
+				},
+				incoming = self.endpoint.accept() => incoming.ok_or(ErrorKind::NotConnected)?,
+			};
+			let ip = incoming.remote_address().ip();
+			let Some(peer) = self.peers.get(&ip) else {
+				incoming.ignore();
+				return Err(ErrorKind::PermissionDenied.into());
+			};
+			if let Some(i) = arriving.iter().position(|a| a.0 == ip) {
+				// A flood must not cost a handshake each. A real viewer sends its first packet again.
+				if arriving[i].1.elapsed() < Duration::from_millis(500) {
+					incoming.ignore();
+					continue;
+				}
+				drop(arriving.remove(i));
 			}
-			Ok(Request {
-				connection,
-				pin: pin.clone(),
-				node: node.clone(),
-				message,
-			})
-		})
-		.await?
+			arriving.push((ip, Instant::now(), Box::pin(handshake(incoming, peer.clone()))));
+		}
 	}
 
 	/// Stop new handshakes and close existing connections for this peer.
 	pub fn revoke(self) {
 		self.endpoint.close(3u32.into(), b"revoked");
 	}
+}
+
+async fn handshake(
+	incoming: quinn::Incoming,
+	(pin, config, node): (CertificateDer<'static>, Arc<ServerConfig>, String),
+) -> io::Result<Request> {
+	timeout(SETUP_TIMEOUT, async {
+		let connection = incoming.accept_with(config)?.await?;
+		check_leaf(&connection, &pin)?;
+		let message = receive(&connection, 33).await?;
+		if !(matches!(message.as_slice(), b"open" | b"status" | b"offer") || message.len() == 33 && message[0] == b'T')
+		{
+			return Err(ErrorKind::InvalidData.into());
+		}
+		Ok(Request {
+			connection,
+			pin,
+			node,
+			message,
+		})
+	})
+	.await?
 }
 
 pub type Offers = HashMap<IpAddr, (SystemTime, [u8; 32])>;
@@ -480,6 +526,46 @@ mod handoff {
 			confirm(&fresh)
 		);
 		assert_eq!(denied.unwrap_err().kind(), ErrorKind::ResourceBusy);
+	}
+
+	#[tokio::test]
+	async fn a_silent_device_holds_up_only_itself() {
+		let id = || generate_identity().unwrap();
+		let (host, a, b) = (id(), id(), id());
+		let (first, second) = (IpAddr::from([127, 0, 0, 1]), IpAddr::from([127, 0, 0, 2]));
+		let mut listener = Listener::bind((first, 0).into(), &host, first, None).unwrap();
+		let addr = listener.local_addr().unwrap();
+		let grant = |ip, client: &Identity, name: &str| (ip, client.certificate.clone(), name.to_string());
+		listener
+			.set_pins(&host, [grant(first, &a, "A"), grant(second, &b, "B")])
+			.unwrap();
+		// Only the first packet of an attempt by B arrives.
+		let silent = async || {
+			let relay = tokio::net::UdpSocket::bind((second, 0)).await.unwrap();
+			let mut packet = [0; 2048];
+			let size = tokio::select! {
+				size = relay.recv(&mut packet) => size.unwrap(),
+				_ = dial(second, &b, relay.local_addr().unwrap(), &host.certificate, b"open") => unreachable!(),
+			};
+			relay.send_to(&packet[..size], addr).await.unwrap();
+		};
+		silent().await;
+		assert!(timeout(Duration::from_millis(600), listener.request()).await.is_err());
+		assert_eq!(listener.arriving.get_mut().len(), 1);
+		for (ip, client, name) in [(first, &a, "A"), (second, &b, "B")] {
+			let (request, _) = timeout(Duration::from_secs(1), async {
+				tokio::join!(listener.request(), dial(ip, client, addr, &host.certificate, b"open"))
+			})
+			.await
+			.unwrap();
+			assert_eq!(request.unwrap().node, name);
+		}
+		// A changed grant forgets attempts made under the old one.
+		silent().await;
+		assert!(timeout(Duration::from_millis(600), listener.request()).await.is_err());
+		assert_eq!(listener.arriving.get_mut().len(), 1);
+		listener.set_pins(&host, [grant(first, &a, "A")]).unwrap();
+		assert!(listener.arriving.get_mut().is_empty());
 	}
 
 	#[tokio::test]
