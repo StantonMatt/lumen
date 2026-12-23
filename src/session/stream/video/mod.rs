@@ -64,6 +64,11 @@ impl VideoStreamHandle {
 		let _ = self.0.send(Command::Path(rtt, forward_queue, fec));
 	}
 
+	/// Stop capturing and encoding, or start again with a new picture.
+	pub fn pause(&self, paused: bool) {
+		let _ = self.0.send(Command::Pause(paused));
+	}
+
 	/// End the stream.
 	pub fn stop(&self) {
 		let _ = self.0.send(Command::Stop);

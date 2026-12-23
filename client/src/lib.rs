@@ -128,6 +128,8 @@ struct Controls {
 	decoded: mpsc::Sender<(u32, bool)>,
 	/// Never full, or the list could stay open behind a closed app.
 	apps: mpsc::UnboundedSender<(u8, u16)>,
+	paused: std::sync::atomic::AtomicBool,
+	pauses: tokio::sync::Notify,
 }
 
 pub struct Session {
@@ -447,11 +449,15 @@ pub unsafe extern "C" fn lumen_send(
 		| (3, 58, 0 | 1, 1)
 		| (3, 0..=65535, 0, 2..=18)
 		| (4, -32768..=32767, -32768..=32767, _)
-		| (5, 0, 0, 0)
+		| (5, 0..=2, 0, 0)
 		| (6, 30 | 44..=47, 0, 0)
 		| (6, 44 | 47, 1, 0) => {
 			let seq = tx.seq.fetch_add(1, Ordering::Relaxed);
 			// A faster motion datagram must wait for preceding clicks and scrolls on the stream.
+			if kind == 5 && a != 0 {
+				tx.paused.store(a == i32::from(media::PAUSE), Ordering::Relaxed);
+				tx.pauses.notify_one();
+			}
 			if matches!(kind, 2 | 4 | 5) {
 				tx.required.store(seq, Ordering::Relaxed);
 			}
@@ -730,8 +736,11 @@ async fn stream(
 		decoded,
 		clipboard,
 		apps: list,
+		paused: false.into(),
+		pauses: Default::default(),
 	});
-	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[]);
+	let Controls { paused, pauses, .. } = commands.get().unwrap();
+	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[flags]);
 	let stopped = input.stopped();
 	#[cfg(all(target_os = "linux", feature = "wayland"))]
 	let (paste, requests) = mpsc::channel(1);
@@ -816,6 +825,9 @@ async fn stream(
 	let quality = async {
 		loop {
 			sleep(Duration::from_secs(1)).await;
+			if paused.load(Ordering::Relaxed) {
+				continue;
+			}
 			let _ = timeout(
 				Duration::from_millis(1),
 				conn.send_datagram_wait(Bytes::from_static(&[QUALITY])),
@@ -826,7 +838,7 @@ async fn stream(
 	select! {
 		biased;
 		_ = conn.closed() => Ok(()),
-		() = silence(conn, sink), if cfg!(target_os = "android") => unreachable!(),
+		() = silence(conn, sink, paused), if cfg!(target_os = "android") => unreachable!(),
 		_ = stopped => Ok(()),
 		result = keys => result,
 		_ = pointer => Ok(()),
@@ -838,7 +850,7 @@ async fn stream(
 			}
 			std::future::pending::<()>().await
 		} => unreachable!(),
-		result = play(receiver, feedback, flags, sink, output, packets) => result,
+		result = play(receiver, feedback, pauses, flags, sink, output, packets) => result,
 		() = quality => unreachable!(),
 		() = open_apps(conn, flags, taps, sink) => unreachable!(),
 	}
@@ -897,12 +909,12 @@ async fn show_apps(
 
 /// Report event 17 when nothing arrives for half a second, and when packets return. A still picture
 /// can be silent too, so ask for an acknowledgement first. Hosts ignore the empty datagram.
-async fn silence(conn: &Connection, sink: &Sink) {
+async fn silence(conn: &Connection, sink: &Sink, paused: &std::sync::atomic::AtomicBool) {
 	let (mut seen, mut last, mut silent) = (0, Instant::now(), false);
 	loop {
 		sleep(Duration::from_millis(100)).await;
 		let received = conn.stats().udp_rx.datagrams;
-		if received != seen {
+		if received != seen || paused.load(Ordering::Relaxed) {
 			(seen, last) = (received, Instant::now());
 		} else if last.elapsed() >= Duration::from_millis(150) {
 			let _ = conn.send_datagram(Bytes::new());
@@ -917,6 +929,7 @@ async fn silence(conn: &Connection, sink: &Sink) {
 async fn play(
 	mut receiver: Receiver,
 	mut feedback: mpsc::Receiver<(u32, bool)>,
+	pauses: &tokio::sync::Notify,
 	flags: u8,
 	sink: &Sink,
 	output: &Output,
@@ -941,6 +954,10 @@ async fn play(
 			biased;
 			Some((id, success)) = feedback.recv() => {
 				receiver.decoded(id, success);
+				continue;
+			},
+			() = pauses.notified() => {
+				receiver.restart(); // The viewer's decoder doesn't outlive a pause.
 				continue;
 			},
 			frame = receiver.next() => frame?,
@@ -1129,6 +1146,8 @@ mod tests {
 			clipboard,
 			decoded,
 			apps: mpsc::unbounded_channel().0,
+			paused: false.into(),
+			pauses: Default::default(),
 		});
 		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
 		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
@@ -1200,7 +1219,11 @@ mod tests {
 			callback: event,
 			context: ptr::from_mut(&mut events).cast(),
 		};
-		let _ = timeout(Duration::from_millis(2600), silence(&conn.unwrap(), &sink)).await;
+		let _ = timeout(
+			Duration::from_millis(2600),
+			silence(&conn.unwrap(), &sink, &false.into()),
+		)
+		.await;
 		server.join().unwrap();
 		// Only the 0.9 s without answers counts.
 		assert_eq!(events, [(17, 1), (17, 0)]);

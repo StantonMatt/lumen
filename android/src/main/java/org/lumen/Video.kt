@@ -225,8 +225,10 @@ class Video(
         if (id.toUInt() <= newest) return image.close()
         newest = id.toUInt()
         history.append(now(), Picture(image, received))
-        schedule()
+        if (history.watching) schedule() else show()
     }
+
+    private fun show() { history.tick(now())?.let { present(it, history.held) } }
 
     fun input() = history.input(now())
     fun foreground(active: Boolean) = history.foreground(active)
@@ -238,7 +240,7 @@ class Video(
 
     override fun doFrame(frameTimeNanos: Long) = guard {
         scheduled = false
-        history.tick(now())?.let { present(it, history.held) }
+        show()
         if (history.watching) schedule()
     }
 

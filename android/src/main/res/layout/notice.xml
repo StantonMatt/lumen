@@ -1,0 +1,9 @@
+<!-- Android folds a quiet notification and hides its buttons. This one shows Disconnect right away. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent"
+    android:layout_height="wrap_content" android:gravity="center_vertical">
+    <TextView android:id="@+id/title" style="@android:style/TextAppearance.Material.Notification.Title"
+        android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:ellipsize="end" android:maxLines="1"/>
+    <TextView android:id="@+id/stop" style="@android:style/TextAppearance.Material.Notification.Title"
+        android:layout_width="wrap_content" android:layout_height="wrap_content" android:background="@drawable/pill"
+        android:paddingHorizontal="14dp" android:paddingVertical="7dp" android:text="Disconnect"/>
+</LinearLayout>

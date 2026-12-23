@@ -316,9 +316,19 @@ impl Request {
 	pub fn answer(self, busy: Option<bool>) {
 		match busy {
 			Some(pairing) => self.busy(pairing),
-			None => self.connection.close(IDLE.into(), b"idle"),
+			None => self
+				.connection
+				.close(IDLE.into(), if laptop() { b"laptop" } else { b"idle" }),
 		}
 	}
+}
+
+/// Any Mac, or a computer with a battery.
+fn laptop() -> bool {
+	cfg!(target_os = "macos")
+		|| std::fs::read_dir("/sys/class/power_supply").is_ok_and(|mut all| {
+			all.any(|one| one.is_ok_and(|one| one.file_name().as_encoded_bytes().starts_with(b"BAT")))
+		})
 }
 
 async fn send(connection: &Connection, message: &[u8]) -> io::Result<()> {
@@ -420,17 +430,30 @@ pub async fn availability(
 	pin: &CertificateDer<'_>,
 	offer: bool,
 ) -> io::Result<Option<[u8; 32]>> {
+	look(local, identity, host, pin, offer).await.map(|(ticket, _)| ticket)
+}
+
+/// As availability, and whether a free computer calls itself a laptop.
+pub async fn look(
+	local: IpAddr,
+	identity: &Identity,
+	host: SocketAddr,
+	pin: &CertificateDer<'_>,
+	offer: bool,
+) -> io::Result<(Option<[u8; 32]>, bool)> {
 	timeout(SETUP_TIMEOUT, async {
 		let connection = dial(local, identity, host, pin, if offer { b"offer" } else { b"status" }).await?;
 		match connection.closed().await {
-			ConnectionError::ApplicationClosed(close) if close.error_code == IDLE.into() => Ok(None),
+			ConnectionError::ApplicationClosed(close) if close.error_code == IDLE.into() => {
+				Ok((None, close.reason == b"laptop"[..]))
+			},
 			ConnectionError::ApplicationClosed(close) if close.error_code == 0u32.into() => {
 				Err(ErrorKind::Unsupported.into())
 			},
 			ConnectionError::ApplicationClosed(close)
 				if offer && close.error_code == BUSY.into() && close.reason == b"confirm"[..] =>
 			{
-				ticket(&connection).map(Some)
+				ticket(&connection).map(|key| (Some(key), false))
 			},
 			error => Err(refused(error)),
 		}
