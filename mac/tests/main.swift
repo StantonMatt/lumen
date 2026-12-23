@@ -12,6 +12,141 @@ func check(_ value: Bool, line: UInt = #line) {
     checks += 1
 }
 
+// This test executable stands in for Lumen. No real privacy API is called.
+if CommandLine.arguments.dropFirst().elementsEqual(["--preflight-screen"]) { exit(0) }
+try MainActor.assumeIsolated {
+    let probe = ScreenProbe()
+    var replies = [Int]()
+    try probe.check { replies.append(1) }
+    probe.cancel()
+    try probe.check { replies.append(2) }
+    try probe.check { replies.append(3) }
+    let limit = Date() + 5
+    while replies.isEmpty && Date() < limit { RunLoop.main.run(until: Date() + 0.05) }
+    check(replies == [2])
+}
+
+do {
+    let start = ContinuousClock.now
+    var wait = RestartWait()
+    check(wait.next(dialog: false, now: start) == .wait)
+    check(wait.next(dialog: true, now: start + .seconds(1)) == .wait)
+    check(wait.next(dialog: true, now: start + .seconds(8)) == .wait)
+    check(wait.next(dialog: false, now: start + .seconds(9)) == .wait)
+    check(wait.next(dialog: false, now: start + .seconds(11)) == .restart)
+    var stuck = RestartWait()
+    check(stuck.next(dialog: true, now: start) == .wait)
+    check(stuck.next(dialog: true, now: start + .seconds(120)) == .cancel)
+
+    var permission = InputPermissions()
+    var probes = 0
+    func granted() -> Bool { probes += 1; return probes == 1 }
+    check(permission.allowed(refresh: true, now: start, probe: granted))
+    check(permission.allowed(now: start + .milliseconds(999), probe: granted) && probes == 1)
+    check(!permission.allowed(now: start + .seconds(1), probe: granted) && probes == 2)
+    check(permission.allowed(now: start + .seconds(2)) { true })
+    check(!permission.allowed(refresh: true, now: start + .milliseconds(2100)) { false })
+    check(!permission.allowed(now: start + .milliseconds(2200)) { false })
+}
+
+do {
+    check(PermissionStep.next(input: false, screen: false) == .input)
+    check(PermissionStep.next(input: false, screen: true) == .input)
+    check(PermissionStep.next(input: true, screen: false) == .screen)
+    check(PermissionStep.next(input: true, screen: true) == nil)
+
+    let suite = "org.lumen.permissions-test." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let now = Date()
+    for (delay, quiet, resume) in [(2.0, false, true), (20, false, false), (-1, false, false), (1, true, false)] {
+        PermissionStep.prepareRestart(defaults, now: now)
+        check(PermissionStep.takeRestart(defaults, quiet: quiet, now: now + delay) == resume)
+        check(!PermissionStep.takeRestart(defaults, quiet: false, now: now))
+    }
+    PermissionStep.prepareRestart(defaults)
+    PermissionStep.cancelRestart(defaults)
+    check(!PermissionStep.takeRestart(defaults, quiet: false))
+    check(!defaults.bool(forKey: "Hosting"))
+
+    let display = CGRect(x: -1024, y: 60, width: 1024, height: 768)
+    let pane = CGRect(x: -920, y: 180, width: 800, height: 640)
+    let below = PermissionStep.frame(by: pane, in: display)!
+    check(display.contains(below) && below.maxY < pane.minY && below.midX == pane.midX)
+    for dx: CGFloat in [-104, 120] {
+        let moved = pane.offsetBy(dx: dx, dy: -75)
+        let side = PermissionStep.frame(by: moved, in: display)!
+        check(display.contains(side) && (dx < 0 ? side.minX > moved.maxX : side.maxX < moved.minX))
+    }
+    let centered = CGRect(x: -912, y: 132, width: 800, height: 624)
+    check(PermissionStep.frame(by: centered, in: display)!.maxY < centered.minY)
+    let low = pane.offsetBy(dx: 0, dy: -120)
+    check(PermissionStep.frame(by: low, in: display)!.minY > low.maxY)
+    check(PermissionStep.frame(by: display, in: display) == nil)
+}
+
+for (w, h, target) in [(3420, 2214, (1920, 1242)), (2214, 3420, (1242, 1920)),
+                       (2560, 2560, (1920, 1920)), (1440, 900, (1440, 900))] {
+    check(HostEncoder.size(w, h) == target)
+}
+
+for interleaved in [false, true] {
+    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: interleaved)!
+    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 3)!
+    pcm.frameLength = 3
+    let buffers = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
+    let stereo: [Float] = [0, 1, -0.25, 0.25, -1, 0]
+    for i in stereo.indices {
+        buffers[i % buffers.count].mData!.assumingMemoryBound(to: Float.self)[i / buffers.count] = stereo[i]
+    }
+    var received = [Float]()
+    try sendStereo(buffers, frames: 3) { received = Array(UnsafeBufferPointer(start: $0, count: 6)) }
+    check(received == stereo)
+    do {
+        try sendStereo(buffers, frames: 4) { _ in check(false) }
+        check(false)
+    } catch CocoaError.fileReadCorruptFile {}
+}
+
+// A fake event tap exercises host mapping without Accessibility or real input.
+do {
+    var posted = [CGEvent]()
+    let host = HostInput(CGRect(x: -100, y: 10, width: 100, height: 50)) { posted.append($0) }
+    check(host.apply(3, 42, 1, 0) == 1)
+    check(host.apply(2, 0, 0, 257) == 3)
+    check(host.apply(1, .max, .max, 0) == 3)
+    check(posted.last?.type == .leftMouseDragged && posted.last?.location == CGPoint(x: -1, y: 59))
+    check(posted.last!.flags.contains(.maskShift))
+    check(posted.last!.getIntegerValueField(.mouseEventDeltaX) == 99)
+    check(posted.last!.getIntegerValueField(.mouseEventDeltaY) == 49)
+    check(host.apply(5, 0, 0, 0) == 0)
+    check(posted.suffix(2).map(\.type) == [.leftMouseUp, .flagsChanged])
+    check(!posted.last!.flags.contains(.maskShift))
+    check(host.apply(5, 0, 0, 0) == 0 && posted.count == 5)
+    check(host.apply(6, 44, 1, 0) == 0)
+    check(posted.last!.flags.contains([.maskCommand, .maskShift]))
+    check(posted.last!.getIntegerValueField(.keyboardEventKeycode) == 6)
+    check(host.apply(3, 29, 1, 0) == 1)
+    for key: UInt16 in [46, 47] {
+        check(host.apply(6, key, 0, 0) == 1)
+        check(posted.suffix(2).allSatisfy { $0.flags.contains(.maskCommand) && !$0.flags.contains(.maskControl) })
+    }
+    check(host.apply(3, 30, 1, 0) == 1 && posted.last!.flags.contains(.maskControl))
+    check(host.apply(5, 0, 0, 0) == 0)
+    for edge: UInt16 in [0, .max] {
+        for _ in 0..<2 { check(host.apply(1, edge, edge, 0) == 0) }
+        let move = posted.last!
+        check(move.type == .mouseMoved && move.location == posted[posted.count - 2].location)
+        check(move.getIntegerValueField(.mouseEventDeltaX) == (edge == 0 ? -1 : 1))
+        check(move.getIntegerValueField(.mouseEventDeltaY) == (edge == 0 ? -1 : 1))
+    }
+    for i in 1...2 {
+        check(host.apply(2, 3, 4, 259) == 3)
+        check(host.apply(2, 3, 4, 3) == 0)
+        check(posted.last!.type == .rightMouseUp && posted.last!.getIntegerValueField(.mouseEventClickState) == i)
+    }
+}
+
 for address in ["Studio", "display-1.example.", "a.b.c"] { check(validAddress(address)) }
 for address in ["", ".abc", "a..b", "-abc", "abc-", "a\0b", "a b", "192.0.2.4", "::1",
                 "localhost:4000", String(repeating: "a", count: 64)] { check(!validAddress(address)) }
@@ -80,6 +215,22 @@ do {
     check((try? vault.pairings()) == nil)
 }
 
+do {
+    let vault = Memory()
+    let grants = Data(#"{"devices":[{"name":"peer","node":"n1","ip":"100.70.0.1","certificate":[1,2]},{"name":"peer","node":"n2","ip":"100.70.0.2","certificate":[0,255]}]}"#.utf8)
+    vault.items = ["host-grants": grants, "host-identity": Data([9])]
+    check(try vault.pairings().isEmpty)
+    vault.refuse = true
+    check((try? vault.revoke("n1")) == nil && vault.items["host-grants"] == grants)
+    vault.refuse = false
+    check(try vault.revoke("n1").map(\.node) == ["n2"])
+    let saved = try Allowed.read(vault.items["host-grants"])
+    check(saved.count == 1 && saved[0].name == "peer" && saved[0].ip == "100.70.0.2" && saved[0].certificate == [0,255])
+    check(try vault.revoke("n1").count == 1 && vault.items["host-identity"] == Data([9]))
+    vault.items["host-grants"] = Data()
+    check((try? vault.revoke("n2")) == nil && vault.items["host-grants"] == Data())
+}
+
 var calendar = Calendar(identifier: .gregorian)
 (calendar.timeZone, calendar.locale) = (TimeZone(identifier: "UTC")!, Locale(identifier: "en_GB"))
 func day(_ d: Int, _ h: Int, _ m: Int) -> Date { calendar.date(from: DateComponents(year: 2026, month: 12, day: d, hour: h, minute: m))! }
@@ -96,6 +247,12 @@ for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops:
     check(outcome.detail().hasSuffix(suffix) && outcome.detail().hasPrefix(outcome.kind == .ended ? " · pairing" : " · "))
 }
 
+let endings: [(UInt32, Bool, Outcome.Kind)] = [(13, false, .inUse), (13, true, .inUse),
+                                              (17, false, .ended), (17, true, .ended),
+                                              (3, true, .inUse), (2, true, .failed), (11, true, .failed)]
+for (code, retry, expected) in endings {
+    check(Outcome.disconnected(code, retrying: retry) == expected)
+}
 var quality = Quality()
 for (rtt, loss, time, band) in [(20, 0.0, 0.0, 0), (150, 0, 1, nil), (60, 0, 2, nil), (60, 0.02, 4.9, nil), (60, 0, 5, 1),
                                 (10, 0.06, 5.5, nil), (10, 0, 6, nil), (10, 0, 9, 0)] {
@@ -141,6 +298,17 @@ do {
     check(clipboard.poll(record) && sent == [Data("recent".utf8)])
     check(clipboard.receive(remote) && board.string(forType: .string) == "remote")
     check(clipboard.poll(record) && sent.count == 1)
+
+    for (source, allowed) in [("chrome-extension://abc/popup.html", false), ("ChRoMe-ExTeNsIoN:", false),
+                              ("", false), ("https://example.org/", true)] {
+        let item = NSPasteboardItem()
+        check(item.setString("sample", forType: .string))
+        check(item.setString(source, forType: .init("org.chromium.source-url")))
+        board.clearContents()
+        check(board.writeObjects([item]))
+        sent.removeAll()
+        check(clipboard.poll(record) && sent == (allowed ? [Data("sample".utf8)] : []))
+    }
 }
 
 let cursors = Cursors()
@@ -169,7 +337,20 @@ let input = Input { events.append([Int32($0), $1, $2, $3]) }
 input.mouse(.leftMouseDown, button: 0, at: .zero, in: rect)
 input.mouse(.leftMouseDragged, button: 0, at: CGPoint(x: 100,y: 200), in: rect)
 check(events.isEmpty)
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 0.5, y: 150.5), in: rect)
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 1599, y: 1049), in: rect)
+check(events == [[1,0,65535,0], [1,65535,0,0]])
+events.removeAll()
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 800, y: 140), in: rect)
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 800, y: 100), in: rect)
+input.mouse(.mouseExited, button: 0, at: .zero, in: rect)
+check(events == [[1,32768,65535,0]])
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 800, y: 600), in: rect)
+input.mouse(.mouseExited, button: 0, at: CGPoint(x: -1, y: 1051), in: rect)
+check(events.count == 3 && events.last == [1,0,0,0])
+events.removeAll()
 input.mouse(.rightMouseDown, button: 1, at: CGPoint(x: 800, y: 600), in: rect)
+input.mouse(.mouseExited, button: 0, at: .zero, in: rect)
 input.mouse(.rightMouseDragged, button: 1, at: CGPoint(x: -50, y: 1200), in: rect)
 input.mouse(.rightMouseUp, button: 1, at: CGPoint(x: 1800, y: 0), in: rect)
 check(events == [[2,32768,32768,259], [1,0,0,0], [2,65535,65535,3]])

@@ -22,6 +22,8 @@ SCROLL_METRICS = ("updates_s", "freeze_pct", "p50_ms", "p95_ms", "p99_ms", "vmaf
 CARD = Path("bench/media.json")
 SOURCES = ("src", "protocol/src", "protocol/examples/native.rs", "client/src", "client/examples/audio.rs",
            "mac/App.swift", "mac/Link.swift", "mac/Media.swift", "mac/Lumen.h", "mac/build.sh",
+           "mac/Capture.swift", "mac/HostEncoder.swift", "mac/HostRun.swift", "mac/Hosting.swift", "mac/Input.swift",
+           "mac/Home.swift", "mac/Desktop.swift", "mac/Windows.swift", "mac/Info.plist",
            "Cargo.toml", "Cargo.lock", "protocol/Cargo.toml", "client/Cargo.toml",
            "bench/measure.py", "bench/scorecard.py", "bench/gates.py", "bench/link.py", "bench/run.py", "bench/present.swift",
            "linux", "bench/present-linux.cpp", "bench/fast.py",

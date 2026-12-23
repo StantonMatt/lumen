@@ -1,13 +1,14 @@
-//! Native host only. The encoder reacts to forward delay and lost pictures.
+//! The host encoder reacts to forward delay and lost pictures.
 //! Limit outstanding bytes before that feedback can return. Quinn's BBR can
 //! stay in startup on paced traffic, growing its window with every ACK.
+//! The viewer keeps BBR for input and clipboard traffic.
 use std::{
 	any::Any,
 	sync::Arc,
 	time::{Duration, Instant},
 };
 
-use quinn::congestion::{Controller, ControllerFactory};
+use quinn::congestion::{Bbr, BbrConfig, Controller, ControllerFactory, ControllerMetrics};
 use quinn_proto::RttEstimator;
 
 const INITIAL: u64 = 96 * 1024;
@@ -159,9 +160,104 @@ impl Controller for Window {
 	}
 }
 
+// Tailscale searches for a new route only while something is sent. A full window
+// leaves that to Quinn's probes, which come half as often each time. Allow two
+// more packets per 100 ms without an ACK, capped at the 10 s idle timeout.
+fn probe_window(cwnd: u64, outstanding: u64, mtu: u16, quiet: Duration) -> u64 {
+	match (quiet.as_millis() / 100).min(100) {
+		0 => cwnd,
+		n => cwnd.max(outstanding) + n as u64 * 2 * u64::from(mtu),
+	}
+}
+
+pub(super) struct Viewer;
+
+impl ControllerFactory for Viewer {
+	fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+		let mut config = BbrConfig::default();
+		config.initial_window(64 * 1024);
+		Box::new(ViewerWindow {
+			bbr: Bbr::new(Arc::new(config), mtu),
+			mtu,
+			last_ack: now,
+			outstanding: 0,
+		})
+	}
+}
+
+#[derive(Clone)]
+struct ViewerWindow {
+	bbr: Bbr,
+	mtu: u16,
+	last_ack: Instant,
+	outstanding: u64,
+}
+
+impl Controller for ViewerWindow {
+	fn on_sent(&mut self, now: Instant, bytes: u64, last: u64) {
+		self.bbr.on_sent(now, bytes, last);
+	}
+
+	fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, limited: bool, rtt: &RttEstimator) {
+		self.bbr.on_ack(now, sent, bytes, limited, rtt);
+	}
+
+	fn on_end_acks(&mut self, now: Instant, in_flight: u64, limited: bool, largest: Option<u64>) {
+		// Quinn can skip on_sent when a batch ends early. Use its own count.
+		(self.last_ack, self.outstanding) = (now, in_flight);
+		self.bbr.on_end_acks(now, in_flight, limited, largest);
+	}
+
+	fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
+		self.bbr.on_congestion_event(now, sent, persistent, lost);
+	}
+
+	fn on_mtu_update(&mut self, mtu: u16) {
+		self.mtu = mtu;
+		self.bbr.on_mtu_update(mtu);
+	}
+
+	fn window(&self) -> u64 {
+		probe_window(self.bbr.window(), self.outstanding, self.mtu, self.last_ack.elapsed())
+	}
+
+	fn initial_window(&self) -> u64 {
+		self.bbr.initial_window()
+	}
+
+	fn metrics(&self) -> ControllerMetrics {
+		self.bbr.metrics()
+	}
+
+	fn clone_box(&self) -> Box<dyn Controller> {
+		Box::new(self.clone())
+	}
+
+	fn into_any(self: Box<Self>) -> Box<dyn Any> {
+		Box::new(self.bbr)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn viewer_respects_bbr_until_acks_stop() {
+		// Even with more data in flight than BBR's four-packet minimum.
+		for (ms, expected) in [(99, 4800), (100, 9600), (199, 9600), (200, 12000), (60000, 247200)] {
+			assert_eq!(probe_window(4800, 7200, 1200, Duration::from_millis(ms)), expected);
+		}
+		let now = Instant::now();
+		let mut viewer = Arc::new(Viewer).build(now, 1200);
+		assert_eq!(viewer.initial_window(), 64 * 1024);
+		viewer.on_end_acks(now - Duration::from_secs(11), 80_000, true, None);
+		viewer.on_mtu_update(1300);
+		assert_eq!(viewer.clone_box().window(), 80_000 + 200 * 1300);
+		viewer.on_end_acks(now + Duration::from_secs(60), 80_000, true, None);
+		assert_eq!(viewer.window(), viewer.metrics().congestion_window);
+		assert_eq!(viewer.window(), 64 * 1024);
+	}
 
 	#[test]
 	fn paced_delivery_bounds_the_window_and_ages_out_peaks() {

@@ -16,7 +16,7 @@ pub const PORT: u16 = 50011;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
 	pub name: String,
-	pub linux: bool,
+	pub os: String,
 	pub id: String,
 	pub ip: IpAddr,
 	pub local: IpAddr,
@@ -26,6 +26,10 @@ pub struct Device {
 }
 
 impl Device {
+	pub fn can_host(&self) -> bool {
+		matches!(self.os.as_str(), "linux" | "macOS")
+	}
+
 	pub fn token(&self) -> String {
 		format!("{}/{}/{}", self.name, self.id, self.ip)
 	}
@@ -164,7 +168,7 @@ impl Network {
 				};
 				if !local.contains(&ip) {
 					peers.push(Device {
-						linux: p["OS"] == "linux",
+						os: p["OS"].as_str().unwrap_or_default().into(),
 						name: name.into(),
 						id: id.into(),
 						ip,
@@ -231,7 +235,19 @@ fn bind_vpn(socket: &Socket, kind: Type) -> io::Result<()> {
 	Ok(())
 }
 
-/// The shared CGNAT range and source address alone do not establish tunnel ingress.
+#[cfg(not(target_os = "android"))]
+pub fn interface(ip: IpAddr) -> io::Result<std::num::NonZeroU32> {
+	let mut matches = if_addrs::get_if_addrs()?.into_iter().filter(|i| i.ip() == ip);
+	matches
+		.next()
+		.filter(|i| tunnel(&i.name) && matches.next().is_none())
+		.and_then(|i| i.index)
+		.and_then(std::num::NonZeroU32::new)
+		.ok_or_else(|| ErrorKind::AddrNotAvailable.into())
+}
+
+/// Bind the exact local address. On macOS, IP_BOUND_IF scopes IPv4 egress.
+/// Do not rely on it to filter incoming packets.
 pub(crate) fn socket(local: SocketAddr, kind: Type) -> io::Result<Socket> {
 	let socket = Socket::new(Domain::for_address(local), kind, None)?;
 	#[cfg(any(target_os = "android", test))]
@@ -244,12 +260,7 @@ pub(crate) fn socket(local: SocketAddr, kind: Type) -> io::Result<Socket> {
 		socket.bind_device(Some(b"tailscale0"))?;
 		#[cfg(target_os = "macos")]
 		{
-			let idx = if_addrs::get_if_addrs()?
-				.into_iter()
-				.find(|i| i.ip() == local.ip() && tunnel(&i.name))
-				.and_then(|i| i.index)
-				.and_then(std::num::NonZeroU32::new)
-				.ok_or(ErrorKind::AddrNotAvailable)?;
+			let idx = interface(local.ip())?;
 			if local.is_ipv4() {
 				socket.bind_device_by_index_v4(Some(idx))?
 			} else {
@@ -324,6 +335,15 @@ mod tests {
 		offline["BackendState"] = json!("Stopped");
 		assert!(parse(&offline).is_none());
 		let peer = &view.peers[0];
+		assert!(peer.can_host() && peer.os == "linux");
+		for os in ["macOS", "android", "iOS", "windows", "other", ""] {
+			let mut data = status.clone();
+			data["Peer"]["key"]["OS"] = if os.is_empty() { Value::Null } else { json!(os) };
+			let other = &parse(&data).unwrap().peers[0];
+			assert_eq!(other.os, os);
+			assert_eq!(other.can_host(), os == "macOS");
+			assert_ne!(other, peer);
+		}
 		assert!(peer.matches("studio/other/100.64.0.2", false));
 		assert!(peer.matches("old/other/100.64.0.2", true));
 		assert!(!peer.matches("old/other/100.64.0.2", false));

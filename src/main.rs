@@ -5,6 +5,7 @@ mod capture;
 mod config;
 mod enrollment;
 mod gpu;
+mod grants;
 mod input;
 mod native;
 mod notice;

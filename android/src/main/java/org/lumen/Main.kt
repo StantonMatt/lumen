@@ -182,6 +182,7 @@ class Main : Activity() {
             if (closed && kind != 11 && kind != 2) return -1
             when (kind) {
                 1 -> post { approval(this, bytes.decodeToString()) }
+                16 -> return if (comparison.valid) 1 else 0
                 14 -> id = HexFormat.of().formatHex(bytes)
                 11, 2 -> try {
                     if (closed) return 9
@@ -597,7 +598,7 @@ class Main : Activity() {
                 background = shape(neutral)
                 pad(12, 15)
             }, 15)
-            val prompt = text("Check the phone name and all six digits on your desktop. Tap Codes match here first, then click Allow there.")
+            val prompt = text("Check the phone name and all six digits on your desktop. Confirm only if they match.")
             put(prompt, 16)
             put(text("Cancel if the desktop prompt is missing or the codes differ.", 15, sub), 10)
             val time = text("", 15, blue)
@@ -616,7 +617,7 @@ class Main : Activity() {
                 put(button("Codes match") {
                     if (call === pending && !match.valid) {
                         match.decide(true)
-                        if (match.valid) prompt.text = "Now click Allow on your desktop."
+                        if (match.valid) prompt.text = "Waiting for approval on your desktop…"
                     }
                 }.apply { filterTouchesWhenObscured = true }, width = 0, weight = 1f)
             }, 16)
@@ -724,7 +725,7 @@ class Main : Activity() {
         5 -> "Pairing declined" to "The desktop declined the request. Existing pairings are unchanged."
         6 -> "Pairing expired" to "The two-minute request ended. Unlock the desktop before trying again."
         7 -> "Display unavailable" to "Check the monitor on the desktop before trying again."
-        8 -> "Pairing cancelled" to "Confirm matching codes on this phone before clicking Allow on the desktop."
+        8 -> "Pairing cancelled" to "Compare all six digits and confirm on both devices."
         9 -> "Pairing wasn’t saved" to "This phone couldn’t save the pairing securely. The host kept its existing pairings."
         10 -> "Pairing stopped" to "Couldn’t confirm support for multiple viewers. Check the desktop version."
         11 -> "Pairing in progress" to "Finish or cancel pairing on the other device, then try again."
@@ -733,6 +734,7 @@ class Main : Activity() {
         14 -> "Video unavailable" to "The HEVC decoder stopped or couldn’t start."
         15 -> "Secure storage unavailable" to "Unlock your phone and try again."
         16 -> "Unsupported device" to "Streaming requires a hardware HEVC decoder for this desktop resolution."
+        17 -> "Session ended" to "Someone disconnected you on the other computer."
         else -> "Desktop unreachable" to "Check the name and that both devices are connected to Tailscale."
     }
 

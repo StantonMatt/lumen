@@ -4,7 +4,8 @@ use futures_util::StreamExt;
 use tokio::sync::oneshot;
 use zbus::{Proxy, connection::Builder, fdo::DBusProxy, zvariant::Value};
 
-pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) -> bool {
+/// Whether the user allowed it, or `None` if the prompt went away without an answer from them.
+pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) -> Option<bool> {
 	let (reply, decision) = oneshot::channel();
 	let mut body = String::new();
 	let title = match code {
@@ -22,12 +23,17 @@ pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) 
 		}
 	});
 	match decision.await {
-		Ok(allow) => allow,
+		Ok(answer) => answer,
 		Err(_) => pending().await, // Keep the independent CLI approval available.
 	}
 }
 
-async fn prompt(title: &str, mut body: String, replacing: bool, mut reply: oneshot::Sender<bool>) -> zbus::Result<()> {
+async fn prompt(
+	title: &str,
+	mut body: String,
+	replacing: bool,
+	mut reply: oneshot::Sender<Option<bool>>,
+) -> zbus::Result<()> {
 	const SCREEN: &str = "org.freedesktop.ScreenSaver";
 	const NOTIFY: &str = "org.freedesktop.Notifications";
 	let bus = Builder::session()?
@@ -70,15 +76,16 @@ async fn prompt(title: &str, mut body: String, replacing: bool, mut reply: onesh
 					let (which, key) = signal.body().deserialize::<(u32, String)>().ok()?;
 					if which == id {
 						if key != "allow" {
-							return Some(false);
+							return Some(Some(false));
 						}
 						let locked: bool = screen.call("GetActive", &()).await.ok()?;
-						return (!locked).then_some(true);
+						return (!locked).then_some(Some(true));
 					}
 				},
 				Some("NotificationClosed") => {
-					if signal.body().deserialize::<(u32, u32)>().ok()?.0 == id {
-						return Some(false);
+					let (which, reason) = signal.body().deserialize::<(u32, u32)>().ok()?;
+					if which == id {
+						return Some(closed(reason));
 					}
 				},
 				_ => {},
@@ -94,8 +101,24 @@ async fn prompt(title: &str, mut body: String, replacing: bool, mut reply: onesh
 		_ = changed.next() => None,
 		choice = action => choice,
 	};
-	if let Some(allow) = choice {
-		let _ = reply.send(allow);
+	if let Some(answer) = choice {
+		let _ = reply.send(answer);
 	}
 	service.call_noreply("CloseNotification", &id).await
+}
+
+/// What a closed prompt says. Only the user's own dismissal (2) is a "no". Expired (1), closed by a
+/// call (3) and unknown (4) are no answer.
+fn closed(reason: u32) -> Option<bool> {
+	(reason == 2).then_some(false)
+}
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn only_the_user_refuses_by_closing_the_prompt() {
+		for (reason, answer) in [(1, None), (2, Some(false)), (3, None), (4, None)] {
+			assert_eq!(super::closed(reason), answer, "{reason}");
+		}
+	}
 }

@@ -41,6 +41,7 @@ int32_t Request::receiveEvent(void *context, uint32_t kind, uint32_t seq, const 
 {
     auto *self = static_cast<Request *>(context);
     QByteArray data(reinterpret_cast<const char *>(bytes), qsizetype(size));
+    if (kind == 16) return self->compared.load();
     if (kind == 11) {
         // The worker must win against Cancel and stage a separate copy before authorizing the host.
         if (!self->vault || self->decided.exchange(true))
@@ -73,7 +74,7 @@ Approval::~Approval() { stop(); }
 
 void Approval::stop()
 {
-    committing = false;
+    committing = comparing = false;
     choice.stop();
     choice.disconnect();
     proof.clear();
@@ -117,6 +118,11 @@ void Approval::receive(int kind, int code, QByteArray payload)
 {
     if (kind == 1) {
         deadline = QDeadlineTimer(120000);
+        if (payload.size() == 6) {
+            comparing = true;
+            auto digits = QString::fromLatin1(payload).insert(3, ' ');
+            return page("Pair with " + name, digits, "Codes match", "Confirm only if all six digits match on the Mac.");
+        }
         page("Approve on " + name, "Click Allow for control, audio and clipboard access.");
         if (payload.size() == 32) {
             connect(&choice, &QTimer::timeout, this, [this, payload, code] {
@@ -158,16 +164,18 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         l->setTextFormat(Qt::PlainText);
         l->setAlignment(Qt::AlignCenter);
         l->setWordWrap(true);
-        if (size < 16 && !red) l->setForegroundRole(QPalette::PlaceholderText);
+        if (size < 16 && !red && !comparing) l->setForegroundRole(QPalette::PlaceholderText);
         l->setStyleSheet(QString("font-size:%1px;%2%3").arg(size)
              .arg(size == 16 ? "font-weight:600;" : "", red ? "color:#c53b42;" : ""));
         layout()->addWidget(l);
         return l;
     };
     label({}, 13)->setPixmap(monitor());
-    label(title, 16);
+    QString wrapped = name;
+    for (auto i = name.size() - 18; i > 0; i -= 18) wrapped.insert(i, QChar(0x200b));
+    label(title.replace(name, wrapped), 16);
     if (!detail.isEmpty())
-        label(detail, 13, warning && proof.isEmpty());
+        label(detail, comparing ? 30 : 13, warning && proof.isEmpty());
     if (!scope.isEmpty())
         label(scope, 13, warning && !proof.isEmpty());
     if (!committing) {
@@ -180,12 +188,22 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         row->addWidget(cancel);
         if (!action.isEmpty()) {
             auto act = button(action);
-            connect(act, &QPushButton::clicked, this, proof.isEmpty() ? &Approval::start : &Approval::approve);
+            if (comparing) {
+                connect(act, &QPushButton::clicked, request.get(), [this, detail] {
+                    if (!comparing) return;
+                    request->compared = true;
+                    page("Pair with " + name, detail, {}, "Waiting for approval on the Mac…");
+                });
+            } else {
+                connect(act, &QPushButton::clicked, this, proof.isEmpty() ? &Approval::start : &Approval::approve);
+            }
             row->addWidget(act);
         }
         row->addStretch();
         layout()->addWidget(buttons);
     }
+    // Hidden pages have no height until Qt delivers the next show event.
+    for (int i = 0; i < layout()->count(); ++i) layout()->itemAt(i)->widget()->show();
     layout()->invalidate();
     setFixedHeight(qMax(192, layout()->totalHeightForWidth(width())));
 }

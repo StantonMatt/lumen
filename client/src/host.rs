@@ -1,0 +1,449 @@
+//! Mac host control plane. The app owns the Keychain, the prompts and the lifetime of this worker.
+use std::io::{self, Error, ErrorKind};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use async_shutdown::ShutdownManager;
+use lumen_protocol::Listener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, watch};
+
+use super::{
+	Callback, Identity, PrivatePkcs8KeyDer, Sink, Zeroize, Zeroizing, c_void, mpsc, pair, ptr, slice, tailnet, thread,
+};
+use crate::grants::{Denials, Grant, Pin, Update, accept};
+use crate::session::manager::{Activity, Desktop};
+
+mod stream;
+pub(crate) use stream::Streams;
+
+pub(crate) type ShutdownReason = ();
+pub(crate) struct Config {
+	pub width: u16,
+	pub height: u16,
+	pub audio: bool,
+	pub native_peer: Option<IpAddr>,
+	sink: std::rc::Rc<Sink>,
+	open: stream::Open,
+}
+
+#[derive(Default)]
+struct Answer(Mutex<Option<(u32, watch::Sender<Option<bool>>)>>);
+
+impl Answer {
+	fn prompt(&self, number: u32) -> watch::Receiver<Option<bool>> {
+		let (tx, rx) = watch::channel(None);
+		*self.0.lock().unwrap() = Some((number, tx));
+		rx
+	}
+
+	fn decide(&self, number: u32, allow: bool) {
+		if let Some((id, tx)) = &*self.0.lock().unwrap()
+			&& *id == number
+			&& (!allow || tx.borrow().is_none())
+		{
+			tx.send_replace(Some(allow));
+		}
+	}
+
+	// Serialize a last-moment Deny against the decision to commit. The inner None is no answer.
+	fn finish(&self, number: u32) -> Option<Option<bool>> {
+		let (_, tx) = self.0.lock().unwrap().take_if(|p| p.0 == number)?;
+		Some(*tx.borrow())
+	}
+}
+
+pub struct Host {
+	worker: thread::JoinHandle<()>,
+	stop: ShutdownManager<()>,
+	remove: mpsc::UnboundedSender<String>,
+	answer: Arc<Answer>,
+}
+
+fn identity(bytes: &[u8], sink: &Sink) -> io::Result<Identity> {
+	if bytes.is_empty() {
+		let mut identity = pair::generate_identity()?;
+		let mut data = Zeroizing::new(Vec::new());
+		data.extend_from_slice(&(identity.certificate.len() as u32).to_be_bytes());
+		data.extend_from_slice(&identity.certificate);
+		data.extend_from_slice(identity.key.secret_der());
+		if sink.emit(1, 0, &data) != 0 {
+			identity.key.zeroize();
+			return Err(ErrorKind::PermissionDenied.into());
+		}
+		return Ok(identity);
+	}
+	let (size, bytes) = bytes.split_first_chunk::<4>().ok_or(ErrorKind::InvalidData)?;
+	let (cert, key) = bytes
+		.split_at_checked(u32::from_be_bytes(*size) as usize)
+		.ok_or(ErrorKind::InvalidData)?;
+	if cert.is_empty() || key.is_empty() {
+		return Err(ErrorKind::InvalidData.into());
+	}
+	Ok(Identity {
+		certificate: cert.to_vec().into(),
+		key: PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+	})
+}
+
+struct Enrollment<'a> {
+	host: &'a Identity,
+	sink: &'a Sink,
+	desktop: &'a Desktop,
+	answer: &'a Answer,
+	pins: Pin,
+	updates: mpsc::Sender<Update>,
+	denied: Denials,
+}
+
+impl Enrollment<'_> {
+	// A Deny can arrive up to the instant we commit, even after an Allow.
+	fn finish(&mut self, number: u32, ip: IpAddr) -> bool {
+		let Some(choice) = self.answer.finish(number) else {
+			return false;
+		};
+		self.sink.emit(4, number, &[]);
+		if choice == Some(false) {
+			self.denied.record(ip);
+		}
+		choice == Some(true)
+	}
+
+	async fn apply(&mut self, next: Pin) -> io::Result<()> {
+		next.validate()?;
+		let slot = self.updates.reserve().await.map_err(|_| ErrorKind::BrokenPipe)?;
+		if self.sink.emit(2, 0, &serde_json::to_vec(&next)?) != 0 {
+			return Err(ErrorKind::PermissionDenied.into());
+		}
+		self.pins = next;
+		let (reply, applied) = oneshot::channel();
+		slot.send((self.pins.clone(), reply));
+		applied.await.map_err(Error::other)?
+	}
+
+	async fn request(&mut self, mut tcp: TcpStream, addr: SocketAddr, number: u32) -> io::Result<()> {
+		let local = tcp.local_addr()?.ip();
+		let device = tailnet::identify(local, addr, "tcp").await?;
+		if pair::enrolling(&mut tcp).await? != Some(true) {
+			return Ok(());
+		}
+		let replacing = self.pins.devices.iter().any(|g| g.node == device.id);
+		let (sink, answer, desktop) = (self.sink, self.answer, self.desktop);
+		let mut reservation = None;
+		pair::request(
+			tcp,
+			self.host,
+			replacing,
+			true,
+			async |proof| {
+				let pair::Approval::Compare(code) = proof else {
+					return Ok(None);
+				};
+				// A viewer must not allow a replacement in its own stream. An unanswered request gives way
+				// to a paired viewer, or any device on the account could keep them all out.
+				let mut viewers = desktop.changes();
+				if replacing {
+					let _ = viewers.wait_for(|a| *a != Some(Activity::Streaming)).await;
+				}
+				let mut rx = answer.prompt(number);
+				let icon = match device.os.as_str() {
+					"linux" | "windows" => 1,
+					"macOS" => 2,
+					"android" | "iOS" => 3,
+					_ => 0,
+				};
+				let prompt = [code.as_slice(), &[icon], device.name.as_bytes()].concat();
+				if sink.emit(3, number, &prompt) != 0 {
+					return Ok(None);
+				}
+				tokio::select! {
+					biased;
+					_ = viewers.changed(), if replacing => return Ok(None),
+					answered = rx.changed() => if answered.is_err() || *rx.borrow_and_update() != Some(true) {
+						return Ok(None);
+					},
+				}
+				reservation = desktop.reserve(Activity::Pairing).ok();
+				if replacing && reservation.is_none() {
+					return Ok(None);
+				}
+				Ok(Some(async move {
+					let _ = rx.changed().await;
+				}))
+			},
+			async || {
+				if device != tailnet::identify(local, addr, "tcp").await? {
+					return Err(ErrorKind::PermissionDenied.into());
+				}
+				Ok(())
+			},
+			async |certificate| {
+				if !self.finish(number, addr.ip()) {
+					return Err(ErrorKind::PermissionDenied.into());
+				}
+				let mut next = self.pins.clone();
+				next.devices.retain(|g| g.node != device.id);
+				next.devices.push(Grant {
+					ip: device.ip,
+					node: device.id.clone(),
+					name: device.name.clone(),
+					certificate,
+				});
+				self.apply(next).await
+			},
+		)
+		.await
+	}
+
+	async fn listen(&mut self, tcp: TcpListener, mut remove: mpsc::UnboundedReceiver<String>) -> io::Result<()> {
+		let mut number = 0u32;
+		loop {
+			let id = tokio::select! {
+				biased;
+				id = remove.recv() => id,
+				incoming = accept(&tcp) => {
+					let Some((stream, addr)) = incoming else { continue };
+					if self.denied.paused(addr.ip()) {
+						continue;
+					}
+					number = number.checked_add(1).ok_or(ErrorKind::InvalidData)?;
+					let id = {
+						let request = self.request(stream, addr, number);
+						tokio::pin!(request);
+						loop {
+							tokio::select! {
+								biased;
+								id = remove.recv() => break id,
+								_ = &mut request => break None,
+								_ = accept(&tcp) => continue,
+							}
+						}
+					};
+					self.finish(number, addr.ip());
+					if id.is_none() {continue;}
+					id
+				}
+			};
+			let Some(id) = id else { return Ok(()) };
+			let mut pins = self.pins.clone();
+			pins.revoke(id.as_bytes())?;
+			self.apply(pins).await?;
+		}
+	}
+}
+
+async fn serve(
+	config: &Config,
+	host: &Identity,
+	pins: Pin,
+	stop: &ShutdownManager<()>,
+	answer: &Answer,
+	remove: mpsc::UnboundedReceiver<String>,
+) -> io::Result<()> {
+	let net = tokio::select! {
+		_ = stop.wait_shutdown_triggered() => return Ok(()),
+		net = tailnet::Network::read() => net?,
+	};
+	let ip = net
+		.local
+		.into_iter()
+		.find(IpAddr::is_ipv4)
+		.ok_or(ErrorKind::AddrNotAvailable)?;
+	let index = tailnet::interface(ip)?;
+	let local = (ip, tailnet::PORT).into();
+	let tcp = pair::bind(local)?;
+	let mut quic = Listener::bind(local, host, ip, None)?;
+	pins.clone().apply(&mut quic, host, None)?;
+	let desktop = Desktop::default();
+	let (updates, mut rx) = mpsc::channel(1);
+	let mut enrollment = Enrollment {
+		host,
+		sink: &config.sink,
+		desktop: &desktop,
+		answer,
+		pins,
+		updates,
+		denied: Denials::default(),
+	};
+	let detached = async {
+		while tailnet::interface(ip).ok() == Some(index) {
+			tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+		}
+	};
+	config.sink.emit(5, 0, &[]);
+	let sessions = async {
+		while let Some((next, reply)) = crate::native::sessions(&mut quic, host, config, &desktop, stop, &mut rx).await
+		{
+			let _ = reply.send(next.apply(&mut quic, host, None));
+		}
+	};
+	tokio::pin!(sessions);
+	let result = tokio::select! {
+		_ = &mut sessions => return Ok(()),
+		_ = detached => Err(ErrorKind::AddrNotAvailable.into()),
+		result = enrollment.listen(tcp, remove) => result,
+	};
+	let _ = stop.trigger_shutdown(());
+	sessions.await;
+	result
+}
+
+/// # Safety
+/// Both buffers are readable until return. The app keeps the callback context live until stop joins.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_start(
+	width: u16,
+	height: u16,
+	key: *const u8,
+	n: usize,
+	table: *const u8,
+	len: usize,
+	callback: Callback,
+	open: stream::Open,
+	context: *mut c_void,
+) -> *mut Host {
+	if width == 0 || height == 0 || (n > 0 && key.is_null()) || (len > 0 && (table.is_null() || n == 0)) {
+		return ptr::null_mut();
+	}
+	let pins: Pin = if len == 0 {
+		Pin::default()
+	} else {
+		let Ok(p) = serde_json::from_slice(unsafe { slice::from_raw_parts(table, len) }) else {
+			return ptr::null_mut();
+		};
+		p
+	};
+	if pins.validate().is_err() {
+		return ptr::null_mut();
+	}
+	let bytes = Zeroizing::new(if n > 0 {
+		unsafe { slice::from_raw_parts(key, n) }.to_vec()
+	} else {
+		Vec::new()
+	});
+	let sink = Sink { callback, context };
+	let (remove, rx) = mpsc::unbounded_channel();
+	let answer = Arc::new(Answer::default());
+	let stop = ShutdownManager::new();
+	let (cancel, prompt) = (stop.clone(), answer.clone());
+	let worker = thread::Builder::new().spawn(move || {
+		let config = Config {
+			width,
+			height,
+			audio: true,
+			native_peer: None,
+			sink: std::rc::Rc::new(sink),
+			open,
+		};
+		let run = || -> io::Result<()> {
+			let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+			let mut host = identity(&bytes, &config.sink)?;
+			drop(bytes);
+			let result = runtime.block_on(serve(&config, &host, pins, &cancel, &prompt, rx));
+			host.key.zeroize();
+			result
+		};
+		if run().is_err() {
+			config.sink.emit(6, 0, &[]);
+		}
+	});
+	let Ok(worker) = worker else { return ptr::null_mut() };
+	Box::into_raw(Box::new(Host {
+		worker,
+		stop,
+		remove,
+		answer,
+	}))
+}
+
+/// # Safety
+/// Call only on a live host from the app thread. A late answer must not approve another request.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_answer(host: &Host, number: u32, allow: bool) {
+	host.answer.decide(number, allow);
+}
+
+/// Withdraw a prompt the app cannot keep open, without recording a user denial.
+/// # Safety
+/// Call only on a live host from the app thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_dismiss(host: &Host, number: u32) {
+	let _ = host.answer.finish(number);
+}
+
+/// # Safety
+/// The node is a readable NUL-terminated string. The host must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_remove(host: &Host, id: *const std::ffi::c_char) -> bool {
+	let Ok(id) = unsafe { std::ffi::CStr::from_ptr(id) }.to_str() else {
+		return false;
+	};
+	!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric()) && host.remove.send(id.to_owned()).is_ok()
+}
+
+/// # Safety
+/// Consume the handle exactly once, outside a callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_stop(handle: *mut Host) {
+	let host = unsafe { Box::from_raw(handle) };
+	let _ = host.stop.trigger_shutdown(());
+	let _ = host.worker.join();
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn deny_revokes_only_the_pending_request() {
+		unsafe extern "C" fn callback(_: *mut c_void, _: u32, _: u32, _: *const u8, _: usize) -> i32 {
+			0
+		}
+		let answer = Answer::default();
+		let mut requests = Enrollment {
+			host: &pair::generate_identity().unwrap(),
+			sink: &Sink {
+				callback,
+				context: ptr::null_mut(),
+			},
+			desktop: &Desktop::default(),
+			answer: &answer,
+			pins: Pin::default(),
+			updates: mpsc::channel(1).0,
+			denied: Denials::default(),
+		};
+		let first_ip = IpAddr::from([192, 0, 2, 1]);
+		let other = IpAddr::from([192, 0, 2, 2]);
+		let mut first = answer.prompt(1);
+		answer.decide(1, true);
+		assert_eq!(*first.borrow_and_update(), Some(true));
+		answer.decide(2, false);
+		assert!(!first.has_changed().unwrap());
+		answer.decide(1, false);
+		answer.decide(1, true);
+		assert!(first.has_changed().unwrap());
+		assert!(!requests.finish(1, first_ip));
+		assert!(requests.denied.paused(first_ip));
+		assert!(!requests.denied.paused(other));
+
+		let second = answer.prompt(2);
+		answer.decide(1, true);
+		assert!(!requests.finish(1, first_ip));
+		assert!(!second.has_changed().unwrap());
+		answer.decide(2, true);
+		assert!(requests.finish(2, other));
+		assert!(!requests.finish(2, other));
+		let _third = answer.prompt(3);
+		assert!(!requests.finish(3, other));
+		for id in [4, 5] {
+			let prompt = answer.prompt(id);
+			if id == 5 {
+				answer.decide(id, true);
+			}
+			let _ = answer.finish(id); // The app dismissed the sheet.
+			assert!(prompt.has_changed().is_err());
+			assert!(!requests.finish(id, other));
+		}
+		assert!(!requests.denied.paused(other));
+	}
+}

@@ -15,6 +15,7 @@ void Input::release()
     held.clear();
     modifiers.clear();
     buttons = {};
+    inPicture = false;
     caps.reset();
 }
 
@@ -92,6 +93,32 @@ bool Input::key(QKeyEvent *event)
     return true;
 }
 
+static int normalize(double value, int size)
+{
+    // Qt positions are fractional and the far edge is exclusive.
+    if (value < 1) return 0;
+    if (value >= size - 1) return 65535;
+    return qRound(value / size * 65535);
+}
+
+void Input::leave(QPoint position, const QRect &video)
+{
+    if (!std::exchange(inPicture, false) || buttons || video.isEmpty()) return;
+    // Wayland can only report the last point inside the window on Leave.
+    if (video.contains(position)) {
+        const int left = position.x() - video.left(), right = video.right() - position.x();
+        const int top = position.y() - video.top(), bottom = video.bottom() - position.y();
+        const int nearest = std::min({left, right, top, bottom});
+        if (nearest > 12) return; // An overlay can cause Leave in the middle of the picture.
+        if (nearest == left) position.setX(video.left());
+        else if (nearest == right) position.setX(video.right());
+        else if (nearest == top) position.setY(video.top());
+        else position.setY(video.bottom());
+    }
+    send(1, normalize(position.x() - video.left(), video.width()),
+         normalize(position.y() - video.top(), video.height()), 0);
+}
+
 bool Input::pointer(QEvent *event, const QRect &video)
 {
     switch (event->type()) {
@@ -105,6 +132,7 @@ bool Input::pointer(QEvent *event, const QRect &video)
         return false;
     }
     if (video.isEmpty()) {
+        inPicture = false;
         if (buttons)
             release();
         return false;
@@ -114,11 +142,9 @@ bool Input::pointer(QEvent *event, const QRect &video)
     const QPointF pos = point->position() - video.topLeft();
     const bool inside = pos.x() >= 0 && pos.y() >= 0
         && pos.x() < video.width() && pos.y() < video.height();
-    if (!inside && !buttons)
+    const bool leaving = std::exchange(inPicture, inside) && event->type() == QEvent::MouseMove;
+    if (!inside && !buttons && !leaving)
         return false;
-    auto normalize = [](double value, int size) {
-        return qRound(std::clamp(value / size, 0.0, 1.0) * 65535);
-    };
     const int x = normalize(pos.x(), video.width());
     const int y = normalize(pos.y(), video.height());
 

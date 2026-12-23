@@ -5,6 +5,9 @@ on:
       - mac/**
       - client/**
       - protocol/**
+      - src/native.rs
+      - src/grants.rs
+      - src/session/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/mac.yml

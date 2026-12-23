@@ -111,7 +111,26 @@ struct Pairing {
     var accounts: [String]
 }
 
+struct Allowed: Codable {
+    struct Device: Codable { let name: String, node: String, ip: String, certificate: [UInt8] }
+    var devices: [Device]
+
+    static func read(_ pins: Data?) throws -> [Device] {
+        guard let pins else { return [] }
+        return try JSONDecoder().decode(Self.self, from: pins).devices
+    }
+}
+
 extension Vault {
+    // Only when the listener has joined. While live, Rust updates the pins and closes a revoked session.
+    func revoke(_ node: String) throws -> [Allowed.Device] {
+        var allowed = try Allowed.read(read("host-grants"))
+        guard let index = allowed.firstIndex(where: { $0.node == node }) else { return allowed }
+        allowed.remove(at: index)
+        try write("host-grants", JSONEncoder().encode(Allowed(devices: allowed)))
+        return allowed
+    }
+
     // The single record from earlier versions stays until its desktop is saved again or forgotten.
     func pairings() throws -> [Pairing] {
         var found = [String: Pairing]()
@@ -188,14 +207,18 @@ struct Keychain: Vault {
 
 /// How the latest session with a desktop ended.
 struct Outcome: Codable, Equatable {
-    enum Kind: Int, Codable { case you, failed, stopped, ended }
+    enum Kind: Int, Codable { case you, failed, stopped, ended, inUse }
+    static func disconnected(_ reason: UInt32, retrying: Bool) -> Kind {
+        if reason == 3 || reason == 13 { return .inUse }
+        return retrying && ![4, 7, 8, 10, 17].contains(reason) ? .failed : .ended
+    }
     var kind: Kind
     var at: Date
     var duration: TimeInterval?
     var drops = 0
     var reason: String?
 
-    var title: String { ["Disconnected by you", "Connection lost", "Connection lost", "Ended"][kind.rawValue] }
+    var title: String { ["Disconnected by you", "Connection lost", "Connection lost", "Ended", reason ?? "In use"][kind.rawValue] }
 
     func detail(now: Date = Date()) -> String {
         let time = clock(at, now: now), length = duration.map(span) ?? "?"
@@ -204,6 +227,7 @@ struct Outcome: Codable, Equatable {
         case .failed: return " · \(time) · after \(length) · reconnect failed"
         case .stopped: return " · \(time) · after \(length) · stopped by you"
         case .ended: return " · \(reason ?? "") · \(time)" + (duration.map { " · " + span($0) } ?? "")
+        case .inUse: return " · \(time) · \(length)"
         }
     }
 }
@@ -282,6 +306,7 @@ struct Quality {
 }
 
 final class Clipboard {
+    private static let chromiumSource = NSPasteboard.PasteboardType("org.chromium.source-url")
     private let board: NSPasteboard
     private var seen: Int
 
@@ -295,7 +320,7 @@ final class Clipboard {
             .string, .rtf, .html, .init("NSStringPboardType"), .init("public.plain-text"), .init("public.utf16-plain-text"),
             .init("public.utf16-external-plain-text"), .init("com.apple.traditional-mac-plain-text"),
             .init("com.apple.flat-rtfd"), .init("com.apple.webarchive"), .init("com.apple.WebKit.pasteboardSmartPaste"),
-            .init("org.chromium.source-url"), .init("org.nspasteboard.source")
+            chromiumSource, .init("org.nspasteboard.source")
         ]
         return types.contains(.string) && types.allSatisfy(allowed.contains)
     }
@@ -310,7 +335,15 @@ final class Clipboard {
         if board.accessBehavior == .alwaysDeny { return false }
         guard let items = board.pasteboardItems else { return false }
         guard items.count == 1, Self.permits(items[0].types) else { return true }
-        guard let text = items[0].string(forType: .string) else { return false }
+        // Chrome extension copies may contain passwords with no concealment marker.
+        // A copy attributed to a web page cannot be distinguished from one made in a frame there.
+        let item = items[0]
+        if item.types.contains(Self.chromiumSource) {
+            guard let source = item.string(forType: Self.chromiumSource), !source.isEmpty,
+                  source.range(of: "chrome-extension:", options: [.anchored, .caseInsensitive]) == nil,
+                  seen == board.changeCount else { return true }
+        }
+        guard let text = item.string(forType: .string) else { return false }
         guard seen == board.changeCount, Self.valid(text) else { return true }
         return send(Data(text.utf8))
     }

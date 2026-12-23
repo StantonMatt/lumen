@@ -13,62 +13,16 @@ use async_shutdown::ShutdownManager;
 use lumen_protocol::{Identity, Listener, pair, tailnet};
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
 	ShutdownReason,
-	session::manager::{Activity, Desktop, Reservation},
+	grants::{Denials, Grant, Pin, Update, accept},
+	session::manager::{Activity, Desktop},
 	state::write_private,
 };
 
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Grant {
-	pub ip: IpAddr,
-	pub node: String,
-	pub certificate: Vec<u8>,
-}
-#[derive(serde::Deserialize, serde::Serialize, Default)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Pin {
-	pub devices: Vec<Grant>,
-}
-
-impl Pin {
-	fn validate(&self) -> io::Result<()> {
-		for (i, g) in self.devices.iter().enumerate() {
-			if !(1..=96).contains(&g.node.len())
-				|| !g.node.bytes().all(|c| c.is_ascii_alphanumeric())
-				|| g.certificate.is_empty()
-				|| g.ip.is_loopback()
-				|| lumen_protocol::check_path(g.ip, g.ip).is_err()
-				|| self.devices[..i]
-					.iter()
-					.any(|p| p.node == g.node || p.ip == g.ip || p.certificate == g.certificate)
-			{
-				return Err(ErrorKind::InvalidData.into());
-			}
-		}
-		Ok(())
-	}
-
-	pub fn apply(self, listener: &mut Listener, host: &Identity, allowed: Option<IpAddr>) -> io::Result<()> {
-		let grants = self.devices.into_iter().filter(|g| allowed.is_none_or(|ip| ip == g.ip));
-		listener.set_pins(host, grants.map(|g| (g.ip, g.certificate.into(), g.node)))
-	}
-
-	fn revoke(&mut self, id: &[u8]) -> io::Result<()> {
-		if id == b"--all" || id.is_empty() && self.devices.len() == 1 {
-			self.devices.clear();
-		} else {
-			let index = self.devices.iter().position(|g| g.node.as_bytes() == id);
-			self.devices.remove(index.ok_or(ErrorKind::InvalidInput)?);
-		}
-		Ok(())
-	}
-}
-pub(crate) type Update = (Pin, oneshot::Sender<io::Result<()>>);
 type Registration = (Arc<Identity>, Listener, mpsc::Receiver<Update>);
 
 fn socket_path() -> io::Result<PathBuf> {
@@ -188,25 +142,6 @@ async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin, adding: bool
 	synced
 }
 
-async fn accept(listener: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
-	match listener.accept().await {
-		Ok(accepted) => Some(accepted),
-		Err(e) => {
-			tracing::warn!("Failed to accept a connection: {e}");
-			tokio::time::sleep(Duration::from_millis(100)).await;
-			None
-		},
-	}
-}
-
-async fn reserve_pairing(desktop: &Desktop, adding_by_code: bool) -> Option<Reservation> {
-	match desktop.reserve(Activity::Pairing) {
-		Ok(slot) => Some(slot),
-		Err(Activity::Streaming) if adding_by_code => None,
-		Err(_) => std::future::pending().await,
-	}
-}
-
 async fn run(
 	listener: &TcpListener,
 	allowed: Option<IpAddr>,
@@ -217,7 +152,9 @@ async fn run(
 	desktop: &Desktop,
 ) -> io::Result<()> {
 	let local = listener.local_addr()?.ip();
+	let mut denied = Denials::default();
 	loop {
+		let refused = OnceLock::new();
 		let (offer, mut waiting) = oneshot::channel();
 		let binding = OnceLock::new();
 		let requester = OnceLock::new();
@@ -231,7 +168,7 @@ async fn run(
 					return Ok(());
 				};
 				let _ = started.send(());
-				if allowed.is_some_and(|ip| ip != addr.ip()) {
+				if denied.paused(addr.ip()) || allowed.is_some_and(|ip| ip != addr.ip()) {
 					return Err(ErrorKind::PermissionDenied.into());
 				}
 				let peer = tailnet::identify(local, addr, "tcp").await?;
@@ -251,7 +188,13 @@ async fn run(
 					replacing,
 					code,
 					async |proof| {
-						reservation = reserve_pairing(desktop, code && !replacing).await;
+						// A viewer must not allow these in its own stream. An unanswered request gives way
+						// to a paired viewer, or any device on the account could keep them all out.
+						let alone = !code || replacing;
+						let mut viewers = desktop.changes();
+						if alone {
+							let _ = viewers.wait_for(|a| *a != Some(Activity::Streaming)).await;
+						}
 						let (tx, rx) = oneshot::channel::<UnixStream>();
 						let digits = match proof {
 							pair::Approval::Legacy(key) => {
@@ -270,13 +213,22 @@ async fn run(
 						};
 						let input = tokio::select! {
 							biased;
-							allow = crate::notice::approve(&peer.name, replacing, digits) => {
-								if !allow { return Ok(None); }
+							_ = viewers.changed(), if alone => return Ok(None),
+							answer = crate::notice::approve(&peer.name, replacing, digits) => {
+								if answer == Some(false) {
+									let _ = refused.set(addr.ip());
+								}
+								if answer != Some(true) {
+									return Ok(None);
+								}
 								None
 							}
 							cli = terminal, if !code => match cli? {
 								Some(cli) => Some(cli),
-								None => return Ok(None),
+								None => {
+									let _ = refused.set(addr.ip());
+									return Ok(None);
+								},
 							},
 							cli = approval, if !code => Some(cli.map_err(Error::other)?),
 						}
@@ -285,6 +237,10 @@ async fn run(
 							prompt = Some(write);
 							read
 						});
+						reservation = desktop.reserve(Activity::Pairing).ok();
+						if alone && reservation.is_none() {
+							return Ok(None);
+						}
 						Ok(Some(async move {
 							if let Some(mut cli) = input {
 								let _ = cli.read_u8().await;
@@ -367,6 +323,9 @@ async fn run(
 		};
 		if let Some(mut cli) = prompt {
 			let _ = cli.write_u8(if result.is_ok() { b'Y' } else { b'N' }).await;
+		}
+		if let Some(ip) = refused.into_inner() {
+			denied.record(ip);
 		}
 	}
 }
@@ -497,19 +456,23 @@ pub fn command(target: Option<&str>) -> ExitCode {
 mod tests {
 	use super::*;
 
-	#[tokio::test]
-	async fn pairing_preserves_the_stream_reservation() {
+	#[test]
+	fn an_unanswered_request_notices_every_viewer() {
+		use futures_util::FutureExt;
 		let desktop = Desktop::default();
-		for active in [None, Some(Activity::Streaming)] {
-			let _stream = active.map(|a| desktop.reserve(a).unwrap());
-			let pairing = futures_util::FutureExt::now_or_never(reserve_pairing(&desktop, true)).unwrap();
-			assert_eq!(
-				desktop.reserve(Activity::Streaming).err(),
-				active.or(Some(Activity::Pairing))
-			);
-			drop(pairing);
-			assert_eq!(desktop.activity(), active);
-		}
+		let mut viewers = desktop.changes();
+		let stream = desktop.reserve(Activity::Streaming).unwrap();
+		assert_eq!(desktop.reserve(Activity::Pairing).err(), Some(Activity::Streaming));
+		let idle = |a: &Option<Activity>| *a != Some(Activity::Streaming);
+		assert!(viewers.wait_for(idle).now_or_never().is_none());
+		drop(stream);
+		assert!(viewers.wait_for(idle).now_or_never().is_some());
+		assert!(viewers.changed().now_or_never().is_none());
+		// One that has left again counts too.
+		drop(desktop.reserve(Activity::Streaming));
+		assert!(viewers.changed().now_or_never().is_some());
+		let _pairing = desktop.reserve(Activity::Pairing).unwrap();
+		assert_eq!(desktop.reserve(Activity::Streaming).err(), Some(Activity::Pairing));
 	}
 
 	#[tokio::test]

@@ -13,6 +13,7 @@ public:
     explicit Input(std::function<void(int, int, int, int)> send);
     bool key(QKeyEvent *event);
     bool pointer(QEvent *event, const QRect &video);
+    void leave(QPoint position, const QRect &video);
     void release();
 
 private:
@@ -23,5 +24,6 @@ private:
     std::set<int> modifiers;
     std::set<int> held;
     Qt::MouseButtons buttons;
+    bool inPicture = false;
     std::optional<bool> caps;
 };

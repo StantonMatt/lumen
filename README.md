@@ -99,7 +99,7 @@ grant. For code-based pairing, check the phone name and all six digits on
 the unlocked desktop. You can do this through an active stream from another
 paired viewer when adding a new phone. Open the notification bell on the
 streamed screen to find the pairing request. If the name and code match,
-tap **Codes match** on the phone, then click **Allow** on the desktop.
+confirm **Codes match** on the phone and **Allow** on the desktop in either order.
 Cancel if either prompt is missing or the codes differ.
 The digits help the desktop user identify the requesting
 phone and check that both screens show the same pairing session. They cannot
@@ -212,7 +212,7 @@ After approval, the Mac saves the new credentials separately in Keychain
 before asking the desktop to commit. It keeps the old record active until
 the desktop confirms. Cancelling, declining or letting the request expire
 keeps the old pairing. If the final confirmation is lost or Keychain fails
-after the desktop commits, use **Pair Again…** to restore access. If the app shows **Desktop unreachable**, check
+after the desktop commits, use **Pair Again…** to restore access. If the app shows **Device unreachable**, check
 both devices’ connections first. A timeout cannot prove that access was revoked.
 
 **Forget…** removes this Mac's Keychain record for that desktop. Revoke access

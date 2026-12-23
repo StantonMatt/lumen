@@ -11,17 +11,23 @@ use async_shutdown::ShutdownManager;
 use lumen_protocol::{
 	Listener, Request,
 	media::{self, Feedback},
-	tailnet::{self, PORT},
+	tailnet,
 };
 use quinn::Connection;
 use tokio::sync::watch;
 
+#[cfg(target_os = "macos")]
+use crate::host::{Config, ShutdownReason, Streams};
+#[cfg(target_os = "linux")]
+use crate::session::stream::audio;
 use crate::session::{
 	manager::{Activity, Desktop, SessionShutdownReason},
-	stream::{audio, video},
+	stream::video,
 };
+#[cfg(target_os = "linux")]
 use crate::{ShutdownReason, capture, config::Config, input::Injector};
 
+#[cfg(target_os = "linux")]
 pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<ShutdownReason>) -> Result<(), ()> {
 	let dir = crate::config::state_dir()?;
 	let bind: IpAddr = config
@@ -55,7 +61,7 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 					bind
 				};
 				let server = crate::enrollment::serve(
-					(local, PORT).into(),
+					(local, tailnet::PORT).into(),
 					config.native_peer,
 					&dir,
 					desktop.clone(),
@@ -100,14 +106,14 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 }
 
 // Every grant update invalidates pending admission. Keep an unaffected stream alive.
-async fn sessions(
+pub(crate) async fn sessions(
 	listener: &mut Listener,
 	identity: &lumen_protocol::Identity,
 	config: &Config,
 	desktop: &Desktop,
 	shutdown: &ShutdownManager<ShutdownReason>,
-	pins: &mut tokio::sync::mpsc::Receiver<crate::enrollment::Update>,
-) -> Option<crate::enrollment::Update> {
+	pins: &mut tokio::sync::mpsc::Receiver<crate::grants::Update>,
+) -> Option<crate::grants::Update> {
 	let mut waiting = Box::pin(authorized(listener, None, desktop));
 	let mut next = None;
 	let mut drained = false;
@@ -149,12 +155,12 @@ async fn sessions(
 		let started = Instant::now();
 		let telemetry = Arc::new(video::NativeTelemetry::default());
 		let stop = ShutdownManager::new();
-		let mut video_handle = None;
-		let mut audio_handle = None;
+		let mut streams = Streams::default();
 		let mut change = None;
+		let mut message: &[u8] = b"session ended";
 		let reason: u32 = {
 			let stats = telemetry.clone();
-			let media = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle, stats);
+			let media = stream(config, &connection, &stop, &mut streams, stats, &node);
 			let rates = log_rates(&connection, &telemetry);
 			tokio::pin!(media, rates);
 			loop {
@@ -175,7 +181,12 @@ async fn sessions(
 						}
 						3
 					},
-					_ = stop.wait_shutdown_triggered() => 2,
+					cause = stop.wait_shutdown_triggered() => {
+						if cause == SessionShutdownReason::UserStopped {
+							message = lumen_protocol::HOST_DISCONNECTED;
+						}
+						2
+					},
 					_ = connection.closed() => 0,
 					// Keep this future across teardown if the old session ends mid-handshake.
 					replacement = &mut waiting => {
@@ -192,14 +203,9 @@ async fn sessions(
 				};
 			}
 		};
-		connection.close(reason.into(), b"session ended");
+		connection.close(reason.into(), message);
 		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
-		if let Some(video) = video_handle {
-			video.stop();
-		}
-		if let Some(audio) = audio_handle {
-			audio.stop();
-		}
+		streams.stop();
 		stop.wait_shutdown_complete().await;
 		drained = true;
 		log_summary(&connection, &telemetry, started.elapsed());
@@ -234,39 +240,73 @@ async fn authorized(listener: &Listener, active: Option<IpAddr>, desktop: &Deskt
 	}
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Streams {
+	video: Option<video::VideoStreamHandle>,
+	audio: Option<audio::AudioStreamHandle>,
+}
+
+#[cfg(target_os = "linux")]
+impl Streams {
+	fn stop(self) {
+		if let Some(video) = self.video {
+			video.stop();
+		}
+		if let Some(audio) = self.audio {
+			audio.stop();
+		}
+	}
+}
+
+#[cfg(target_os = "linux")]
 const CURSOR_BURST: Duration = Duration::from_millis(300);
 
 async fn stream(
 	config: &Config,
 	connection: &Connection,
 	stop: &ShutdownManager<SessionShutdownReason>,
-	video_handle: &mut Option<video::VideoStreamHandle>,
-	audio_handle: &mut Option<audio::AudioStreamHandle>,
+	streams: &mut Streams,
 	telemetry: Arc<video::NativeTelemetry>,
+	_node: &str,
 ) -> io::Result<()> {
-	let output = config.output.clone();
-	let (width, height, hz) = tokio::task::spawn_blocking(move || capture::output_mode(&output))
-		.await?
-		.map_err(Error::other)?;
-	let fps = hz.clamp(1, 60);
-	let ceiling = config.native_bitrate.clamp(500_000, 100_000_000);
-	let audio_bps = if config.audio { audio::NATIVE_WIRE_BPS } else { 0 };
-	let budget = ceiling - audio_bps;
-	let context = video::VideoStreamContext {
-		width,
-		height,
-		fps,
-		max_reference_frames: video::reference_frames(fps),
-		configured_bitrate: budget,
-		bitrate: budget * 80 / 100,
+	#[cfg(target_os = "linux")]
+	let context = {
+		let output = config.output.clone();
+		let (width, height, hz) = tokio::task::spawn_blocking(move || capture::output_mode(&output))
+			.await?
+			.map_err(Error::other)?;
+		let fps = hz.clamp(1, 60);
+		let ceiling = config.native_bitrate.clamp(500_000, 100_000_000);
+		let audio_bps = if config.audio { audio::NATIVE_WIRE_BPS } else { 0 };
+		let budget = ceiling - audio_bps;
+		let context = video::VideoStreamContext {
+			width,
+			height,
+			fps,
+			max_reference_frames: video::reference_frames(fps),
+			configured_bitrate: budget,
+			bitrate: budget * 80 / 100,
+		};
+		// Clipboard and cursor shapes are available only during interactive sessions.
+		let flags = u8::from(config.audio) | if config.input { 2 | 4 | media::INPUT_LEASE } else { 0 };
+		media::display(connection, width as u16, height as u16, flags | media::FEC).await?;
+		context
 	};
-	// Clipboard and cursor shapes are available only during interactive sessions.
-	let flags = u8::from(config.audio) | if config.input { 2 | 4 | media::INPUT_LEASE } else { 0 };
-	media::display(connection, width as u16, height as u16, flags | media::FEC).await?;
+	#[cfg(target_os = "macos")]
+	media::display(
+		connection,
+		config.width,
+		config.height,
+		1 | media::INPUT_LEASE | media::FEC,
+	)
+	.await?;
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
+	#[cfg(target_os = "linux")]
 	let (cursor, shapes) = watch::channel(None);
 	let destination = video::Native {
+		#[cfg(target_os = "linux")]
 		cursor: config.input.then_some(cursor),
 		sent: sent.clone(),
 		connection: connection.clone(),
@@ -276,27 +316,47 @@ async fn stream(
 		audio: config.audio,
 		datagram_capacity: connection.datagram_send_buffer_space(),
 	};
-	let video = video::start(config.output.clone(), context, destination, stop.clone())
-		.map_err(|_| Error::other("failed to start video"))?;
-	*video_handle = Some(video.clone());
-	if config.audio {
-		*audio_handle = audio::start(connection.clone(), stop.clone()).ok();
-	}
-	let mut injector = if config.input {
-		let output = config.output.clone();
-		Some(
-			tokio::task::spawn_blocking(move || Injector::new(&output))
-				.await?
-				.map_err(Error::other)?,
-		)
-	} else {
-		None
+	#[cfg(target_os = "linux")]
+	let (video, mut injector) = {
+		let video = video::start(config.output.clone(), context, destination, stop.clone())
+			.map_err(|_| Error::other("failed to start video"))?;
+		streams.video = Some(video.clone());
+		if config.audio {
+			streams.audio = audio::start(connection.clone(), stop.clone()).ok();
+		}
+		let injector = if config.input {
+			let output = config.output.clone();
+			Some(
+				tokio::task::spawn_blocking(move || Injector::new(&output))
+					.await?
+					.map_err(Error::other)?,
+			)
+		} else {
+			None
+		};
+		(video, injector)
 	};
-	let mut pointers = std::pin::pin!(send_cursors(connection, shapes));
-	let mut sync_pointer = config.input;
+	#[cfg(target_os = "macos")]
+	let (video, mut injector) = streams.start(config, _node, destination, stop)?;
 	let (applied, copies) = watch::channel(0);
-	let mut clipboard = std::pin::pin!(lumen_protocol::clipboard::wayland::host(connection, applied));
-	let mut sync_text = config.input;
+	#[cfg(target_os = "linux")]
+	let (pointers, clipboard, extras) = (
+		send_cursors(connection, shapes),
+		lumen_protocol::clipboard::wayland::host(connection, applied),
+		config.input,
+	);
+	#[cfg(target_os = "macos")]
+	let (pointers, clipboard, extras) = {
+		drop(applied);
+		(
+			std::future::pending::<()>(),
+			std::future::pending::<io::Result<()>>(),
+			false,
+		)
+	};
+	tokio::pin!(pointers, clipboard);
+	let mut sync_pointer = extras;
+	let mut sync_text = extras;
 	let mut pointer = Pointer::default();
 	let mut floor = (Instant::now(), i32::MAX, i32::MAX);
 	let mut last_path = (Instant::now(), 0, u32::MAX);
@@ -442,10 +502,12 @@ fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Dur
 	);
 }
 
+#[cfg(target_os = "linux")]
 fn cursor_pace_wake(next_at: Instant, now: Instant) -> Option<Instant> {
 	next_at.checked_sub(CURSOR_BURST).filter(|&wake| wake > now)
 }
 
+#[cfg(target_os = "linux")]
 async fn send_cursors(conn: &Connection, mut shapes: watch::Receiver<Option<capture::Cursor>>) -> io::Result<()> {
 	let mut output = conn.open_uni().await?;
 	let _ = output.set_priority(-1);
@@ -607,6 +669,7 @@ mod tests {
 		assert!(!cursor.motion(11, 8, 0, 0));
 	}
 
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn cursor_burst_allows_discrete_changes_then_paces_sustained_animation() {
 		let t0 = Instant::now();

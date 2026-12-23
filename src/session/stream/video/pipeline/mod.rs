@@ -5,9 +5,7 @@
 //! waits for each bitstream and paces QUIC datagrams independently of capture. When the queue
 //! fills, capture keeps only the newest unsubmitted buffer.
 
-mod adaptive;
 mod encoder;
-mod fec;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -18,12 +16,11 @@ use async_shutdown::ShutdownManager;
 use pipewire as pw;
 use pixelforge::{Codec, DmaBufImage, EncodeFuture, PixelForgeError, VideoContext};
 
-use super::{Native, NativeTelemetry};
+use super::{AdaptiveRate, Native, NativeTelemetry, lock_rate};
 use crate::capture::{self, Buffer, Screencast};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
 
-use adaptive::AdaptiveRate;
 use encoder::StreamEncoder;
 
 /// Two encoder slots and one frame of slack. Coalesce before encoding to keep the
@@ -47,10 +44,6 @@ pub(crate) enum Command {
 	Path(u32, u32, bool),
 	/// End the stream.
 	Stop,
-}
-
-fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
-	rate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether an invalidation request for the lost display orders `first..=last`
@@ -573,94 +566,6 @@ fn run_sender(
 		);
 	}
 	tracing::debug!("Video send thread stopped.");
-}
-
-impl Native {
-	fn ack(&self) -> u32 {
-		self.decoded.load(Ordering::Relaxed)
-	}
-
-	fn transmit(
-		&self,
-		mut picture: lumen_protocol::media::Picture<'_>,
-		(refine, burst, optional): (bool, bool, bool),
-		rate: &Mutex<AdaptiveRate>,
-	) -> std::io::Result<bool> {
-		let id = picture.id;
-		let priority = &self.telemetry.priority;
-		let proceed = || !optional || priority.borrow().retired != id;
-		if !proceed() {
-			return Ok(false);
-		}
-		let mtu = self
-			.connection
-			.max_datagram_size()
-			.filter(|size| *size >= 600)
-			.ok_or(std::io::ErrorKind::Unsupported)?;
-		let (now, is_key) = (Instant::now(), picture.base == 0);
-		let recovery = is_key || picture.base != picture.id - 1;
-		let path = self.connection.stats().path;
-		let (parity, bytes, pace, delay) = {
-			let mut rate = lock_rate(rate);
-			let used_burst = burst && rate.consume_idle_burst(picture.data.len(), now);
-			if burst {
-				tracing::debug!(id, used_burst, "Idle bonus: >=150ms, free slot, outside input hold");
-			}
-			let stats = [path.sent_packets, path.lost_packets, path.congestion_events];
-			let (parity, bytes, (bps, at)) = rate.plan_native_frame(
-				(picture.data_shards(mtu), picture.wire_size(mtu)),
-				|m| picture.wire_size_with_parity(mtu, m),
-				(recovery, refine || used_burst, optional),
-				stats,
-				now,
-			);
-			let tight = is_key
-				|| ((refine || used_burst) && path.rtt > Duration::from_millis(8))
-				|| rate.congested_burst(now)
-				|| picture.id <= 30;
-			let burst = if tight { 4_800 } else { 8_400 };
-			self.telemetry.sync_rate(rate.snapshot());
-			let delay = if bytes > 8_000 {
-				at.saturating_duration_since(now).min(Duration::from_millis(45))
-			} else {
-				Duration::ZERO
-			};
-			// The first keyframe has no earlier media to protect.
-			let pace = (picture.id > 1).then_some((if is_key { bps.max(1_000_000) } else { bps }, burst));
-			(parity, bytes, pace, delay)
-		};
-		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));
-		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
-		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
-		let mut handed = (0, 0);
-		let result = self.runtime.block_on(async {
-			let mut input = priority.subscribe();
-			let send = async {
-				if delay >= Duration::from_millis(1) {
-					let t0 = Instant::now();
-					tokio::time::sleep(delay).await;
-					picture.sent_ms = picture.sent_ms.wrapping_add(t0.elapsed().as_millis() as u32);
-				}
-				let audio = (self.datagram_capacity, self.audio);
-				picture
-					.send_paced_fec(&self.connection, (mtu, parity), pace, audio, &mut handed, proceed)
-					.await
-			};
-			tokio::select! {
-				biased;
-				_ = input.wait_for(|p| p.retired == id), if optional => Ok(0),
-				r = tokio::time::timeout(Duration::from_millis(wait), send) => r?,
-			}
-		});
-		if optional {
-			lock_rate(rate).charge_optional(handed, (picture.wire_size(mtu), picture.data_shards(mtu)), now);
-		}
-		let waits = result?;
-		if waits > 0 {
-			lock_rate(rate).note_headroom_waits(waits);
-		}
-		Ok(handed.1 >= picture.data_shards(mtu))
-	}
 }
 
 /// Per-frame timings, summarized in the log every 5 seconds (at debug level).
