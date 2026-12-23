@@ -163,12 +163,12 @@ async fn sessions(
 			},
 		};
 		waiting.set(authorized(listener, Some(ip), desktop));
+		let started = Instant::now();
 		tracing::info!("Native session launched");
 		if config.input {
 			let windows = windows.get_or_insert_with(|| follow::Follow::new(config.output.clone()));
 			windows.record(5, 0, 0, 0);
 		}
-		let started = Instant::now();
 		let telemetry = Arc::new(video::NativeTelemetry::default());
 		let stop = ShutdownManager::new();
 		let mut video_handle = None;
@@ -182,7 +182,7 @@ async fn sessions(
 				&stop,
 				&mut video_handle,
 				&mut audio_handle,
-				stats,
+				(started, stats),
 				windows.as_ref(),
 			);
 			let rates = log_rates(&connection, &telemetry);
@@ -279,7 +279,7 @@ async fn stream(
 	stop: &ShutdownManager<SessionShutdownReason>,
 	video_handle: &mut Option<video::VideoStreamHandle>,
 	audio_handle: &mut Option<audio::AudioStreamHandle>,
-	telemetry: Arc<video::NativeTelemetry>,
+	(started, telemetry): (Instant, Arc<video::NativeTelemetry>),
 	windows: Option<&follow::Follow>,
 ) -> io::Result<()> {
 	let output = config.output.clone();
@@ -399,7 +399,9 @@ async fn stream(
 					if report.latest > sent.load(Ordering::Relaxed) || report.decoded > report.latest {
 						continue;
 					}
-					decoded.fetch_max(report.decoded, Ordering::Relaxed);
+					if report.decoded != 0 && decoded.fetch_max(report.decoded, Ordering::Relaxed) == 0 {
+						tracing::info!("First picture decoded by the viewer after {} ms", started.elapsed().as_millis());
+					}
 					// Compare arrival offsets across two sliding 30s halves so rollover never pins a spike.
 					if floor.0.elapsed() > Duration::from_secs(30) {
 						floor = (Instant::now(), floor.2.min(report.delay_ms), report.delay_ms);
