@@ -698,6 +698,7 @@ dependencies = [
  "async-shutdown",
  "dirs",
  "futures-util",
+ "libc",
  "lumen-protocol",
  "opus",
  "pipewire",

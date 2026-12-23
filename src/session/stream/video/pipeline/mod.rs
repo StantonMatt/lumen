@@ -671,7 +671,10 @@ fn run_sender(
 
 		frame_number += 1;
 		let t = &native.telemetry;
-		t.encoded.fetch_add(1, Ordering::Relaxed);
+		if t.encoded.fetch_add(1, Ordering::Relaxed) == 0 {
+			// Every thread of the stream runs by now, the encoder's own included.
+			native.runtime.spawn(crate::priority::raise());
+		}
 		t.payload.fetch_add(packet.data.len() as u64, Ordering::Relaxed);
 		if packet.key_frame {
 			t.keyframes.fetch_add(1, Ordering::Relaxed);
