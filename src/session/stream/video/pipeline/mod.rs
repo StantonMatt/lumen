@@ -45,6 +45,8 @@ pub(crate) enum Command {
 	/// Progressive static refinement repeat for native streams when spare bandwidth is available.
 	Refine(Instant),
 	Path(u32, u32, bool),
+	/// This frame came out oversized and was not sent. Encode the screen again without it.
+	Again(u32),
 	/// End the stream.
 	Stop,
 }
@@ -60,6 +62,22 @@ fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
 /// frame means the answer was lost too.
 fn covered_by(answered: Option<(u64, u64)>, first: u64, last: u64) -> bool {
 	answered.is_some_and(|(answered_first, answer)| first >= answered_first && last < answer)
+}
+
+/// NVIDIA's CBR sometimes starts a sudden change at its finest quantizer and spends 20 times the
+/// budget. In the lab those frames took 82 KB or more, normal switches at 5.5 Mbps at most 52 KB.
+fn oversized(bytes: usize, budget: usize) -> bool {
+	bytes > 60_000.max(3 * budget)
+}
+
+/// The first display order to drop when the frame `thrown` isn't sent: an older loss it answered
+/// stays lost. `None` if a later frame already does without it.
+fn drop_from(answered: Option<(u64, u64)>, thrown: u64) -> Option<u64> {
+	match answered {
+		_ if covered_by(answered, thrown, thrown) => None,
+		Some((first, answer)) if answer == thrown => Some(first),
+		_ => Some(thrown),
+	}
 }
 
 /// Release a slot on every exit, including readback and packetization errors.
@@ -392,6 +410,13 @@ impl capture::Handler for Encoding {
 				self.encoder.request_idr();
 				self.owes_frame = true;
 			},
+			Command::Again(id) => {
+				if let Some(first) = drop_from(self.last_invalidation, u64::from(id) - 1) {
+					self.encoder.invalidate_reference_frames(first);
+					self.last_invalidation = Some((first, self.submitted_count));
+					self.owes_frame = true;
+				}
+			},
 			Command::Invalidate(first, last) => {
 				let first = u64::from(first.max(1)) - 1;
 				let last = u64::from(last.max(1)) - 1;
@@ -460,6 +485,8 @@ fn run_sender(
 	let mut last_sent = 0u32;
 	let mut epoch = None;
 	let mut stats = Stats::default();
+	// The oversized frame thrown away last, until a frame that doesn't need it arrives.
+	let mut again = None;
 
 	let mut static_refine = StaticRefine::new(Instant::now());
 	loop {
@@ -509,6 +536,16 @@ fn run_sender(
 			t.keyframes.fetch_add(1, Ordering::Relaxed);
 		}
 		let base = if packet.key_frame { 0 } else { frame.base };
+		let retry = again.is_none() && !packet.key_frame && !frame.refine && oversized(packet.data.len(), frame.budget);
+		if retry {
+			tracing::debug!(target: "lumen::native", "Oversized frame: {} bytes, budget {}", packet.data.len(), frame.budget);
+			again = Some(frame_number);
+			let _ = commands.send(Command::Again(frame_number));
+		}
+		if retry || again.is_some_and(|id| base >= id) {
+			continue;
+		}
+		again = None;
 		let picture = lumen_protocol::media::Picture {
 			id: frame_number,
 			base,
@@ -903,6 +940,32 @@ mod tests {
 			r.on_frame((true, false), (10_000, 9_000), true, None, (ms(0), ms(40)), (now, now));
 		}
 		assert_eq!((r.step, r.remaining), (0, Some(10_000)));
+	}
+
+	#[test]
+	fn oversized_separates_the_fault_from_hard_pages_and_high_budgets() {
+		// Faults at 3 and 5.5 Mbps, a new page at 3 Mbps, an idle bonus, motion at 20 Mbps.
+		for (bytes, budget, bad) in [
+			(162_000, 5_000, true),
+			(82_000, 9_167, true),
+			(31_000, 5_000, false),
+			(39_000, 30_480, false),
+			(90_000, 33_333, false),
+		] {
+			assert_eq!(super::oversized(bytes, budget), bad, "{bytes} of {budget}");
+		}
+	}
+
+	#[test]
+	fn a_thrown_frame_keeps_the_loss_it_answered() {
+		for (answered, first) in [
+			(None, Some(20)),
+			(Some((10, 15)), Some(20)),
+			(Some((10, 20)), Some(10)),
+			(Some((10, 21)), None),
+		] {
+			assert_eq!(super::drop_from(answered, 20), first, "{answered:?}");
+		}
 	}
 
 	#[test]
