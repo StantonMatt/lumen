@@ -10,7 +10,7 @@ object Native {
 
     external fun start(op: Int, name: String, local: ByteArray, remote: ByteArray,
                        credentials: ByteArray, offer: ByteArray, callbacks: Callbacks): Long
-    // Main thread owns active handles and serializes input and decoder feedback.
+    // The main thread owns active handles and sends input. Decoder feedback comes from the picture thread, which ends before its handle does.
     external fun send(handle: Long, kind: Int, a: Int, b: Int, c: Int): Int
     external fun copy(handle: Long, text: ByteArray): Int
     external fun audio(handle: Long): Boolean

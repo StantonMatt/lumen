@@ -459,14 +459,20 @@ async fn stream(
 		tokio::select! {
 			_ = tokio::time::sleep_until(ignored.1.unwrap_or_else(Instant::now).into()), if steps.is_none() && !ignored.0.is_empty() => {},
 			step = async { steps.as_mut().unwrap().recv().await }, if steps.is_some() => match step {
-				Some(Step::Paste) => {
-					if let Some(handler) = &mut injector {
-						handler.native(6, 47, 0, 0);
+				Some(Step::Paste(pressed)) => {
+					let _ = pressed.send(injector.as_mut().is_some_and(Injector::paste));
+				},
+				// The character is still on the clipboard, and a paste would repeat it. Drop what waits.
+				Some(Step::Done(false)) if given_back => {
+					(steps, given_back) = (None, false);
+					if let Some((stream, _)) = waiting.take() {
+						input.set(read_input(connection, Some(stream), &copies));
 					}
 				},
 				taken => {
 					steps = None;
-					if !matches!(taken, Some(Step::Done(true))) {
+					// Only a character can be refused, not the user's copy on its way back.
+					if !given_back && !matches!(taken, Some(Step::Done(true))) {
 						refuse();
 					}
 				},
@@ -482,7 +488,8 @@ async fn stream(
 					tracing::warn!("Clipboard unavailable: {error}");
 				}
 			},
-			_ = tokio::time::sleep_until((renewed + expiry).into()), if leased => {
+			// Not while a record waits for the user's copy: for its V, Ctrl must still be down.
+			_ = tokio::time::sleep_until((renewed + expiry).into()), if leased && !(given_back && waiting.is_some()) => {
 				if let Some(handler) = &mut injector {
 					handler.native(5, 0, 0, 0);
 				}
@@ -513,8 +520,8 @@ async fn stream(
 					continue;
 				}
 				// Before the viewer can paste or copy, the user's copy must be back.
-				if lending.out()
-					&& !std::mem::take(&mut given_back)
+				if !std::mem::take(&mut given_back)
+					&& lending.out()
 					&& let Some(handler) = &injector
 					&& handler.may_use_clipboard(record[4], field(6), field(8), field(10))
 				{

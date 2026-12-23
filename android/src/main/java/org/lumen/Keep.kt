@@ -47,8 +47,8 @@ class Keep : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             awake.acquire(LIMIT + 10_000)
             now = this
-            if (end == null) stopSelf()
         }
+        if (end == null) stopSelf()
         return START_NOT_STICKY
     }
     override fun onTaskRemoved(intent: Intent?) { end?.invoke() }
