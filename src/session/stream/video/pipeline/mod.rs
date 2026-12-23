@@ -3,9 +3,10 @@
 //! The capture thread runs the PipeWire loop: each frame KWin sends is imported and submitted to
 //! pixelforge, and its buffer goes back to KWin as soon as the GPU has read it. The send thread
 //! waits for each bitstream and paces QUIC datagrams independently of capture. When the queue
-//! fills, capture keeps only the newest unsubmitted buffer.
+//! fills, capture keeps a copy of the newest unsubmitted picture.
 
 mod adaptive;
+mod copy;
 mod encoder;
 mod fec;
 
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
-use pixelforge::{Codec, DmaBufImage, EncodeFuture, PixelForgeError, VideoContext};
+use pixelforge::{Codec, DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
 
 use super::{Native, NativeTelemetry};
 use crate::capture::{self, Buffer, Screencast};
@@ -24,6 +25,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
 
 use adaptive::AdaptiveRate;
+use copy::FrameCopy;
 use encoder::StreamEncoder;
 
 /// Two encoder slots and one frame of slack. Coalesce before encoding to keep the
@@ -47,6 +49,8 @@ pub(crate) enum Command {
 	Path(u32, u32, bool),
 	/// This frame came out oversized and was not sent. Encode the screen again without it.
 	Again(u32),
+	/// A picture held by the frame rate may go now.
+	Due,
 	/// End the stream.
 	Stop,
 }
@@ -77,6 +81,39 @@ fn drop_from(answered: Option<(u64, u64)>, thrown: u64) -> Option<u64> {
 		_ if covered_by(answered, thrown, thrown) => None,
 		Some((first, answer)) if answer == thrown => Some(first),
 		_ => Some(thrown),
+	}
+}
+
+/// A little over one redraw at 100 Hz.
+const REDRAW: Duration = Duration::from_millis(11);
+
+/// Limits KWin's captures to the stream's frame rate, with one picture to spare, so that a change
+/// seldom waits for the picture before it. KWin captures every redraw, however many there are.
+struct Turns {
+	/// A little under 1/fps, so a screen at the stream's own rate never builds up a wait.
+	interval: Duration,
+	next: Instant,
+	/// The capture time of a picture that came too early.
+	held: Option<Instant>,
+	timer: bool,
+}
+
+impl Turns {
+	/// How long a picture must wait. One that came too early gives the next redraw the chance to
+	/// replace it, and goes itself if there is none.
+	fn wait(&mut self, captured_at: Instant, now: Instant) -> Duration {
+		let turn = self.next.saturating_duration_since(now + self.interval);
+		let redraw = (captured_at + REDRAW).saturating_duration_since(now);
+		if turn.is_zero() && self.held != Some(captured_at) {
+			return Duration::ZERO;
+		}
+		self.held = Some(captured_at);
+		turn.max(redraw)
+	}
+
+	fn sent(&mut self, now: Instant) {
+		// A picture that skipped its wait after a loss must not make the next one wait longer.
+		self.next = self.next.clamp(now, now + self.interval) + self.interval;
 	}
 }
 
@@ -123,6 +160,7 @@ pub(super) fn run(
 	let initial_bitrate = rate_init.encoder_bps();
 	let adaptive = Arc::new(Mutex::new(rate_init));
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
+	let (commands, runtime) = (commands_tx.clone(), destination.runtime.clone());
 	let sender = std::thread::Builder::new()
 		.name("video-send".to_string())
 		.spawn({
@@ -148,10 +186,13 @@ pub(super) fn run(
 	}
 
 	let encoding = Encoding {
+		copy: FrameCopy::new(&context, ctx.width, ctx.height)?,
+		held: None,
 		capture_pause: Duration::ZERO,
 		dirty: vec![0; ctx.width.div_ceil(32) as usize * ctx.height.div_ceil(32) as usize],
 		imports: HashMap::new(),
 		fps: ctx.fps,
+		width: ctx.width,
 		encoder,
 		context,
 		frames: frames_tx,
@@ -163,6 +204,14 @@ pub(super) fn run(
 		submitted_count: 0,
 		last_invalidation: None,
 		last_capture: None,
+		turns: Turns {
+			interval: Duration::from_millis(960 / u64::from(ctx.fps)),
+			next: Instant::now(),
+			held: None,
+			timer: false,
+		},
+		commands,
+		runtime,
 	};
 	let result = capture::run(&screencast, ctx.fps, &modifiers, commands_rx, encoding);
 	drop(screencast);
@@ -172,8 +221,17 @@ pub(super) fn run(
 	result
 }
 
+/// A captured picture. While it waits for its turn, `FrameCopy` has its image.
+struct Picture {
+	captured_at: Instant,
+	damage: Option<Vec<[u32; 4]>>,
+}
+
 /// The capture thread's state: KWin's frames go in, submitted frames go to the send thread.
 struct Encoding {
+	copy: FrameCopy,
+	/// The newest picture, if it had to wait.
+	held: Option<Picture>,
 	capture_pause: Duration,
 	dirty: Vec<u8>,
 	/// The stream's buffers, imported. Dropped before the encoder, waiting for the frames that
@@ -181,6 +239,7 @@ struct Encoding {
 	imports: HashMap<usize, DmaBufImage>,
 	encoder: StreamEncoder,
 	fps: u32,
+	width: u32,
 	context: VideoContext,
 	frames: mpsc::SyncSender<Submitted>,
 	/// Frames submitted but not sent yet.
@@ -198,6 +257,9 @@ struct Encoding {
 	last_invalidation: Option<(u64, u64)>,
 	/// Timestamp of the last real captured frame, to gate idle-resume bursts and static RFI.
 	last_capture: Option<Instant>,
+	turns: Turns,
+	commands: pw::channel::Sender<Command>,
+	runtime: tokio::runtime::Handle,
 }
 
 /// Accumulate distinct 32-pixel tiles across small changes. Repeated caret blinks cost one tile.
@@ -295,6 +357,72 @@ impl Encoding {
 		admitted
 	}
 
+	/// Whether a picture may go to the encoder now, and if so with the idle bonus or not.
+	fn turn(&mut self, captured_at: Instant, now: Instant) -> Option<bool> {
+		let wait = self.turns.wait(captured_at, now);
+		if !wait.is_zero() && !self.owes_frame {
+			if !std::mem::replace(&mut self.turns.timer, true) {
+				let commands = self.commands.clone();
+				self.runtime.spawn(async move {
+					tokio::time::sleep(wait).await;
+					let _ = commands.send(Command::Due);
+				});
+			}
+			return None;
+		}
+		let idle_gap = self
+			.last_capture
+			.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(150));
+		let (bitrate, burst_bps) = {
+			let rate = self.rate_ready(now);
+			if self.in_flight >= QUEUE_CAPACITY
+				|| (!self.owes_frame
+					&& (self.in_flight >= MAX_FRAMES_IN_FLIGHT || rate.paced_backlog(self.in_flight, now)))
+			{
+				return None;
+			}
+			let p = self.telemetry.priority.borrow();
+			let quiet = p.quiet.max(p.bonus_after).is_some_and(|end| now < end);
+			let burst = (idle_gap && !quiet && self.in_flight == 0 && !self.owes_frame)
+				.then(|| rate.idle_burst_bps(now))
+				.flatten();
+			(rate.frame_encoder_bps(self.in_flight, now), burst)
+		};
+		self.set_bitrate(burst_bps.unwrap_or(bitrate), burst_bps.is_some());
+		self.prepare(false, now);
+		Some(burst_bps.is_some())
+	}
+
+	fn submitted(
+		&mut self,
+		result: Result<EncodeFuture, PixelForgeError>,
+		picture: Picture,
+		burst: bool,
+		now: Instant,
+	) {
+		match result {
+			Ok(future) => {
+				self.last_capture = Some(picture.captured_at);
+				self.turns.sent(now);
+				let credit = allowance(&mut self.dirty, self.width, picture.damage.as_deref());
+				self.send(picture.captured_at, future, [true, false, burst], credit);
+			},
+			Err(e) => self.failed("Failed to encode a frame", e),
+		}
+	}
+
+	/// Send the held picture if its turn has come.
+	fn release_held(&mut self) {
+		let now = Instant::now();
+		if let Some(at) = self.held.as_ref().map(|p| p.captured_at)
+			&& let Some(burst) = self.turn(at, now)
+			&& let Some(picture) = self.held.take()
+		{
+			let submitted = self.encoder.submit(Frame::image(self.copy.source()));
+			self.submitted(submitted, picture, burst, now);
+		}
+	}
+
 	fn repeat(&mut self, captured_at: Instant, arm_refresh: bool, refine: bool, bps: u32) {
 		if !arm_refresh && self.telemetry.priority.send_if_modified(|p| p.defer(captured_at)) {
 			return;
@@ -326,28 +454,34 @@ impl capture::Handler for Encoding {
 		}
 	}
 
-	fn frame(&mut self, buffer: &Buffer) -> bool {
+	fn missed(&mut self, what: capture::Missed, count: u64) {
+		self.telemetry.missed[what as usize].fetch_add(count, Ordering::Relaxed);
+	}
+
+	fn frame(&mut self, buffer: &Buffer) {
 		let now = Instant::now();
-		let idle_gap = self
-			.last_capture
-			.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(150));
-		let (bitrate, burst_bps) = {
-			let rate = self.rate_ready(now);
-			if self.in_flight >= QUEUE_CAPACITY
-				|| (!self.owes_frame
-					&& (self.in_flight >= MAX_FRAMES_IN_FLIGHT || rate.paced_backlog(self.in_flight, now)))
-			{
-				return false;
-			}
-			let p = self.telemetry.priority.borrow();
-			let quiet = p.quiet.max(p.bonus_after).is_some_and(|end| now < end);
-			let burst = (idle_gap && !quiet && self.in_flight == 0 && !self.owes_frame)
-				.then(|| rate.idle_burst_bps(now))
-				.flatten();
-			(rate.frame_encoder_bps(self.in_flight, now), burst)
+		let mut picture = Picture {
+			captured_at: buffer.captured_at,
+			damage: buffer.damage.clone(),
 		};
-		self.set_bitrate(burst_bps.unwrap_or(bitrate), burst_bps.is_some());
-		self.prepare(false, now);
+		if let Some(old) = self.held.take() {
+			self.telemetry.coalesced.fetch_add(1, Ordering::Relaxed);
+			picture.damage = capture::merge(old.damage, picture.damage);
+		}
+		let mut turn = self.turn(picture.captured_at, now);
+		if turn.is_none() {
+			let Err(e) = self.copy.take(buffer) else {
+				self.held = Some(picture);
+				return;
+			};
+			// Better early than lost.
+			tracing::warn!("Failed to keep a captured frame: {e}");
+			self.owes_frame = true;
+			turn = self.turn(picture.captured_at, now);
+		}
+		let Some(burst) = turn else {
+			return;
+		};
 		let image = match self.imports.entry(buffer.key()) {
 			Entry::Occupied(entry) => entry.into_mut(),
 			Entry::Vacant(entry) => match self.encoder.import(buffer) {
@@ -357,38 +491,45 @@ impl capture::Handler for Encoding {
 				},
 				Err(e) => {
 					tracing::warn!("Failed to import a captured frame: {e}");
-					return true;
+					return;
 				},
 			},
 		};
-		let submitted = self.encoder.submit(image);
+		let submitted = self.encoder.submit(Frame::external(image));
 		// KWin draws into the buffer again once it's back, so the encoder must be done reading it.
 		if let Err(e) = encoder::wait_released(&self.context, image) {
 			tracing::warn!("{e}");
 		}
-		match submitted {
-			Ok(future) => {
-				self.last_capture = Some(buffer.captured_at);
-				let credit = allowance(&mut self.dirty, buffer.width, buffer.damage.as_deref());
-				self.send(buffer.captured_at, future, [true, false, burst_bps.is_some()], credit);
-			},
-			Err(e) => self.failed("Failed to encode a frame", e),
-		}
-		true
+		self.submitted(submitted, picture, burst, now);
 	}
 
 	fn buffer_removed(&mut self, key: usize) {
 		self.imports.remove(&key);
+		self.copy.forget(key);
 	}
 
 	fn format_changed(&mut self) {
 		self.imports.clear();
+		self.copy.forget_all();
 	}
 
-	fn command(&mut self, command: Command, pending: bool) -> bool {
+	fn command(&mut self, command: Command) -> bool {
+		let go_on = self.handle(command);
+		if go_on {
+			self.release_held();
+		}
+		go_on
+	}
+}
+
+impl Encoding {
+	/// False ends the stream.
+	fn handle(&mut self, command: Command) -> bool {
+		let pending = self.held.is_some();
 		match command {
 			Command::Stop => return false,
 			Command::Sent => self.in_flight -= 1,
+			Command::Due => self.turns.timer = false,
 			Command::Refine(issued) => {
 				if self.in_flight == 0 && !pending && !self.owes_frame {
 					let now = Instant::now();
@@ -877,6 +1018,48 @@ impl StaticRefine {
 mod tests {
 	use super::{Command, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by};
 	use std::time::{Duration, Instant};
+
+	#[test]
+	fn turns_pass_changes_at_once_and_limit_only_a_steady_excess() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let run = |gap: u64, count: u64| {
+			let mut turns = super::Turns {
+				interval: ms(16),
+				next: t,
+				held: None,
+				timer: false,
+			};
+			let (mut sent, mut held) = (Vec::new(), None);
+			// A picture is looked at when it arrives and then every millisecond, as commands do.
+			for i in 0..gap * count + 40 {
+				if i % gap == 0 && i < gap * count {
+					held = Some(i);
+				}
+				if let Some(at) = held
+					&& turns.wait(t + ms(at), t + ms(i)).is_zero()
+				{
+					turns.sent(t + ms(i));
+					sent.push((at, i));
+					held = None;
+				}
+			}
+			sent
+		};
+		// Two changes 5 ms apart, and a 60 Hz screen: nothing waits.
+		assert_eq!(run(5, 2), [(0, 0), (5, 5)]);
+		assert!(run(17, 600).iter().all(|(at, i)| at == i));
+		for gap in [1, 5, 10] {
+			let sent = run(gap, 1000);
+			let span = gap * 1000;
+			assert!(sent.len() as u64 <= span / 16 + 3, "{gap}: {}", sent.len());
+			assert!(sent.iter().all(|(at, i)| i - at <= 16));
+			// The last change always goes out.
+			assert_eq!(sent.last().unwrap().0, span - gap);
+		}
+		// At 100 Hz most pictures leave the moment they are drawn.
+		let sent = run(10, 1000);
+		assert!(sent.iter().filter(|(at, i)| at == i).count() * 10 > sent.len() * 9);
+	}
 
 	#[test]
 	fn damage_accumulates_once_per_tile_and_resets_on_missing_metadata() {

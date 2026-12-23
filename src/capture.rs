@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::fd::RawFd;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use pipewire as pw;
@@ -418,7 +419,7 @@ impl Drop for Screencast {
 	}
 }
 
-/// A dequeued DMA-BUF, valid until returned to PipeWire or removed by the stream.
+/// A DMA-BUF that KWin sent, valid while a `Hold` keeps KWin out of it.
 pub struct Buffer {
 	pub damage: Option<Vec<[u32; 4]>>,
 	/// Tells the stream's buffers apart for as long as the stream has them.
@@ -440,44 +441,95 @@ impl Buffer {
 	}
 }
 
+/// Buffers KWin sent that never arrived, and what became of the pictures in them.
+#[derive(Clone, Copy)]
+pub enum Missed {
+	/// All of them, with or without a picture.
+	All,
+	Rescued,
+	/// KWin was already using the buffer again, so a picture may be lost until the next one.
+	Refused,
+	/// KWin had already sent something newer in it, so a picture may be lost until the next one.
+	Stale,
+}
+
 /// What a capture stream calls on its thread.
 pub trait Handler {
 	type Command;
 	/// Called for each valid captured frame; `coalesced` is true if it replaced an unsubmitted one.
 	fn captured(&mut self, _coalesced: bool) {}
-	/// Return true when done reading, or false to retry after the next command.
-	fn frame(&mut self, buffer: &Buffer) -> bool;
+	fn missed(&mut self, _what: Missed, _count: u64) {}
+	/// The buffer goes back to KWin when this returns, so nothing may read it after that.
+	fn frame(&mut self, buffer: &Buffer);
 	/// The stream no longer uses the buffer with this key.
 	fn buffer_removed(&mut self, key: usize);
 	/// The stream's format changed: buffers seen so far may not be used again.
 	fn format_changed(&mut self);
-	/// A command and whether a fresh capture awaits submission. False ends the stream.
-	fn command(&mut self, command: Self::Command, pending: bool) -> bool;
+	/// False ends the stream.
+	fn command(&mut self, command: Self::Command) -> bool;
 }
 
-// All callbacks run on one PipeWire loop. Keep at most the latest valid capture while
-// the sender is busy. Returning it early would let KWin overwrite the final change.
-struct Capture<H> {
-	handler: H,
-	pending: Option<Buffer>,
+/// The damage of a picture that replaces an unsubmitted one. The newest image also contains the
+/// changes we never submitted.
+pub fn merge(old: Option<Vec<[u32; 4]>>, new: Option<Vec<[u32; 4]>>) -> Option<Vec<[u32; 4]>> {
+	old.zip(new).and_then(|(mut a, b)| {
+		a.extend(b);
+		(a.len() <= 256).then_some(a)
+	})
 }
 
-impl<H: Handler> Capture<H> {
-	fn release(&mut self, stream: &pw::stream::Stream) {
-		if let Some(buffer) = self.pending.take() {
-			// SAFETY: only dequeue installs a buffer. remove_buffer clears it before
-			// PipeWire destroys it. No GPU reads survive a successful frame callback.
-			unsafe { stream.queue_raw_buffer(buffer.raw) };
-		}
-	}
+/// A buffer's metadata of one kind, shared with KWin.
+fn metadata<T>(raw: *mut pw::sys::pw_buffer, kind: sys::spa_meta_type) -> Option<*mut T> {
+	// SAFETY: the stream keeps a buffer's metadata mapped until it removes the buffer.
+	let meta = unsafe { sys::spa_buffer_find_meta((*raw).buffer, kind).as_ref() }?;
+	(!meta.data.is_null() && meta.size as usize >= size_of::<T>()).then(|| meta.data.cast())
+}
 
-	fn submit(&mut self, stream: &pw::stream::Stream) {
-		if let Some(buffer) = &self.pending
-			&& self.handler.frame(buffer)
-		{
-			self.release(stream);
+/// The number KWin gives each buffer it sends. It writes a new one only after drawing.
+fn sequence(raw: *mut pw::sys::pw_buffer) -> Option<u64> {
+	let header = metadata::<sys::spa_meta_header>(raw, sys::SPA_META_Header)?;
+	// SAFETY: mapped and large enough, see `metadata`.
+	Some(unsafe { (&raw const (*header).seq).read_volatile() })
+}
+
+/// Keeps KWin from drawing into a buffer until this is dropped.
+enum Hold<'a> {
+	/// It arrived, and goes back to the stream.
+	Arrived(&'a pw::stream::Stream, *mut pw::sys::pw_buffer),
+	/// It never arrived. PipeWire counts a buffer's users: it adds one before KWin draws, and gives
+	/// KWin nothing if someone else is counted already.
+	Claimed(&'a AtomicU32),
+}
+
+impl Drop for Hold<'_> {
+	fn drop(&mut self) {
+		match *self {
+			// SAFETY: made once for each dequeued buffer, and no GPU reads of it are left.
+			Hold::Arrived(stream, raw) => unsafe { stream.queue_raw_buffer(raw) },
+			Hold::Claimed(users) => {
+				users.fetch_sub(1, Ordering::SeqCst);
+			},
 		}
 	}
+}
+
+/// Hold the buffer KWin sent as `number`, if it still has the same content.
+fn claim<'a>(buffers: &[*mut pw::sys::pw_buffer], number: u64) -> Result<(*mut pw::sys::pw_buffer, Hold<'a>), Missed> {
+	let found = buffers.iter().find(|&&raw| sequence(raw) == Some(number));
+	let raw = *found.ok_or(Missed::Stale)?;
+	let busy = metadata::<sys::spa_meta_busy>(raw, sys::SPA_META_Busy).ok_or(Missed::Refused)?;
+	// SAFETY: mapped and large enough, see `metadata`. KWin's side also changes the count atomically.
+	// The stream removes buffers only between two rounds, and no hold lasts longer than one.
+	let users = unsafe { AtomicU32::from_ptr(&raw mut (*busy).count) };
+	let others = users.fetch_add(1, Ordering::SeqCst);
+	let hold = Hold::Claimed(users);
+	if others > 0 {
+		return Err(Missed::Refused);
+	}
+	// KWin may have sent it again just before the claim.
+	(sequence(raw) == Some(number))
+		.then_some((raw, hold))
+		.ok_or(Missed::Stale)
 }
 
 fn serialize(object: Object) -> Vec<u8> {
@@ -488,7 +540,7 @@ fn serialize(object: Object) -> Vec<u8> {
 }
 
 /// A video format KWin can offer: DMA-BUFs of `size` with one of `modifiers`, up to `fps` frames a
-/// second.
+/// second, or without a limit if that is 0.
 fn format_param(format: VideoFormat, (width, height): (u32, u32), fps: u32, modifiers: &[u64]) -> Vec<u8> {
 	let modifiers: Vec<i64> = modifiers.iter().map(|&m| m as i64).collect();
 	let mut properties = vec![
@@ -518,7 +570,7 @@ fn format_param(format: VideoFormat, (width, height): (u32, u32), fps: u32, modi
 			Value::Rectangle(Rectangle { width, height }),
 		),
 	];
-	// A variable frame rate: KWin sends a frame when the output changes, at most `fps` a second.
+	// A variable frame rate: KWin sends a frame when the output changes.
 	properties.push(Property::new(
 		FormatProperties::VideoFramerate.as_raw(),
 		Value::Fraction(Fraction { num: 0, denom: 1 }),
@@ -568,7 +620,9 @@ pub fn run<H: Handler + 'static>(
 	)
 	.map_err(error)?;
 
-	let capture = Rc::new(RefCell::new(Capture { handler, pending: None }));
+	// All callbacks run on one PipeWire loop.
+	let handler = Rc::new(RefCell::new(handler));
+	let buffers: Rc<RefCell<Vec<*mut pw::sys::pw_buffer>>> = Rc::default();
 	let failure: Rc<RefCell<Option<String>>> = Rc::default();
 	let _listener = stream
 		.add_local_listener_with_user_data(VideoInfoRaw::default())
@@ -587,14 +641,13 @@ pub fn run<H: Handler + 'static>(
 			}
 		})
 		.param_changed({
-			let (main_loop, failure, capture) = (main_loop.clone(), failure.clone(), capture.clone());
+			let (main_loop, failure, handler) = (main_loop.clone(), failure.clone(), handler.clone());
 			let size = screencast.size;
 			let metadata = screencast.cursor.is_some();
 			move |stream, format, id, param| {
 				if id != ParamType::Format.as_raw() {
 					return;
 				}
-				capture.borrow_mut().release(stream);
 				let Some(param) = param else {
 					return;
 				};
@@ -617,7 +670,7 @@ pub fn run<H: Handler + 'static>(
 					main_loop.quit();
 					return;
 				}
-				capture.borrow_mut().handler.format_changed();
+				handler.borrow_mut().format_changed();
 				tracing::info!(
 					"Capturing {:?} {}x{}, modifier {:#x}, up to {}/{} fps",
 					format.format(),
@@ -631,10 +684,14 @@ pub fn run<H: Handler + 'static>(
 				let buffers = serialize(Object {
 					type_: SpaTypes::ObjectParamBuffers.as_raw(),
 					id: ParamType::Buffers.as_raw(),
-					properties: vec![Property::new(
-						spa::sys::SPA_PARAM_BUFFERS_dataType,
-						Value::Int(1 << spa::buffer::DataType::DmaBuf.as_raw()),
-					)],
+					properties: vec![
+						// KWin's maximum. The longer its round, the more time to read each buffer.
+						Property::new(spa::sys::SPA_PARAM_BUFFERS_buffers, Value::Int(4)),
+						Property::new(
+							spa::sys::SPA_PARAM_BUFFERS_dataType,
+							Value::Int(1 << spa::buffer::DataType::DmaBuf.as_raw()),
+						),
+					],
 				});
 				let mut params = vec![Pod::from_bytes(&buffers).expect("serialized above")];
 				let meta = |kind, size| {
@@ -650,6 +707,11 @@ pub fn run<H: Handler + 'static>(
 				let bytes = size_of::<[sys::spa_meta_region; 16]>() as i32;
 				let damage = meta(sys::SPA_META_VideoDamage, Value::Int(bytes));
 				params.push(Pod::from_bytes(&damage).expect("serialized above"));
+				let header = meta(
+					sys::SPA_META_Header,
+					Value::Int(size_of::<sys::spa_meta_header>() as i32),
+				);
+				params.push(Pod::from_bytes(&header).expect("serialized above"));
 				let cursor;
 				if metadata {
 					cursor = meta(sys::SPA_META_Cursor, Value::Int(CURSOR_BYTES as i32));
@@ -660,68 +722,93 @@ pub fn run<H: Handler + 'static>(
 				}
 			}
 		})
+		.add_buffer({
+			let buffers = buffers.clone();
+			move |_, _, buffer| buffers.borrow_mut().push(buffer)
+		})
 		.remove_buffer({
-			let capture = capture.clone();
+			let (handler, buffers) = (handler.clone(), buffers.clone());
 			move |_, _, buffer| {
-				let mut c = capture.borrow_mut();
-				if c.pending.as_ref().is_some_and(|pending| pending.raw == buffer) {
-					c.pending = None;
-				}
-				c.handler.buffer_removed(buffer as usize);
+				handler.borrow_mut().buffer_removed(buffer as usize);
+				buffers.borrow_mut().retain(|&b| b != buffer);
 			}
 		})
 		.process({
 			let cursor = screencast.cursor.clone();
 			let mut hidden = None;
-			let capture = capture.clone();
+			let handler = handler.clone();
+			// KWin's number of the last buffer that arrived.
+			let mut last = None;
+			// What changed since the last picture handed on, `None` if unknown.
+			let mut damage = Some(Vec::new());
 			move |stream, format| {
-				let mut c = capture.borrow_mut();
-				let mut fresh = false;
+				let mut handler = handler.borrow_mut();
+				let mut newest = None;
+				let mut unread = None;
 				loop {
-					// SAFETY: each buffer is returned once to this stream, or removed by it.
+					// SAFETY: the buffer's `Hold` returns it once to this stream.
 					let raw = unsafe { stream.dequeue_raw_buffer() };
 					if raw.is_null() {
 						break;
 					}
-					// Read metadata before dmabuf discards cursor-only chunks marked CORRUPTED by KWin.
-					if let Some(tx) = &cursor
-						&& let Some(b) = unsafe { (*raw).buffer.as_ref() }
-						&& let Some(m) = unsafe { sys::spa_buffer_find_meta(b, sys::SPA_META_Cursor).as_ref() }
-						&& !m.data.is_null()
-						&& m.size as usize <= CURSOR_BYTES
-					{
-						// SAFETY: PipeWire owns m.size bytes until this buffer is returned.
-						let data = unsafe { std::slice::from_raw_parts(m.data.cast(), m.size as usize) };
-						update_cursor(data, tx, &mut hidden);
-					}
-					if let Some(mut buffer) = unsafe { dmabuf(raw, format) } {
-						if let Some(old) = &mut c.pending {
-							// The newest image also contains the changes we never submitted.
-							buffer.damage = old.damage.take().zip(buffer.damage).and_then(|(mut a, b)| {
-								a.extend(b);
-								(a.len() <= 256).then_some(a)
-							});
+					let arrived = Ok((raw, Hold::Arrived(stream, raw)));
+					// PipeWire hands over only the newest buffer. If this thread wakes too late, the ones before
+					// it never arrive. KWin sends an empty one right behind each picture while something
+					// animates, and one for each move of the pointer. So read the missed ones too, oldest first.
+					let number = sequence(raw);
+					let skipped = last.zip(number).map_or(0..0, |(last, number)| last + 1..number);
+					last = number.or(last);
+					handler.missed(Missed::All, skipped.clone().count() as u64);
+					for next in skipped.map(|n| claim(&buffers.borrow(), n)).chain([arrived]) {
+						let (raw, hold) = match next {
+							Ok(next) => next,
+							Err(why) => {
+								unread = Some(why);
+								damage = None;
+								continue;
+							},
+						};
+						// Read metadata before dmabuf discards cursor-only chunks marked CORRUPTED by KWin.
+						if let Some(tx) = &cursor
+							&& let Some(b) = unsafe { (*raw).buffer.as_ref() }
+							&& let Some(m) = unsafe { sys::spa_buffer_find_meta(b, sys::SPA_META_Cursor).as_ref() }
+							&& !m.data.is_null() && m.size as usize <= CURSOR_BYTES
+						{
+							// SAFETY: `hold` keeps KWin from writing these m.size bytes.
+							let data = unsafe { std::slice::from_raw_parts(m.data.cast(), m.size as usize) };
+							update_cursor(data, tx, &mut hidden);
 						}
-						let coalesced = c.pending.is_some();
-						c.handler.captured(coalesced);
-						c.release(stream);
-						c.pending = Some(buffer);
-						fresh = true;
-					} else {
-						unsafe { stream.queue_raw_buffer(raw) };
+						if let Some(mut buffer) = unsafe { dmabuf(raw, format) } {
+							handler.captured(newest.is_some());
+							damage = merge(damage.take(), buffer.damage.take());
+							unread = None;
+							newest = Some((buffer, hold));
+						}
 					}
 				}
-				if fresh || cursor.is_none() {
-					c.submit(stream);
+				if let Some(why) = unread {
+					handler.missed(why, 1);
+				}
+				if let Some((mut buffer, hold)) = newest {
+					// A later buffer that nobody could read may hold changes that only the next picture shows.
+					buffer.damage = std::mem::replace(&mut damage, unread.is_none().then(Vec::new));
+					handler.frame(&buffer);
+					if matches!(hold, Hold::Claimed(_)) {
+						handler.missed(Missed::Rescued, 1);
+					}
 				}
 			}
 		})
 		.register()
 		.map_err(error)?;
 
+	// KWin's limit would hold a change until 16 ms after the previous capture, moves of the pointer
+	// included. The handler limits the rate itself. A view-only session keeps KWin's limit: with the
+	// pointer drawn into the picture, KWin sends hundreds of captures a second without one.
+	let limit = if screencast.cursor.is_some() { 0 } else { fps };
 	let params: Vec<Vec<u8>> = [VideoFormat::BGRx, VideoFormat::BGRA]
 		.into_iter()
-		.map(|format| format_param(format, screencast.size, fps, modifiers))
+		.map(|format| format_param(format, screencast.size, limit, modifiers))
 		.collect();
 	let mut params: Vec<&Pod> = params
 		.iter()
@@ -743,19 +830,16 @@ pub fn run<H: Handler + 'static>(
 	let (wake_tx, wake_rx) = pw::channel::channel::<()>();
 	let _wake = wake_rx.attach(main_loop.loop_(), {
 		let (main_loop, queued) = (main_loop.clone(), queued.clone());
-		let (capture, stream) = (capture.clone(), stream.clone());
+		let handler = handler.clone();
 		move |()| loop {
 			let Some(command) = queued.borrow_mut().pop_front() else {
 				break;
 			};
-			let mut c = capture.borrow_mut();
-			let pending = c.pending.is_some();
-			if !c.handler.command(command, pending) {
+			if !handler.borrow_mut().command(command) {
 				queued.borrow_mut().clear();
 				main_loop.quit();
 				return;
 			}
-			c.submit(&stream);
 		}
 	});
 	let _commands = commands.attach(main_loop.loop_(), move |command| {
@@ -767,7 +851,6 @@ pub fn run<H: Handler + 'static>(
 	});
 	main_loop.run();
 	let failure = failure.take();
-	capture.borrow_mut().release(&stream);
 	let _ = stream.disconnect();
 	match failure {
 		Some(failure) => Err(failure),
@@ -800,7 +883,7 @@ unsafe fn damage(meta: Option<&sys::spa_meta>, size: Rectangle) -> Option<Vec<[u
 /// corrupted or empty frame, or planes that aren't DMA-BUFs of the same fd.
 ///
 /// # Safety
-/// `buffer` must be dequeued from a stream and not queued again yet.
+/// A `Hold` on `buffer` must be alive, so that KWin writes neither its metadata nor its pixels.
 unsafe fn dmabuf(buffer: *mut pw::sys::pw_buffer, format: &VideoInfoRaw) -> Option<Buffer> {
 	let skip = |why: &str| tracing::debug!("Skipping a captured buffer: {why}");
 	// SAFETY: a dequeued buffer and the data it points to stay valid until it is queued again.
@@ -905,5 +988,55 @@ mod tests {
 			assert!(rx.borrow().is_none());
 			send(shape);
 		}
+	}
+
+	#[test]
+	fn a_claim_never_shares_a_buffer_with_kwin() {
+		// SAFETY: plain C structs of integers and pointers.
+		let mut header: sys::spa_meta_header = unsafe { std::mem::zeroed() };
+		header.seq = 7;
+		let mut busy = sys::spa_meta_busy { flags: 0, count: 0 };
+		let mut metas = [
+			sys::spa_meta {
+				type_: sys::SPA_META_Header,
+				size: size_of::<sys::spa_meta_header>() as u32,
+				data: (&raw mut header).cast(),
+			},
+			sys::spa_meta {
+				type_: sys::SPA_META_Busy,
+				size: size_of::<sys::spa_meta_busy>() as u32,
+				data: (&raw mut busy).cast(),
+			},
+		];
+		let mut inner: sys::spa_buffer = unsafe { std::mem::zeroed() };
+		(inner.n_metas, inner.metas) = (2, metas.as_mut_ptr());
+		let mut buffer: pw::sys::pw_buffer = unsafe { std::mem::zeroed() };
+		buffer.buffer = &raw mut inner;
+		let buffers = [&raw mut buffer];
+		let count = || unsafe { (&raw const busy.count).read_volatile() };
+		let refused = |number| match super::claim(&buffers, number) {
+			Ok(_) => None,
+			Err(why) => Some(why as usize),
+		};
+
+		let claim = super::claim(&buffers, 7);
+		assert!(claim.is_ok() && count() == 1);
+		// KWin has it, or Lumen already does: refused, and the count is as before.
+		assert_eq!((refused(7), count()), (Some(super::Missed::Refused as usize), 1));
+		drop(claim);
+		assert_eq!(count(), 0);
+		// KWin has sent something newer in it.
+		assert_eq!((refused(6), count()), (Some(super::Missed::Stale as usize), 0));
+		// Older PipeWire without the counter.
+		unsafe { (*buffer.buffer).n_metas = 1 };
+		assert_eq!((refused(7), count()), (Some(super::Missed::Refused as usize), 0));
+	}
+
+	#[test]
+	fn merged_damage_is_unknown_when_either_part_is() {
+		let one = || Some(vec![[0, 0, 1, 1]]);
+		assert_eq!(super::merge(one(), one()).unwrap().len(), 2);
+		assert!(super::merge(None, one()).is_none() && super::merge(one(), None).is_none());
+		assert!(super::merge(Some(vec![[0; 4]; 256]), one()).is_none());
 	}
 }
