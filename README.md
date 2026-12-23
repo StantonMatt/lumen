@@ -110,11 +110,11 @@ SSH approval are unavailable for these requests. Lumen checks both pins for each
 session. One viewer can stream at a time. A different viewer sees Busy and
 must explicitly confirm a takeover if its client offers one.
 
-Protect the keys in `~/.local/state/lumen/native/`. On the running host,
-use `lumen unpair NODE` with the viewer’s stable Tailscale node ID to revoke
-that device and end its stream. Other viewers keep their grants. With a
-single paired viewer, `lumen unpair` also works. Use `lumen unpair --all`
-to revoke every viewer.
+Protect the keys in `~/.local/state/lumen/native/`. `lumen paired` lists the
+paired viewers with their stable Tailscale node IDs and when they were paired.
+On the running host, use `lumen unpair NODE` to revoke one of them and end its
+stream. Other viewers keep their grants. With a single paired viewer,
+`lumen unpair` also works. Use `lumen unpair --all` to revoke every viewer.
 
 Both ends allow ten seconds of QUIC inactivity so a brief network outage
 can recover in the same session. The viewer keeps the last picture visible

@@ -326,6 +326,7 @@ async fn run(
 						pin.devices.push(grant);
 						change(path, &pins, pin, !replacing)
 							.await
+							.inspect(|()| drop(write_private(&since(path, &peer.id), now().to_string().as_bytes())))
 							.inspect_err(|e| tracing::error!("Could not commit pairing: {}", e.kind()))
 					},
 				)
@@ -493,6 +494,53 @@ fn invoke(target: Option<&str>) -> io::Result<()> {
 	}
 }
 
+fn now() -> u64 {
+	use std::time::SystemTime;
+	let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+	since.map_or(0, |t| t.as_secs())
+}
+
+/// Holds when a device was paired. Not in the list itself: an older host refuses a list with a field
+/// it doesn't know, and would accept no device after a rollback.
+fn since(list: &Path, node: &str) -> PathBuf {
+	list.with_file_name(format!("{node}.since"))
+}
+
+fn age(seconds: u64) -> String {
+	match seconds / 60 {
+		m @ ..120 => format!("{m} min ago"),
+		m @ ..2880 => format!("{} h ago", m / 60),
+		m => format!("{} days ago", m / 1440),
+	}
+}
+
+/// `lumen paired`. Tailscale knows the names, but only of devices that are online.
+pub fn paired() -> ExitCode {
+	let row = |name: &str, node: &str, ip: &str, paired: &str| println!("{name:<24} {node:<20} {ip:<16} {paired}");
+	let list = || -> io::Result<()> {
+		let state = crate::config::state_dir().map_err(|()| ErrorKind::NotFound)?;
+		let path = state.join("native/paired.toml");
+		let pin = load(&path, None)?;
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+		let online = runtime.block_on(tailnet::Network::read()).map(|n| n.peers);
+		row("Name", "Node ID", "Address", "Paired");
+		for g in &pin.devices {
+			let peer = online.iter().flatten().find(|p| p.id == g.node);
+			let missing = if online.is_ok() { "(offline)" } else { "(unknown)" };
+			let name = peer.map_or(missing, |p| &p.name);
+			let time = fs::read_to_string(since(&path, &g.node)).ok();
+			let paired = time.and_then(|t| now().checked_sub(t.parse().ok()?));
+			row(name, &g.node, &g.ip.to_string(), &paired.map_or("unknown".into(), age));
+		}
+		Ok(())
+	};
+	if let Err(e) = list() {
+		eprintln!("{e}");
+		return ExitCode::FAILURE;
+	}
+	ExitCode::SUCCESS
+}
+
 /// `lumen pair` or `lumen unpair`.
 pub fn command(target: Option<&str>) -> ExitCode {
 	match invoke(target) {
@@ -516,6 +564,19 @@ pub fn command(target: Option<&str>) -> ExitCode {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_age_changes_from_minutes_to_hours_to_days() {
+		for (seconds, text) in [
+			(59, "0 min ago"),
+			(7_199, "119 min ago"),
+			(7_200, "2 h ago"),
+			(172_799, "47 h ago"),
+			(172_800, "2 days ago"),
+		] {
+			assert_eq!(age(seconds), text);
+		}
+	}
 
 	#[test]
 	fn an_unanswered_request_notices_every_viewer() {
