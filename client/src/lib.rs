@@ -15,7 +15,7 @@ use std::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
-	Identity,
+	Identity, apps, features,
 	media::{self, Event, QUALITY, Receiver},
 	pair,
 	tailnet::{self, PORT},
@@ -126,6 +126,8 @@ struct Controls {
 	clipboard: mpsc::Sender<Vec<u8>>,
 	copies: AtomicU16,
 	decoded: mpsc::Sender<(u32, bool)>,
+	/// Never full, or the list could stay open behind a closed app.
+	apps: mpsc::UnboundedSender<(u8, u16)>,
 }
 
 pub struct Session {
@@ -478,6 +480,7 @@ pub unsafe extern "C" fn lumen_send(
 			true
 		},
 		(8, _, 0 | 1, 0) => tx.decoded.try_send((a as u32, b == 0)).is_ok(),
+		(11, 0..=5, 0..=65535, 0) => tx.apps.send((a as u8, b as u16)).is_ok(),
 		_ => return -1,
 	};
 	if !sent && matches!(kind, 2..=6 | 8) {
@@ -713,6 +716,7 @@ async fn stream(
 	let (motion, mut moves) = watch::channel(Bytes::new());
 	let (decoded, feedback) = mpsc::channel(32);
 	let (clipboard, mut text) = mpsc::channel(2);
+	let (list, taps) = mpsc::unbounded_channel();
 	if flags & 2 == 0 {
 		text.close();
 	}
@@ -725,6 +729,7 @@ async fn stream(
 		ordered,
 		decoded,
 		clipboard,
+		apps: list,
 	});
 	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[]);
 	let stopped = input.stopped();
@@ -835,6 +840,58 @@ async fn stream(
 		} => unreachable!(),
 		result = play(receiver, feedback, flags, sink, output, packets) => result,
 		() = quality => unreachable!(),
+		() = open_apps(conn, flags, taps, sink) => unreachable!(),
+	}
+}
+
+/// Event 19 says what the desktop offers. The app then opens and closes the list with kind 11.
+async fn open_apps(conn: &Connection, flags: u8, mut requests: mpsc::UnboundedReceiver<(u8, u16)>, sink: &Sink) {
+	let offer = if flags & features::ASK != 0 {
+		let features = features::ask(conn).await.unwrap_or_default();
+		features.get(&features::APPS).and_then(|value| value.first().copied())
+	} else {
+		None
+	};
+	if let Some(offer @ 1..) = offer {
+		sink.emit(19, offer.into(), &[]);
+		while let Some((request, _)) = requests.recv().await {
+			if request == 5 && show_apps(conn, &mut requests, sink).await.is_err() {
+				sink.emit(20, 0, &[]);
+			}
+		}
+	}
+	drop(requests); // An older desktop: refuse them in lumen_send.
+	std::future::pending().await
+}
+
+async fn show_apps(
+	conn: &Connection,
+	requests: &mut mpsc::UnboundedReceiver<(u8, u16)>,
+	sink: &Sink,
+) -> io::Result<()> {
+	let (mut output, mut input) = conn.open_bi().await?;
+	output.write_all(&[apps::STREAM]).await?;
+	let send = async {
+		while let Some((request @ 1.., id)) = requests.recv().await {
+			if request < 5 {
+				output.write_all(&[&[request][..], &id.to_be_bytes()].concat()).await?;
+			}
+		}
+		Ok(())
+	};
+	let receive = async {
+		let mut order = Vec::new();
+		loop {
+			let (kind, content) = apps::read(&mut input).await?;
+			if let Some(content) = apps::check(kind, content, &mut order) {
+				sink.emit(20, kind.into(), &content);
+			}
+			tokio::task::yield_now().await; // Let input run between buffered messages.
+		}
+	};
+	select! {
+		result = send => result,
+		result = receive => result,
 	}
 }
 
@@ -1061,6 +1118,7 @@ mod tests {
 			ordered,
 			clipboard,
 			decoded,
+			apps: mpsc::unbounded_channel().0,
 		});
 		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
 		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
@@ -1136,5 +1194,83 @@ mod tests {
 		server.join().unwrap();
 		// Only the 0.9 s without answers counts.
 		assert_eq!(events, [(17, 1), (17, 0)]);
+	}
+
+	#[tokio::test]
+	async fn the_list_of_windows_lives_from_open_to_close() {
+		type Events = Mutex<Vec<(u32, u32, Vec<u8>)>>;
+		unsafe extern "C" fn event(ctx: *mut c_void, kind: u32, seq: u32, data: *const u8, len: usize) -> i32 {
+			let data = unsafe { slice::from_raw_parts(data, len) }.to_vec();
+			unsafe { &*ctx.cast::<Events>() }
+				.lock()
+				.unwrap()
+				.push((kind, seq, data));
+			0
+		}
+		let ip = "127.0.0.1".parse().unwrap();
+		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
+		let address = listener.local_addr().unwrap();
+		let list = apps::List::default().encode();
+		let desktop = async {
+			let session = listener.request().await.unwrap().admit().await.unwrap();
+			let (output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), features::QUESTION);
+			let offer = [features::APPS, 1, 7];
+			features::answer(output, input, &offer).await.unwrap();
+			let (mut output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), apps::STREAM);
+			apps::write(&mut output, 99, b"from a newer desktop").await.unwrap();
+			apps::write(&mut output, apps::message::WINDOWS, &list).await.unwrap();
+			let mut request = [0; 3];
+			input.read_exact(&mut request).await.unwrap();
+			assert_eq!(request, [apps::request::BRING, 1, 2]);
+			let result = [apps::request::BRING, 1, 2, apps::DONE];
+			apps::write(&mut output, apps::message::RESULT, &result).await.unwrap();
+			assert_eq!(input.read_to_end(8).await.unwrap(), b""); // Closed by the viewer.
+			drop(output);
+			let (output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), apps::STREAM);
+			drop((output, input)); // Ended by the desktop.
+			session.closed().await;
+		};
+		let events = Events::default();
+		let sink = Sink {
+			callback: event,
+			context: ptr::from_ref(&events).cast_mut().cast(),
+		};
+		let app = async {
+			let conn = lumen_protocol::connect(ip, &viewer, address, &host.certificate)
+				.await
+				.unwrap();
+			let (requests, queue) = mpsc::unbounded_channel();
+			let seen = async |count| {
+				while events.lock().unwrap().len() < count {
+					sleep(Duration::from_millis(2)).await;
+				}
+			};
+			let taps = async {
+				seen(1).await;
+				for request in [(1, 9), (5, 0), (1, 0x102)] {
+					requests.send(request).unwrap(); // The first one comes before the list is open.
+				}
+				seen(3).await;
+				requests.send((0, 0)).unwrap();
+				requests.send((5, 0)).unwrap();
+				seen(4).await;
+			};
+			select! {
+				() = open_apps(&conn, features::ASK, queue, &sink) => unreachable!(),
+				() = taps => conn.close(0u32.into(), b""),
+			}
+		};
+		timeout(Duration::from_secs(5), async { tokio::join!(desktop, app) })
+			.await
+			.unwrap();
+		let result = vec![apps::request::BRING, 1, 2, apps::DONE];
+		assert_eq!(
+			*events.lock().unwrap(),
+			[(19, 7, vec![]), (20, 1, list), (20, 4, result), (20, 0, vec![])]
+		);
 	}
 }

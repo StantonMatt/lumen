@@ -16,9 +16,11 @@ use quinn::rustls::{
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, ServerConfig, TransportConfig};
 use tokio::time::timeout;
 
+pub mod apps;
 pub mod audio;
 pub mod clipboard;
 mod congestion;
+pub mod features;
 pub mod pair;
 pub mod tailnet;
 

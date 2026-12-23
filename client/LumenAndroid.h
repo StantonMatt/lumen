@@ -14,6 +14,7 @@ extern "C" {
 // Key (kind 3) with b = 0 and c = 2..18 types the character (c - 2) << 16 | a. Older desktops ignore it.
 // 17 says whether the link is silent (seq 1, after 0.5 s) or back (seq 0).
 // 18: the active app on the desktop ignored a typed character.
+// Close the list of windows (kind 11) when the app leaves the screen, and forget its titles.
 // Extra reasons: 8 cancelled, 9 storage, 10 unsupported, 13 unresolved save.
 typedef int32_t (*LumenEvent)(void *, uint32_t, uint32_t, const uint8_t *, size_t);
 enum { LUMEN_PAIR = 1, LUMEN_CHECK, LUMEN_OPEN, LUMEN_TAKE_OVER, LUMEN_FIND };
