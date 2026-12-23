@@ -8,7 +8,7 @@ import signal
 import subprocess as sp
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -211,6 +211,10 @@ def host_config(kbps):
     return settings
 
 
+class HostExited(RuntimeError):
+    """The measured host ended by itself."""
+
+
 def stream(args, work, out, *, pattern_args=(), replay_loss=None, sample_all=False):
     with ExitStack() as stack:
         net = network(stack, args.profile, replay_loss)
@@ -252,21 +256,32 @@ def stream(args, work, out, *, pattern_args=(), replay_loss=None, sample_all=Fal
         config = work / "host.toml"
         config.write_text(host_config(args.kbps))
         server = launch("host", [args.lumen, "--config", config], host)
-        host_log = out / "host.log"
-        wait_for(server, lambda: "lumen is ready" in host_log.read_text())
-        pattern = launch("pattern", [args.build / "pattern", "--output", "Virtual-0", "--page", work / "page",
-                                     "--duration", str(args.seconds + 60), "--out", out / "pattern.csv", *pattern_args])
-        wait_for(pattern, lambda: "READY" in (out / "pattern.log").read_text())
-        duration = str(args.seconds + WARMUP + 1)
-        decoder, frames, samples = args.build / "probe", out / "frames.csv", work / "samples"
-        probe = launch("probe", [args.native, "probe", state, HOST, CLIENT, duration,
-                                 decoder, frames, samples], client)
-        ready = wait_for(probe, lambda: re.search(r"start_ns=(\d+)", (out / "probe.log").read_text()))
-        start = int(ready[1]) + WARMUP * 10**9
-        trace = playback(net, args.profile, start / 1e9, args.seconds, replay_loss)
-        if probe.poll() is not None or probe.wait(timeout=15) or pattern.poll() is not None or server.poll() is not None:
-            raise RuntimeError("incomplete stream, check logs")
-        return start, trace
+        try:
+            host_log = out / "host.log"
+            wait_for(server, lambda: "lumen is ready" in host_log.read_text())
+            pattern = launch("pattern", [args.build / "pattern", "--output", "Virtual-0", "--page", work / "page",
+                                         "--duration", str(args.seconds + 60), "--out", out / "pattern.csv",
+                                         *pattern_args])
+            wait_for(pattern, lambda: "READY" in (out / "pattern.log").read_text())
+            duration = str(args.seconds + WARMUP + 1)
+            decoder, frames, samples = args.build / "probe", out / "frames.csv", work / "samples"
+            probe = launch("probe", [args.native, "probe", state, HOST, CLIENT, duration,
+                                     decoder, frames, samples], client)
+            ready = wait_for(probe, lambda: re.search(r"start_ns=(\d+)", (out / "probe.log").read_text()))
+            start = int(ready[1]) + WARMUP * 10**9
+            trace = playback(net, args.profile, start / 1e9, args.seconds, replay_loss)
+            if probe.poll() is not None or probe.wait(timeout=15) or pattern.poll() is not None:
+                raise RuntimeError("incomplete stream, check logs")
+            time.sleep(0.5)  # The host has to survive the end of the session as well.
+            if server.poll() is not None:
+                raise RuntimeError("the host ended with the session")
+            return start, trace
+        except BaseException as error:
+            # Whatever failed first, a dead host is the reason. Its launcher may need a moment to end as well.
+            with suppress(sp.TimeoutExpired):
+                code = server.wait(timeout=2 if isinstance(error, Exception) else 0)
+                raise HostExited(f"the host exited with {code}") from error
+            raise
 
 
 def metrics(out, start, seconds, *, sparse=False, scroll=False):
@@ -348,7 +363,7 @@ def score_samples(work, reference, pairs, out, *, still=False):
     scores = out / "scores.json"
     model = ["--model", "version=vmaf_v0.6.1:motion.motion_force_zero=true"] if still else []
     sp.run([VMAF, *model, "-q", "-r", ref, "-d", test, "-w", "1280", "-h", "512", "-p", "420", "-b", "8",
-            "--threads", "4", "--feature", "psnr", "--feature", "float_ssim", "--json", "-o", scores],
+            "--threads", "16", "--feature", "psnr", "--feature", "float_ssim", "--json", "-o", scores],
            check=True, timeout=max(120, count / 15))
     avg = json.loads(scores.read_text())["pooled_metrics"]
     return dict(samples=count, **{k: avg[k]["mean"] for k in ("psnr_y", "float_ssim", "vmaf")})
