@@ -1,4 +1,5 @@
 import AppKit
+import Network
 
 /// The desktop being streamed, from Connect until the session ends.
 struct Session {
@@ -34,6 +35,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var tailnetOff = false, loadFailed = false, sheetOpen = false
     private(set) var session: Session?
     private var link: Link?
+    private var network: NWPathMonitor?, path: NWPath?
+    private var confirmation: NSWindow?
     private var probes = [String: Link]()
     private var refresh: Timer?, countdown: Timer?, ticker: Timer?
     private var streaming = false, asleep = false
@@ -227,6 +230,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         (row.button, row.enabled) = (row.paired ? "Pair Again…" : "Pair…", false)
     }
 
+    private func canTakeOver(_ key: String) -> Bool {
+        if failures[key] == 14 { return true }
+        guard failures[key] == nil, let (status, date) = statuses[key] else { return false }
+        return status == .busy(pairing: false) && Date().timeIntervalSince(date) <= 15
+    }
+
     private func row(_ desktop: Desktop) -> Row {
         let key = desktop.key, info = infos[key] ?? Info()
         var row = Row(id: key, name: desktop.address, mark: .spin, status: "Checking…", tone: .secondaryLabelColor,
@@ -245,6 +254,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             (row.mark, row.tint, row.status, row.tone) = (.dot, .systemRed, title, .systemRed)
             row.hint = hint.isEmpty ? nil : hint
             row.button = "Retry"
+            if reason == 14 { (row.button, row.tint, row.tone, row.detail) = ("Take Over…", .systemOrange, .inUse, "Timed out") }
         } else if tailnetOff || check.map({ Date().timeIntervalSince($0.1) > 15 || $0.0 == .unknown }) == true {
             (row.mark, row.tint, row.status) = (.dash, .secondaryLabelColor, "Status unknown")
         } else if let (status, _) = check {
@@ -252,8 +262,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             switch status {
             case .ready: (row.status, row.detail) = ("Ready", info.display ?? "")
             case let .busy(pairing):
-                (row.tint, row.status, row.tone) = (.systemOrange, "In use", .systemOrange)
-                row.detail = pairing ? "pairing in progress" : "another session"
+                (row.tint, row.status, row.tone) = (.systemOrange, "In use", .inUse)
+                if pairing { row.detail = "pairing in progress" }
+                else { row.button = "Take Over…" }
             case .silent: (row.mark, row.tint, row.status) = (.ring, .systemYellow, "Not responding")
             case .offline, .refused, .unknown:
                 (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Offline", .secondaryLabelColor)
@@ -286,7 +297,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if link == nil, failedForget.contains(id) { return confirmForget(id) }
         guard link == nil, !tailnetOff else { return }
         if let desktop = paired.first(where: { $0.key == id }) {
-            if infos[id]?.refused == true { pairAgain(desktop) } else { connect(desktop) }
+            if infos[id]?.refused == true { return pairAgain(desktop) }
+            connect(desktop, takeover: canTakeOver(id))
         } else if let candidate = found.first(where: { $0.0.id == id })?.0 {
             pair(candidate)
         }
@@ -394,7 +406,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .lost(1) where key.isEmpty: (tailnetOff, found) = (true, [])
             case let .status(code, candidate):
                 if let candidate { resolved[key] = candidate }
-                if code == 0, failures[key] == 3 || failures[key] == 11 { failures[key] = nil }
+                let error = failures[key]
+                if error == 14 && code != 3 || error == 11 && code == 0 || code == 3 && error != 14 && !failedForget.contains(key) {
+                    failures[key] = nil
+                }
                 statuses[key] = (Status(code), Date())
                 if code == 4 { infos[key, default: Info()].refused = true; persist() }
             default: return
@@ -411,13 +426,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Connect and pair
 
-    func connect(_ desktop: Desktop) {
+    func connect(_ desktop: Desktop, takeover: Bool = false) {
         guard link == nil, infos[desktop.key]?.refused != true else { return }
         stopProbes()
         failedForget.remove(desktop.key)
         (failures[desktop.key], target, selected) = (nil, desktop.key, desktop.key)
         session = Session(desktop: desktop)
-        start(.connect(desktop))
+        start(.connect(desktop), takeover: takeover)
+        if takeover, link != nil {
+            let monitor = NWPathMonitor()
+            network = monitor
+            monitor.pathUpdateHandler = { [weak self, weak monitor] next in
+                DispatchQueue.main.async {
+                    guard let self, let monitor, self.network === monitor else { return }
+                    if next.status != .satisfied || self.path != nil && self.path != next { self.cancel() }
+                    else { self.path = next }
+                }
+            }
+            monitor.start(queue: .main)
+        }
         if link != nil { render() }
     }
 
@@ -454,10 +481,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         small.endSheet(sheet)
     }
 
-    private func start(_ request: Link.Request) {
+    private func start(_ request: Link.Request, takeover: Bool = false) {
         guard link == nil else { return }
         if case let .pair(candidate) = request { pending("Connecting to \(candidate.name)…") }
-        link = Link(request, vault: vault) { [weak self] sender, event in
+        link = Link(request, vault: vault, takeover: takeover) { [weak self] sender, event in
             guard let self, self.link === sender else { return }
             self.receive(event, sender)
         }
@@ -506,6 +533,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func receive(_ event: Link.Event, _ sender: Link) {
         switch event {
+        case let .offer(ticket):
+            guard case let .connect(desktop) = sender.request, network != nil, ticket.count == 32 else { return cancel() }
+            let alert = NSAlert()
+            alert.messageText = "Disconnect the other viewer?"
+            alert.informativeText = "Taking over \(desktop.address) will end its current stream immediately. Both devices stay paired."
+            let back = alert.addButton(withTitle: "Keep Waiting")
+            alert.addButton(withTitle: "Disconnect and Take Over").hasDestructiveAction = true
+            back.keyEquivalent = "\r"
+            alert.window.contentView?.addSubview(CancelOnEscape())
+            confirmation = alert.window
+            alert.beginSheetModal(for: small) { [weak self, weak sender] result in
+                guard let self, let sender, self.link === sender, confirmation != nil else { return }
+                confirmation = nil
+                guard result == .alertSecondButtonReturn, let path, network?.currentPath == path else { return cancel() }
+                sender.send(10, data: ticket)
+            }
         case let .awaitingApproval(binding, replacing):
             guard case let .pair(candidate) = sender.request else { failure(5); return }
             approval = Date() + 120
@@ -540,6 +583,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             load()
             connect(desktop)
         case .admitted(let size):
+            stopOffer()
             dimensions = size
             sampleStart = CACurrentMediaTime()
             watchDecoder()
@@ -693,7 +737,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         _ = after(3) { view.removeFromSuperview() }
     }
 
+    private func stopOffer() {
+        network?.cancel()
+        (network, path) = (nil, nil)
+        if let panel = confirmation {
+            confirmation = nil
+            small.endSheet(panel, returnCode: .abort)
+        }
+    }
+
     private func stop() {
+        stopOffer()
         if let ssh, ssh.isRunning { ssh.terminate() }
         ssh = nil
         proof = nil
@@ -767,6 +821,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Sleep suspends the session and its retries. Waking starts a fresh retry window.
     @objc func sleep() {
+        if network != nil { return cancel() }
         guard streaming, !asleep else { return }
         asleep = true
         if session?.dropped == nil {
@@ -816,10 +871,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func failure(_ reason: UInt32, request: Link.Request? = nil) {
         let attempt = request ?? link?.request
         if streaming {
-            // A retry that fails for any reason other than these ends as a lost connection.
-            let ended = [4, 7, 8, 10].contains(reason) || session?.dropped == nil
+            if let key = session?.desktop.key, reason == 3 || reason == 13 {
+                statuses[key] = (.busy(pairing: false), Date())
+            }
             if reason == 4, let key = session?.desktop.key { infos[key, default: Info()].refused = true }
-            end(ended ? .ended : .failed, reason: reason)
+            end(Outcome.disconnected(reason, retrying: session?.dropped != nil), reason: reason)
             showHome()
             if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
             return
@@ -836,11 +892,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             label(reason == 5 ? "No pairing was saved." : hint, y: 82, size: 12, color: .secondaryLabelColor)
             buttons("Retry", #selector(retryPair(_:)), candidate: candidate, key: true)
         case let .connect(desktop):
-            failures[desktop.key] = reason
+            failures[desktop.key] = [0, 3, 13].contains(reason) ? nil : reason
             if reason == 4 {
                 infos[desktop.key, default: Info()].refused = true
                 persist()
-            } else if reason == 3 || reason == 11 {
+            } else if reason == 3 || reason == 11 || reason == 13 {
                 statuses[desktop.key] = (.busy(pairing: reason == 11), Date())
             }
             showHome()
@@ -852,7 +908,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 func issue(_ reason: UInt32) -> (String, String) {
     switch reason {
     case 1: ("Tailscale unavailable", "Connect to Tailscale, then retry.")
-    case 3: ("Another session is open", "End the other stream before connecting.")
+    case 3: ("In use by another device", "")
+    case 13: ("Taken over by another device", "")
+    case 14: ("In use", "")
     case 11: ("Pairing in progress", "Finish or cancel pairing in Lumen on the other device, then try again.")
     case 4: ("Desktop identity changed", "Pair again only if you expected this change.")
     case 5: ("Pairing declined", "")
@@ -867,6 +925,7 @@ func issue(_ reason: UInt32) -> (String, String) {
 
 /// How an error reads at the end of a last-session line.
 func ending(_ reason: UInt32) -> String {
+    if reason == 3 || reason == 13 { return issue(reason).0 }
     if reason == 4 { return "pairing removed or changed" }
     let title = issue(reason).0
     return title.hasPrefix("HEVC") ? title : title.prefix(1).lowercased() + title.dropFirst()

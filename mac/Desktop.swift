@@ -188,14 +188,18 @@ struct Keychain: Vault {
 
 /// How the latest session with a desktop ended.
 struct Outcome: Codable, Equatable {
-    enum Kind: Int, Codable { case you, failed, stopped, ended }
+    enum Kind: Int, Codable { case you, failed, stopped, ended, inUse }
+    static func disconnected(_ reason: UInt32, retrying: Bool) -> Kind {
+        if reason == 3 || reason == 13 { return .inUse }
+        return retrying && ![4, 7, 8, 10].contains(reason) ? .failed : .ended
+    }
     var kind: Kind
     var at: Date
     var duration: TimeInterval?
     var drops = 0
     var reason: String?
 
-    var title: String { ["Disconnected by you", "Connection lost", "Connection lost", "Ended"][kind.rawValue] }
+    var title: String { ["Disconnected by you", "Connection lost", "Connection lost", "Ended", reason ?? "In use"][kind.rawValue] }
 
     func detail(now: Date = Date()) -> String {
         let time = clock(at, now: now), length = duration.map(span) ?? "?"
@@ -204,6 +208,7 @@ struct Outcome: Codable, Equatable {
         case .failed: return " · \(time) · after \(length) · reconnect failed"
         case .stopped: return " · \(time) · after \(length) · stopped by you"
         case .ended: return " · \(reason ?? "") · \(time)" + (duration.map { " · " + span($0) } ?? "")
+        case .inUse: return " · \(time) · \(length)"
         }
     }
 }

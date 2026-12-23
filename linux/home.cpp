@@ -13,7 +13,9 @@ QString issue(int code)
 {
     switch (code) {
     case 1: return "Tailscale unavailable";
-    case 3: return "Another session is open";
+    case 3: return "In use by another device";
+    case 13: return "Taken over by another device";
+    case 14: return "In use   ·   Timed out";
     case 4: return "Desktop identity changed";
     case 5: return "Pairing declined";
     case 6: return "Pairing expired";
@@ -31,7 +33,6 @@ QString hint(int code)
     switch (code) {
     case 1: return "Connect to Tailscale, then retry.";
     case 2: return "Check that both devices are on Tailscale.";
-    case 3: return "End the other stream before connecting.";
     case 4: return "Pair again only if you expected this change.";
     case 5: return "No pairing was saved.";
     case 6: return "Make sure the desktop is unlocked, then retry.";
@@ -190,7 +191,8 @@ void Home::inspect(const Pairing &device)
             else if (code == 1) { offline = true; found.clear(); }
         } else {
             statuses[id] = {kind == 12 ? code : 1, QDeadlineTimer(15000)};
-            if (!code && (errors.value(id) == 3 || errors.value(id) == 11))
+            const auto error = errors.value(id);
+            if ((error == 14 && code != 3) || (error == 11 && !code) || (code == 3 && error != 14 && !failedForget.contains(id)))
                 errors.remove(id);
             if (code == 4)
                 settings.setValue(id + "/refused", true);
@@ -296,6 +298,8 @@ void Home::render()
                       mix(base.blue(), color.blue())).name();
     };
     int height = 20;
+    const bool dark = palette().base().color().lightness() < 128;
+    const QString amber = dark ? "#ffd173" : "#724300";
     if (offline || (!lost.isEmpty() && paired.contains(lost) && target.isEmpty())) {
         banner = new QWidget;
         banner->setObjectName("banner");
@@ -373,14 +377,15 @@ void Home::render()
             text = refused ? "Needs pairing" : issue(errors[id]);
             action = refused ? "Pair Again…" : "Retry";
             color = "#c53b42";
+            if (!refused && errors[id] == 14) { action = "Take Over…"; color = "#cf8a08"; }
         } else if (saved && (offline || statuses.contains(id))) {
             const auto status = statuses.value(id);
             switch (offline || status.expiry.hasExpired() ? 1 : status.code) {
             case 0: text = "Ready"; if (!display.isEmpty()) text += "   ·   " + display;
                     color = "#169457"; break;
             case 1: text = "Status unknown"; break;
-            case 3: case 11: text = status.code == 3 ? "In use   ·   another session" : "In use   ·   pairing in progress";
-                    color = "#cf8a08"; break;
+            case 3: text = "In use"; action = "Take Over…"; color = "#cf8a08"; break;
+            case 11: text = "In use   ·   pairing in progress"; color = "#cf8a08"; break;
             case 12: text = "Offline"; break;
             default: text = "Not responding"; color = "#cf8a08";
             }
@@ -417,6 +422,10 @@ void Home::render()
         dot->setStyleSheet("color:" + color);
         state->addWidget(dot);
         auto status = label(text, 13);
+        if (text.startsWith("In use")) {
+            status->setForegroundRole(QPalette::WindowText);
+            status->setStyleSheet("color:" + amber);
+        }
         if (!help.isEmpty()) {
             status->setForegroundRole(QPalette::WindowText);
             status->setStyleSheet("color:#c53b42;");
@@ -429,12 +438,12 @@ void Home::render()
             record->setSpacing(0);
             auto detail = history;
             if (!history.startsWith("Disconnected by you")) {
-                const bool dark = palette().base().color().lightness() < 128;
                 const QString tint = history.endsWith("stopped by you") ? (dark ? "#efa828" : "#905300")
                                                                          : (dark ? "#ff858c" : "#ae2531");
-                auto title = label(history.section("   ·   ", 0, 0), 12, true);
+                bool busy = history.startsWith(issue(3)) || history.startsWith(issue(13));
+                auto title = label(history.section("   ·   ", 0, 0), 12, !busy);
                 title->setForegroundRole(QPalette::WindowText);
-                title->setStyleSheet("color:" + tint);
+                title->setStyleSheet("color:" + (busy ? amber : tint));
                 title->setToolTip(history);
                 record->addWidget(title);
                 detail.remove(0, title->text().size());
@@ -487,10 +496,11 @@ void Home::activate(QString id)
         return;
     if (!paired.contains(id) || settings.value(id + "/refused").toBool())
         return pair(id);
-    connectTo(id);
+    const auto status = statuses.value(id);
+    connectTo(id, errors.value(id) == 14 || (!errors.contains(id) && status.code == 3 && !status.expiry.hasExpired()));
 }
 
-void Home::connectTo(QString id)
+void Home::connectTo(QString id, bool takeover)
 {
     if (offline || !target.isEmpty() || !paired.contains(id) || settings.value(id + "/refused").toBool())
         return;
@@ -500,7 +510,7 @@ void Home::connectTo(QString id)
     lost.clear();
     selected = target = id;
     render();
-    start(paired[id]);
+    start(paired[id], takeover);
 }
 
 void Home::pair(const QString &id)
@@ -550,26 +560,34 @@ void Home::menu(const QString &id, QPoint position)
     options->popup(position);
 }
 
-void Home::forget(const QString &id)
+QDialog *Home::question(QString title, QString message, QString cancel, QString action)
 {
     auto dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle("Forget " + paired[id].token.section('/', 0, 0) + "?");
+    dialog->setWindowTitle("Lumen");
     auto box = new QVBoxLayout(dialog);
-    auto info = label("This removes the saved pairing on this device. Revoke access on the desktop separately.", 13);
+    box->addWidget(label(title, 16, true));
+    auto info = label(message, 13);
     info->setForegroundRole(QPalette::WindowText);
     info->setWordWrap(true);
     info->setFixedWidth(568);
     box->addWidget(info);
     auto buttons = new QHBoxLayout;
     buttons->addStretch();
-    auto back = button("Cancel", true);
+    auto back = button(cancel, true);
     buttons->addWidget(back);
     connect(back, &QPushButton::clicked, dialog, &QDialog::reject);
-    auto remove = button("Forget");
-    buttons->addWidget(remove);
-    connect(remove, &QPushButton::clicked, dialog, &QDialog::accept);
+    auto confirm = button(action);
+    buttons->addWidget(confirm);
+    connect(confirm, &QPushButton::clicked, dialog, &QDialog::accept);
     box->addLayout(buttons);
+    return dialog;
+}
+
+void Home::forget(const QString &id)
+{
+    auto dialog = question("Forget " + paired[id].token.section('/', 0, 0) + "?",
+        "This removes the saved pairing on this device. Revoke access on the desktop separately.", "Cancel", "Forget");
     connect(dialog, &QDialog::accepted, this, [this, id] {
         delete checks.take(id);
         QList<Pairing> fresh;
@@ -606,7 +624,8 @@ void Home::outcome(QString summary, QDateTime end, bool failed)
 
 void Home::finished(int reason)
 {
-    if (reason) errors[target] = reason;
+    if (reason == 3 || reason == 13) statuses[target] = {3, QDeadlineTimer(15000)};
+    else if (reason) errors[target] = reason;
     if (reason == 4) settings.setValue(target + "/refused", true);
     target.clear();
     open();

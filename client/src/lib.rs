@@ -15,7 +15,7 @@ use std::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
-	Identity, connect,
+	Identity,
 	media::{self, Event, QUALITY, Receiver},
 	pair,
 	tailnet::{self, PORT},
@@ -33,10 +33,12 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-#[cfg(not(target_os = "android"))]
-use lumen_protocol::status;
+#[cfg(target_os = "android")]
+use lumen_protocol::connect;
 #[cfg(not(target_os = "android"))]
 use lumen_protocol::tailnet::{Device, Network};
+#[cfg(not(target_os = "android"))]
+use lumen_protocol::{availability, open, status};
 #[cfg(any(target_os = "android", test))]
 mod android;
 mod audio;
@@ -47,6 +49,8 @@ const NATIVE_CLIPBOARD: bool = cfg!(all(target_os = "linux", feature = "wayland"
 const NO_TAILNET: u32 = 1;
 const LOST: u32 = 2;
 const BUSY: u32 = 3;
+// Android already distinguishes a takeover by whether the stream was admitted.
+const TAKEN_OVER: u32 = if cfg!(target_os = "android") { BUSY } else { 13 };
 const IDENTITY: u32 = 4;
 const DECLINED: u32 = 5;
 const EXPIRED: u32 = 6;
@@ -54,6 +58,8 @@ const DISPLAY: u32 = 7;
 const PAIRING: u32 = 11;
 #[cfg(not(target_os = "android"))]
 const OFFLINE: u32 = 12;
+#[cfg(not(target_os = "android"))]
+const OFFER_EXPIRED: u32 = 14;
 
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
 
@@ -123,6 +129,8 @@ struct Controls {
 }
 
 pub struct Session {
+	#[cfg(not(target_os = "android"))]
+	confirm: Mutex<Option<tokio::sync::oneshot::Sender<[u8; 32]>>>,
 	commands: Arc<OnceLock<Controls>>,
 	cancel: watch::Sender<bool>,
 	worker: thread::JoinHandle<()>,
@@ -169,6 +177,14 @@ impl Output {
 	}
 }
 
+#[cfg(not(target_os = "android"))]
+#[derive(PartialEq)]
+enum Request {
+	Start,
+	Check,
+	Offer,
+}
+
 /// # Safety
 /// Provide a NUL-terminated address and readable credentials for the given length.
 /// The callback and context must stay valid for worker use until lumen_stop returns.
@@ -181,7 +197,7 @@ pub unsafe extern "C" fn lumen_start(
 	event: Option<Callback>,
 	context: *mut c_void,
 ) -> *mut Session {
-	unsafe { start(address, credentials, length, event, context, false) }
+	unsafe { start(address, credentials, length, event, context, Request::Start) }
 }
 
 /// # Safety
@@ -195,10 +211,21 @@ pub unsafe extern "C" fn lumen_check(
 	event: Option<Callback>,
 	context: *mut c_void,
 ) -> *mut Session {
-	if length == 0 {
-		return ptr::null_mut();
-	}
-	unsafe { start(address, credentials, length, event, context, true) }
+	unsafe { start(address, credentials, length, event, context, Request::Check) }
+}
+
+/// # Safety
+/// As lumen_check. Only opens after confirmation on this handle.
+#[unsafe(no_mangle)]
+#[cfg(not(target_os = "android"))]
+pub unsafe extern "C" fn lumen_offer(
+	address: *const c_char,
+	credentials: *const u8,
+	length: usize,
+	event: Option<Callback>,
+	context: *mut c_void,
+) -> *mut Session {
+	unsafe { start(address, credentials, length, event, context, Request::Offer) }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -208,9 +235,12 @@ unsafe fn start(
 	length: usize,
 	event: Option<Callback>,
 	context: *mut c_void,
-	check: bool,
+	request: Request,
 ) -> *mut Session {
 	let Some(callback) = event else { return ptr::null_mut() };
+	if request != Request::Start && length == 0 {
+		return ptr::null_mut();
+	}
 	if address.is_null() || length > 3 * (4 + 65536) || (length != 0 && credentials.is_null()) {
 		return ptr::null_mut();
 	}
@@ -224,13 +254,13 @@ unsafe fn start(
 	let credentials = (length != 0)
 		.then(|| Peer::parse(unsafe { slice::from_raw_parts(credentials, length) }).ok_or(IDENTITY))
 		.transpose();
-	launch(Sink { callback, context }, length, (address, credentials, check))
+	launch(Sink { callback, context }, length, (address, credentials, request))
 }
 
 fn launch(
 	sink: Sink,
 	length: usize,
-	#[cfg(not(target_os = "android"))] (address, credentials, check): (String, Result<Option<Peer>, u32>, bool),
+	#[cfg(not(target_os = "android"))] (address, credentials, request): (String, Result<Option<Peer>, u32>, Request),
 	#[cfg(target_os = "android")] operation: android::Operation,
 ) -> *mut Session {
 	let commands = Arc::new(OnceLock::new());
@@ -240,6 +270,8 @@ fn launch(
 	let output = audio.clone();
 	// Either change stops the worker. Only a queue failure needs a disconnect event.
 	let (cancel, mut stop) = watch::channel(false);
+	#[cfg(not(target_os = "android"))]
+	let (confirm, answer) = (request == Request::Offer).then(tokio::sync::oneshot::channel).unzip();
 	let worker = thread::Builder::new().spawn(move || {
 		let Ok(runtime) = Builder::new_current_thread().enable_all().build() else {
 			sink.emit(7, LOST, &[]);
@@ -249,6 +281,8 @@ fn launch(
 			let mut active = None;
 			#[cfg(not(target_os = "android"))]
 			let mut resolved = None;
+			#[cfg(not(target_os = "android"))]
+			let check = request == Request::Check;
 			#[cfg(not(target_os = "android"))]
 			let setup = async {
 				let peer = credentials?;
@@ -276,10 +310,47 @@ fn launch(
 					}
 					return result.map(|_| None);
 				}
-				connect(device.local, &peer.0, host, &peer.1)
+				let mut offer = None;
+				if let Some(answer) = answer {
+					let expires = tokio::time::Instant::now() + Duration::from_secs(30);
+					let ticket = availability(device.local, &peer.0, host, &peer.1, true)
+						.await
+						.map_err(connect_error)?
+						.ok_or(0u32)?;
+					sink.emit(15, 0, &ticket);
+					// A plain status never replaces the outstanding offer.
+					let watch = async {
+						loop {
+							sleep(Duration::from_secs(2)).await;
+							match status(device.local, &peer.0, host, &peer.1).await {
+								Ok(()) => return 0,
+								Err(e) if e.kind() == ErrorKind::ResourceBusy => {},
+								Err(e) => return connect_error(e),
+							}
+						}
+					};
+					select! {
+						biased;
+						code = watch => return Err(code),
+						_ = tokio::time::sleep_until(expires) => return Err(OFFER_EXPIRED),
+						key = answer => if key.ok() != Some(ticket) { return Err(OFFER_EXPIRED) },
+					}
+					let current = Network::read().await.map_err(|_| NO_TAILNET)?;
+					if destination(&current, &address, true).await != Some(device) {
+						return Err(NO_TAILNET);
+					}
+					if tokio::time::Instant::now() >= expires {
+						return Err(OFFER_EXPIRED);
+					}
+					offer = Some(ticket);
+				}
+				open(device.local, &peer.0, host, &peer.1, offer.as_ref())
 					.await
 					.map(Some)
-					.map_err(connect_error)
+					.map_err(|e| match connect_error(e) {
+						BUSY if offer.is_some() => OFFER_EXPIRED,
+						reason => reason,
+					})
 			};
 			#[cfg(target_os = "android")]
 			let setup = operation.begin(&sink);
@@ -321,6 +392,8 @@ fn launch(
 	});
 	match worker {
 		Ok(worker) => Box::into_raw(Box::new(Session {
+			#[cfg(not(target_os = "android"))]
+			confirm: Mutex::new(confirm),
 			commands,
 			cancel,
 			worker,
@@ -346,6 +419,13 @@ pub unsafe extern "C" fn lumen_send(
 	let Some(session) = (unsafe { session.as_ref() }) else {
 		return -1;
 	};
+	#[cfg(not(target_os = "android"))]
+	if kind == 10 && length == 32 && !data.is_null() {
+		let Some(tx) = session.confirm.lock().unwrap().take() else {
+			return -1;
+		};
+		return tx.send(unsafe { *data.cast::<[u8; 32]>() }).map_or(-1, |()| 0);
+	}
 	if *session.cancel.borrow() || (length != 0 && (kind != 7 || length > MAX_TEXT || data.is_null())) {
 		return -1;
 	}
@@ -531,7 +611,8 @@ async fn discover(net: Network, sink: &Sink) -> Result<(), u32> {
 fn close_reason(error: &ConnectionError) -> u32 {
 	match error {
 		ConnectionError::ApplicationClosed(close) => match close.error_code.into_inner() {
-			1 | 4 => BUSY,
+			1 => BUSY,
+			4 => TAKEN_OVER,
 			2 => DISPLAY,
 			3 => IDENTITY,
 			_ => LOST,
@@ -847,6 +928,38 @@ mod tests {
 	use pair::generate_identity;
 
 	#[test]
+	fn takeover_and_busy_are_distinct_on_desktop() {
+		for (code, expected) in [(1u32, BUSY), (4, 13)] {
+			let close = quinn::ApplicationClose {
+				error_code: code.into(),
+				reason: Bytes::new(),
+			};
+			assert_eq!(close_reason(&ConnectionError::ApplicationClosed(close)), expected);
+		}
+	}
+
+	#[test]
+	fn takeover_confirmation_is_handle_local_and_single_use() {
+		let (tx, mut rx) = tokio::sync::oneshot::channel();
+		let mut handle = Session {
+			confirm: Mutex::new(Some(tx)),
+			commands: Arc::default(),
+			cancel: watch::channel(false).0,
+			worker: thread::spawn(|| ()),
+			audio: Arc::new(Output::new(sync_channel(1).1)),
+		};
+		let mut ticket = [17; 32];
+		let mut send = |data, len| unsafe { lumen_send(&mut handle, 10, 0, 0, 0, data, len) };
+		assert_eq!(send(ptr::null(), 32), -1);
+		assert_eq!(send(ticket.as_ptr(), 31), -1);
+		assert_eq!(send(ticket.as_ptr(), 32), 0);
+		ticket.fill(0);
+		assert_eq!(send(ticket.as_ptr(), 32), -1);
+		assert_eq!(rx.try_recv().unwrap(), [17; 32]);
+		handle.worker.join().unwrap();
+	}
+
+	#[test]
 	fn keychain_blob_requires_all_three_fields() {
 		let peer = Peer(generate_identity().unwrap(), generate_identity().unwrap().certificate);
 		let mut blob = Peer::encode(&peer.0, &peer.1);
@@ -862,6 +975,8 @@ mod tests {
 	fn handle(commands: Controls) -> (*mut Session, watch::Receiver<bool>) {
 		let (cancel, stopped) = watch::channel(false);
 		let session = Session {
+			#[cfg(not(target_os = "android"))]
+			confirm: Mutex::new(None),
 			commands: Arc::new(OnceLock::from(commands)),
 			cancel,
 			worker: thread::spawn(|| ()),

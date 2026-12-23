@@ -96,6 +96,11 @@ for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops:
     check(outcome.detail().hasSuffix(suffix) && outcome.detail().hasPrefix(outcome.kind == .ended ? " · pairing" : " · "))
 }
 
+let endings: [(UInt32, Bool, Outcome.Kind)] = [(13, false, .inUse), (13, true, .inUse),
+                                              (3, true, .inUse), (2, true, .failed), (11, true, .failed)]
+for (code, retry, expected) in endings {
+    check(Outcome.disconnected(code, retrying: retry) == expected)
+}
 var quality = Quality()
 for (rtt, loss, time, band) in [(20, 0.0, 0.0, 0), (150, 0, 1, nil), (60, 0, 2, nil), (60, 0.02, 4.9, nil), (60, 0, 5, 1),
                                 (10, 0.06, 5.5, nil), (10, 0, 6, nil), (10, 0, 9, 0)] {

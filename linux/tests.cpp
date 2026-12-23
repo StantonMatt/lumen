@@ -30,7 +30,7 @@ bool Vault::forget(const QString &id)
 }
 
 static QByteArray snapshot;
-static int status, requests, checks;
+static int status, requests, checks, offers, confirmed;
 struct Call {
     LumenEvent callback;
     void *context;
@@ -48,6 +48,14 @@ void *lumen_start(const char *address, const uint8_t *, size_t, LumenEvent event
     else if (snapshot.isNull()) call->send(7, 1);
     else call->send(10, 0, snapshot);
     return call;
+}
+void *lumen_offer(const char *address, const uint8_t *, size_t n, LumenEvent event, void *context)
+{
+    if (!n || !QByteArray(address).startsWith("studio/")) qFatal("Unexpected takeover");
+    ++offers;
+    pending = new Call{event, context};
+    pending->send(15, 0, QByteArray(32, 'x'));
+    return pending;
 }
 void *lumen_check(const char *address, const uint8_t *, size_t n, LumenEvent event, void *context)
 {
@@ -79,9 +87,13 @@ static void check(bool ok, int line)
 using Packet = std::array<int, 4>;
 static QList<Packet> sent;
 
-int32_t lumen_send(void *session, uint32_t kind, int32_t a, int32_t b, int32_t c, const uint8_t *, size_t)
+int32_t lumen_send(void *session, uint32_t kind, int32_t a, int32_t b, int32_t c, const uint8_t *data, size_t count)
 {
     CHECK(session == pending);
+    if (kind == 10) {
+        CHECK(QByteArray(reinterpret_cast<const char *>(data), count) == QByteArray(32, 'x'));
+        ++confirmed;
+    }
     sent.append({int(kind), a, b, c});
     return 0;
 }
@@ -156,6 +168,61 @@ static void sessionTest(Home &home)
     settle();
     key(KEY_W, true, Qt::Key_W, chord);
     CHECK(!pending && home.isVisible() && !stream.isVisible());
+
+    auto activate = [&] { QTest::keyClick(&home, Qt::Key_Return); settle(); };
+    status = 11;
+    home.open();
+    settle();
+    activate();
+    CHECK(pending && !offers && !QApplication::activeModalWidget());
+    status = 3;
+    pending->send(7, 11);
+    settle();
+    for (auto key : {Qt::Key_Return, Qt::Key_Escape, Qt::Key_Close}) {
+        activate();
+        auto dialog = QApplication::activeModalWidget();
+        CHECK(dialog && pending && !confirmed);
+        if (key == Qt::Key_Close) dialog->close();
+        else QTest::keyClick(dialog, key);
+        settle();
+        CHECK(!pending && !confirmed && !QApplication::activeModalWidget());
+    }
+    activate();
+    status = 0;
+    pending->send(7, 0); // The other viewer left.
+    settle();
+    CHECK(!pending && !confirmed && !QApplication::activeModalWidget());
+    status = 3;
+    home.open();
+    settle();
+    activate();
+    pending->send(7, 14); // Expired. No automatic retry.
+    settle();
+    CHECK(!pending && !confirmed && !QApplication::activeModalWidget());
+    for (int reason : {13, 3}) {
+        int before = requests;
+        activate();
+        auto dialog = QApplication::activeModalWidget();
+        CHECK(dialog && pending);
+        dialog->findChildren<QPushButton *>().last()->click();
+        settle();
+        int accepted = reason == 13 ? 1 : 2;
+        CHECK(confirmed == accepted && offers == accepted + 5);
+        picture();
+        if (reason == 3) {
+            CHECK(QMetaObject::invokeMethod(&stream, "sleep", Q_ARG(bool, true)));
+            CHECK(QMetaObject::invokeMethod(&stream, "sleep", Q_ARG(bool, false)));
+            picture();
+            pending->send(7, 2);
+            settle();
+        }
+        pending->send(7, reason);
+        settle();
+        CHECK(!pending && offers == accepted + 5 && confirmed == accepted);
+        CHECK(requests == before + (reason == 13 ? 0 : 2));
+        CHECK(home.isVisible() && !stream.isVisible());
+        CHECK(QSettings().value("A/last").toString().startsWith(issue(reason)));
+    }
 }
 
 int main(int argc, char **argv)
@@ -173,7 +240,7 @@ int main(int argc, char **argv)
     Home home;
     int streams = 0;
     QByteArray used;
-    home.start = [&](Pairing p) { ++streams; used = p.credentials; };
+    home.start = [&](Pairing p, bool) { ++streams; used = p.credentials; };
     home.cancel = [&] { home.finished(); };
     auto key = [&](int k) { QTest::keyClick(&home, Qt::Key(k)); settle(); };
     snapshot = token.toUtf8();

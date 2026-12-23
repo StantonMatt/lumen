@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from scorecard import CARD, evaluate
 
-APPROVED_CARD = "31ee333d01f9fab4a68ad5dddc03e17314af565d37ba333d277a2aeac81524f5"
+APPROVED_CARD = "fbf5e67ec4e27b22c11aca595a1e9c9f16873c6850e94a589bb9bf9536e577c9"
 FAILURE = {"absolute": "{profile} {workload} run {run} {metric}", "paired": "{profile}/{workload} {metric}"}
 
 def check(card, base):

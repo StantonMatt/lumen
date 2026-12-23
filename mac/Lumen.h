@@ -15,11 +15,13 @@
 // 12 status from lumen_check (seq 0 free or a reason below, optional resolved
 // name/id/ip token for legacy records), 13 path quality
 // when sampled (seq = round trip ms << 16 | desktop-to-Mac loss per mille).
+// 15 takeover offer (32 opaque bytes). Never log or persist it.
 // Return zero to accept video submission (4) or authorize the pairing commit (11).
 // Return 9 on Keychain failure to abort before the host changes the pairing.
 // After accepting 11, wait for 2 or 7 before stopping.
 // Reasons 1 no tailnet, 2 unreachable/session lost, 3 busy, 4 identity/revoked,
-// 5 declined, 6 expired, 7 display unavailable, 11 pairing in progress, 12 offline.
+// 5 declined, 6 expired, 7 display unavailable, 11 pairing in progress, 12 offline, 13 taken over.
+// During an offer, 0 means the desktop became free and 14 means the offer expired.
 // Never log the exporter or credentials.
 typedef int32_t (*LumenEvent)(void *, uint32_t, uint32_t, const uint8_t *, size_t);
 // Empty credentials discover once for an empty address or request pairing
@@ -31,6 +33,9 @@ void *lumen_start(const char *address, const uint8_t *credentials, size_t length
 // Like lumen_start with saved credentials, but only asks the paired desktop
 // whether it is busy and reports one event 12. Never starts or replaces a session.
 void *lumen_check(const char *address, const uint8_t *credentials, size_t length, LumenEvent event, void *context);
+// Ask for an offer on explicit user request. To open, return event 15's bytes once
+// via kind 10 on this handle after confirmation within 30 s. Stop on cancel or network change.
+void *lumen_offer(const char *address, const uint8_t *credentials, size_t length, LumenEvent event, void *context);
 // kind 1 pointer (a,b = normalized x,y 0..65535), 2 button (a,b = x,y,
 // c = 1 left, 2 middle, 3 right; OR 0x100 for pressed), 3 key (a = evdev,
 // b = pressed; c = 1 with a = 58 sets Caps Lock to b), 4 scroll (a vertical, b horizontal, signed 120/detent,
