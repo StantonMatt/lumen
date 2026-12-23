@@ -51,6 +51,7 @@ pub(crate) enum Command {
 	Again(u32),
 	/// A picture held by the frame rate may go now.
 	Due,
+	Pause(bool),
 	/// End the stream.
 	Stop,
 }
@@ -209,6 +210,8 @@ pub(super) fn run(
 		telemetry,
 		stop: stop.clone(),
 		owes_frame: false,
+		paused: false,
+		stale: false,
 		submitted_count: 0,
 		last_invalidation: None,
 		last_capture: None,
@@ -259,6 +262,9 @@ struct Encoding {
 	/// Whether the client waits for a key or recovery frame that the full queue held back. The
 	/// next captured frame is that frame, and it isn't held back by the in-flight limit.
 	owes_frame: bool,
+	paused: bool,
+	/// From a pause until the next picture: the last one may show a screen that's gone.
+	stale: bool,
 	/// The display order the next submitted frame gets. The send thread numbers the frames it
 	/// sends from 1, so the client's frame index `n` is display order `n - 1`.
 	submitted_count: u64,
@@ -304,6 +310,7 @@ impl Encoding {
 		let local = !self.owes_frame && base != self.submitted_count as u32;
 		self.submitted_count += 1;
 		self.owes_frame = false;
+		self.stale = false;
 		let submitted = Submitted {
 			capture_pause: self.capture_pause,
 			local,
@@ -469,7 +476,14 @@ impl capture::Handler for Encoding {
 		self.telemetry.missed[what as usize].fetch_add(count, Ordering::Relaxed);
 	}
 
+	fn wanted(&self) -> bool {
+		!self.paused
+	}
+
 	fn frame(&mut self, buffer: &Buffer) {
+		if self.paused {
+			return;
+		}
 		let now = Instant::now();
 		let mut picture = Picture {
 			captured_at: buffer.captured_at,
@@ -541,6 +555,15 @@ impl Encoding {
 			Command::Stop => return false,
 			Command::Sent => self.in_flight -= 1,
 			Command::Due => self.turns.timer = false,
+			Command::Pause(paused) => {
+				self.paused = paused;
+				self.owes_frame = !paused;
+				self.stale = true;
+				self.held = None; // It shows the screen from before the pause.
+				self.encoder.request_idr();
+				return true; // KWin sends a whole picture when its stream resumes.
+			},
+			_ if self.paused => return true,
 			Command::Refine(issued) => {
 				if self.in_flight == 0 && !pending && !self.owes_frame {
 					let now = Instant::now();
@@ -591,7 +614,7 @@ impl Encoding {
 				self.owes_frame = true;
 			},
 		}
-		if self.owes_frame && !pending && self.submitted_count > 0 && self.in_flight < QUEUE_CAPACITY {
+		if self.owes_frame && !self.stale && !pending && self.submitted_count > 0 && self.in_flight < QUEUE_CAPACITY {
 			let now = Instant::now();
 			let cap = self.last_capture;
 			let (normal, rfi) = {

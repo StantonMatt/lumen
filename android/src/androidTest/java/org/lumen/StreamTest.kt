@@ -72,6 +72,21 @@ class StreamTest {
         stream.close()
         assertFalse(stream.keepScreenOn)
     }
+    @Test fun hintGoesOnceAClickAndADragHaveWorked() = runner.runOnMainSync {
+        val once = runner.targetContext.getSharedPreferences("once",0)
+        once.edit().remove("hint").commit()
+        fun drag(to: Int) { touch(ACTION_DOWN,0,100,500); touch(ACTION_MOVE,10,to,500); touch(ACTION_UP,20,to,500) }
+        fun hints() = (0 until stream.childCount).map(stream::getChildAt).filterIsInstance<Hint>()
+        start(); stream.live()
+        assertEquals(View.VISIBLE,hints().single().visibility)
+        tap(100,420); drag(140) // Held too long, moved too little.
+        assertEquals(0,once.getInt("hint",0))
+        tap(100)
+        assertEquals(Hint.TAP,once.getInt("hint",0))
+        start(); stream.live(); assertEquals(1,hints().size)
+        drag(200)
+        start(); assertTrue(hints().isEmpty())
+    }
     @Test fun tapThenDrag() {
         val pending = mutableListOf<Stream>()
         runner.runOnMainSync {

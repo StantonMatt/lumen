@@ -20,7 +20,7 @@ struct Session {
     std::mutex dispatch;
     pthread_t monitor;
     bool monitorStarted;
-    std::atomic<bool> stopping{false}, failed{false};
+    std::atomic<bool> stopping{false}, failed{false}, quiet{false};
     std::atomic<uint64_t> timing{0};
     float left[1024], right[1024];
 };
@@ -122,17 +122,19 @@ void* monitor(void* context) {
         }, s);
         for (int attempt = 0; attempt < 4 && !s->stopping; ++attempt) {
             if (attempt) usleep(100000);
+            while (s->quiet && !s->stopping) usleep(50000);
             AAudioStream* stream;
             s->failed = false;
             if (s->stopping || AAudioStreamBuilder_openStream(builder, &stream) != AAUDIO_OK) continue;
             bool playing = !s->stopping && AAudioStream_requestStart(stream) == AAUDIO_OK;
-            while (playing && !s->stopping && !s->failed) {
+            while (playing && !s->stopping && !s->failed && !s->quiet) {
                 s->timing = measure(stream);
                 if (s->timing) attempt = 0;
                 usleep(10000);
             }
             s->timing = 0;
             closeAudio(stream);
+            if (s->quiet) attempt = 0; // A pause isn't a failure.
         }
         AAudioStreamBuilder_delete(builder);
     }
@@ -191,6 +193,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_lumen_Native_start(
 extern "C" JNIEXPORT jint JNICALL Java_org_lumen_Native_send(
     JNIEnv*, jobject, jlong handle, jint kind, jint a, jint b, jint c) {
     auto* s = reinterpret_cast<Session*>(handle);
+    if (s && kind == 5 && a) s->quiet = a == 1; // A paused session closes the sound output too.
     return s ? lumen_send(s->core, kind, a, b, c, nullptr, 0) : -1;
 }
 

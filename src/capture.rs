@@ -459,6 +459,8 @@ pub trait Handler {
 	/// Called for each valid captured frame; `coalesced` is true if it replaced an unsubmitted one.
 	fn captured(&mut self, _coalesced: bool) {}
 	fn missed(&mut self, _what: Missed, _count: u64) {}
+	/// While false, KWin draws nothing for this stream.
+	fn wanted(&self) -> bool;
 	/// The buffer goes back to KWin when this returns, so nothing may read it after that.
 	fn frame(&mut self, buffer: &Buffer);
 	/// The stream no longer uses the buffer with this key.
@@ -827,8 +829,9 @@ pub fn run<H: Handler + 'static>(
 
 	// KWin draws the whole screen when a stream starts, and on a still screen no other picture follows. If
 	// that one is lost on the way, start the stream again until one arrives.
+	let waited = Rc::new(Cell::new(false));
 	let retry = main_loop.loop_().add_timer({
-		let (stream, waited) = (stream.clone(), Cell::new(false));
+		let (stream, started, waited) = (stream.clone(), started.clone(), waited.clone());
 		move |_| {
 			let streaming = matches!(stream.state(), pw::stream::StreamState::Streaming);
 			if waited.replace(streaming) && streaming && !started.get() {
@@ -850,7 +853,8 @@ pub fn run<H: Handler + 'static>(
 	let (wake_tx, wake_rx) = pw::channel::channel::<()>();
 	let _wake = wake_rx.attach(main_loop.loop_(), {
 		let (main_loop, queued) = (main_loop.clone(), queued.clone());
-		let handler = handler.clone();
+		let (handler, stream) = (handler.clone(), stream.clone());
+		let active = Cell::new(true);
 		move |()| loop {
 			let Some(command) = queued.borrow_mut().pop_front() else {
 				break;
@@ -859,6 +863,15 @@ pub fn run<H: Handler + 'static>(
 				queued.borrow_mut().clear();
 				main_loop.quit();
 				return;
+			}
+			let wanted = handler.borrow().wanted();
+			if active.replace(wanted) != wanted {
+				// KWin draws the whole screen again after a pause, and that picture can be lost too.
+				started.set(!wanted);
+				waited.set(false);
+				if let Err(e) = stream.set_active(wanted) {
+					tracing::warn!("Failed to pause or resume the capture: {e}");
+				}
 			}
 		}
 	});

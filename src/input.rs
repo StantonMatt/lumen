@@ -94,6 +94,17 @@ fn shortcut(held: &[u32], code: u16, shifted: u16, terminal: impl FnOnce() -> bo
 	chord
 }
 
+/// Whether an input record can make a program use the clipboard. Any click may hit "Paste" in a menu.
+fn may_use_clipboard(held: &[u32], kind: u8, a: u16, b: u16, c: u16) -> bool {
+	let held = |keys: [u32; 2]| keys.iter().any(|key| held.contains(key));
+	match (kind, a, b, c) {
+		(2, _, _, 0x101..) | (6, 45..=47, ..) => true, // X, C, V
+		(3, 45..=47, 1, 0) => held([KEY_LEFTCTRL, KEY_RIGHTCTRL]),
+		(3, 110, 1, 0) => held([KEY_LEFTSHIFT, KEY_RIGHTSHIFT]),
+		_ => false,
+	}
+}
+
 /// Injects a client's input into KWin. Dropping it releases what the client still holds.
 pub(crate) struct Injector {
 	connection: Connection,
@@ -158,6 +169,10 @@ impl Injector {
 		!self.keys.is_empty() || !self.buttons.is_empty()
 	}
 
+	pub fn may_use_clipboard(&self, kind: u8, a: u16, b: u16, c: u16) -> bool {
+		may_use_clipboard(&self.keys, kind, a, b, c)
+	}
+
 	/// Inject a native input record. A click carries its own position in case a motion datagram was lost.
 	pub fn native(&mut self, kind: u8, a: u16, b: u16, c: u16) {
 		self.refresh();
@@ -183,6 +198,10 @@ impl Injector {
 				if let Some(symbol) = keysym(u32::from(c - 2) << 16 | u32::from(a)) {
 					// Chromium ignores that spare key.
 					let picky = self.focus.as_mut().is_some_and(|(queue, state)| state.chromium(queue));
+					if picky && symbol == 0x20ac {
+						self.refused = true; // It may sit on a key of its own that Chromium ignores too.
+						return;
+					}
 					let before = self.state.layouts;
 					self.device.keyboard_keysym(symbol, 1);
 					self.device.keyboard_keysym(symbol, 0);
@@ -362,6 +381,28 @@ mod tests {
 			(Some(3), false, false),
 		] {
 			assert_eq!(caps_toggle(reported, client), toggle, "{reported:?} {client}");
+		}
+	}
+
+	#[test]
+	fn only_clicks_and_clipboard_shortcuts_may_use_it() {
+		for (held, (kind, a, b, c), uses) in [
+			(None, (2, 9, 9, 0x101), true),
+			(None, (2, 9, 9, 1), false),
+			(None, (6, 47, 0, 0), true),
+			(None, (6, 44, 0, 0), false),
+			(Some(97), (3, 47, 1, 0), true),
+			(Some(29), (3, 46, 1, 0), true),
+			(Some(97), (3, 47, 0, 0), false),
+			(None, (3, 47, 1, 0), false),
+			(Some(42), (3, 110, 1, 0), true),
+			(Some(97), (3, 110, 1, 0), false),
+		] {
+			assert_eq!(
+				may_use_clipboard(held.as_slice(), kind, a, b, c),
+				uses,
+				"{held:?} {kind} {a}"
+			);
 		}
 	}
 

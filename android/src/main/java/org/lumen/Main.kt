@@ -1,8 +1,10 @@
 package org.lumen
 
+import android.Manifest
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
+import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -19,6 +21,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.*
 import androidx.core.text.bold
 import androidx.core.text.buildSpannedString
+import androidx.core.text.color
 import androidx.core.view.doOnAttach
 import androidx.core.view.doOnDetach
 import androidx.core.widget.doAfterTextChanged
@@ -75,12 +78,17 @@ class Main : Activity() {
     private var sign: View? = null
     private var signAt = 0L
     private var frozen: Video? = null
+    // Another app is in front, for five minutes at most. What went wrong meanwhile counts on return.
+    private var away = false
+    private var trouble = 0
+    private val leaveFor = Runnable { clear() }
     private val show = Runnable {
         if (sign != null) return@Runnable
         signAt = SystemClock.elapsedRealtime()
         sign = pill("Reconnecting to ${call?.host}…") { signY }
+        stream?.state?.visibility = View.INVISIBLE
     }
-    private val hide = Runnable { root.removeView(sign); sign = null }
+    private val hide = Runnable { root.removeView(sign); sign = null; stream?.connected() }
     private val expire = Runnable { call?.failed(cause) }
 
     override fun onCreate(state: Bundle?) {
@@ -104,9 +112,9 @@ class Main : Activity() {
         }
     }
 
-    override fun onStart() { super.onStart(); running = true; if (call?.staging != true) home() }
-    override fun onStop() { running = false; if (call?.staging != true) clear(); super.onStop() }
-    override fun onDestroy() { networks.unregisterNetworkCallback(network); storage.shutdown(); if (call == null) io.shutdown(); super.onDestroy() }
+    override fun onStart() { super.onStart(); running = true; if (away) call!!.back() else if (call?.staging != true) home() }
+    override fun onStop() { running = false; if (call?.staging != true && call?.leave() != true) clear(); super.onStop() }
+    override fun onDestroy() { if (away) clear(); networks.unregisterNetworkCallback(network); storage.shutdown(); if (call == null) io.shutdown(); super.onDestroy() }
     override fun onWindowFocusChanged(focus: Boolean) {
         super.onWindowFocusChanged(focus)
         if (!focus) stream?.release()
@@ -119,10 +127,13 @@ class Main : Activity() {
         dialog?.dismiss()
         dialog = null
         val old = call
-        for (task in listOf(show, hide, expire, recheck)) main.removeCallbacks(task)
+        for (task in listOf(show, hide, expire, recheck, leaveFor)) main.removeCallbacks(task)
         checks.forEach { it.close() }
         checks.clear()
         lostAt = 0L
+        if (away) Keep.stop()
+        away = false
+        trouble = 0
         sign = null
         frozen?.clear()
         frozen = null
@@ -144,7 +155,7 @@ class Main : Activity() {
         page()
         storage.execute {
             val list = runCatching {
-                if (forget != null) vault.forget(forget)
+                if (forget != null) { vault.forget(forget); laptops.edit().remove(forget).apply() }
                 vault.all()
             }.getOrNull()
             main.post {
@@ -194,7 +205,10 @@ class Main : Activity() {
         private var handle = 0L
         private var offer = byteArrayOf()
         private var expires = 0L
-        private val prepared = CountDownLatch(1)
+        @Volatile private var prepared = CountDownLatch(1)
+        private var size = 0
+        private var pausable = false
+        @Volatile private var pauses = 0 // Odd while paused.
         lateinit var comparison: Comparison
             private set
         private val warnings = mutableSetOf<String>()
@@ -258,8 +272,12 @@ class Main : Activity() {
                     if (kind == 2) post { failed(13) }
                     return 9
                 } finally { bytes.fill(0) }
-                3 -> post { admitted(seq ushr 16, seq and 65535) }
-                4 -> if (!prepared.await(2, TimeUnit.SECONDS) || video?.submit(seq, bytes) != true) return -1
+                3 -> post { pausable = bytes[0].toInt() and 32 != 0; admitted(seq) }
+                4 -> {
+                    val before = pauses // The next decoder can't use what waited for this one.
+                    if (before % 2 != 0 || !prepared.await(2, TimeUnit.SECONDS) || before != pauses || video?.submit(seq, bytes) != true) return -1
+                }
+                6 -> post { clips?.let { copied(it, bytes.decodeToString()) } }
                 7 -> post { failed(seq) }
                 8 -> post { warn(seq) }
                 9 -> post { stream?.cursor(bytes) }
@@ -294,6 +312,7 @@ class Main : Activity() {
         private fun status(code: Int, bytes: ByteArray) {
             retire()
             val reason = if (op == 2) connectStatus(code, bytes) else code
+            if (op == 2 && code == 0) laptops.edit().putBoolean(device!!.id, bytes.isNotEmpty()).apply()
             if (reason != 0 || silent || checking) {
                 if (!silent && reason == 3 && bytes.size == 32) {
                     offer = bytes
@@ -319,6 +338,7 @@ class Main : Activity() {
 
         fun failed(reason: Int) {
             if (silent) return checked(this, reason)
+            if (away) { trouble = reason; Keep.stop(); return }
             if (reason in 1..2 && stream?.shown == true && (lostAt == 0L || SystemClock.elapsedRealtime() - lostAt < 10_000))
                 return recover(reason)
             val taken = stream != null && reason == 3
@@ -348,7 +368,14 @@ class Main : Activity() {
         }
 
         private fun live() {
+            if (video == null) return
             stream!!.live()
+            val notify = Manifest.permission.POST_NOTIFICATIONS // For the notification while away.
+            if (pausable && checkSelfPermission(notify) != PERMISSION_GRANTED && !once.contains(notify)) {
+                once.edit().putBoolean(notify, true).apply()
+                requestPermissions(arrayOf(notify), 0)
+            }
+            clips?.close() // From before Android replaced the surface. It would still read the phone's clipboard after the session.
             if ("Clipboard" !in warnings) clips = Clips(this@Main) { Native.copy(handle, it) == 0 }
             if (lostAt == 0L) return
             main.removeCallbacks(show)
@@ -358,6 +385,49 @@ class Main : Activity() {
             lostAt = 0L
             frozen?.clear()
             frozen = null
+        }
+
+        /** Keep the session paused while another app is in front. An older desktop can't, so leaving ends it. */
+        fun leave(): Boolean {
+            if (!pausable || lostAt != 0L || stream?.shown != true) return false
+            try { Keep.start(applicationContext, host, ::clear) } catch (_: IllegalStateException) { return false }
+            away = true
+            pause()
+            clips?.close()
+            clips = null
+            main.postDelayed(leaveFor, Keep.LIMIT)
+            return true
+        }
+
+        fun back() {
+            away = false
+            main.removeCallbacks(leaveFor)
+            Keep.stop()
+            if (trouble != 0) return failed(trouble.also { trouble = 0 })
+            resume()
+            play()
+        }
+
+        private fun pause() {
+            pauses = pauses or 1
+            stream!!.hold()
+            send(5, 1, 0, 0)
+            prepared = CountDownLatch(1)
+            video?.close()
+            video = null
+        }
+
+        private fun resume() {
+            pauses = (pauses or 1) + 1
+            send(5, 2, 0, 0)
+        }
+
+        /** Android can take the surface away and give a new one at once. Go on there with a fresh picture. */
+        private fun lostSurface() {
+            if (away) return
+            if (!pausable) return broken(7)
+            pause()
+            play(::resume)
         }
 
         // Without a flicker when packets return at once.
@@ -371,10 +441,12 @@ class Main : Activity() {
             if (handle != 0L) Native.send(handle, kind, a, b, c)
         }
 
-        private fun admitted(w: Int, h: Int) {
+        private fun admitted(size: Int) {
+            this.size = size
+            val w = size ushr 16; val h = size and 65535
             if (w < 2 || h < 2) return failed(7)
             val screen = stream ?: Stream(this@Main, { k, x, y, z -> call?.send(k, x, y, z) }, { call?.video?.input() }, ::disconnect,
-                { call?.run { post { failed(7) } } }, ::gestures) { call?.clips?.paste(it) == true }.also {
+                { call?.run { post { lostSurface() } } }, ::gestures) { call?.clips?.paste(it) == true }.also {
                 stream = it
                 root.removeAllViews()
                 root.setBackgroundColor(0xff0a0f15.toInt())
@@ -382,16 +454,28 @@ class Main : Activity() {
                 bars()
             }
             screen.header(host, null)
+            screen.mark.setImageResource(icon(device))
             screen.size(w, h)
-            screen.ready { view ->
-                if (!closed) {
-                    video = Video(view, w, h, { Native.delays(handle) },
+            play()
+            if (!Native.audio(handle)) warn(1)
+        }
+
+        /** Leaving the app can break the picture shortly before Android says that another app is in front. */
+        private fun broken(reason: Int) {
+            val lost = video ?: return
+            main.postDelayed({ if (current && video === lost) failed(reason) }, 1000)
+        }
+
+        private fun play(first: () -> Unit = {}) {
+            stream!!.ready { view ->
+                if (!closed && !away) {
+                    first()
+                    video = Video(view, size ushr 16, size and 65535, { Native.delays(handle) },
                         { frame, ok -> send(8, frame, if (ok) 0 else 1, 0) },
-                        { post { live() } }, { error -> post { failed(error) } })
+                        { post { live() } }, { error -> post { broken(error) } })
                     prepared.countDown()
                 }
             }
-            if (!Native.audio(handle)) warn(1)
         }
 
         private fun warn(feature: Int) {
@@ -400,19 +484,25 @@ class Main : Activity() {
         }
     }
 
-    private fun pill(message: String, y: Stream.() -> Float) = text(message, 14, Color.WHITE).apply {
+    private fun pill(message: CharSequence, y: Stream.() -> Float) = text(message, 14, Color.WHITE).apply {
         background = shape(0xe6202b3a.toInt())
         pad(14, 10)
         addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> translationY = stream?.y() ?: 0f }
         root.addView(this, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, TOP or CENTER_HORIZONTAL))
     }
 
-    private fun say(message: String, ms: Long = 4500) {
+    private fun say(message: CharSequence, ms: Long = 4500, tap: () -> Unit = {}) {
         root.removeView(notice)
         notice = pill(message) { noticeY }.apply {
-            setOnClickListener(root::removeView)
+            setOnClickListener { root.removeView(it); tap() }
             postDelayed({ root.removeView(this) }, ms)
         }
+    }
+
+    /** Only a tap puts the text on the phone, and the notice shows none of it. */
+    private fun copied(clips: Clips, text: String) {
+        say(buildSpannedString { append("Copied on the desktop    "); color(blue) { append("Copy to phone") } }, 6000) { clips.take(text) }
+        notice!!.pad(16, 14)
     }
 
     private val landscape get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -478,7 +568,8 @@ class Main : Activity() {
         super.onConfigurationChanged(config)
         bars()
         if (guide?.isShowing == true) gestures()
-        if (editing && call == null && dialog == null) entry()
+        if (call != null || dialog != null) return
+        if (editing) entry() else if (listed) banner.let { (d, reason, taken) -> list(d, reason, taken = taken) }
     }
 
     private fun page(): LinearLayout {
@@ -503,7 +594,7 @@ class Main : Activity() {
         editing = true
         val content = page()
         val field = EditText(this).apply {
-            hint = "Desktop name"
+            hint = "Computer name"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
@@ -516,7 +607,7 @@ class Main : Activity() {
             pad(15, 16)
         }
         val caption = text("", 14)
-        val find = button("Find desktop") {
+        val find = button("Find computer") {
             field.windowInsetsController?.hide(WindowInsets.Type.ime())
             start(5, name)
         }
@@ -539,7 +630,7 @@ class Main : Activity() {
         field.doAfterTextChanged { validate() }
         field.setOnFocusChangeListener { _, _ -> validate() }
         field.setOnEditorActionListener { _, _, _ -> find.isEnabled && find.performClick() }
-        content.put(text("Pair a desktop", 23, fg, true), 21)
+        content.put(text("Pair a computer", 23, fg, true), 21)
         content.put(text("Tailscale name", 14, sub, true), 26)
         content.put(field, 10)
         content.put(caption, 8)
@@ -547,16 +638,21 @@ class Main : Activity() {
         if (devices.isNotEmpty()) content.put(button("Cancel", neutral) { home() }, 10)
     }
 
-    private fun identity(title: String, status: String, color: Int? = null) = box(true).apply {
-        pad(12, 17)
-        put(ImageView(this@Main).apply { setImageResource(R.drawable.desktop) }, width = WRAP_CONTENT)
+    // A laptop says so when it answers a check. Remembered, so the list doesn't change under the finger.
+    private val laptops by lazy { getSharedPreferences("laptops", MODE_PRIVATE) }
+    private val once by lazy { getSharedPreferences("once", MODE_PRIVATE) }
+    private fun icon(d: Device?) = if (laptops.getBoolean(d?.id, false)) R.drawable.laptop else R.drawable.desktop
+
+    private fun identity(title: String, status: String, color: Int? = null, d: Device? = null) = box(true).apply {
+        setPadding(15.dp, 17.dp, 6.dp, 17.dp)
+        put(ImageView(this@Main).apply { setImageResource(icon(d)) }, width = WRAP_CONTENT)
         put(box().apply {
             pad(11, 0)
             put(text(title, 17, fg, true))
             put(text(status, 14, sub).apply {
                 if (color != null) {
                     setCompoundDrawablesWithIntrinsicBounds(shape(color,4).apply { setSize(8.dp,8.dp) },null,null,null)
-                    compoundDrawablePadding = 5.dp
+                    compoundDrawablePadding = 7.dp
                 }
             }, 3)
         }, width = 0, weight = 1f)
@@ -609,7 +705,9 @@ class Main : Activity() {
                 4, 13 -> red
                 else -> sub
             }
-            rows.put(identity(d.name, status, color).apply {
+            if (d != devices.first()) rows.addView(View(this).apply { setBackgroundColor(border) },
+                LinearLayout.LayoutParams(MATCH_PARENT, 1.dp).apply { leftMargin = 66.dp })
+            rows.put(identity(d.name, status, color, d).apply {
                 if ((state != null || device != null) && !d.pending && state != 4 && d != device) {
                     val check = state == null || state in listOf(1, 3, 11, 12)
                     put(button(if (check) "Check" else "Connect") { start(2, d.name, d, checking = check) }, width = WRAP_CONTENT)
@@ -625,7 +723,7 @@ class Main : Activity() {
         }
         content.put(rows, 12)
         if (reason == 4) content.put(button("Back to devices", 0) { home() }, 12)
-        else content.put(button("＋  Pair another desktop", 0) { clear(); name = ""; entry() }, 12)
+        else content.put(button("＋  Pair another computer", 0) { clear(); name = ""; entry() }, 12)
     }
 
     private fun sheet(title: String, cancel: () -> Unit = { home() }, warningIcon: Boolean = false, tips: Boolean = false,

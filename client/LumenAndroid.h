@@ -9,9 +9,10 @@ extern "C" {
 // 1 carries six ASCII digits, never an exporter. 14 carries the 32-byte SHA-256 of
 // the candidate host leaf before 11. Stage privately on 11, activate ONLY on 2.
 // Return 9 on failed storage. Interrupted after staging means unresolved.
-// 12 reports Find capability or Check status (0 OK). Only Busy may carry a 32-byte
+// 12 reports Find capability or Check status (0 OK, with one byte from a laptop). Only Busy may carry a 32-byte
 // offer. Discard on dismissal, network change or expiry (30 s). Never log payloads.
 // Key (kind 3) with b = 0 and c = 2..18 types the character (c - 2) << 16 | a. Older desktops ignore it.
+// 3 carries the display flags. With 32, kind 5 with a = 1 pauses picture and sound, a = 2 resumes them.
 // 17 says whether the link is silent (seq 1, after 0.5 s) or back (seq 0).
 // 18: the active app on the desktop ignored a typed character.
 // Close the list of windows (kind 11) when the app leaves the screen, and forget its titles.

@@ -12,14 +12,14 @@ use async_shutdown::ShutdownManager;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use lumen_protocol::{
 	Listener, Request, apps,
-	clipboard::wayland::Streams,
+	clipboard::wayland::{Order, Step, Streams, lend},
 	features,
 	media::{self, Feedback},
 	tailnet::{self, PORT},
 };
 use quinn::Connection;
 use tokio::io::AsyncReadExt;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::session::{
 	manager::{Activity, Desktop, SessionShutdownReason},
@@ -54,6 +54,7 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 		let _delay = delay;
 		let mut reported = None;
 		let mut retry = 1;
+		let mut lending = Lending::default();
 		// Plasma may finish login before Tailscale is ready.
 		loop {
 			let start = async {
@@ -88,8 +89,16 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 					tracing::info!("lumen is ready. Streaming output {}.", config.output);
 					reported = None;
 					retry = 1;
-					while let Some((grant, applied)) =
-						sessions(&mut listener, &identity, &config, &desktop, &shutdown, &mut pins).await
+					while let Some((grant, applied)) = sessions(
+						&mut listener,
+						&identity,
+						&config,
+						&desktop,
+						&shutdown,
+						&mut pins,
+						&mut lending,
+					)
+					.await
 					{
 						let result = grant.apply(&mut listener, &identity, config.native_peer);
 						// The removed device may be the one we got ready for. Others ask again within seconds.
@@ -124,6 +133,7 @@ async fn sessions(
 	desktop: &Desktop,
 	shutdown: &ShutdownManager<ShutdownReason>,
 	pins: &mut tokio::sync::mpsc::Receiver<crate::enrollment::Update>,
+	lending: &mut Lending,
 ) -> Option<crate::enrollment::Update> {
 	let mut waiting = Box::pin(authorized(listener, None, desktop));
 	let mut next = None;
@@ -192,7 +202,7 @@ async fn sessions(
 				&mut video_handle,
 				&mut audio_handle,
 				(started, stats),
-				windows.as_ref().map(|(_, windows)| windows),
+				(windows.as_ref().map(|(_, windows)| windows), &mut *lending),
 			);
 			let rates = log_rates(&connection, &telemetry);
 			tokio::pin!(media, rates);
@@ -267,6 +277,32 @@ async fn verify(listener: &Listener, request: &Request) -> io::Result<()> {
 	Ok(())
 }
 
+/// One lender serves all sessions, because the user's copy can still be out when the next one starts.
+#[derive(Default)]
+struct Lending(Option<mpsc::Sender<Order>>);
+
+impl Lending {
+	/// Whether the user's copy may be out.
+	fn out(&self) -> bool {
+		self.0.as_ref().is_some_and(|lender| !lender.is_closed())
+	}
+
+	/// Ask for a text to be pasted, or with None for the user's copy back. If the lender fails, the steps end early.
+	fn order(&mut self, text: Option<String>) -> Option<mpsc::Receiver<Step>> {
+		if !self.out() {
+			let (orders, lender) = mpsc::channel(1);
+			tokio::spawn(async move {
+				if let Err(error) = lend(lender).await {
+					tracing::warn!("Pasting characters stopped: {error}");
+				}
+			});
+			self.0 = Some(orders);
+		}
+		let (step, steps) = mpsc::channel(2);
+		self.0.as_ref()?.try_send((text, step)).ok().map(|()| steps)
+	}
+}
+
 /// The request and when its check began.
 async fn authorized(listener: &Listener, active: Option<IpAddr>, desktop: &Desktop) -> (Request, Instant) {
 	let mut offers = lumen_protocol::Offers::new();
@@ -288,6 +324,8 @@ async fn authorized(listener: &Listener, active: Option<IpAddr>, desktop: &Deskt
 	}
 }
 
+/// Characters that follow each other this closely are pasted together.
+const RUN: Duration = Duration::from_millis(4);
 const CURSOR_BURST: Duration = Duration::from_millis(300);
 
 async fn stream(
@@ -297,7 +335,8 @@ async fn stream(
 	video_handle: &mut Option<video::VideoStreamHandle>,
 	audio_handle: &mut Option<audio::AudioStreamHandle>,
 	(started, telemetry): (Instant, Arc<video::NativeTelemetry>),
-	windows: Option<&follow::Follow>,
+	// Both outlive a session.
+	(windows, lending): (Option<&follow::Follow>, &mut Lending),
 ) -> io::Result<()> {
 	let output = config.output.clone();
 	let (width, height, hz) = tokio::task::spawn_blocking(move || capture::output_mode(&output))
@@ -317,7 +356,7 @@ async fn stream(
 	};
 	// Clipboard and cursor shapes are available only during interactive sessions.
 	let flags = u8::from(config.audio) | if config.input { 2 | 4 | media::INPUT_LEASE } else { 0 };
-	let flags = flags | media::FEC | features::ASK;
+	let flags = flags | media::FEC | media::PAUSABLE | features::ASK;
 	media::display(connection, width as u16, height as u16, flags).await?;
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
@@ -366,8 +405,39 @@ async fn stream(
 	let mut renewed = Instant::now();
 	let expiry = Duration::from_millis(300);
 	let mut wake = tokio::time::interval(Duration::from_millis(100));
+	// Characters the active program ignores go through the clipboard, several in a row at once. Records wait meanwhile.
+	let mut steps = None::<mpsc::Receiver<Step>>;
+	let mut ignored = (String::new(), None::<Instant>);
+	let mut waiting = None;
+	let mut given_back = false;
+	let refuse = || {
+		let _ = try_send(connection, media::REFUSED.to_vec());
+	};
 	loop {
+		if steps.is_none()
+			&& (waiting.is_some() || ignored.1.is_some_and(|end| end <= Instant::now()))
+			&& !ignored.0.is_empty()
+		{
+			steps = lending.order(Some(std::mem::take(&mut ignored.0)));
+			if steps.is_none() {
+				refuse();
+			}
+		}
 		tokio::select! {
+			_ = tokio::time::sleep_until(ignored.1.unwrap_or_else(Instant::now).into()), if steps.is_none() && !ignored.0.is_empty() => {},
+			step = async { steps.as_mut().unwrap().recv().await }, if steps.is_some() => match step {
+				Some(Step::Paste) => {
+					if let Some(handler) = &mut injector {
+						handler.native(6, 47, 0, 0);
+					}
+				},
+				taken => {
+					steps = None;
+					if !matches!(taken, Some(Step::Done(true))) {
+						refuse();
+					}
+				},
+			},
 			_ = &mut pointers, if sync_pointer => sync_pointer = false,
 			() = &mut streams => unreachable!(),
 			// Quinn looks at a full window only when woken. Repeating a limit does that and sends nothing.
@@ -388,8 +458,51 @@ async fn stream(
 				}
 				leased = false;
 			},
-			result = &mut input => {
-				let (stream, record) = result?;
+			result = async {
+				match waiting.take() {
+					Some(record) => Ok(record),
+					None => (&mut input).await,
+				}
+			}, if steps.is_none() => {
+				let (stream, mut record) = result?;
+				let field = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
+				let character = (record[4] == 3 && field(10) >= 2)
+					.then(|| char::from_u32(u32::from(field(10) - 2) << 16 | u32::from(field(6))))
+					.flatten();
+				if !ignored.0.is_empty() {
+					match character {
+						Some(c) => {
+							ignored = (ignored.0 + c.encode_utf8(&mut [0; 4]), Some(Instant::now() + RUN));
+							input.set(read_input(connection, Some(stream), &copies));
+						},
+						None => waiting = Some((stream, record)),
+					}
+					continue;
+				}
+				// Before the viewer can paste or copy, the user's copy must be back.
+				if lending.out()
+					&& !std::mem::take(&mut given_back)
+					&& let Some(handler) = &injector
+					&& handler.may_use_clipboard(record[4], field(6), field(8), field(10))
+				{
+					given_back = true;
+					steps = lending.order(None);
+					waiting = Some((stream, record));
+					continue;
+				}
+				let paused = match (record[4], u16::from_be_bytes([record[6], record[7]])) {
+					(5, media::PAUSE) => Some(true),
+					(5, media::RESUME) => Some(false),
+					_ => None,
+				};
+				if let Some(paused) = paused {
+					tracing::info!("Viewer {}", if paused { "paused" } else { "resumed" });
+					video.pause(paused);
+					if let Some(audio) = audio_handle {
+						audio.pause(paused);
+					}
+					record[6..8].fill(0); // Everything held is released either way.
+				}
 				let _event = (record[4] != 0).then(|| telemetry.input());
 				input.set(read_input(connection, Some(stream), &copies));
 				if let Some(handler) = &mut injector {
@@ -403,8 +516,8 @@ async fn stream(
 						handler.native(4, arg(6), arg(8), 0);
 					} else {
 						handler.native(record[4], arg(6), arg(8), arg(10));
-						if handler.refused() {
-							let _ = try_send(connection, media::REFUSED.to_vec());
+						if handler.refused() && let Some(c) = character {
+							ignored = (c.into(), Some(Instant::now() + RUN));
 						}
 					}
 					leased = record[5] != 0 && handler.holding();
@@ -703,6 +816,26 @@ mod tests {
 		assert!(admitted.is_ok() && session.is_ok());
 		// The question made a graphics device ready. Without this, the test would wait for a minute.
 		crate::gpu::cool();
+	}
+
+	#[tokio::test]
+	async fn the_next_session_reaches_the_lender_of_the_one_before() {
+		let (orders, mut lender) = mpsc::channel(1);
+		let mut lending = Lending(Some(orders));
+		drop(lending.order(Some("ñ".into())).unwrap()); // The session ends before its answer.
+		let mut steps = lending.order(None);
+		assert!(steps.is_none()); // One order can wait at a time.
+		let (text, answer) = lender.recv().await.unwrap();
+		assert_eq!(text.as_deref(), Some("ñ"));
+		assert!(answer.send(Step::Done(false)).await.is_err());
+		steps = lending.order(None);
+		let (text, answer) = lender.recv().await.unwrap();
+		assert!(text.is_none() && answer.send(Step::Done(true)).await.is_ok());
+		assert!(matches!(steps.unwrap().recv().await, Some(Step::Done(true))));
+		// It fails with an order in hand. The session must not wait for it.
+		let mut steps = lending.order(Some("á".into())).unwrap();
+		drop(lender);
+		assert!(steps.recv().await.is_none() && !lending.out());
 	}
 
 	#[tokio::test]

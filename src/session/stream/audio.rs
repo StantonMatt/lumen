@@ -34,13 +34,17 @@ const MAX_LOST: i64 = SAMPLE_RATE as i64 / 2;
 /// and 4 bytes of code-3 framing, plus 87 bytes of QUIC, UDP and IP overhead.
 pub(crate) const NATIVE_WIRE_BPS: usize = 100 * (3 + 2 * BITRATE / 800 + 4 + 87) * 8;
 
-/// Ends the audio stream.
+/// Switches the audio stream on and off, or ends it with None.
 #[derive(Clone)]
-pub(crate) struct AudioStreamHandle(pw::channel::Sender<()>);
+pub(crate) struct AudioStreamHandle(pw::channel::Sender<Option<bool>>);
 
 impl AudioStreamHandle {
 	pub fn stop(&self) {
-		let _ = self.0.send(());
+		let _ = self.0.send(None);
+	}
+
+	pub fn pause(&self, paused: bool) {
+		let _ = self.0.send(Some(!paused));
 	}
 }
 
@@ -136,7 +140,7 @@ impl Drop for Native {
 
 fn spawn(
 	stop: ShutdownManager<SessionShutdownReason>,
-	worker: impl FnOnce(pw::channel::Receiver<()>) -> Result<(), String> + Send + 'static,
+	worker: impl FnOnce(pw::channel::Receiver<Option<bool>>) -> Result<(), String> + Send + 'static,
 ) -> Result<AudioStreamHandle, ()> {
 	let (commands_tx, commands_rx) = pw::channel::channel();
 	let delay = stop
@@ -257,7 +261,7 @@ fn card_open() -> bool {
 }
 
 fn capture(
-	commands: pw::channel::Receiver<()>,
+	commands: pw::channel::Receiver<Option<bool>>,
 	encoder: Encoder,
 	picture: mpsc::Receiver<()>,
 	mut process: impl FnMut(&mut Encoder, i64, &[u8]) -> Result<(), String> + 'static,
@@ -267,8 +271,8 @@ fn capture(
 	let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
 	let pw_context = pw::context::ContextRc::new(&main_loop, None).map_err(error)?;
 	let core = pw_context.connect_rc(None).map_err(error)?;
-	let stream = pw::stream::StreamBox::new(
-		&core,
+	let stream = pw::stream::StreamRc::new(
+		core,
 		"lumen",
 		pw::properties::properties! {
 			*pw::keys::MEDIA_TYPE => "Audio",
@@ -350,8 +354,13 @@ fn capture(
 		.map_err(error)?;
 
 	let _commands = commands.attach(main_loop.loop_(), {
-		let main_loop = main_loop.clone();
-		move |()| main_loop.quit()
+		let (main_loop, stream) = (main_loop.clone(), stream.clone());
+		move |active| match active {
+			Some(active) => {
+				let _ = stream.set_active(active);
+			},
+			None => main_loop.quit(),
+		}
 	});
 	main_loop.run();
 	let _ = stream.disconnect();

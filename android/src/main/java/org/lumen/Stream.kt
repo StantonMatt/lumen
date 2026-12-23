@@ -9,6 +9,7 @@ import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.shapes.PathShape
 import android.os.Handler
 import android.os.SystemClock
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.*
 import android.view.MotionEvent.*
@@ -25,6 +26,12 @@ fun icon(context: Context, path: String, tint: Int, dp: Int = 24): Drawable =
         intrinsicHeight = intrinsicWidth
         paint.apply { color = tint; style = Paint.Style.STROKE; strokeWidth = 1.8f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
     }
+
+/** The touch area's dots, from its upper left corner. */
+internal inline fun dots(width: Int, height: Int, unitPx: Float, draw: (Float, Float) -> Unit) {
+    val step = (16*unitPx).roundToInt()
+    for (x in (14*unitPx).roundToInt() until width step step) for (y in step until height-(8*unitPx).roundToInt() step step) draw(x.toFloat(),y.toFloat())
+}
 
 private enum class Stroke { STOP, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PAN, PINCH, H, V, EDGE }
 class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, private val input: () -> Unit,
@@ -52,7 +59,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val ny get() = (65535f * ry / (h - 1)).roundToInt()
     private val frame = Rect()
     val signY get() = (frame.top+dp(12)).toFloat()
-    val noticeY get() = if (land) 0f else (frame.bottom+dp(12)).toFloat()
+    val noticeY get() = if (land) 0f else (frame.bottom+dp(if (keys) 3 else 12)).toFloat()
     private var scale = 1f
     private var zoom = 1f
     private var savedZoom = 1f
@@ -64,10 +71,16 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private fun label(title: String, sp: Float = 14f) = TextView(context).apply {
         text = title; gravity = Gravity.CENTER; textSize = sp; setTextColor(0xffd9e3f2.toInt())
     }
-    private val host = label("", 17f).apply {
-        gravity = Gravity.CENTER_VERTICAL; compoundDrawablePadding = dp(10); isSingleLine = true
-        typeface = Typeface.create(Typeface.DEFAULT,620,false)
-        setCompoundDrawables(context.getDrawable(R.drawable.desktop)?.apply { setBounds(0,0,dp(28),dp(21)) },null,null,null)
+    private val host = label("").apply {
+        isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; setTextColor(0xfff2f6fc.toInt())
+        typeface = Typeface.create(Typeface.DEFAULT,620,false); setShadowLayer(3*unitPx,0f,0f,Color.BLACK)
+    }
+    val mark = ImageView(context)
+    /** Shown while the picture is live. */
+    val state = label("Connected", 13f).apply {
+        gravity = Gravity.CENTER_VERTICAL; visibility = INVISIBLE; setTextColor(0xff56dbac.toInt()); compoundDrawablePadding = dp(7)
+        setCompoundDrawablesWithIntrinsicBounds(android.graphics.drawable.GradientDrawable().apply {
+            setColor(currentTextColor); cornerRadius = dp(4).toFloat(); setSize(dp(8),dp(8)) },null,null,null)
     }
     private val quality = label("").apply { setCompoundDrawablesWithIntrinsicBounds(icon(context,"M4 19v-2M9 19v-6M14 19V9M19 19V5",currentTextColor,16),null,null,null) }
     fun header(name: String, milliseconds: Int?) {
@@ -96,6 +109,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val keyboard = tool("Keyboard","M3 5H21Q23 5 23 7V17Q23 19 21 19H3Q1 19 1 17V7Q1 5 3 5M6 9h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M6 12h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M8 15h8") {
         if (keys) back() else { this@Stream.requestFocus(); windowInsetsController?.show(ime) }
     }
+    private var hint: Hint? = Hint(context,{ ms, paint -> pulse(ms,paint,1f) }) { removeView(it); hint = null }.takeUnless { it.done }
+    private fun teach() {
+        val free = pad.bottom-frame.bottom
+        hint?.visibility = if (active && !land && !keys && zoom == 1f && free > dp(270)) VISIBLE else GONE
+        hint?.place(0,frame.bottom,width,free)
+    }
     private val plus = "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6M7 10h6M10 7v6"
     private val fit = "M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4M7 9h10v6H7z"
     private val magnify = tool("Zoom",plus) {
@@ -104,7 +123,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     init {
         isFocusableInTouchMode = true; isMotionEventSplittingEnabled = false
         setBackgroundColor(0xff0a0f15.toInt())
-        addView(movie); addView(host); addView(quality); addView(tools); addView(row)
+        addView(movie); hint?.let(::addView); addView(host); addView(mark); addView(state); addView(quality); addView(tools); addView(row)
         tool("Gestures","M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0M9 9a3 3 0 1 1 4 3q-1 .4-1 2m0 3v.1") { windowInsetsController?.hide(ime); help() }
         tool("Disconnect","M12 2v10m-6-6a9 9 0 1 0 12 0",disconnect)
         // Ten keys, each as wide as a letter key on the phone's own keyboard. The labels don't grow with the font size.
@@ -129,7 +148,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         movie.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) { val action = pending; pending = null; action?.invoke(movie) }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-            override fun surfaceDestroyed(holder: SurfaceHolder) { if (!closed) { release(); active = false; lostSurface() } }
+            override fun surfaceDestroyed(holder: SurfaceHolder) { if (!closed) { hold(); lostSurface() } }
         })
     }
     fun size(w: Int, h: Int) {
@@ -137,9 +156,10 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         this.w = w; this.h = h; rx = w / 2f; ry = h / 2f
         movie.holder.setFixedSize(w,h); requestLayout()
     }
-    fun live() { if (!closed) { active = true; shown = true; keepScreenOn = true; idle(); invalidate() } }
+    fun live() { if (!closed) { active = true; shown = true; connected(); keepScreenOn = true; idle(); teach(); invalidate() } }
+    fun connected() { state.visibility = if (active) VISIBLE else INVISIBLE }
     /** Keep the last picture without control while the connection comes back. */
-    fun hold() { release(); active = false }
+    fun hold() { release(); active = false; state.visibility = INVISIBLE; teach() }
     fun close() {
         release(); closed = true; active = false; keepScreenOn = false; pending = null
         removeCallbacks(hide); windowInsetsController?.hide(ime)
@@ -175,11 +195,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         val side = if (!land || tools.visibility == GONE) 0 else if (keys) dp(64)
             else ((width - height * w / h) / 2).coerceIn(dp(74),dp(97))
         val bar = if (land) 0 else dp(if (keys) 68 else 84)
-        val head = if (land) 0 else dp(62)
+        val head = if (land) 0 else dp(72)
         val extra = if (keys) dp(48) else 0
         val area = max(1,height - extra - bar - head)
         row.place(0,height-extra,width,extra)
-        host.place(dp(18),0,max(0,width-dp(114)),head); quality.place(width-dp(90),0,dp(74),head)
+        mark.place(dp(18),dp(17),dp(40),if (land) 0 else dp(30)); state.place(dp(69),dp(37),dp(120),if (land) 0 else dp(19))
+        quality.place(width-dp(90),0,dp(74),head)
         tools.orientation = if (land) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         for (i in 0..3) (tools.getChildAt(i) as TextView).apply {
             (layoutParams as LinearLayout.LayoutParams).apply { width = if (land) -1 else 0; height = if (land) 0 else -1 }
@@ -193,6 +214,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         tools.place(if (land) width-side else 0,head+if (land) 0 else area,if (land) side else width,if (land) area else bar)
         pad.set(0,head,max(1,width-side),head+area)
         viewport(center && !restoring)
+        teach()
     }
     private fun viewport(center: Boolean = false) {
         scale = min(pad.width().toFloat()/w,pad.height().toFloat()/h) * zoom
@@ -202,6 +224,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         val cutout = rootWindowInsets?.getInsets(WindowInsets.Type.displayCutout()) ?: Insets.NONE
         val left = ((width-fw+cutout.right-cutout.left)/2).coerceIn(0,pad.right-fw)
         frame.set(left,top,left+fw,top+fh)
+        // On its side the name runs up the free margin, and stays on the edge of a zoomed picture.
+        host.rotation = if (land) -90f else 0f
+        host.gravity = if (land) Gravity.CENTER else Gravity.CENTER_VERTICAL
+        host.textSize = if (land) 12f else 20f
+        if (land) host.place(max(left/2,dp(10))-pad.height()/2,pad.centerY()-dp(9),pad.height(),dp(18))
+        else host.place(dp(69),dp(10),max(0,width-dp(165)),dp(28))
         if (center) { ox = frame.centerX()-rx*scale; oy = frame.centerY()-ry*scale }
         ox = ox.coerceIn(min(frame.left.toFloat(), frame.right-w*scale),frame.left.toFloat())
         oy = oy.coerceIn(min(frame.top.toFloat(), frame.bottom-h*scale),frame.top.toFloat())
@@ -212,6 +240,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         if (magnify.contentDescription != title) {
             magnify.contentDescription = title
             magnify.setCompoundDrawablesWithIntrinsicBounds(null,icon(context,if (zoom > 1) fit else plus,magnify.currentTextColor),null,null)
+            teach()
         }
         invalidate()
     }
@@ -235,8 +264,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         pulseAt = if (ValueAnimator.areAnimatorsEnabled()) SystemClock.uptimeMillis() else -520L
         invalidate()
     }
-    private fun Canvas.pulse(ms: Long) {
-        if (ms !in 0 until 520L) return
+    private fun Canvas.pulse(ms: Long, paint: Paint = this@Stream.paint, unitPx: Float = this@Stream.unitPx): Boolean {
+        if (ms !in 0 until 520L) return false
         for (delay in 0..110 step 110) {
             val k = (ms-delay)/410f
             if (k < 0 || k >= 1) continue
@@ -255,33 +284,23 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 paint.shader = null
             }
         }
-        postInvalidateOnAnimation()
+        return true
     }
     override fun dispatchDraw(canvas: Canvas) {
+        if (active && !land) {
+            paint.color = 0x445b83b8
+            dots(width,pad.bottom-frame.bottom,unitPx) { x, y -> canvas.drawCircle(x,frame.bottom+y,unitPx,paint) }
+        }
         super.dispatchDraw(canvas)
         if (!active) return
         val drag = stroke == Stroke.DRAG
-        if (!land) with(canvas) {
-            val cx = pad.exactCenterX(); val cy = (frame.bottom+pad.bottom)/2f
-            paint.color = 0x445b83b8
-            for (i in dp(14) until width step dp(16)) for (j in frame.bottom+dp(16) until pad.bottom-dp(8) step dp(16))
-                drawCircle(i.toFloat(),j.toFloat(),unitPx,paint)
-            if (drag || (!keys && zoom == 1f && cy > frame.bottom+dp(48))) {
-                paint.color = 0xffa4b4cb.toInt()
-                drawText(if (drag) "Left button held" else "Drag to move · Tap to click",cx,cy+dp(if (drag) 5 else 32),paint)
-                if (!drag) {
-                    save(); translate(cx-dp(21),cy-dp(14)); scale(unitPx,unitPx)
-                    paint.color = 0xff22436a.toInt(); drawCircle(0f,0f,17f,paint)
-                    paint.color = 0xffa6cdfb.toInt(); drawCircle(0f,0f,8f,paint)
-                    paint.strokeWidth = 2f
-                    for (x in 12..48 step 8) drawLine(x.toFloat(),0f,x+3f,0f,paint)
-                    drawLine(48f,-6f,55f,0f,paint); drawLine(48f,6f,55f,0f,paint); restore()
-                }
-            }
+        if (drag && !land) {
+            paint.color = 0xff9ac4ff.toInt()
+            canvas.drawText("Left button held",pad.exactCenterX(),(frame.bottom+pad.bottom)/2f+dp(5),paint)
         }
         with(canvas) {
             save(); clipRect(frame); translate(ox+rx*scale,oy+ry*scale)
-            if (drag || stroke == Stroke.TAP) pulseAt?.let { pulse(SystemClock.uptimeMillis()-it) }
+            if (drag || stroke == Stroke.TAP) pulseAt?.let { if (pulse(SystemClock.uptimeMillis()-it)) postInvalidateOnAnimation() }
             val factor = unitPx * if (zoom > 1) 1.2f else 1f
             val bmp = bitmap
             if (bmp != null) {
@@ -323,7 +342,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     // Inlined, so with nothing waiting a key goes straight out.
     private inline fun queue(crossinline key: () -> Unit) { if (waiting.isEmpty()) key() else waiting.add { key() } }
     private fun queue(keys: List<() -> Unit>) { val idle = waiting.isEmpty(); waiting += keys; if (idle) drain() }
-    private fun keys(text: CharSequence) = text.codePoints().toArray().map { c -> { type(c) } }
+    private fun keys(text: CharSequence): List<() -> Unit> = text.codePoints().mapToObj { c -> { type(c) } }.toList()
     private fun type(text: CharSequence) = if (text.length == 1) queue { type(text[0].code) } else queue(keys(text))
     // The keyboard's own paste arrives as one text. Several lines or a long text go through the clipboard, else typed.
     private fun write(text: String) {
@@ -428,7 +447,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         oy = (oy+ry*scale).coerceIn(frame.top + margin,frame.bottom - margin) - ry*scale
         viewport()
     }
-    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+    override fun dispatchTouchEvent(e: MotionEvent) = touch(e).also { hint?.finger(e.actionMasked) }
+    private fun touch(e: MotionEvent): Boolean {
         val action = e.actionMasked
         // A drag follows the finger that started it, whatever other fingers do.
         val i = if (stroke == Stroke.DRAG) max(0,e.findPointerIndex(finger)) else 0
@@ -492,6 +512,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 else if (!heldLong && (stroke == Stroke.RIGHT || stroke == Stroke.TAP) && !bringPointer()) {
                     send(2,nx,ny,click or 256); send(2,nx,ny,click)
                     if (click == 1) {
+                        hint?.learn(Hint.TAP)
                         px = a; py = b; tapAt = e.eventTime
                         selectAt = SystemClock.uptimeMillis() + 500
                     }
@@ -555,7 +576,11 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 if (stroke == Stroke.SELECT) {
                     if (starting) catchUp.set(0f,0f)
                     catchUp.offset(dx,dy)
-                } else move(dx,dy)
+                } else {
+                    val x = rx; val y = ry
+                    move(dx,dy)
+                    if (rx != x || ry != y) hint?.moved(distance)
+                }
                 if (starting && stroke == Stroke.DRAG && pulseAt == null) dragFeedback()
                 px = a; py = b; time = e.eventTime
                 removeCallbacks(travel)
