@@ -21,7 +21,7 @@ use crate::session::{
 	manager::{Activity, Desktop, SessionShutdownReason},
 	stream::{audio, video},
 };
-use crate::{ShutdownReason, capture, config::Config, input::Injector};
+use crate::{ShutdownReason, capture, config::Config, follow, input::Injector};
 
 /// Poll once: a full shared queue costs this packet, never queued video or capture time.
 /// With audio on, video leaves it a 1200-byte reserve, so this only happens when Quinn cannot send at all.
@@ -122,6 +122,9 @@ async fn sessions(
 	let mut waiting = Box::pin(authorized(listener, None, desktop));
 	let mut next = None;
 	let mut drained = false;
+	// Outlives a session, so windows stay while a lost viewer reconnects.
+	let mut windows: Option<follow::Follow> = None;
+	let mut windows_until = Instant::now();
 	loop {
 		let request = match next.take() {
 			Some(request) => request,
@@ -130,6 +133,10 @@ async fn sessions(
 				_ = shutdown.wait_shutdown_triggered() => return None,
 				update = pins.recv() => return update,
 				request = &mut waiting => request,
+				_ = tokio::time::sleep_until(windows_until.into()), if windows.is_some() => {
+					windows = None;
+					continue;
+				},
 			},
 		};
 		waiting.set(authorized(listener, None, desktop));
@@ -157,6 +164,10 @@ async fn sessions(
 		};
 		waiting.set(authorized(listener, Some(ip), desktop));
 		tracing::info!("Native session launched");
+		if config.input {
+			let windows = windows.get_or_insert_with(|| follow::Follow::new(config.output.clone()));
+			windows.record(5, 0, 0, 0);
+		}
 		let started = Instant::now();
 		let telemetry = Arc::new(video::NativeTelemetry::default());
 		let stop = ShutdownManager::new();
@@ -165,7 +176,15 @@ async fn sessions(
 		let mut change = None;
 		let reason: u32 = {
 			let stats = telemetry.clone();
-			let media = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle, stats);
+			let media = stream(
+				config,
+				&connection,
+				&stop,
+				&mut video_handle,
+				&mut audio_handle,
+				stats,
+				windows.as_ref(),
+			);
 			let rates = log_rates(&connection, &telemetry);
 			tokio::pin!(media, rates);
 			loop {
@@ -203,6 +222,13 @@ async fn sessions(
 				};
 			}
 		};
+		if matches!(
+			connection.close_reason(),
+			Some(quinn::ConnectionError::ApplicationClosed(_))
+		) {
+			windows = None;
+		}
+		windows_until = Instant::now() + follow::GRACE;
 		connection.close(reason.into(), b"session ended");
 		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
 		if let Some(video) = video_handle {
@@ -254,6 +280,7 @@ async fn stream(
 	video_handle: &mut Option<video::VideoStreamHandle>,
 	audio_handle: &mut Option<audio::AudioStreamHandle>,
 	telemetry: Arc<video::NativeTelemetry>,
+	windows: Option<&follow::Follow>,
 ) -> io::Result<()> {
 	let output = config.output.clone();
 	let (width, height, hz) = tokio::task::spawn_blocking(move || capture::output_mode(&output))
@@ -333,6 +360,9 @@ async fn stream(
 				if let Some(handler) = &mut injector {
 					handler.native(5, 0, 0, 0);
 				}
+				if let Some(windows) = windows {
+					windows.record(5, 0, 0, 0);
+				}
 				leased = false;
 			},
 			result = &mut input => {
@@ -342,6 +372,9 @@ async fn stream(
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
 					let arg = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
+					if let Some(windows) = windows {
+						windows.record(record[4], arg(6), arg(8), arg(10));
+					}
 					if record[4] == 4 {
 						handler.native(1, arg(10), arg(12), 0);
 						handler.native(4, arg(6), arg(8), 0);
@@ -622,6 +655,88 @@ mod tests {
 		assert!(cursor.motion(10, 8, 3, 4));
 		assert_eq!(cursor.barrier(12), None);
 		assert!(!cursor.motion(11, 8, 0, 0));
+	}
+
+	#[test]
+	fn only_windows_the_viewer_asked_for_follow() {
+		use follow::{Activated, Input};
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let wayland = Activated {
+			chosen: false,
+			pointer_here: true,
+			proven: true,
+			over_shell: false,
+			launcher_closed: 60_000,
+			used_here: 60_000,
+			opened: 60_000,
+		};
+		let x11 = Activated {
+			proven: false,
+			..wayland
+		};
+		let bar = Activated {
+			over_shell: true,
+			..x11
+		};
+		let menu = Activated {
+			launcher_closed: 900,
+			..x11
+		};
+		let click = [(2, 0, 0, 0x101), (2, 0, 0, 1)].as_slice();
+		let letter = [(3, 30, 1, 0), (3, 30, 0, 0)].as_slice();
+		let alt_tab = [(3, 56, 1, 0), (3, 15, 1, 0), (3, 15, 0, 0), (3, 56, 0, 0)].as_slice();
+		let lost_alt = [(3, 56, 1, 0), (5, 0, 0, 0), (3, 15, 1, 0), (3, 15, 0, 0), (3, 56, 0, 0)].as_slice();
+		for (events, after, window, follows) in [
+			(click, 60, wayland, true),
+			(click, 60, bar, true),
+			(click, 60, x11, false),
+			(click, 501, bar, false),
+			(click, 1_999, wayland, true),
+			(click, 2_001, wayland, false),
+			(letter, 60, bar, false),    // The pointer only rests on the taskbar.
+			(letter, 1_000, menu, true), // This key closed the launcher 900 ms ago.
+			(letter, 800, menu, false),
+			(alt_tab, 60, x11, true),
+			(&alt_tab[..3], 60, x11, false), // Still choosing.
+			(lost_alt, 60, x11, false),
+			(&[(3, 125, 1, 0), (3, 4, 1, 0)], 60, x11, true), // Meta+3
+			(&[(3, 56, 1, 0), (3, 33, 1, 0), (3, 56, 0, 0)], 60, x11, false), // Alt+F
+			(&[], 60, wayland, false),
+			(&[(4, 0, 120, 0)], 60, wayland, false),
+		] {
+			let input = || {
+				let mut input = Input::default();
+				events
+					.iter()
+					.for_each(|&(kind, a, b, c)| input.record(kind, a, b, c, t));
+				input
+			};
+			let now = t + ms(after);
+			let mut first = input();
+			assert_eq!(first.decide(window, now).0, follows, "{events:?} {after}");
+			// One click brings one window, and letting go is not another click.
+			first.record(2, 0, 0, 1, now);
+			assert!(!follows || !first.decide(wayland, now).0);
+			for never in [
+				Activated { chosen: true, ..window },
+				Activated {
+					pointer_here: false,
+					..window
+				},
+				Activated {
+					opened: after,
+					..window
+				},
+			] {
+				assert!(!input().decide(never, now).0, "{events:?} {after}");
+			}
+			// A click that did something here still lets KWin's own proof count, such as for a link.
+			let busy = Activated {
+				used_here: after - 1,
+				..window
+			};
+			assert_eq!(input().decide(busy, now).0, follows && window.proven);
+		}
 	}
 
 	#[test]
