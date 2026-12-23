@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,8 @@ pub(crate) struct NativeTelemetry {
 	pub estimated_video: AtomicU64,
 	pub encoder: AtomicU64,
 	pub queue_ms: AtomicU64,
+	/// Whether the last input was the wheel.
+	pub scrolled: AtomicBool,
 }
 
 // Only one optional picture may be in flight. Serialize cancellation with

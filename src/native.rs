@@ -503,7 +503,10 @@ async fn stream(
 					}
 					record[6..8].fill(0); // Everything held is released either way.
 				}
-				let _event = (record[4] != 0).then(|| telemetry.input());
+				let _event = (record[4] != 0).then(|| {
+					telemetry.scrolled.store(record[4] == 4, Ordering::Relaxed);
+					telemetry.input()
+				});
 				input.set(read_input(connection, Some(stream), &copies));
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
