@@ -141,6 +141,8 @@ pub struct Playout {
 	/// When the first packet behind the timeline came, while none has at or after it, and the lateness
 	/// known before.
 	behind: Option<(f64, Jitter)>,
+	/// How much further ahead of the clock the output has asked lately than in its last request.
+	spare: f64,
 	/// Interleaved stereo with one frame of history before `pos`.
 	pcm: Vec<f32>,
 	pos: f64,
@@ -166,6 +168,7 @@ impl Playout {
 			dry: false,
 			concealing: true,
 			behind: None,
+			spare: 0.0,
 			pcm,
 			pos: 1.0,
 			lossy_until: f64::MIN,
@@ -274,6 +277,13 @@ impl Playout {
 			self.clear();
 		}
 		self.concealing |= paused;
+		// Outputs may ask unevenly: a phone's Bluetooth for 0 to 20 ms at a time, others for several blocks
+		// at once. The furthest that a request ran ahead counts, and fades by 2 ms/s like the fastest transit.
+		// At most 50 ms, the longest gap that isn't a pause: time an output loses for good must not add up.
+		let block = left.len() as f64 / RATE;
+		let passed = (now - self.stats.last) * (1.0 - RISE / PACKET_S);
+		let reach = if paused { block } else { block.max(self.spare + passed) };
+		self.spare = (reach - block).min(0.05);
 		self.stats.last = now;
 		let (late, known) = (self.stats.late, self.jitter);
 		for packet in queue {
@@ -295,12 +305,12 @@ impl Playout {
 		}
 		let lateness = self.behind.as_ref().map_or(&self.jitter, |(_, known)| known);
 		// A packet is in time if it arrives by the render before its frame starts: cover nearly all
-		// lateness plus one block and, while losses occur, the lateness of the copy that follows.
+		// lateness plus that reach and, while losses occur, the lateness of the copy that follows.
 		let jitter = lateness.quantile(QUANTILE);
 		let copy = lateness.quantile(COPY_QUANTILE) + f64::from(self.copy_distance) * PACKET_S;
 		let need = jitter.max(if now < self.lossy_until { copy } else { 0.0 });
 		let start = if self.jitter.samples < 50.0 { START_TARGET } else { 0.0 };
-		let target = (need + left.len() as f64 / RATE + MARGIN).clamp(start, MAX_TARGET);
+		let target = (need + reach + MARGIN).clamp(start, MAX_TARGET);
 		(self.stats.jitter, self.stats.target) = (jitter, target);
 		let delay = self.delay(now);
 		if !self.playing {
@@ -496,6 +506,15 @@ mod tests {
 
 	/// Deliver `packets` with `delay(n)` (None drops) and pull 512-frame blocks at `rate` until `end`.
 	fn run(packets: &[(u16, Vec<u8>)], rate: f64, delay: impl Fn(usize) -> Option<f64>) -> (Playout, Vec<f32>) {
+		play(packets, |_| (512, 512.0 / rate), delay)
+	}
+
+	/// The same for an output whose request `n` asks for `ask(n).0` frames, `ask(n).1` seconds before the next.
+	fn play(
+		packets: &[(u16, Vec<u8>)],
+		ask: impl Fn(usize) -> (usize, f64),
+		delay: impl Fn(usize) -> Option<f64>,
+	) -> (Playout, Vec<f32>) {
 		let mut playout = Playout::new().unwrap();
 		let mut arrivals: Vec<Arrival> = packets
 			.iter()
@@ -503,14 +522,17 @@ mod tests {
 			.filter_map(|(n, (seq, data))| Arrival::new(*seq, data, n as f64 * PACKET_S + delay(n)?))
 			.collect();
 		arrivals.sort_by(|a, b| a.at.total_cmp(&b.at));
-		let (mut left, mut right, mut output) = ([0f32; 512], [0f32; 512], Vec::new());
-		let (mut next, mut now) = (0, 0.0);
+		let (mut left, mut right, mut output) = ([0f32; 960], [0f32; 960], Vec::new());
+		let (mut next, mut now, mut request) = (0, 0.0, 0);
 		while now < packets.len() as f64 * PACKET_S {
+			let (frames, wait) = ask(request);
+			let (left, right) = (&mut left[..frames], &mut right[..frames]);
 			let ready = arrivals[next..].iter().take_while(|a| a.at <= now).count();
-			playout.render(arrivals[next..next + ready].iter().copied(), &mut left, &mut right, now);
+			playout.render(arrivals[next..next + ready].iter().copied(), left, right, now);
 			next += ready;
-			output.extend_from_slice(&left);
-			now += 512.0 / rate;
+			output.extend_from_slice(left);
+			now += wait;
+			request += 1;
 		}
 		(playout, output)
 	}
@@ -575,6 +597,32 @@ mod tests {
 		let (mut left, mut right) = ([0f32; 4096], [0f32; 4096]);
 		playout.render([], &mut left, &mut right, playout.stats.last + 0.1);
 		assert!(left.iter().all(|x| x.abs() < 0.5) && playout.pcm.capacity() == capacity);
+	}
+
+	#[test]
+	fn an_uneven_output_gets_every_packet_in_time() {
+		// Bluetooth on a phone fills its buffer at once, then asks for 960 frames every 20 ms, in two parts
+		// whose shares keep changing.
+		let phone = |n: usize| match (n, 15 + n / 2 * 15 % 930) {
+			(..9, _) => (960, 0.0),
+			(_, part) => ([960 - part, part][n % 2], 0.01),
+		};
+		let four = |n: usize| (512, if n % 4 == 3 { 2048.0 / RATE - 0.0003 } else { 0.0001 });
+		// At first this one loses 30 ms every half second and never asks for them.
+		let losing = |n: usize| match n {
+			..500 if n.is_multiple_of(50) => (512, 512.0 / RATE + 0.03),
+			_ => (512, 512.0 / RATE),
+		};
+		let packets = packets(0, 2500, true);
+		for (playout, _) in [
+			play(&packets, phone, |_| Some(0.02)),
+			play(&packets, four, |_| Some(0.02)),
+			play(&packets, losing, |_| Some(0.02)),
+		] {
+			let s = &playout.stats;
+			assert_eq!((s.concealed, s.errors), (0, 0), "{}", s.summary());
+			assert!(s.target < 0.05, "{}", s.summary());
+		}
 	}
 
 	#[test]
@@ -659,10 +707,12 @@ mod tests {
 		assert!(s.concealed >= 15 && s.late + s.skipped >= 18, "{}", s.summary());
 		assert!(s.played >= 570 && s.delay_ms(100) < 70, "{}", s.summary());
 		assert!(output.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
-		// A device that stopped rendering restarts without playing audio decoded before it stopped.
+		// A device that stopped rendering restarts without playing audio decoded before it stopped, and
+		// doesn't ask for the time in between.
 		let (mut left, mut right) = ([1f32; 512], [1f32; 512]);
 		playout.render([], &mut left, &mut right, s.last + 0.5);
 		assert_eq!((playout.stats.resyncs, &playout.pcm[..]), (2, &[0.0; 2][..]));
+		assert!(playout.stats.target < 0.07, "{}", playout.stats.summary());
 		assert!(left.iter().chain(&right).all(|&x| x == 0.0));
 	}
 }
