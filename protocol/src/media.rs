@@ -14,6 +14,10 @@ use tokio::time::timeout;
 pub const INPUT_LEASE: u8 = 1 << 4;
 /// Renew existing holds only. A late datagram must never press anything.
 pub const HELD: &[u8] = &[0x94];
+/// Hosts offering this display flag accept the newest input records again in a datagram: COPY,
+/// the number of the record before the first, then each record as on the stream.
+pub const INPUT_COPIES: u8 = 1 << 6;
+pub const COPY: u8 = 0x96;
 
 /// Hosts offering this display flag accept `PAUSE` and `RESUME` as the first field of a release record (kind 5).
 pub const PAUSABLE: u8 = 1 << 5;

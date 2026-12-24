@@ -1,4 +1,5 @@
 //! Native QUIC session listener. Authenticates each enrolled peer before any display access or input.
+use std::collections::VecDeque;
 use std::io::{self, Error, ErrorKind};
 use std::net::IpAddr;
 use std::sync::{
@@ -388,7 +389,8 @@ async fn stream(
 		bitrate: budget * 80 / 100,
 	};
 	// Clipboard and cursor shapes are available only during interactive sessions.
-	let flags = u8::from(config.audio) | if config.input { 2 | 4 | media::INPUT_LEASE } else { 0 };
+	let input_flags = 2 | 4 | media::INPUT_LEASE | media::INPUT_COPIES;
+	let flags = u8::from(config.audio) | if config.input { input_flags } else { 0 };
 	let flags = flags | media::FEC | media::PAUSABLE | features::ASK;
 	media::display(connection, width as u16, height as u16, flags).await?;
 	let decoded = Arc::new(AtomicU32::new(0));
@@ -430,6 +432,7 @@ async fn stream(
 	let mut clipboard = std::pin::pin!(lumen_protocol::clipboard::wayland::host(connection, text, applied));
 	let mut sync_text = config.input;
 	let mut pointer = Pointer::default();
+	let mut records = Records::default();
 	let mut floor = (Instant::now(), i32::MAX, i32::MAX);
 	let mut last_path = (Instant::now(), 0, u32::MAX);
 	let mut quality = (Instant::now(), connection.stats().path);
@@ -441,16 +444,19 @@ async fn stream(
 	// Characters the active program ignores go through the clipboard, several in a row at once. Records wait meanwhile.
 	let mut steps = None::<mpsc::Receiver<Step>>;
 	let mut ignored = (String::new(), None::<Instant>);
-	let mut waiting = None;
+	// Records that act next, before the stream brings more. One copy can bring several.
+	let mut due = VecDeque::new();
 	let mut given_back = false;
 	let refuse = || {
 		let _ = try_send(connection, media::REFUSED.to_vec());
 	};
 	loop {
-		if steps.is_none()
-			&& (waiting.is_some() || ignored.1.is_some_and(|end| end <= Instant::now()))
-			&& !ignored.0.is_empty()
-		{
+		// Another character joins a run. Anything else ends it, or a moment without one.
+		let over = match due.front() {
+			Some(next) => character(next).is_none(),
+			None => ignored.1.is_some_and(|end| end <= Instant::now()),
+		};
+		if steps.is_none() && over && !ignored.0.is_empty() {
 			steps = lending.order(Some(std::mem::take(&mut ignored.0)));
 			if steps.is_none() {
 				refuse();
@@ -464,10 +470,8 @@ async fn stream(
 				},
 				// The character is still on the clipboard, and a paste would repeat it. Drop what waits.
 				Some(Step::Done(false)) if given_back => {
-					(steps, given_back) = (None, false);
-					if let Some((stream, _)) = waiting.take() {
-						input.set(read_input(connection, Some(stream), &copies));
-					}
+					(steps, given_back, renewed) = (None, false, Instant::now());
+					due.pop_front();
 				},
 				taken => {
 					steps = None;
@@ -489,7 +493,7 @@ async fn stream(
 				}
 			},
 			// Not while a record waits for the user's copy: for its V, Ctrl must still be down.
-			_ = tokio::time::sleep_until((renewed + expiry).into()), if leased && !(given_back && waiting.is_some()) => {
+			_ = tokio::time::sleep_until((renewed + expiry).into()), if leased && (!given_back || due.is_empty()) => {
 				if let Some(handler) = &mut injector {
 					handler.native(5, 0, 0, 0);
 				}
@@ -499,26 +503,29 @@ async fn stream(
 				leased = false;
 			},
 			result = async {
-				match waiting.take() {
-					Some(record) => Ok(record),
-					None => (&mut input).await,
+				match due.pop_front() {
+					Some(record) => Ok((None, record)),
+					None => (&mut input).await.map(|(stream, record)| (Some(stream), record)),
 				}
 			}, if steps.is_none() => {
 				let (stream, mut record) = result?;
-				let field = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
-				let character = (record[4] == 3 && field(10) >= 2)
-					.then(|| char::from_u32(u32::from(field(10) - 2) << 16 | u32::from(field(6))))
-					.flatten();
+				if stream.is_some() {
+					input.set(read_input(connection, stream, &copies));
+					// It is a sign of life even when a copy brought it first. A copy with nothing new is not.
+					renewed = Instant::now();
+					if !records.first(&record) {
+						continue;
+					}
+				}
+				let character = character(&record);
 				if !ignored.0.is_empty() {
 					match character {
-						Some(c) => {
-							ignored = (ignored.0 + c.encode_utf8(&mut [0; 4]), Some(Instant::now() + RUN));
-							input.set(read_input(connection, Some(stream), &copies));
-						},
-						None => waiting = Some((stream, record)),
+						Some(c) => ignored = (ignored.0 + c.encode_utf8(&mut [0; 4]), Some(Instant::now() + RUN)),
+						None => due.push_front(record),
 					}
 					continue;
 				}
+				let field = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
 				// Before the viewer can paste or copy, the user's copy must be back.
 				if !std::mem::take(&mut given_back)
 					&& lending.out()
@@ -527,7 +534,7 @@ async fn stream(
 				{
 					given_back = true;
 					steps = lending.order(None);
-					waiting = Some((stream, record));
+					due.push_front(record);
 					continue;
 				}
 				let paused = match (record[4], u16::from_be_bytes([record[6], record[7]])) {
@@ -547,7 +554,6 @@ async fn stream(
 					telemetry.scrolled.store(record[4] == 4, Ordering::Relaxed);
 					telemetry.input()
 				});
-				input.set(read_input(connection, Some(stream), &copies));
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
 					let arg = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
@@ -612,6 +618,14 @@ async fn stream(
 						let _drag = handler.dragging().then(|| telemetry.input());
 						handler.native(1, x, y, 0);
 					}
+				} else if let [media::COPY, copy @ ..] = &packet[..]
+					&& steps.is_none()
+					&& ignored.0.is_empty()
+					&& due.is_empty()
+				{
+					// Only while nothing waits: a paste should act right after the check of its text.
+					// The stream or a later copy brings the same records again.
+					due.extend(records.copied(copy, *copies.borrow()));
 				}
 			}
 		}
@@ -780,11 +794,10 @@ async fn read_input(
 	if record[4] == 4 {
 		stream.read_exact(&mut record[12..]).await.map_err(Error::other)?;
 	}
-	if record[5] > 1 || !(2..=6).contains(&record[4]) {
+	if !valid(&record) {
 		return Err(ErrorKind::InvalidData.into());
 	}
-	if record[4] == 6 && record[6..8] == 47u16.to_be_bytes() {
-		let required = u16::from_be_bytes([record[10], record[11]]);
+	if let Some(required) = paste(&record) {
 		if !ready_to_paste(copies.clone(), required).await {
 			record[4] = 0; // Skip a stale paste, never substitute an older clipboard.
 		}
@@ -793,9 +806,68 @@ async fn read_input(
 	Ok((stream, record))
 }
 
+/// What a record types that isn't a key.
+fn character(record: &[u8; 14]) -> Option<char> {
+	let field = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
+	(record[4] == 3 && field(10) >= 2)
+		.then(|| char::from_u32(u32::from(field(10) - 2) << 16 | u32::from(field(6))))
+		.flatten()
+}
+
+fn valid(record: &[u8; 14]) -> bool {
+	record[5] <= 1 && (2..=6).contains(&record[4])
+}
+
+/// The clipboard text a paste needs, by its number.
+fn paste(record: &[u8; 14]) -> Option<u16> {
+	(record[4] == 6 && record[6..8] == 47u16.to_be_bytes()).then(|| u16::from_be_bytes([record[10], record[11]]))
+}
+
 async fn ready_to_paste(mut copies: watch::Receiver<u16>, required: u16) -> bool {
 	let applied = copies.wait_for(|count| count.wrapping_sub(required) as i16 >= 0);
 	matches!(tokio::time::timeout(Duration::from_secs(2), applied).await, Ok(Ok(n)) if *n == required)
+}
+
+/// A lost packet holds up the input stream for a round trip or more, so viewers repeat the newest
+/// records in datagrams. Each acts once, in the order sent, whichever way it arrives first.
+#[derive(Default)]
+struct Records(u32);
+
+impl Records {
+	/// The number if it comes after the last record acted on.
+	fn ahead(&self, number: &[u8]) -> Option<u32> {
+		let seq = u32::from_be_bytes(number[..4].try_into().unwrap());
+		(seq.wrapping_sub(self.0) as i32 > 0).then_some(seq)
+	}
+
+	fn first(&mut self, record: &[u8; 14]) -> bool {
+		self.ahead(record).map(|seq| self.0 = seq).is_some()
+	}
+
+	/// The records of a copy that are due now. The stream brings what follows a gap or awaits its text.
+	fn copied(&mut self, copy: &[u8], text: u16) -> Vec<[u8; 14]> {
+		let mut due = Vec::new();
+		let (before, mut rest) = copy.split_at_checked(4).unwrap_or((&[0; 4], &[]));
+		if self.ahead(before).is_some() {
+			return due;
+		}
+		while let Some(&kind) = rest.get(4)
+			&& let Some((bytes, later)) = rest.split_at_checked(if kind == 4 { 14 } else { 12 })
+		{
+			let mut record = [0; 14];
+			record[..bytes.len()].copy_from_slice(bytes);
+			let needed = paste(&record);
+			if !valid(&record) || needed.is_some_and(|n| n != text) && self.ahead(&record).is_some() {
+				break;
+			}
+			if needed.is_some() {
+				record[10..12].fill(0);
+			}
+			due.extend(self.first(&record).then_some(record));
+			rest = later;
+		}
+		due
+	}
 }
 
 // A move can arrive before the reliable click or scroll it follows. Hold
@@ -895,6 +967,71 @@ mod tests {
 		assert!(!ready_to_paste(copies.clone(), u16::MAX).await);
 		drop(applied);
 		assert!(!ready_to_paste(copies, 1).await);
+	}
+
+	fn record(seq: u32, kind: u8, key: u8, text: u8) -> [u8; 14] {
+		let [a, b, c, d] = seq.to_be_bytes();
+		[a, b, c, d, kind, 1, 0, key, 0, 0, 0, text, 0, 0]
+	}
+
+	fn copy(before: u32, records: &[[u8; 14]]) -> Vec<u8> {
+		let mut copy = before.to_be_bytes().to_vec();
+		for r in records {
+			copy.extend_from_slice(&r[..if r[4] == 4 { 14 } else { 12 }]);
+		}
+		copy
+	}
+
+	#[test]
+	fn a_record_acts_once_and_in_order_whichever_way_it_arrives() {
+		let mut random = 1u32;
+		let mut pick = |n: usize| {
+			random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			(random >> 16) as usize % n
+		};
+		// Moves take numbers in between, and the numbers wrap.
+		for start in [0, u32::MAX - 90] {
+			let sent: Vec<_> = (0..80)
+				.map(|i| record(start.wrapping_add(1 + 3 * i), [2, 3, 4, 5, 6][i as usize % 5], 30, 0))
+				.collect();
+			let (mut records, mut acted, mut stream) = (Records(start), Vec::new(), 0);
+			while stream < sent.len() {
+				if pick(4) == 0 {
+					acted.extend(records.first(&sent[stream]).then_some(sent[stream]));
+					stream += 1;
+				} else {
+					// A copy can be late, repeated, or ahead of a gap that only the stream fills.
+					let first = pick(sent.len().min(stream + 8));
+					let last = (first + 1 + pick(6)).min(sent.len());
+					let before = first
+						.checked_sub(1)
+						.map_or(start, |i| start.wrapping_add(1 + 3 * i as u32));
+					acted.extend(records.copied(&copy(before, &sent[first..last]), 0));
+				}
+			}
+			assert_eq!(acted, sent);
+		}
+	}
+
+	#[test]
+	fn a_copy_never_passes_a_paste_whose_text_is_missing() {
+		let sent = [record(5, 3, 30, 0), record(6, 6, 47, 9), record(7, 3, 30, 0)];
+		let (packet, mut records) = (copy(4, &sent), Records(4));
+		assert_eq!(records.copied(&packet, 8), sent[..1]);
+		assert!(records.copied(&packet, 8).is_empty());
+		// Once its text is there, it acts like any other record.
+		let pasted = record(6, 6, 47, 0);
+		assert_eq!(records.copied(&packet, 9), [pasted, sent[2]]);
+		// A paste the stream already handled doesn't hold up the next key, whatever was copied since.
+		assert_eq!(Records(6).copied(&packet, 10), sent[2..]);
+		for cut in 0..16 {
+			assert!(Records(4).copied(&packet[..cut], 9).is_empty());
+		}
+		for (at, bad) in [(8, 1), (8, 7), (9, 2)] {
+			let mut packet = packet.clone();
+			packet[at] = bad;
+			assert!(Records(4).copied(&packet, 9).is_empty());
+		}
 	}
 
 	#[test]
