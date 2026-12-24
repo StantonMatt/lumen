@@ -431,7 +431,8 @@ mod tests {
 		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 		let host = generate_identity().unwrap();
 		let listener = bind((ip, 0).into()).unwrap();
-		for delay in [SETUP_TIMEOUT * 2, WINDOW] {
+		// Tokio's timer rounds up to the next millisecond, so exactly the window isn't always over yet.
+		for delay in [SETUP_TIMEOUT * 2, WINDOW + Duration::from_millis(2)] {
 			let client = dial(ip, listener.local_addr().unwrap()).await.unwrap();
 			let (mut tcp, _) = listener.accept().await.unwrap();
 			let mut saved = false;
