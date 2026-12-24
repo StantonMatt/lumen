@@ -44,7 +44,9 @@ impl Streams {
 				node.len(),
 			)
 		};
-		Ok((media.clone(), Some(Injector(config.sink.clone(), 0, media))))
+		// Whoever was offered no input can't send any.
+		let injector = config.input.then(|| Injector(config.sink.clone(), 0, media.clone()));
+		Ok((media, injector))
 	}
 
 	/// The app can't pause yet, and no viewer is offered it.
@@ -212,6 +214,7 @@ mod tests {
 			width: 640,
 			height: 480,
 			audio: true,
+			input: true,
 			native_peer: None,
 			sink: Rc::new(sink),
 			open,

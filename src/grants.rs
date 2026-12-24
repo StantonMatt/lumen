@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 pub(crate) struct Grant {
 	pub ip: IpAddr,
 	pub node: String,
-	#[cfg(target_os = "macos")]
+	#[cfg(not(target_os = "linux"))]
 	pub name: String,
 	pub certificate: Vec<u8>,
 }

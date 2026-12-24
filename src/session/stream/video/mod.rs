@@ -8,12 +8,12 @@ mod adaptive;
 mod fec;
 use adaptive::AdaptiveRate;
 
+#[cfg(not(target_os = "linux"))]
+mod app;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::Sender;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use app::Sender;
 #[cfg(target_os = "linux")]
 mod pipeline;
 #[cfg(target_os = "linux")]

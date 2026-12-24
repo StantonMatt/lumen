@@ -26,7 +26,7 @@ use {
 	tokio::{io::AsyncReadExt, sync::oneshot},
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 use crate::host::{Config, Injector, ShutdownReason, Streams, follow};
 use crate::session::{
 	manager::{Activity, Desktop, SessionShutdownReason},
@@ -215,7 +215,7 @@ pub(crate) async fn sessions(
 			#[cfg(target_os = "linux")]
 			let disconnect = tray::show(_name);
 			// Disconnect in the app's menu. It ends the media too, so this must be looked at before `stop`.
-			#[cfg(target_os = "macos")]
+			#[cfg(not(target_os = "linux"))]
 			let disconnect = async {
 				if stop.wait_shutdown_triggered().await != SessionShutdownReason::UserStopped {
 					std::future::pending::<()>().await;
@@ -340,8 +340,8 @@ impl Lending {
 	/// Ask for a text to be pasted, or with None for the user's copy back. If the lender fails, the steps end early.
 	fn order(&mut self, text: Option<String>) -> Option<mpsc::Receiver<Step>> {
 		if !self.out() {
-			#[cfg(target_os = "macos")]
-			return None; // Nobody can lend a Mac's clipboard yet.
+			#[cfg(not(target_os = "linux"))]
+			return None; // Nobody can lend the app's clipboard yet.
 			#[cfg(target_os = "linux")]
 			{
 				let (orders, lender) = mpsc::channel(1);
@@ -449,14 +449,12 @@ async fn stream(
 		context
 	};
 	// The app has no clipboard, cursor shapes, pause or further features for viewers yet.
-	#[cfg(target_os = "macos")]
-	media::display(
-		connection,
-		config.width,
-		config.height,
-		1 | media::INPUT_LEASE | media::INPUT_COPIES | media::FEC,
-	)
-	.await?;
+	#[cfg(not(target_os = "linux"))]
+	{
+		let input = media::INPUT_LEASE | media::INPUT_COPIES;
+		let flags = u8::from(config.audio) | if config.input { input } else { 0 };
+		media::display(connection, config.width, config.height, flags | media::FEC).await?;
+	}
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
 	#[cfg(target_os = "linux")]
@@ -496,7 +494,7 @@ async fn stream(
 		};
 		(video, injector)
 	};
-	#[cfg(target_os = "macos")]
+	#[cfg(not(target_os = "linux"))]
 	let (video, mut injector) = streams.start(config, _node, destination, stop)?;
 	let (applied, copies) = watch::channel(0);
 	#[cfg(target_os = "linux")]
@@ -508,7 +506,7 @@ async fn stream(
 		wayland::host(connection, text, applied),
 		config.input,
 	);
-	#[cfg(target_os = "macos")]
+	#[cfg(not(target_os = "linux"))]
 	let (pointers, others, clipboard, extras) = {
 		drop(applied);
 		(

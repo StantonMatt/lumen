@@ -18,10 +18,10 @@ const COPIES: usize = 4;
 /// and 4 bytes of code-3 framing, plus 87 bytes of QUIC, UDP and IP overhead.
 pub(crate) const NATIVE_WIRE_BPS: usize = 100 * (3 + 2 * BITRATE / 800 + 4 + 87) * 8;
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 pub(crate) struct Sender(Encoder, Native);
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 impl Sender {
 	pub fn new(connection: quinn::Connection) -> Result<Self, String> {
 		Ok(Self(Encoder::new()?, Native::new(connection)))
