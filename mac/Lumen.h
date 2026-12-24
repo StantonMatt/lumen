@@ -16,11 +16,15 @@
 // name/id/ip token for legacy records), 13 path quality
 // when sampled (seq = round trip ms << 16 | desktop-to-Mac loss per mille).
 // 15 takeover offer (32 opaque bytes). Never log or persist it.
-// 19 what the desktop offers (seq 1 its open windows, 2 starting programs, 4 icons, added together), once.
+// 19 what the desktop offers (seq 1 its open windows, 2 starting programs, 4 icons, 8 a part of the
+// monitor in the viewer's shape, added together), once.
 // None from an older desktop. 20 from the list of windows while it is open (seq 1 windows, 2 programs,
 // 3 icon, 4 result, 0 ended by the desktop), checked, in the layout of protocol/src/apps.rs.
 // After an ended list, a later seq 1 means that it's open again.
 // Titles are private. Never log or persist them.
+// 21 what the pictures show from now on: x, y, width and height on the monitor in pixels, 2 bytes each,
+// big-endian. It can also change unasked. Older pictures can still follow, so take the size from the picture
+// itself. The first one of the new size is a key frame. Drop touches until that one is on the screen.
 // Return zero to accept video submission (4) or authorize the pairing commit (11).
 // Return 9 on Keychain failure to abort before the host changes the pairing.
 // After accepting 11, wait for 2 or 7 before stopping.
@@ -50,6 +54,8 @@ void *lumen_offer(const char *address, const uint8_t *credentials, size_t length
 // clipboard sync once the first frame is displayed, in place of 7 and event 6.
 // 11 list of windows after event 19 (a = 5 open, 0 close, 1 bring window b, 2 start program b,
 // 3 send icon of program b, 4 send the programs that can be started). Ignored while the list is closed.
+// 12 a part of the monitor for a picked window (a = width, b = height that fit the viewer, at least 200 each, in
+// the desktop's units), or 0,0 for all of it. Windows stay in the corner after 0,0 until the session ends.
 // Empty data for other kinds.
 // Serialize kinds 1-7 on one thread.
 // If kind 7 fails, skip its paste shortcut. Only accepted copies count.

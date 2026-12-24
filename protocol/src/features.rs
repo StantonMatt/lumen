@@ -16,6 +16,8 @@ pub const ASK: u8 = 1 << 7;
 pub const QUESTION: u8 = b'?';
 /// Type: the list of open windows. The host's value is one byte of `apps::WINDOWS` and its neighbours.
 pub const APPS: u8 = 1;
+/// Type: a part of the monitor in the viewer's shape. The host's value is one byte, 1.
+pub const PART: u8 = 2;
 const LIMIT: usize = 1024;
 /// The host may first wait for a part of itself.
 const WAIT: Duration = Duration::from_secs(10);
@@ -23,7 +25,7 @@ const WAIT: Duration = Duration::from_secs(10);
 pub async fn ask(conn: &Connection) -> io::Result<HashMap<u8, Vec<u8>>> {
 	let (mut output, mut input) = conn.open_bi().await?;
 	// The types this viewer understands. Hosts don't use them yet.
-	output.write_all(&[QUESTION, APPS, 0]).await?;
+	output.write_all(&[QUESTION, APPS, 0, PART, 0]).await?;
 	output.finish()?;
 	parse(&timeout(WAIT, input.read_to_end(LIMIT)).await?.map_err(Error::other)?)
 }

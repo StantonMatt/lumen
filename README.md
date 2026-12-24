@@ -161,6 +161,8 @@ An empty image restores the arrow.
 A viewer can list the desktop's open windows, bring one to the streamed monitor
 until it disconnects, and start programs. Window titles are sent only while the
 viewer shows the list, never while the desktop is locked, and are never logged.
+A phone can ask for a picked window in its own shape. The host then makes the
+window that size in the lower right corner and streams only that corner.
 Setting `input = false` disables native input, clipboard
 sync, cursor metadata and this list.
 

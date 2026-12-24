@@ -25,6 +25,7 @@ pub mod clipboard;
 mod congestion;
 pub mod features;
 pub mod pair;
+pub mod part;
 pub mod tailnet;
 
 pub const SERVER_NAME: &str = "lumen.invalid";

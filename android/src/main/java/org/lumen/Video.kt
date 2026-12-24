@@ -1,6 +1,7 @@
 package org.lumen
 
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.hardware.HardwareBuffer
 import android.hardware.SyncFence
 import android.media.Image
@@ -14,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.util.Size
 import android.view.Choreographer
 import android.view.Surface
 import android.view.SurfaceControl
@@ -121,12 +123,15 @@ internal fun hardwareDecoder(format: MediaFormat,
         .maxByOrNull { it.getCapabilitiesForType(hevc).isFeatureSupported(FEATURE_LowLatency) }
 }
 
+/** [place] says where on the monitor pictures of a size belong. [cover] brings the first one of another place on screen, together with the view for it. */
 class Video(
     view: SurfaceView, private val width: Int, private val height: Int, timing: () -> DoubleArray,
+    private val place: (Size) -> Rect?, private val cover: (Rect, SurfaceControl.Transaction) -> Unit,
     private val decoded: (Int, Boolean) -> Unit, private val visible: () -> Unit,
     private val failed: (Int) -> Unit
 ) : MediaCodec.Callback(), Choreographer.FrameCallback {
-    private class Picture(val image: Image, val received: Double)
+    /** [owed]: its number, if the desktop hasn't heard of it yet. */
+    private class Picture(val image: Image, val place: Rect, val received: Double, val owed: Int)
     private val history = Watching<Picture>(now(), timing) { it.image.close() }
     // Pictures have a thread of their own. The main thread holds back messages while a redraw is pending, so a moving finger would delay them.
     private val thread = HandlerThread("Video", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
@@ -138,6 +143,9 @@ class Video(
     private val slots = ArrayDeque<Int>()
     private lateinit var codec: MediaCodec
     private lateinit var layer: SurfaceControl
+    private lateinit var part: SurfaceControl // Above the last whole picture, which stays visible around it while the user zooms in.
+    private var covered: Rect? = null // What the picture on screen shows.
+    private var moving = false // The first picture of another place is on its way there. The next ones wait for it.
     private lateinit var reader: ImageReader
     private var newest = 0u
     private var scheduled = false
@@ -169,13 +177,16 @@ class Video(
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             format.setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 0)
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, FAST)
+            format.setInteger(MediaFormat.KEY_MAX_WIDTH, width) // Smaller pictures come on the way, without a new decoder.
+            format.setInteger(MediaFormat.KEY_MAX_HEIGHT, height)
             codec = MediaCodec.createByCodecName(decoder.name)
             val vendor = "vendor.qti-ext-dec-low-latency.enable"
             if (vendor in codec.supportedVendorParameters) format.setInteger(vendor, 1)
             check(view.surfaceControl.isValid)
             layer = SurfaceControl.Builder().setParent(view.surfaceControl).setName("Lumen").build()
+            part = SurfaceControl.Builder().setParent(view.surfaceControl).setName("Lumen part").build()
             // Hold decoded images, never the codec's limited output slots.
-            reader = ImageReader.newInstance(width, height, ImageFormat.PRIVATE, 24,
+            reader = ImageReader.newInstance(width, height, ImageFormat.PRIVATE, 26,
                 HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_COMPOSER_OVERLAY)
             reader.setOnImageAvailableListener({ guard { receive() } }, own)
             codec.setCallback(this, own)
@@ -234,19 +245,28 @@ class Video(
 
     private fun receive() {
         val image = reader.acquireNextImage() ?: return
-        val crop = image.cropRect
-        check(crop.width() == width && crop.height() == height)
         val id = (image.timestamp / 1000).toInt()
-        val received = checkNotNull(pending.remove(id))
-        decoded(id, true)
-        if (closed) return
-        if (id.toUInt() <= newest) return image.close()
+        take(image, id, checkNotNull(pending.remove(id)))
+    }
+
+    private fun take(image: Image, id: Int, received: Double) {
+        if (id.toUInt() < newest) return image.close()
         newest = id.toUInt()
-        history.append(now(), Picture(image, received))
+        val place = place(Size(image.cropRect.width(), image.cropRect.height()))
+        if (place == null) { // The word about its place got lost and comes again.
+            check(now() - received < 2)
+            own.postDelayed({ guard { take(image, id, received) } }, 5)
+            return
+        }
+        if (place != covered) history.input(now()) // Never held back for the sound.
+        val owed = place != covered || moving
+        if (!owed) decoded(id, true)
+        if (closed) return
+        history.append(now(), Picture(image, place, received, if (owed) id else 0))
         if (history.watching) schedule() else show()
     }
 
-    private fun show() { history.tick(now())?.let { present(it, history.held) } }
+    private fun show() { if (!moving) history.tick(now())?.let { present(it, history.held) } }
 
     fun input() { own.post { guard {
         history.input(now())
@@ -273,40 +293,48 @@ class Video(
     private fun present(picture: Picture, held: Double) {
         val image = picture.image
         val crop = image.cropRect
-        SurfaceControl.Transaction().use { tx ->
-            tx.setVisibility(layer, true).setLayer(layer, 1)
-                .setCrop(layer, crop).setPosition(layer, -crop.left.toFloat(), -crop.top.toFloat())
-                .setDataSpace(layer, image.dataSpace)
-                .setFrameRate(layer, 120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
-            image.hardwareBuffer!!.use { buffer ->
-                image.fence.use { acquire ->
-                    tx.setBuffer(layer, buffer, acquire) { release ->
-                        fences.execute {
-                            release?.use { if (it.isValid) it.awaitForever() }
-                            own.post { if (!closed) image.close() }
-                        }
+        val place = picture.place
+        val first = place != covered
+        covered = place
+        moving = first
+        if (!first && picture.owed != 0) decoded(picture.owed, true)
+        val target = if (place.width() < width || place.height() < height) part else layer
+        val tx = SurfaceControl.Transaction()
+        tx.setLayer(layer, 1).setLayer(part, 2).setVisibility(part, target == part).setVisibility(target, true)
+            .setCrop(target, crop).setPosition(target, (place.left - crop.left).toFloat(), (place.top - crop.top).toFloat())
+            .setDataSpace(target, image.dataSpace)
+            .setFrameRate(target, 120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        image.hardwareBuffer!!.use { buffer ->
+            image.fence.use { acquire ->
+                tx.setBuffer(target, buffer, acquire) { release ->
+                    fences.execute {
+                        release?.use { if (it.isValid) it.awaitForever() }
+                        own.post { if (!closed) image.close() }
                     }
                 }
             }
-            tx.addTransactionCompletedListener(fences) { stats ->
-                if (stats.latchTimeNanos > 0) {
-                    val time = stats.presentFence?.use {
-                        if (it.isValid && it.awaitForever()) it.signalTime else null
-                    } ?: SyncFence.SIGNAL_TIME_INVALID
-                    own.post {
-                        if (!closed) {
-                            if (time > 0 && time != SyncFence.SIGNAL_TIME_PENDING)
-                                history.presented(time / 1e9, picture.received, held)
-                            if (!shown) {
-                                shown = true
-                                visible()
-                            }
-                        }
-                    }
-                }
-            }
-            tx.apply()
         }
+        tx.addTransactionCompletedListener(fences) { stats ->
+            val time = stats.presentFence?.use {
+                if (it.isValid && it.awaitForever()) it.signalTime else null
+            } ?: SyncFence.SIGNAL_TIME_INVALID
+            own.post { guard {
+                if (stats.latchTimeNanos > 0) {
+                    if (time > 0 && time != SyncFence.SIGNAL_TIME_PENDING)
+                        history.presented(time / 1e9, picture.received, held)
+                    if (!shown) {
+                        shown = true
+                        visible()
+                    }
+                }
+                if (first) {
+                    moving = false
+                    decoded(picture.owed, true)
+                    show()
+                }
+            } }
+        }
+        if (first) cover(place, tx) else tx.use { it.apply() }
     }
 
     private inline fun guard(work: () -> Unit) {
@@ -338,8 +366,9 @@ class Video(
     }
 
     fun clear() {
-        if (!::layer.isInitialized || !layer.isValid) return
-        SurfaceControl.Transaction().use { it.reparent(layer, null).apply() }
+        if (!::part.isInitialized || !part.isValid) return
+        SurfaceControl.Transaction().use { it.reparent(layer, null).reparent(part, null).apply() }
         layer.release()
+        part.release()
     }
 }
