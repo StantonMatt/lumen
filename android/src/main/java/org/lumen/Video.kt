@@ -112,7 +112,7 @@ internal class Watching<T>(
 }
 
 private fun now() = System.nanoTime() / 1e9
-private const val FAST = 32767 // As fast as it can. On the S25+ 120 and 240 change nothing.
+private const val FAST = 32767 // As fast as it can. On the phone it was tried on, 120 and 240 change nothing.
 
 internal fun hardwareDecoder(format: MediaFormat,
     codecs: Array<MediaCodecInfo> = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos): MediaCodecInfo? {

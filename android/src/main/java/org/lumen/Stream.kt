@@ -154,7 +154,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val magnify = tool("Zoom",plus) {
         if (part) leave() else { zoom = if (zoom > 1) 1f else 3f; viewport(true) }
     }
-    /** The shape of the free area, whatever covers it right now. 540 pixels across the narrow side is the smallest text Matthew wants. */
+    /** The shape of the free area, whatever covers it right now. 540 pixels across the narrow side is the smallest text that is still easy to read. */
     private fun free(): Point {
         val all = context.getSystemService(WindowManager::class.java)!!.currentWindowMetrics
         val cutout = WindowInsets.Type.displayCutout()
