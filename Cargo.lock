@@ -830,6 +830,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "ksni",
+ "libc",
  "lumen-protocol",
  "opus",
  "pipewire",

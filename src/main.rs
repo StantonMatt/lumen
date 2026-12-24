@@ -10,6 +10,7 @@ mod gpu;
 mod input;
 mod native;
 mod notice;
+mod priority;
 mod session;
 mod state;
 mod tray;
