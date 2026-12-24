@@ -207,7 +207,7 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
         setInteger(KEY_PRIORITY, 0)
         // Finer than that nobody sees. A newly opened app is out after 21 instead of 29 ms, at 8 Mbit/s after 28 instead of 46.
         for (limit in listOf(KEY_VIDEO_QP_MIN, KEY_VIDEO_QP_I_MIN, KEY_VIDEO_QP_P_MIN)) setInteger(limit, 24)
-        // Measured on the S25+: p95 7.5 ms with both, over 10 without.
+        // Measured on a phone: p95 7.5 ms with both, over 10 without.
         val rates = encoder.codecInfo.getCapabilitiesForType(type).videoCapabilities!!.getSupportedFrameRatesFor(size.width, size.height)
         setInteger(KEY_OPERATING_RATE, rates.upper.toInt())
         if (LOW_LATENCY in encoder.supportedVendorParameters) setInteger(LOW_LATENCY, 1)
@@ -259,7 +259,7 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
 
     private fun submit(again: Boolean = false, answer: Boolean = false) {
         if (busy || !fresh && !again) return
-        // The S25+ shows up to 120 pictures a second. Every other one is enough, but the last one always goes.
+        // A phone shows up to 120 pictures a second. Every other one is enough, but the last one always goes.
         if (!again && uptimeMillis() < submitted + 10) { draw.postDelayed(last, 10); return }
         val budget = viewer.budget()
         val encoder = codec ?: return
@@ -280,7 +280,7 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
         glViewport(0, 0, size.width, size.height)
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         // The encoder's clock leaves out the gaps. It would give the picture after a gap more bits, which then takes longer to
-        // send and makes the next gap longer: 26 to 34 pictures a second on the S25+ instead of 52.
+        // send and makes the next gap longer: 26 to 34 pictures a second on one phone instead of 52.
         val now = System.nanoTime()
         clock += minOf(now - drawn, 1_000_000_000 / 60)
         drawn = now
