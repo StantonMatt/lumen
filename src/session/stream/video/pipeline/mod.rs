@@ -799,6 +799,9 @@ fn run_sender(
 			t.keyframes.fetch_add(1, Ordering::Relaxed);
 		}
 		let base = if packet.key_frame { 0 } else { frame.base };
+		let recovery = frame.arm_refresh && (packet.key_frame || (!frame.local && base != frame_number - 1));
+		let capture = frame.arm_refresh.then_some((frame.captured_at, frame.allowance));
+		static_refine.encoded(frame_number, capture, recovery.then_some(base));
 		let retry = again.is_none() && !packet.key_frame && !frame.refine && oversized(packet.data.len(), frame.budget);
 		if retry {
 			tracing::debug!(target: "lumen::native", "Oversized frame: {} bytes, budget {}", packet.data.len(), frame.budget);
@@ -843,7 +846,6 @@ fn run_sender(
 		if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
 		let pr = (lock_rate(&adaptive).pace_wait(now), native.connection.rtt());
 		if frame.arm_refresh {
-			let recovery = packet.key_frame || (!frame.local && base != frame_number - 1);
 			static_refine.arm(frame.allowance, recovery, now);
 		}
 		static_refine.on_frame(
@@ -1023,6 +1025,7 @@ const REFINE_DONE_BYTES: usize = 4_096;
 const OPENING_BYTES: usize = 1_000_000;
 
 /// Progressive static convergence schedule and ACK timeout tracker for native streams.
+#[derive(Clone)]
 struct StaticRefine {
 	// None keeps the original schedule for recovery or unknown damage.
 	remaining: Option<usize>,
@@ -1034,6 +1037,12 @@ struct StaticRefine {
 	ack_due: Instant,
 	// Skip invalidated frames only for refinement. Retries still use the actual ACK.
 	ack_floor: u32,
+	/// The newest encoded picture, and whether it answers a loss.
+	newest: (u32, bool),
+	/// The passes of the current screen, by picture.
+	passes: Vec<u32>,
+	/// The last picture the viewer had confirmed when nothing came back in time.
+	asked: Option<u32>,
 	last_cap: Option<Instant>,
 	start: Duration,
 	/// The screen has not changed since the session began.
@@ -1051,6 +1060,9 @@ impl StaticRefine {
 			stop_at: now,
 			ack_due: now,
 			ack_floor: 0,
+			newest: (0, false),
+			passes: Vec::new(),
+			asked: None,
 			last_cap: None,
 			start: REFINE_START,
 			opening: false,
@@ -1074,6 +1086,14 @@ impl StaticRefine {
 			.filter(|_| !recovery && !fallback)
 			.map(|n| n.max(left))
 			.or((self.opening && recovery && opening > 0).then_some(opening));
+	}
+
+	/// Picture `id` is encoded, but may still be thrown away. A new screen starts without passes. After a loss, the viewer
+	/// has only those up to `base`.
+	fn encoded(&mut self, id: u32, capture: Option<(Instant, Option<usize>)>, base: Option<u32>) {
+		self.newest = (id, base.is_some());
+		let new = capture.is_some_and(|(at, allowance)| Some(at) > self.last_cap && allowance != Some(0));
+		self.passes.retain(|&pass| !new && base.is_none_or(|base| pass <= base));
 	}
 
 	fn on_frame(
@@ -1106,6 +1126,15 @@ impl StaticRefine {
 				self.start.saturating_sub(ms(4)).max(target)
 			};
 		}
+		let (id, repair) = self.newest;
+		let mut late = Duration::ZERO;
+		if repair {
+			// Only the passes the viewer lacks follow, and their half second starts now.
+			(self.step, self.capture_pause) = (self.passes.len().min(100) as u8, self.paused);
+			late = now.saturating_duration_since(cap);
+		} else if arm {
+			self.step = 0;
+		}
 		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
 		let wait = pace.max(Duration::from_millis(4));
 		let stop = if arm {
@@ -1114,7 +1143,9 @@ impl StaticRefine {
 		} else {
 			self.stop_at
 		};
+		let stop = stop + late;
 		if refine && !arm && sent_ok {
+			self.passes.push(id);
 			self.remaining = self.remaining.map(|left| left.saturating_sub(bytes));
 			// Once the opening's bytes are spent, a loss gets the usual schedule.
 			self.opening &= self.remaining != Some(0);
@@ -1122,10 +1153,13 @@ impl StaticRefine {
 		let done = REFINE_DONE_BYTES.min(budget / 4);
 		let more = self.step < 8 || self.opening;
 		let cont = sent_ok && now < stop && (arm || (refine && more)) && !(refine && bytes <= done);
-		if !cont || self.remaining == Some(0) {
+		if !cont || !more || self.remaining == Some(0) {
 			self.step = 0;
+			if refine && !arm && sent_ok {
+				self.passes.resize(100, id); // The round is over, so a viewer with this picture lacks nothing.
+			}
 		} else if arm {
-			(self.step, self.due, self.stop_at) = (1, (cap + self.start).max(now + wait), stop);
+			(self.step, self.due, self.stop_at) = (self.step + 1, (cap + self.start).max(now + wait), stop);
 		} else {
 			(self.step, self.due) = (self.step.saturating_add(1), now + wait);
 		}
@@ -1149,6 +1183,13 @@ impl StaticRefine {
 	fn on_timeout(&mut self, ack: u32, frame_number: u32, now: Instant) -> Option<Command> {
 		let unacked = frame_number.saturating_sub(ack);
 		if unacked > 0 && now >= self.ack_due {
+			// Packets are often only held up. A repair would then replace the passes the viewer is about to get by a softer
+			// picture, so send another pass first. If the others are lost, the viewer reports it.
+			let first = self.asked.replace(ack) != Some(ack);
+			if first && self.step > 0 && self.passes.last() == Some(&frame_number) {
+				self.ack_due = now + Duration::from_millis(120);
+				return Some(Command::Refine(now));
+			}
 			self.await_recovery(now);
 			return Some(Command::Invalidate(ack + 1, frame_number));
 		}
@@ -1277,21 +1318,21 @@ mod tests {
 			frame(&mut r, false, 60_000, 0, i * 100);
 			assert!(r.step > 0, "stopped after {i}");
 		}
-		let mut spent = StaticRefine { ..r };
+		let mut spent = r.clone();
 		frame(&mut spent, false, 100_000, 0, 1600);
 		assert_eq!((spent.step, spent.remaining), (0, Some(0)));
 		// A loss after that is repaired, but starts no new round without a byte limit.
-		let mut lost = StaticRefine { ..spent };
+		let mut lost = spent.clone();
 		lost.arm(None, true, t + ms(1700));
 		frame(&mut lost, true, 40_000, 0, 1700);
 		assert_eq!(lost.step, 0);
 		// A change of unknown extent gets the usual schedule, not what the first picture left over.
 		spent.arm(None, false, t + ms(1700));
 		assert_eq!(spent.remaining, None);
-		let mut sharp = StaticRefine { ..r };
+		let mut sharp = r.clone();
 		frame(&mut sharp, false, REFINE_DONE_BYTES, 0, 2100);
 		assert_eq!(sharp.step, 0);
-		let mut late = StaticRefine { ..r };
+		let mut late = r.clone();
 		frame(&mut late, false, 60_000, 0, 3000);
 		assert_eq!(late.step, 0);
 		r.arm(Some(0), false, t + ms(2110));
@@ -1301,6 +1342,124 @@ mod tests {
 			frame(&mut r, false, 10_000, 2100, 2110 + i * 50);
 		}
 		assert_eq!((r.step, r.remaining), (0, Some(20_000)));
+	}
+
+	/// What `run_sender` does with a picture. `base` is the last one the viewer has, if this one answers a loss. `bytes` is
+	/// `None` if it's thrown away for its size, and 0 if its sending takes too long.
+	fn send(
+		r: &mut StaticRefine,
+		id: u32,
+		capture: Option<(Instant, Option<usize>)>,
+		base: Option<u32>,
+		bytes: Option<usize>,
+		now: Instant,
+	) {
+		r.encoded(id, capture, base);
+		let Some(bytes) = bytes else {
+			return;
+		};
+		if let Some((_, allowance)) = capture {
+			r.arm(allowance, base.is_some(), now);
+		}
+		let kind = (capture.is_none() || base.is_some(), capture.is_some());
+		let (cap, recovery) = (capture.map_or(now, |c| c.0), base.map(|_| id));
+		let timing = (Duration::ZERO, Duration::from_millis(30));
+		r.on_frame(kind, (bytes, 32_000), bytes > 0, recovery, timing, (cap, now));
+	}
+
+	#[test]
+	fn a_screen_gets_the_passes_its_viewer_lacks_and_no_others() {
+		let (t, ms, full) = (Instant::now(), Duration::from_millis, Some(20_000));
+		let (large, small, repeat) = (Some(1_000_000), Some(0), None);
+		// Window 10 and its passes up to `last` arrive, that one with these bytes. Then picture 30, a capture with this damage,
+		// is sent, isn't, or is thrown away, and picture 31 answers from `base`, or 30 does so itself.
+		for (last, bytes, damage, sent, base, passes) in [
+			(18, 20_000, small, full, 18, 0),    // A letter on a finished window.
+			(13, 1_000, small, full, 13, 0),     // The same, but it was sharp after three passes.
+			(18, 20_000, small, full, 0, 8),     // The answer is a key frame.
+			(12, 20_000, small, full, 12, 6),    // A letter after two passes.
+			(10, 20_000, small, full, 9, 8),     // The window itself never arrived.
+			(18, 20_000, large, full, 18, 8),    // Another window.
+			(18, 20_000, large, Some(0), 18, 8), // Its sending took too long.
+			(18, 20_000, large, None, 18, 8),    // It was thrown away for its size.
+		] {
+			for (repairs, itself) in [(1, false), (3, false), (1, true)] {
+				let mut r = StaticRefine::new(t);
+				send(&mut r, 10, Some((t, large)), None, full, t);
+				for id in 11..=last {
+					let bytes = if id == last { bytes } else { 20_000 };
+					send(&mut r, id, None, None, Some(bytes), t + ms(10));
+				}
+				// Nothing comes back. Another pass goes first if one is on its way, but only once.
+				let mut silent = r.clone();
+				let first = silent.on_timeout(9, last, silent.ack_due);
+				assert_eq!(matches!(first, Some(Command::Refine(_))), last == 12);
+				let second = silent.on_timeout(9, last, silent.ack_due);
+				assert!(matches!(second, Some(Command::Invalidate(10, _))));
+
+				// Input held the passes back for a while. The half second for them still starts with the answer.
+				let (cap, now) = (t + ms(1000), t + ms(10_000));
+				r.pause(ms(700));
+				if itself {
+					send(&mut r, 30, Some((cap, damage)), Some(base), full, now);
+				} else {
+					send(&mut r, 30, Some((cap, damage)), None, sent, cap);
+					for id in 31..31 + repairs {
+						send(&mut r, id, Some((cap, repeat)), Some(base), full, now);
+						// No pass is on its way, so the next repair comes at once.
+						let next = r.clone().on_timeout(9, id, r.ack_due);
+						assert!(matches!(next, Some(Command::Invalidate(10, _))));
+					}
+				}
+				assert!(passes == 0 || r.stop_at == now + ms(500));
+				let (mut id, mut count) = (40, 0);
+				while matches!(r.on_timeout(id, id, r.due), Some(Command::Refine(_))) {
+					(id, count) = (id + 1, count + 1);
+					send(&mut r, id, None, None, full, now + ms(20));
+				}
+				let case = (last, bytes, damage, sent, base, repairs, itself);
+				assert_eq!(count, passes, "{case:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_round_ends_when_half_of_all_pictures_are_lost() {
+		let (t, large, full) = (Instant::now(), Some(1_000_000), Some(20_000));
+		for seed in 1..=50u64 {
+			let mut noise = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+			let mut arrives = || {
+				noise ^= noise << 13;
+				noise ^= noise >> 7;
+				noise ^= noise << 17;
+				noise & 1 == 0
+			};
+			let mut r = StaticRefine::new(t);
+			// `has` is the last picture the viewer could show. It reports at once when it can't show the one that arrives.
+			let (mut id, mut has, mut passes, mut report) = (10, 9, 0, false);
+			send(&mut r, id, Some((t, large)), None, full, t);
+			if arrives() {
+				has = id;
+			}
+			while let Some(at) = r.deadline(id - has) {
+				let base = match r.on_timeout(has, id, at) {
+					_ if std::mem::take(&mut report) => Some(has),
+					Some(Command::Invalidate(..)) => Some(has),
+					Some(_) => None,
+					None => continue,
+				};
+				id += 1;
+				send(&mut r, id, base.map(|_| (t, None)), base, full, at);
+				if arrives() {
+					if base.is_some() || has == id - 1 {
+						(has, passes) = (id, passes + u32::from(base.is_none()));
+					} else {
+						report = true;
+					}
+				}
+			}
+			assert!(passes == 8 && id < 200, "seed {seed}: {passes} passes, {id} pictures");
+		}
 	}
 
 	#[test]
@@ -1368,6 +1527,7 @@ mod tests {
 		}
 		// Recorded after seven seconds without a link: 70 pictures ahead.
 		assert_eq!(found(106, 246), -10);
+		assert!(!super::in_reach(54, 123));
 	}
 
 	#[test]
