@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application android:label="Lumen" android:icon="@drawable/lumen" android:allowBackup="false"
@@ -17,5 +18,6 @@
             </intent-filter>
         </activity>
         <service android:name=".Keep" android:exported="false" android:foregroundServiceType="connectedDevice" />
+        <service android:name=".Share" android:exported="false" android:foregroundServiceType="mediaProjection" />
     </application>
 </manifest>

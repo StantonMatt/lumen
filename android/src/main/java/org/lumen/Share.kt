@@ -1,0 +1,136 @@
+package org.lumen
+
+import android.app.Activity.RESULT_OK
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.NotificationManager.IMPORTANCE_LOW
+import android.app.PendingIntent
+import android.app.PendingIntent.FLAG_IMMUTABLE
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Context.RECEIVER_NOT_EXPORTED
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+import android.graphics.Rect
+import android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
+import android.hardware.display.VirtualDisplay
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.view.WindowManager
+
+/**
+ * This phone's screen, shared from Android's question until Stop, a locked screen or an error. One consent, one display.
+ * Pictures and the lit screen exist only while a viewer is connected.
+ */
+class Share : Service() {
+    companion object {
+        /** Null while nothing is shared. */
+        @Volatile var current: Share? = null
+            private set
+        internal var changed: () -> Unit = {}
+        /** Android's question, with the whole screen already chosen. */
+        fun question(context: Context): Intent = context.getSystemService(MediaProjectionManager::class.java)
+            .createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+
+        fun start(context: Context, consent: Intent) {
+            context.startForegroundService(Intent(context, Share::class.java).putExtra("consent", consent))
+        }
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private var projection: MediaProjection? = null
+    private var display: VirtualDisplay? = null
+    private var capture: Capture? = null
+    internal var viewer: String? = null
+        private set
+    private var shown = Rect()
+    private val screen get() = getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
+    @Suppress("DEPRECATION") // Lumen has no window while another app is in front.
+    private val lit by lazy { getSystemService(PowerManager::class.java).newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "lumen:share") }
+
+    private val events = object : MediaProjection.Callback() {
+        override fun onStop() = end()
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            shown = Rect(0, 0, width, height)
+            capture?.resize(width, height)
+        }
+    }
+
+    // Android ends a share when the phone locks, and that can be long after the screen went dark.
+    private val dark = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = end()
+    }
+
+    override fun onBind(intent: Intent?) = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
+        val consent = intent?.getParcelableExtra("consent", Intent::class.java)
+        if (consent == null || projection != null) { end(); return START_NOT_STICKY }
+        startForeground(2, notice(null), FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        try {
+            shown = screen
+            val granted = getSystemService(MediaProjectionManager::class.java).getMediaProjection(RESULT_OK, consent)!!
+            projection = granted
+            granted.registerCallback(events, main)
+            registerReceiver(dark, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
+            display = granted.createVirtualDisplay("Lumen", shown.width(), shown.height(), resources.displayMetrics.densityDpi,
+                VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, null)
+            current = this
+            changed()
+        } catch (_: Exception) { end() }
+        return START_NOT_STICKY
+    }
+
+    internal fun connected(viewer: Viewer, name: String) {
+        disconnected()
+        val shared = display ?: return viewer.close()
+        shown = screen
+        lit.acquire()
+        this.viewer = name
+        capture = Capture(shared, shown.width(), shown.height(), viewer) { main.post { if (capture === it) end() } }
+        getSystemService(NotificationManager::class.java).notify(2, notice(name))
+        changed()
+    }
+
+    internal fun disconnected() {
+        val old = capture ?: return
+        capture = null
+        viewer = null
+        old.stop()
+        lit.release()
+        getSystemService(NotificationManager::class.java).notify(2, notice(null))
+        changed()
+    }
+
+    fun end() {
+        if (current === this) current = null
+        disconnected()
+        display?.release()
+        display = null
+        projection?.run { unregisterCallback(events); unregisterReceiver(dark); stop() }
+        projection = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        changed()
+    }
+
+    override fun onDestroy() { end(); super.onDestroy() }
+
+    // As from the home screen, so that a session in the background comes back and no second Lumen lies on top of it.
+    private val open get() = PendingIntent.getActivity(this, 0, packageManager.getLaunchIntentForPackage(packageName), FLAG_IMMUTABLE)
+
+    private fun notice(name: String?): Notification {
+        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("share", "Sharing", IMPORTANCE_LOW))
+        val stop = PendingIntent.getService(this, 1, Intent(this, Share::class.java), FLAG_IMMUTABLE)
+        return Notification.Builder(this, "share").setSmallIcon(R.drawable.lumen).setOngoing(true).setContentIntent(open)
+            .setContentTitle(if (name == null) "Sharing your screen" else "$name is connected")
+            .addAction(Notification.Action.Builder(null, "Stop", stop).build()).build()
+    }
+}
