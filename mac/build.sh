@@ -12,6 +12,8 @@ if [[ ${1:-} == test ]]; then
 fi
 
 export MACOSX_DEPLOYMENT_TARGET="$minimum"
+# Rust 1.95 can strip its compiler plugins so that macOS refuses to load them. They aren't part of the app.
+export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none
 cargo build -p lumen-client --release --locked
 client=target/release/liblumen_client.a
 app=target/release/Lumen.app

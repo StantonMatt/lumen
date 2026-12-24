@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreAudio
 import CoreImage
 import CryptoKit
 import os
@@ -472,13 +473,23 @@ final class Audio {
                 self?.restart(attempts: 5, onFailure)
             }
         }
-        do { try engine.start() } catch { stop(); throw error }
+        do { try begin() } catch { stop(); throw error }
+    }
+
+    // The playout delay includes one output block, and Core Audio holds another. A new device has its own size.
+    private func begin() throws {
+        var frames: UInt32 = 256
+        if let unit = engine.outputNode.audioUnit {
+            AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0,
+                                 &frames, UInt32(MemoryLayout<UInt32>.size))
+        }
+        try engine.start()
     }
 
     // A new device can refuse to start for a moment: retry for about two seconds, until stopped.
     private func restart(attempts: Int, _ onFailure: @escaping () -> Void) {
         guard observer != nil, !engine.isRunning else { return }
-        do { try engine.start() } catch {
+        do { try begin() } catch {
             guard attempts > 1 else { return onFailure() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.restart(attempts: attempts - 1, onFailure)
