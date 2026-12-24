@@ -8,12 +8,14 @@ import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.*
 import android.text.InputType
+import android.util.Size
 import android.view.*
 import android.view.Gravity.*
 import android.view.ViewGroup.LayoutParams.*
@@ -25,7 +27,9 @@ import androidx.core.text.color
 import androidx.core.view.doOnAttach
 import androidx.core.view.doOnDetach
 import androidx.core.widget.doAfterTextChanged
+import java.nio.ByteBuffer
 import java.util.HexFormat
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -217,6 +221,7 @@ class Main : Activity() {
         private var expires = 0L
         @Volatile private var prepared = CountDownLatch(1)
         private var size = 0
+        private val places = ConcurrentHashMap<Size, Rect>() // Where on the monitor pictures of a size belong.
         private var pausable = false
         @Volatile private var pauses = 0 // Odd while paused.
         lateinit var comparison: Comparison
@@ -285,7 +290,7 @@ class Main : Activity() {
                     if (kind == 2) post { failed(13) }
                     return 9
                 } finally { bytes.fill(0) }
-                3 -> post { pausable = bytes[0].toInt() and 32 != 0; admitted(seq) }
+                3 -> { place(0, 0, seq ushr 16, seq and 65535); post { pausable = bytes[0].toInt() and 32 != 0; admitted(seq) } }
                 4 -> {
                     val before = pauses // The next decoder can't use what waited for this one.
                     if (before % 2 != 0 || !prepared.await(2, TimeUnit.SECONDS) || before != pauses || video?.submit(seq, bytes) != true) return -1
@@ -300,6 +305,7 @@ class Main : Activity() {
                 18 -> post { say("This app doesn’t accept that character") }
                 19 -> post { if (seq and 1 != 0) offer(seq) }
                 20 -> post { apps?.receive(seq, bytes) }
+                21 -> ByteBuffer.wrap(bytes).asCharBuffer().run { place(get().code, get().code, get().code, get().code) }.let { post { stream?.show(it) } }
             }
             return 0
         }
@@ -326,8 +332,16 @@ class Main : Activity() {
             if (silent) io.shutdown()
         }
 
+        private fun place(x: Int, y: Int, w: Int, h: Int) = Rect(x, y, x + w, y + h).also { places[Size(w, h)] = it }
+
         private fun offer(what: Int) {
-            apps = Apps(this@Main, what, stream!!.tools, { a, b -> send(11, a, b, 0) }) { message, before, after ->
+            val parts = what and 8 != 0
+            if (parts && stream!!.asked) {
+                stream!!.ask() // As it was before the connection broke. If the window is gone by now, no part comes.
+                main.postDelayed({ if (current && places.size == 1) stream?.show(places.values.single()) }, 1500)
+            } else if (parts) stream!!.show(Rect(0, 0, size ushr 16, size and 65535)) // "Fit" may have got lost with the connection.
+            apps = Apps(this@Main, what, stream!!.tools, { a, b -> if (parts && a in 1..2) stream!!.ask(); send(11, a, b, 0) }) { message, before, after ->
+                if (parts && before != null) return@Apps // The window fills the phone. That says enough.
                 say(message)
                 notice!!.apply { gravity = CENTER_VERTICAL; compoundDrawablePadding = 10.dp; setCompoundDrawablesWithIntrinsicBounds(before, null, after, null) }
             }
@@ -439,6 +453,7 @@ class Main : Activity() {
             main.removeCallbacks(leaveFor)
             Keep.stop()
             if (trouble != 0) return failed(trouble.also { trouble = 0 })
+            stream!!.turned() // Before the picture comes back, so that the first one already fits.
             resume()
             play()
         }
@@ -503,7 +518,7 @@ class Main : Activity() {
             stream!!.ready { view ->
                 if (!closed && !away) {
                     first()
-                    video = Video(view, size ushr 16, size and 65535, { Native.delays(handle) },
+                    video = Video(view, size ushr 16, size and 65535, { Native.delays(handle) }, places::get, stream!!::cover,
                         { frame, ok -> send(8, frame, if (ok) 0 else 1, 0) },
                         { post { live() } }, { error -> post { broken(error) } })
                     prepared.countDown()

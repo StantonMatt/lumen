@@ -128,6 +128,10 @@ the host releases held keys and buttons after 300 ms without a heartbeat.
 Press them again after the connection recovers. Initial connection attempts to an
 unreachable host can now take up to five seconds.
 
+Viewers send their newest keys, clicks and scroll steps again for 200 ms, and longer while the
+desktop is silent, so a lost packet doesn't hold up typing. The host acts on each one once, in
+order. When the pointer stops, its last position is sent twice more.
+
 The native host streams the selected monitor at its current resolution and
 up to 60 Hz. The video budget starts at up to 5.5 Mbps, rises during
 demanding motion and backs off when packets queue. After congestion clears,
@@ -157,6 +161,8 @@ An empty image restores the arrow.
 A viewer can list the desktop's open windows, bring one to the streamed monitor
 until it disconnects, and start programs. Window titles are sent only while the
 viewer shows the list, never while the desktop is locked, and are never logged.
+A phone can ask for a picked window in its own shape. The host then makes the
+window that size in the lower right corner and streams only that corner.
 Setting `input = false` disables native input, clipboard
 sync, cursor metadata and this list.
 

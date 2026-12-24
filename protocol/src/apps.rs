@@ -20,6 +20,10 @@ pub mod request {
 	pub const START: u8 = 2;
 	pub const ICON: u8 = 3;
 	pub const PROGRAMS: u8 = 4;
+	/// A phone's shape, see `part`, with a number in place of the id. Sent right before `BRING` and `START`, because
+	/// a window must not come before its shape is known.
+	pub const WIDTH: u8 = 5;
+	pub const HEIGHT: u8 = 6;
 }
 
 /// Viewers skip other kinds.

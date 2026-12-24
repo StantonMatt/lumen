@@ -277,7 +277,7 @@ pub(crate) async fn show(
 	input: RecvStream,
 ) -> io::Result<()> {
 	let (opened, mut windows, mut brought, mut started) = (Instant::now(), 0, 0, 0);
-	let (mut sent, mut listed) = (Vec::new(), Vec::new());
+	let (mut sent, mut listed, mut width) = (Vec::new(), Vec::new(), 0);
 	let (mut icons, mut asked) = (FuturesUnordered::new(), HashSet::new());
 	let mut tick = tokio::time::interval(Duration::from_millis(500));
 	tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -325,6 +325,15 @@ pub(crate) async fn show(
 				if asked.insert(id) {
 					icons.push(programs.icon(id));
 				}
+				continue;
+			},
+			request::WIDTH => {
+				width = id;
+				continue;
+			},
+			// Once a part is shown, only the stream `S` changes the shape. This one can be older by now.
+			request::HEIGHT if desktop.part.borrow().is_none() => {
+				desktop.shape([width, id]).await;
 				continue;
 			},
 			request::PROGRAMS => {
