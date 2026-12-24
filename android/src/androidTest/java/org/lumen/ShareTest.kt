@@ -3,6 +3,7 @@ package org.lumen
 import android.app.Presentation
 import android.app.UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.ImageFormat
 import android.hardware.display.DisplayManager
@@ -305,6 +306,31 @@ class ShareTest {
         type("lost")
         Thread.sleep(300)
         shows("Señor " + "y".repeat(30))
+    }
+
+    /** Android keeps a viewer's text out of no field, and its taps only off what [local] marks. This field isn't, so only the rules in [Control] are left. */
+    @Test fun aViewerCantUseLumenItself() = remote({ EditText(it) }) { control, other, _, _ ->
+        val touches = AtomicInteger()
+        lateinit var field: EditText
+        val lumen = runner.startActivitySync(Intent(app, Main::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        fun use() {
+            control.input(3, 'x'.code, 0, 2)
+            for (c in listOf(0x101, 1)) control.input(2, 0x8000, 0x8000, c)
+        }
+        try {
+            runner.runOnMainSync {
+                other.visibility = View.GONE
+                field = EditText(lumen).apply { setOnTouchListener { _, _ -> touches.incrementAndGet(); false } }
+                lumen.addContentView(field, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                field.requestFocus()
+            }
+            until("Lumen's field is connected") { field.hasWindowFocus() && control.inputMethod?.currentInputStarted == true }
+            Thread.sleep(500)
+            use()
+            Thread.sleep(1500)
+            assertEquals("letters and touches in Lumen", "" to 0, field.text.toString() to touches.get())
+        } finally { runner.runOnMainSync { lumen.finish(); other.visibility = View.VISIBLE; other.requestFocus() } }
+        until("afterwards other apps get them again") { use(); Thread.sleep(200); other.text.isNotEmpty() }
     }
 
     @Test fun aNotchScrollsAsFarAsAMouseOnThePhone() = remote({

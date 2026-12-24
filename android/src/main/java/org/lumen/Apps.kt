@@ -218,7 +218,7 @@ class Apps(private val context: Context, private val offer: Int, private val too
             setOnCancelListener { close() } // Esc on a keyboard.
             list.emptyView = nothing
             setContentView(FrameLayout(context).apply {
-                addView(body)
+                addView(body); local()
                 importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
                 setOnClickListener { close() }
                 isFocusable = false; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO

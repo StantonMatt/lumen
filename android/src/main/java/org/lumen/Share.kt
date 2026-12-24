@@ -13,6 +13,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Context.RECEIVER_NOT_EXPORTED
 import android.content.Intent
+import android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
 import android.content.res.Configuration
@@ -22,10 +23,18 @@ import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
+import android.os.Build.VERSION.SDK_INT
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.view.View
 import android.view.WindowManager
+
+/** Only for fingers on this phone. A viewer that controls it must not answer Lumen's own questions. */
+internal fun View.local() {
+    setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
+    viewTreeObserver.addOnWindowFocusChangeListener { Main.shown?.focus(it) }
+}
 
 /**
  * This phone's screen, shared from Android's question until Stop, a locked screen or an error. One consent, one display.
@@ -36,7 +45,10 @@ class Share : Service() {
         /** Null while nothing is shared. */
         @Volatile var current: Share? = null
             private set
-        internal var changed: () -> Unit = {}
+        /** From Android 16 on Android itself can keep a viewer's taps off Lumen's own buttons, from 17 on it always does. See [local]. */
+        val offered get() = SDK_INT >= 36
+        /** Whether the question about a device is on the screen, so that it needs no notice. */
+        internal fun changed() = Main.shown?.shared() == true
         /** What the user has to know: why the last share ended by itself or never began, for example. */
         internal var trouble: String? = null
         internal const val FAILED = "Couldn’t share. Try again"
@@ -55,7 +67,7 @@ class Share : Service() {
         }
 
         fun start(context: Context, consent: Intent) {
-            context.startForegroundService(Intent(context, Share::class.java).putExtra("consent", consent))
+            if (offered) context.startForegroundService(Intent(context, Share::class.java).putExtra("consent", consent))
         }
     }
 
@@ -129,12 +141,11 @@ class Share : Service() {
     internal fun ask(next: Request?) {
         request = next
         val notices = getSystemService(NotificationManager::class.java)
-        if (next == null) notices.cancel(3) else {
-            notices.createNotificationChannel(NotificationChannel("asks", "Pairing", IMPORTANCE_HIGH))
-            notices.notify(3, Notification.Builder(this, "asks").setSmallIcon(R.drawable.lumen).setContentIntent(open)
-                .setContentTitle("${next.name} wants to control this phone").build())
-        }
-        changed()
+        if (changed() || next == null) return notices.cancel(3)
+        notices.createNotificationChannel(NotificationChannel("asks", "Pairing", IMPORTANCE_HIGH))
+        // Public, because Android hides the text of other notices while the screen is shared. It ends when the phone is locked.
+        notices.notify(3, Notification.Builder(this, "asks").setSmallIcon(R.drawable.lumen).setContentIntent(open(FLAG_ACTIVITY_SINGLE_TOP))
+            .setVisibility(Notification.VISIBILITY_PUBLIC).setContentTitle("${next.name} wants to control this phone").build())
     }
 
     /** For the request whose digits were on the screen, and no other. */
@@ -188,12 +199,14 @@ class Share : Service() {
     override fun onDestroy() { end(); super.onDestroy() }
 
     // As from the home screen, so that a session in the background comes back and no second Lumen lies on top of it.
-    private val open get() = PendingIntent.getActivity(this, 0, packageManager.getLaunchIntentForPackage(packageName), FLAG_IMMUTABLE)
+    // With FLAG_ACTIVITY_SINGLE_TOP Lumen also hears of the tap.
+    private fun open(flags: Int = 0) = PendingIntent.getActivity(this, flags,
+        packageManager.getLaunchIntentForPackage(packageName)!!.addFlags(flags), FLAG_IMMUTABLE)
 
     private fun notice(name: String?): Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("share", "Sharing", IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 1, Intent(this, Share::class.java), FLAG_IMMUTABLE)
-        return Notification.Builder(this, "share").setSmallIcon(R.drawable.lumen).setOngoing(true).setContentIntent(open)
+        return Notification.Builder(this, "share").setSmallIcon(R.drawable.lumen).setOngoing(true).setContentIntent(open())
             .setContentTitle(if (name == null) "Sharing your screen" else "$name is connected")
             .addAction(Notification.Action.Builder(null, "Stop", stop).build()).build()
     }

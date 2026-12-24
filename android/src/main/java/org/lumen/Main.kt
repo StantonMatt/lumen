@@ -4,6 +4,8 @@ import android.Manifest
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
+import android.app.NotificationManager
+import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -13,10 +15,12 @@ import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.*
+import android.provider.Settings
 import android.text.InputType
 import android.view.*
 import android.view.Gravity.*
 import android.view.ViewGroup.LayoutParams.*
+import android.view.inspector.WindowInspector
 import android.view.inputmethod.EditorInfo
 import android.widget.*
 import androidx.core.text.bold
@@ -47,6 +51,14 @@ internal class Comparison(private val now: () -> Long = SystemClock::elapsedReal
 internal fun connectStatus(reason: Int, ticket: ByteArray) = if (reason == 3 && ticket.isEmpty()) 0 else reason
 
 class Main : Activity() {
+    companion object {
+        /** Lumen's own screen, while it can be seen. */
+        @Volatile internal var shown: Main? = null
+            private set
+        /** Whether taps land in it. Below the overview it can still be seen, but they are meant for the overview. */
+        internal val front get() = shown?.focused == true
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private val storage = Executors.newSingleThreadExecutor()
@@ -70,6 +82,8 @@ class Main : Activity() {
         override fun onLost(n: Network) = recheck(500)
     }
     private var editing = false
+    private var noticed = false
+    private var viewers = emptyMap<String, String>()
     private var name = ""
     private var notice: TextView? = null
     // Reconnecting as the desktop viewers do: a sign after 0.3 s, a new attempt every 0.5 s, for 10 s.
@@ -108,6 +122,7 @@ class Main : Activity() {
             insets
         }
         setContentView(root)
+        root.local()
         onBackInvokedDispatcher.registerOnBackInvokedCallback(0) {
             when {
                 stream?.shown == true -> if (!stream!!.back()) disconnect()
@@ -118,8 +133,33 @@ class Main : Activity() {
         }
     }
 
-    override fun onStart() { super.onStart(); running = true; if (away) call!!.back() else if (call?.staging != true) home() }
-    override fun onStop() { running = false; call?.apps?.close(); if (call?.staging != true && call?.leave() != true) clear(); super.onStop() }
+    override fun onStart() {
+        super.onStart()
+        running = true
+        main.removeCallbacks(look)
+        focused = true // It comes a little later, but taps land here from now on.
+        shown = this
+        if (away) call!!.back() else if (call?.staging != true) home()
+        if (call != null) shared() // A request may have come meanwhile. The list asks by itself.
+    }
+    @Volatile private var focused = false
+    private val look = Runnable { focused = WindowInspector.getGlobalWindowViews().any { it.hasWindowFocus() } }
+    /** One of Lumen's windows has got the focus or lost it, perhaps to another one of them. */
+    internal fun focus(on: Boolean) { if (on) focused = true else main.postDelayed(look, 300) }
+    override fun onStop() {
+        running = false
+        if (shown === this) shown = null
+        compare(null)
+        Share.current?.run { ask(request) } // An open question goes on as a notice.
+        call?.apps?.close()
+        if (call?.staging != true && call?.leave() != true) clear()
+        super.onStop()
+    }
+    /** A tap on the notice about a device. Whatever is there stays below the question. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        main.post { if (running) compare(Share.current?.request) }
+    }
     override fun onDestroy() { if (away) clear(); networks.unregisterNetworkCallback(network); storage.shutdown(); if (call == null) io.shutdown(); super.onDestroy() }
     override fun onWindowFocusChanged(focus: Boolean) {
         super.onWindowFocusChanged(focus)
@@ -165,10 +205,12 @@ class Main : Activity() {
                 if (forget != null) { vault.forget(forget); laptops.edit().remove(forget).apply() }
                 vault.all()
             }.getOrNull()
+            val allowed = runCatching { Allowed(this).all() }.getOrDefault(emptyMap())
             main.post {
                 if (token != generation) return@post
                 if (list == null) return@post problem(15)
                 devices = list
+                viewers = allowed
                 if (list.isEmpty()) entry() else { list(); check() }
             }
         }
@@ -602,7 +644,7 @@ class Main : Activity() {
     override fun onConfigurationChanged(config: Configuration) {
         super.onConfigurationChanged(config)
         bars()
-        if (guide?.isShowing == true) gestures()
+        if (guide?.isShowing == true && question == null) gestures()
         if (call != null || dialog != null) return
         if (editing) entry() else if (listed) banner.let { (d, reason, taken) -> list(d, reason, taken = taken) }
     }
@@ -673,7 +715,7 @@ class Main : Activity() {
         content.put(field, 10)
         content.put(caption, 8)
         content.put(find, 20)
-        if (devices.isNotEmpty()) content.put(button("Cancel", neutral) { home() }, 10)
+        if (devices.isNotEmpty()) content.put(button("Cancel", neutral) { home() }, 10) else content.phone()
     }
 
     // A laptop says so when it answers a check. Remembered, so the list doesn't change under the finger.
@@ -681,9 +723,9 @@ class Main : Activity() {
     private val once by lazy { getSharedPreferences("once", MODE_PRIVATE) }
     private fun icon(d: Device?) = if (laptops.getBoolean(d?.id, false)) R.drawable.laptop else R.drawable.desktop
 
-    private fun identity(title: String, status: String, color: Int? = null, d: Device? = null) = box(true).apply {
+    private fun identity(title: String, status: String, color: Int? = null, d: Device? = null, image: Int = icon(d)) = box(true).apply {
         setPadding(15.dp, 17.dp, 6.dp, 17.dp)
-        put(ImageView(this@Main).apply { setImageResource(icon(d)) }, width = WRAP_CONTENT)
+        put(ImageView(this@Main).apply { setImageResource(image) }, width = WRAP_CONTENT)
         put(box().apply {
             pad(11, 0)
             put(text(title, 17, fg, true))
@@ -756,18 +798,127 @@ class Main : Activity() {
                         start(if (check) 2 else 3, d.name, d, checking = check)
                     } }, width = WRAP_CONTENT)
                 }
-                put(button("⋮", 0) { menu(d) }.apply {
-                    textSize = 25f
-                    setTextColor(sub)
-                    pad(8, 0)
-                    minWidth = 44.dp
-                    contentDescription = "Options for ${d.name}"
-                }, width = WRAP_CONTENT)
+                put(more(d.name) { menu(d) }, width = WRAP_CONTENT)
             })
         }
         content.put(rows, 12)
+        if (takeover == null) content.phone()
         if (reason == 4) content.put(button("Back to devices", 0) { home() }, 12)
         else content.put(button("＋  Pair another computer", 0) { clear(); name = ""; entry() }, 12)
+    }
+
+    private fun more(name: String, open: () -> Unit) = button("⋮", 0, open).apply {
+        textSize = 25f
+        setTextColor(sub)
+        pad(8, 0)
+        minWidth = 44.dp
+        contentDescription = "Options for $name"
+    }
+
+    // This phone as a host.
+    /** Something about sharing has changed. Returns whether the question about a device is on the screen. */
+    internal fun shared(): Boolean {
+        // Over a session it comes only after a tap on the notice, unless there can be none.
+        val here = running && (call == null || !getSystemService(NotificationManager::class.java).areNotificationsEnabled())
+        compare(Share.current?.request?.takeIf { here || it === question?.first })
+        if (stale) main.post { if (stale) home() }
+        return question != null
+    }
+    // The card is on the list, and on the first page as long as no computer is paired. A sheet ends in the list anyway.
+    private val stale get() = running && call == null && dialog == null && (listed || editing && devices.isEmpty())
+
+    private fun LinearLayout.phone() {
+        if (!Share.offered) return
+        val share = Share.current
+        put(text("This phone", 14, sub, true).apply { pad(6, 0) }, 20)
+        put(box().apply {
+            background = shape(panel, 19).apply { setStroke(1.dp, border) }
+            val title = share?.viewer?.let { "$it is connected" } ?: "Share this phone"
+            val status = if (share != null) "Sharing your screen" else Share.trouble ?: "Off"
+            val color = if (share != null) tone(0x078559, 0x56dbac) else if (Share.trouble != null) red else sub
+            put(identity(title, status, color, image = R.drawable.phone).apply {
+                put(when {
+                    share != null -> button("Stop", danger) { share.end() }
+                    Share.trouble == Share.UNREADABLE -> button("Reset…", neutral) { reset() }
+                    else -> button("Share") {}.apply { setOnClickListener { isEnabled = false; alpha = .45f; offer() } }
+                }, width = WRAP_CONTENT)
+                if (viewers.isNotEmpty()) put(more("this phone", ::access), width = WRAP_CONTENT)
+            })
+        }, 12)
+        compare(share?.request)
+    }
+
+    private fun access() = sheet("Devices with access") {
+        for ((node, name) in viewers) put(box(true).apply {
+            put(text(name, 17), width = 0, weight = 1f)
+            put(button("Remove", neutral) { Share.remove(this@Main, node, name); home() }.apply { setTextColor(red) }, width = WRAP_CONTENT)
+        }, 14)
+        put(button("Done", 0) { home() }, 14)
+    }
+
+    private fun reset() = sheet("Reset sharing on this phone?") {
+        put(text("Every device then has to ask for access again. Your paired computers stay."), 14)
+        put(button("Reset", danger) {
+            Hosting.reset(this@Main)
+            Share.trouble = null
+            home()
+        }, 22)
+        put(button("Cancel", neutral) { home() }, 12)
+    }
+
+    private fun offer(viewOnly: Boolean = false) {
+        // Without notices nobody sees a device asking to pair while another app is in front. Android asks once.
+        val notify = Manifest.permission.POST_NOTIFICATIONS
+        if (!noticed && checkSelfPermission(notify) != PERMISSION_GRANTED) {
+            noticed = true
+            return requestPermissions(arrayOf(notify), if (viewOnly) 2 else 1)
+        }
+        if (Control.service != null || viewOnly) return startActivityForResult(Share.question(this), 1)
+        sheet("Allow control of this phone") {
+            put(text("Android calls this Accessibility. Lumen uses it only while you share. The connected device can then tap everything, even Android’s own questions."), 12)
+            put(box(true).apply {
+                put(button("View only", neutral) { home(); offer(true) }, width = WRAP_CONTENT)
+                put(Space(this@Main), width = 10.dp)
+                put(button("Open settings") { home(); startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, width = 0, weight = 1f)
+            }, 18)
+        }
+    }
+
+    override fun onRequestPermissionsResult(code: Int, names: Array<out String>, results: IntArray) {
+        if (code != 0) offer(code == 2) // Zero is the question during a session.
+    }
+
+    @Deprecated("Android's own question answers here")
+    override fun onActivityResult(asked: Int, result: Int, consent: Intent?) {
+        if (result == RESULT_OK && consent != null) Share.start(this, consent) else home()
+    }
+
+    /** On top of whatever is there: the list, another sheet or a session. Null: the question is answered or withdrawn. */
+    private var question: Pair<Request, Dialog>? = null
+    private fun compare(r: Request?) {
+        if (r === question?.first) return
+        question?.second?.dismiss()
+        question = null
+        if (r == null) return
+        val below = dialog
+        dialog = null
+        sheet("${r.name} wants to control this phone", { Share.current?.answer(r, false) }) {
+            put(text(r.code.chunked(3).joinToString(" "), 38, fg, true).apply {
+                fontFeatureSettings = "tnum"
+                letterSpacing = .07f
+                gravity = CENTER
+                background = shape(neutral)
+                pad(12, 15)
+            }, 15)
+            put(text("Allow only if ${r.name} shows the same code."), 16)
+            put(box(true).apply {
+                put(button("Deny", neutral) { Share.current?.answer(r, false) }, width = WRAP_CONTENT)
+                put(Space(this@Main), width = 10.dp)
+                put(button("Allow") { Share.current?.answer(r, true) }.apply { filterTouchesWhenObscured = true }, width = 0, weight = 1f)
+            }, 16)
+        }
+        question = r to dialog!!.apply { setCanceledOnTouchOutside(false) } // That would mean Deny.
+        dialog = below
     }
 
     private fun sheet(title: String, cancel: () -> Unit = { home() }, warningIcon: Boolean = false, tips: Boolean = false,
@@ -795,7 +946,7 @@ class Main : Activity() {
         }
         dialog = Dialog(this).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
-            setContentView(ScrollView(this@Main).apply { addView(body) })
+            setContentView(ScrollView(this@Main).apply { addView(body); local() })
             setOnCancelListener { cancel() }
             window!!.apply {
                 setBackgroundDrawableResource(android.R.color.transparent)

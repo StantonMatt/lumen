@@ -83,7 +83,7 @@ class Control : AccessibilityService() {
             private set
     }
 
-    private class Job(val text: Boolean, val run: () -> Unit)
+    private class Job(val text: Boolean, val leaves: Boolean = false, val run: () -> Unit)
 
     private val hand by lazy { Handler(HandlerThread("hand", THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }.looper) }
     private val keyguard by lazy { getSystemService(KeyguardManager::class.java) }
@@ -157,7 +157,7 @@ class Control : AccessibilityService() {
                 val (px, py) = goal
                 val down = c and 0x100 != 0
                 when (c and 0xff) {
-                    1 -> if (down) button = later { if (taken()) { stop(); press(px, py) } } || button else if (button) {
+                    1 -> if (down) button = later { if (taken()) { stop(); if (!Main.front) press(px, py) } } || button else if (button) {
                         up()
                         queue(Job(false) { move(px, py); lift(); lifted = uptimeMillis() })
                     }
@@ -179,10 +179,10 @@ class Control : AccessibilityService() {
     private fun queue(job: Job) = jobs.add(job) && hand.post(worker)
 
     /** A viewer can send faster than the phone can tap. False when too much is waiting. */
-    @Synchronized private fun later(text: Boolean = false, run: () -> Unit): Boolean {
+    @Synchronized private fun later(text: Boolean = false, leaves: Boolean = false, run: () -> Unit): Boolean {
         if (!on || jobs.size >= 300) return false
         keyboard(false)
-        return queue(Job(text, run))
+        return queue(Job(text, leaves, run))
     }
 
     /**
@@ -198,11 +198,11 @@ class Control : AccessibilityService() {
     private val rest = Job(false) { stop(); lift() }
     private val worker = Runnable {
         val job = synchronized(this) { mine = ended; jobs.removeFirstOrNull() } ?: return@Runnable
-        // On a locked phone everything lets go, and nothing else happens.
-        if (keyguard.isKeyguardLocked) rest.run() else job.run()
+        // On a locked phone everything lets go, and nothing else happens. A viewer mustn't use Lumen itself either, only leave it.
+        if (keyguard.isKeyguardLocked || Main.front && !job.leaves) rest.run() else job.run()
     }
 
-    private fun act(action: Int) = later { if (taken()) { performGlobalAction(action); lifted = uptimeMillis() } }
+    private fun act(action: Int) = later(leaves = true) { if (taken()) { performGlobalAction(action); lifted = uptimeMillis() } }
 
     private fun place(a: Int, b: Int) = getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds.run {
         a * (width() - 1) / 65535f to b * (height() - 1) / 65535f
@@ -255,7 +255,7 @@ class Control : AccessibilityService() {
             if (w.walk()) point(w)
             else {
                 lift()
-                if (!w.again() || keyguard.isKeyguardLocked) { wheel = null; return }
+                if (!w.again() || keyguard.isKeyguardLocked || Main.front) { wheel = null; return }
                 next = uptimeMillis()
                 point(w, true)
             }
@@ -293,8 +293,9 @@ class Control : AccessibilityService() {
         wheel = null
     }
 
-    // The keyboard side. Text goes into the field that has the focus, or nowhere.
-    private fun field() = if (mine == ended) inputMethod?.currentInputConnection else null
+    // The keyboard side. Text goes into the field that has the focus, or nowhere. Never while Lumen can be seen, because
+    // Android keeps taps out of its fields, but not text.
+    private fun field() = if (mine == ended && Main.shown == null) inputMethod?.currentInputConnection else null
     private fun type(send: AccessibilityInputConnection.() -> Unit) = later(true) {
         if (focused()) { typed = true; field()?.send() }
     }
