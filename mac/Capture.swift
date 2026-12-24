@@ -41,6 +41,9 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             (config.width, config.height) = size
             config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            // As every host sends it. Unless told, macOS takes the display's own colours and any matrix.
+            config.colorSpaceName = CGColorSpace.sRGB
+            config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
             config.showsCursor = false
             config.capturesAudio = true
             config.excludesCurrentProcessAudio = true
