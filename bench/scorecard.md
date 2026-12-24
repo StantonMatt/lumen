@@ -311,7 +311,7 @@ software fallback on any sampled frame and record one hash per binary.
 - **Audio** uses two minutes of synthetic stereo with a 1024-frame capture
   quantum and 512-frame output blocks at 48 kHz. Real Opus packets follow
   the profile's forward delay, release slots and losses. The example uses
-  the client's playout, a copy three packets later and Opus FEC or concealment.
+  the client's playout, a copy three packets later and Opus's concealment.
   The copy goes in a later capture buffer because the transport can send all
   three packets from one callback together. The traces inject losses per
   audio packet and simulate the output clock without speakers or competing
