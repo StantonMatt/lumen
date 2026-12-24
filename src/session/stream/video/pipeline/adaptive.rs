@@ -73,6 +73,8 @@ pub(super) struct AdaptiveRate {
 	sent: u64,
 	/// For the session log, in bits per second: the most ever carried, and the last rate that filled the link.
 	pub link_seen: (u64, u64),
+	/// Also for the log: the pictures of short movements that got more, and all that asked for it.
+	pub movements: (u32, u32),
 }
 
 impl AdaptiveRate {
@@ -117,6 +119,7 @@ impl AdaptiveRate {
 			sharpening: Vec::new(),
 			sent: 0,
 			link_seen: (0, 0),
+			movements: (0, 0),
 		}
 	}
 
@@ -182,6 +185,23 @@ impl AdaptiveRate {
 			self.link_seen = (self.link_seen.0.max(bps), if filled { bps } else { self.link_seen.1 });
 			tracing::debug!(target: "lumen::native", "Link carried {} kbps (queue {queue} ms, full={})", bps / 1000, full.is_some());
 		}
+	}
+
+	/// The wire rate for the pictures of a short movement, and the encoder's for it: the one sharpening uses now. But on a
+	/// link found full only what it carried, and else at most half as much again. None if that is hardly more than the usual
+	/// rate of a healthy link, while 20 ms of queue wait, or without any sharpening lately.
+	pub fn motion_bps(&mut self, now: Instant) -> Option<(u64, u32)> {
+		self.movements.1 += 1;
+		let known = self.known(now)?;
+		let most = if known.full.is_some() {
+			known.bps
+		} else {
+			known.bps * 3 / 2
+		};
+		let wire = self.refine_wire_bps(now, 20)?.min(most);
+		let more = wire >= self.target_wire_bps.max(self.initial_wire_bps) / 4 * 5;
+		self.movements.0 += u32::from(more);
+		more.then(|| (wire, self.clamp_video((wire as f64 / self.native_wire_floor()) as u64)))
 	}
 
 	fn native_wire_floor(&self) -> f64 {
@@ -257,6 +277,7 @@ impl AdaptiveRate {
 		(data_shards, data_wire): (usize, usize),
 		total_wire: impl Fn(usize) -> usize,
 		(recovery, refine, optional): (bool, bool, bool),
+		motion: Option<u64>,
 		path: [u64; 3], // [sent, lost, cong]
 		now: Instant,
 	) -> (usize, usize, (u64, Instant)) {
@@ -269,7 +290,9 @@ impl AdaptiveRate {
 			0
 		};
 		// Count whole shards against sustained capacity. Pacing alone permits a short burst.
-		let cap_bps = if refine {
+		let cap_bps = if let Some(bps) = motion {
+			bps
+		} else if refine {
 			self.refine_wire_bps(now, 28).unwrap_or(self.target_wire_bps)
 		} else {
 			self.target_wire_bps
@@ -290,7 +313,7 @@ impl AdaptiveRate {
 		}
 		self.wire_at = (self.wire_at.max(now) + cost(bytes)).min(now + limit);
 		self.fec_ratio = self.fec.record_frame(data_wire, bytes, data_shards, parity);
-		let extra = refine.then(|| self.refine_wire_bps(now, 28).unwrap_or(self.target_wire_bps));
+		let extra = motion.or_else(|| refine.then(|| self.refine_wire_bps(now, 28).unwrap_or(self.target_wire_bps)));
 		let plan = self.on_frame_packetized_fec(bytes, data_wire, (recovery, extra), now);
 		(parity, bytes, plan)
 	}
@@ -765,7 +788,8 @@ mod tests {
 			for i in 0..=90u64 {
 				r.peer_fec = i >= 45;
 				let (ts, p) = (t + Duration::from_millis(i * 16), [i * 8, i / 10, i / 10]);
-				let (parity, ..) = r.plan_native_frame((6, 6_000), |m| 6_000 + m * 1_100, (false, false, false), p, ts);
+				let (parity, ..) =
+					r.plan_native_frame((6, 6_000), |m| 6_000 + m * 1_100, (false, false, false), None, p, ts);
 				if !r.peer_fec {
 					assert_eq!(parity, 0);
 				}
@@ -789,7 +813,7 @@ mod tests {
 		assert!(r.idle_burst_bps(t + Duration::from_millis(450)).is_some());
 		for _ in 0..8 {
 			t += Duration::from_millis(40);
-			r.plan_native_frame((40, 48_000), |_| 48_000, (false, true, false), [0, 0, 0], t);
+			r.plan_native_frame((40, 48_000), |_| 48_000, (false, true, false), None, [0, 0, 0], t);
 		}
 		assert_eq!((r.encoder_bps(), r.snapshot().0), (base_enc, 5_500_000));
 		// Transient slot jitter after a refine burst must not falsely cut target, and decays once quiet.
@@ -858,7 +882,7 @@ mod tests {
 				let queue = (link_free - now).max(0.0) + f64::from(id * 7 % 20);
 				reports.push((now + queue + 45.0, id, queue as u32));
 				if beside > 0 {
-					r.plan_native_frame((21, beside), |_| beside, (false, false, false), [0; 3], start);
+					r.plan_native_frame((21, beside), |_| beside, (false, false, false), None, [0; 3], start);
 				}
 				link_free =
 					link_free.max(now) + (200_000 + 8 * beside) as f64 / 1000.0 / if id > 40 { link } else { first };
@@ -925,10 +949,47 @@ mod tests {
 	}
 
 	#[test]
+	fn a_short_movement_gets_the_pace_of_sharpening_if_the_link_has_lately_shown_enough() {
+		let t = Instant::now();
+		let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+		assert_eq!(r.motion_bps(t), None);
+		let motion = |r: &mut AdaptiveRate, (kbps, full): (u64, bool), queue, age| {
+			let (bps, at) = (kbps * 1000, t + Duration::from_secs(age));
+			let full = full.then_some(bps);
+			r.carried = Some(Carried { bps, at: t, full });
+			r.report_path(40, queue, at);
+			r.motion_bps(at)
+		};
+		// What the link carried in kbps, and whether that filled it. The queue now, the seconds since, and the rate in kbps.
+		for (carried, queue, age, more) in [
+			((7_900, false), 0, 0, Some(11_850)),
+			((7_900, false), 12, 0, Some(9_900)),
+			((7_900, false), 19, 0, Some(6_875)),
+			((7_900, false), 20, 0, None),
+			((4_500, false), 0, 0, None),
+			((8_000, true), 0, 0, Some(8_000)),
+			((6_000, true), 0, 0, None),
+			((7_900, false), 0, 59, Some(11_850)),
+			((7_900, false), 0, 60, None),
+		] {
+			let more = more.map(|kbps| (kbps * 1000, kbps as u32 * 800));
+			assert_eq!(motion(&mut r, carried, queue, age), more, "{carried:?} {queue} {age}");
+		}
+		assert_eq!(r.movements, (5, 10));
+		// These pictures are no sign that the usual rate should rise.
+		let (active, size) = (r.window_active, (15, 17_700));
+		let (.., (bps, _)) = r.plan_native_frame(size, |_| 17_700, (false, false, false), Some(9_000_000), [0; 3], t);
+		assert_eq!((bps, r.window_active, r.window_refined), (9_000_000, active, true));
+		// A link that needed a cut gets nothing, however much it carried before.
+		r.target_wire_bps = 2_750_000;
+		assert_eq!(motion(&mut r, (7_900, false), 0, 0), None);
+	}
+
+	#[test]
 	fn only_accepted_optional_shards_create_debt() {
 		let t = Instant::now();
 		let mut r = AdaptiveRate::new(10_000_000, 5_500_000, 60, t);
-		r.plan_native_frame((6, 6000), |_| 6000, (false, true, true), [0; 3], t);
+		r.plan_native_frame((6, 6000), |_| 6000, (false, true, true), None, [0; 3], t);
 		r.charge_optional((0, 0), (6000, 6), t);
 		assert_eq!(r.pace_wait(t), Duration::ZERO);
 		r.charge_optional((1000, 1), (6000, 6), t);
@@ -966,6 +1027,7 @@ mod tests {
 					(1, bytes),
 					|m| bytes * (1 + m),
 					(recovery, false, false),
+					None,
 					[8 * i, i / 6, i / 6],
 					now,
 				)

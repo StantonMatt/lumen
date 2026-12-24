@@ -16,7 +16,8 @@ use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering, mpsc};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -161,6 +162,8 @@ struct Submitted {
 	arm_refresh: bool,
 	refine: bool,
 	burst: bool,
+	/// The wire rate for a picture of a short movement.
+	motion: Option<u64>,
 	budget: usize,
 	base: u32,
 	future: EncodeFuture,
@@ -182,6 +185,7 @@ pub(super) fn run(
 	// Creating a device takes longer than waking the sound card, so the sound needn't wait then.
 	let mut capturing = destination.capturing.take().filter(|_| crate::gpu::is_ready());
 	let telemetry = destination.telemetry.clone();
+	let decoded = destination.decoded.clone();
 	let adaptive = Arc::new(Mutex::new(rate_init));
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
 	let (commands, runtime) = (commands_tx.clone(), destination.runtime.clone());
@@ -262,6 +266,8 @@ pub(super) fn run(
 			submitted_count: before,
 			last_invalidation: None,
 			last_capture: None,
+			motion: Motion::default(),
+			decoded: decoded.clone(),
 			turns: Turns {
 				interval: Duration::from_millis(960 / u64::from(ctx.fps)),
 				next: Instant::now(),
@@ -332,9 +338,43 @@ struct Encoding {
 	last_invalidation: Option<(u64, u64)>,
 	/// Timestamp of the last real captured frame, to gate idle-resume bursts and static RFI.
 	last_capture: Option<Instant>,
+	motion: Motion,
+	/// The last picture the viewer has decoded.
+	decoded: Arc<AtomicU32>,
 	turns: Turns,
 	commands: pw::channel::Sender<Command>,
 	runtime: tokio::runtime::Handle,
+}
+
+/// A short movement that starts from a calm screen, such as a window being maximized. Its pictures may go at the pace of
+/// sharpening, because they are few.
+#[derive(Default)]
+struct Motion {
+	last: Option<Instant>,
+	/// When it started, and its first picture.
+	start: Option<(Instant, u32)>,
+	/// The wire rate for the picture being submitted.
+	bps: Option<u64>,
+}
+
+impl Motion {
+	/// Whether picture `id`, a large change, may take more. Not before the viewer has shown the movement's first picture, not
+	/// for longer than such movements last, and not once somebody waits for the answer to an input.
+	fn takes_more(&mut self, id: u32, decoded: u32, pressed: Option<Instant>, now: Instant) -> bool {
+		let last = self.last.replace(now);
+		if last.is_none_or(|t| now - t > Duration::from_millis(250)) {
+			self.start = Some((now, id));
+		}
+		self.start.is_some_and(|(at, first)| {
+			decoded >= first && now - at <= Duration::from_millis(300) && pressed.is_none_or(|t| t < at)
+		})
+	}
+}
+
+/// Whether at least a fifth of the view's tiles changed, or nobody knows how much.
+fn is_large(damage: Option<&[[u32; 4]]>, tiles: usize) -> bool {
+	let area = |&[x, y, right, bottom]: &[u32; 4]| (right - x) as usize * (bottom - y) as usize;
+	damage.is_none_or(|rects| rects.iter().map(area).sum::<usize>() * 5 >= tiles * 32 * 32)
 }
 
 /// Accumulate distinct 32-pixel tiles across small changes. Repeated caret blinks cost one tile.
@@ -381,6 +421,7 @@ impl Encoding {
 			arm_refresh,
 			refine,
 			burst,
+			motion: self.motion.bps.take(),
 			budget: self.budget(),
 			base,
 			future,
@@ -486,7 +527,7 @@ impl Encoding {
 	}
 
 	/// Whether a picture may go to the encoder now, and if so with the idle bonus or not.
-	fn turn(&mut self, captured_at: Instant, now: Instant) -> Option<bool> {
+	fn turn(&mut self, captured_at: Instant, large: bool, now: Instant) -> Option<bool> {
 		let wait = self.turns.wait(captured_at, now);
 		if !wait.is_zero() && !self.owes_frame {
 			if !std::mem::replace(&mut self.turns.timer, true) {
@@ -517,7 +558,17 @@ impl Encoding {
 				.flatten();
 			(rate.frame_encoder_bps(self.in_flight, now), burst)
 		};
-		self.set_bitrate(burst_bps.unwrap_or(bitrate), burst_bps.is_some());
+		let (id, decoded) = (self.submitted_count as u32 + 1, self.decoded.load(Ordering::Relaxed));
+		let pressed = self.telemetry.priority.borrow().pressed;
+		let more = large
+			&& self.motion.takes_more(id, decoded, pressed, now)
+			&& burst_bps.is_none()
+			&& !self.owes_frame
+			&& self.in_flight < 2;
+		let motion = more.then(|| lock_rate(&self.adaptive).motion_bps(now)).flatten();
+		self.motion.bps = motion.map(|(wire, _)| wire);
+		let video = motion.map(|(_, video)| video).or(burst_bps);
+		self.set_bitrate(video.unwrap_or(bitrate), burst_bps.is_some());
 		self.prepare(false, now);
 		Some(burst_bps.is_some())
 	}
@@ -547,8 +598,10 @@ impl Encoding {
 	/// Send the held picture if its turn has come.
 	fn release_held(&mut self) {
 		let now = Instant::now();
-		if let Some(at) = self.held.as_ref().map(|p| p.captured_at)
-			&& let Some(burst) = self.turn(at, now)
+		let tiles = self.dirty.len();
+		let held = self.held.as_ref();
+		if let Some((at, large)) = held.map(|p| (p.captured_at, is_large(p.damage.as_deref(), tiles)))
+			&& let Some(burst) = self.turn(at, large, now)
 			&& let Some(picture) = self.held.take()
 		{
 			let submitted = self.encoder.submit(Frame::image(self.copy.source()));
@@ -566,6 +619,7 @@ impl Encoding {
 			return;
 		}
 		self.set_bitrate(bps, refine);
+		self.motion.bps = None;
 		if !self.prepare(!arm_refresh, captured_at) {
 			return;
 		}
@@ -619,7 +673,8 @@ impl capture::Handler for Encoding {
 			self.telemetry.coalesced.fetch_add(1, Ordering::Relaxed);
 			picture.damage = capture::merge(old.damage, picture.damage);
 		}
-		let mut turn = self.turn(picture.captured_at, now);
+		let large = is_large(picture.damage.as_deref(), self.dirty.len());
+		let mut turn = self.turn(picture.captured_at, large, now);
 		if turn.is_none() {
 			let Err(e) = self.copy.take(buffer) else {
 				self.held = Some(picture);
@@ -628,7 +683,7 @@ impl capture::Handler for Encoding {
 			// Better early than lost.
 			tracing::warn!("Failed to keep a captured frame: {e}");
 			self.owes_frame = true;
-			turn = self.turn(picture.captured_at, now);
+			turn = self.turn(picture.captured_at, large, now);
 		}
 		let Some(burst) = turn else {
 			return;
@@ -888,7 +943,8 @@ fn run_sender(
 			sent_ms: epoch.get_or_insert(encoded_at).elapsed().as_millis() as u32,
 		};
 		native.sent.store(frame_number, Ordering::Relaxed);
-		let result = native.transmit(picture, (frame.refine, frame.burst, !frame.arm_refresh), &adaptive);
+		let kind = (frame.refine, frame.burst, !frame.arm_refresh);
+		let result = native.transmit(picture, kind, frame.motion, &adaptive);
 		if !frame.arm_refresh {
 			t.priority
 				.send_modify(|p| p.finish_optional(!matches!(result, Ok(true))));
@@ -935,9 +991,9 @@ fn run_sender(
 		);
 	}
 	{
-		let ((f, ratio), (most, full)) = {
+		let ((f, ratio), (most, full), (more, asked)) = {
 			let rate = lock_rate(&adaptive);
-			(rate.fec_telemetry(), rate.link_seen)
+			(rate.fec_telemetry(), rate.link_seen, rate.movements)
 		};
 		let ovh_pm = f.parity_wire.saturating_mul(1000).checked_div(f.data_wire).unwrap_or(0);
 		tracing::info!(
@@ -946,7 +1002,7 @@ fn run_sender(
 			f.frames, f.protected, f.data_pkts, f.parity_pkts, f.data_wire, f.parity_wire, ovh_pm, f.headroom_waits, f.blackouts
 		);
 		// Zero means never measured, or never full.
-		tracing::info!(target: "lumen::native", "Native link summary: most_carried_kbps={} last_full_kbps={}", most / 1000, full / 1000);
+		tracing::info!(target: "lumen::native", "Native link summary: most_carried_kbps={} last_full_kbps={} movements={more}/{asked}", most / 1000, full / 1000);
 	}
 	tracing::debug!("Video send thread stopped.");
 }
@@ -960,6 +1016,7 @@ impl Native {
 		&self,
 		mut picture: lumen_protocol::media::Picture<'_>,
 		(refine, burst, optional): (bool, bool, bool),
+		motion: Option<u64>,
 		rate: &Mutex<AdaptiveRate>,
 	) -> std::io::Result<bool> {
 		let id = picture.id;
@@ -987,6 +1044,7 @@ impl Native {
 				(picture.data_shards(mtu), picture.wire_size(mtu)),
 				|m| picture.wire_size_with_parity(mtu, m),
 				(recovery, refine || used_burst, optional),
+				motion,
 				stats,
 				now,
 			);
@@ -1316,7 +1374,7 @@ impl StaticRefine {
 
 #[cfg(test)]
 mod tests {
-	use super::{Command, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by};
+	use super::{Command, Motion, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by, is_large};
 	use std::time::{Duration, Instant};
 
 	#[test]
@@ -1534,6 +1592,38 @@ mod tests {
 				let case = (last, bytes, damage, sent, base, repairs, itself);
 				assert_eq!(count, passes, "{case:?}");
 			}
+		}
+	}
+
+	#[test]
+	fn a_short_movement_takes_more_from_its_first_report_until_an_input_or_300_ms() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		// After a large change at 0 ms, a movement starts, with a picture every 20 ms. The viewer reports each 50 ms later.
+		// Somebody presses a key or button. When does the first picture take more, and when the last?
+		for (start, pressed, more) in [
+			(300, 290, Some((360, 600))), // The click that started it.
+			(300, 450, Some((360, 440))),
+			(250, 240, None), // Still the movement from before.
+		] {
+			let mut m = Motion::default();
+			assert!(!m.takes_more(1, 0, None, t));
+			let takes_more = |&n: &u64| {
+				let (id, at) = (2 + n as u32, start + 20 * n);
+				let press = (pressed <= at).then(|| t + ms(pressed));
+				m.takes_more(id, id.saturating_sub(3).max(1), press, t + ms(at))
+			};
+			let taken: Vec<_> = (0..30).filter(takes_more).map(|n| start + 20 * n).collect();
+			assert_eq!(taken.first().copied().zip(taken.last().copied()), more);
+		}
+		// A view of 10 x 10 tiles.
+		for (damage, large) in [
+			(None, true),
+			(Some(vec![[0, 0, 320, 64]]), true),
+			(Some(vec![[0, 0, 320, 32], [0, 100, 320, 132]]), true),
+			(Some(vec![[0, 0, 320, 63]]), false),
+			(Some(vec![]), false),
+		] {
+			assert_eq!(is_large(damage.as_deref(), 100), large, "{damage:?}");
 		}
 	}
 

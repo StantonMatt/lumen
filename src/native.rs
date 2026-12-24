@@ -566,7 +566,11 @@ async fn stream(
 				}
 				let _event = (record[4] != 0).then(|| {
 					telemetry.scrolled.store(record[4] == 4, Ordering::Relaxed);
-					telemetry.input()
+					let arg = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
+					// Letting go of a key or button has no answer of its own. (3, _, 2..) is a character from the phone.
+					let kind = (record[4], arg(8), arg(10));
+					let pressed = matches!(kind, (2, _, 0x100..) | (3, 1, _) | (3, _, 2..) | (4 | 6, ..));
+					telemetry.input(pressed)
 				});
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
@@ -644,7 +648,7 @@ async fn stream(
 					let y = u16::from_be_bytes([packet[7], packet[8]]);
 					let required = u32::from_be_bytes(packet[9..].try_into().unwrap());
 					if pointer.motion(seq, required, x, y) {
-						let _drag = handler.dragging().then(|| telemetry.input());
+						let _drag = handler.dragging().then(|| telemetry.input(true));
 						handler.native(1, x, y, 0);
 					}
 				} else if let [media::COPY, copy @ ..] = &packet[..]
