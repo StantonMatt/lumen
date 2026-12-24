@@ -38,11 +38,10 @@ fn clicks(left: &[f32], right: &[f32], threshold: f32) -> u64 {
 	events
 }
 fn main() {
-	let mut encoder = Encoder::new(48000, Channels::Stereo, Application::Audio).unwrap();
+	let mut encoder = Encoder::new(48000, Channels::Stereo, Application::LowDelay).unwrap();
 	encoder.set_bitrate(Bitrate::Bits(96000)).unwrap();
 	encoder.set_vbr(false).unwrap();
-	encoder.set_inband_fec(true).unwrap();
-	encoder.set_packet_loss_perc(3).unwrap();
+	encoder.set_packet_loss_perc(20).unwrap();
 	let mut playout = Playout::new().unwrap();
 	let mut copies = [const { Vec::new() }; DISTANCE];
 	let arrivals: Vec<f64> = std::io::stdin()

@@ -25,8 +25,8 @@ const PACKET_MS: u32 = 10;
 const CHANNELS: usize = 2;
 const BITRATE: usize = 96_000;
 /// Each native packet also carries one sent at least two earlier, so a client that waits that much
-/// longer can repair up to two consecutive losses, including when Opus chooses CELT without in-band
-/// FEC. Packets kept for that: the largest distance, a power of two so sequence numbers wrap evenly.
+/// longer can repair up to two consecutive losses. Packets kept for that: the largest distance, a
+/// power of two so sequence numbers wrap evenly.
 const COPIES: usize = 4;
 /// Count at most this much lost sound, in samples per channel. After a longer gap clients start anew.
 const MAX_LOST: i64 = SAMPLE_RATE as i64 / 2;
@@ -173,15 +173,19 @@ struct Encoder {
 
 impl Encoder {
 	fn new() -> Result<Self, String> {
-		let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::Audio)
+		// 2.5 ms of look-ahead instead of 6.5. In-band FEC would need the other modes, and at this rate
+		// it puts speech and films into Opus's speech codec, which is noisier and can play a film up to
+		// 3 dB too quietly. The copies repair losses.
+		let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::LowDelay)
 			.map_err(|e| format!("Failed to create the Opus encoder: {e}"))?;
 		// Constant 120-byte packets for predictable datagram sizing.
 		encoder.set_vbr(false).map_err(|e| e.to_string())?;
 		encoder
 			.set_bitrate(opus::Bitrate::Bits(BITRATE as i32))
 			.map_err(|e| e.to_string())?;
-		encoder.set_inband_fec(true).map_err(|e| e.to_string())?;
-		encoder.set_packet_loss_perc(3).map_err(|e| e.to_string())?;
+		// Most packets give volumes as changes to the packet before, so after a gap the sound comes back
+		// too quiet. The more loss Opus expects, the more packets stand on their own.
+		encoder.set_packet_loss_perc(20).map_err(|e| e.to_string())?;
 		Ok(Self {
 			encoder,
 			frame: (SAMPLE_RATE / 1000 * PACKET_MS) as usize * CHANNELS,
@@ -494,6 +498,36 @@ mod tests {
 		// Without audio, a picture keeps no reserve.
 		let video = std::pin::pin!(picture.send(&sender, 970));
 		assert!(video.poll(&mut Context::from_waker(Waker::noop())).is_ready());
+	}
+
+	#[test]
+	fn sound_is_back_at_its_level_soon_after_a_gap() {
+		use std::f32::consts::{PI, TAU};
+		// Three syllables a second.
+		let sound = (0..72_000).flat_map(|i| {
+			let t = i as f32 / 48_000.0;
+			let voice: f32 = (1..9).map(|k| (TAU * 150.0 * k as f32 * t).sin() / k as f32).sum();
+			[voice * (0.05 + 0.95 * (PI * 3.0 * t).sin().powi(2)) * 0.1; CHANNELS]
+		});
+		let sound: Vec<u8> = sound.flat_map(f32::to_le_bytes).collect();
+		let mut packets = Vec::new();
+		let collect = |opus: &[u8]| {
+			packets.push(opus.to_vec());
+			Ok(())
+		};
+		Encoder::new().unwrap().encode(&sound, collect).unwrap();
+		// The power of the third packet after 250 ms of loss, and without the loss.
+		let [after, whole] = [25, 0].map(|lost| {
+			let mut decoder = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+			let mut pcm = [0.0; 960];
+			for (n, packet) in packets[..128].iter().enumerate() {
+				let lost = (100..100 + lost).contains(&n);
+				let packet = if lost { &[] } else { &packet[..] };
+				decoder.decode_float(packet, &mut pcm, false).unwrap();
+			}
+			pcm.iter().map(|x| x * x).sum::<f32>()
+		});
+		assert!(after > 0.6 * whole, "{after} of {whole}");
 	}
 
 	#[test]
