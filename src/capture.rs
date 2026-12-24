@@ -909,7 +909,8 @@ unsafe fn damage(meta: Option<&sys::spa_meta>, size: Rectangle) -> Option<Vec<[u
 		}
 		rects.push([x, y, right, bottom]);
 	}
-	(!rects.is_empty()).then_some(rects)
+	// An empty list is known too: nothing visible changed, such as when a spinner repaints behind another window.
+	Some(rects)
 }
 
 /// The DMA-BUF of a dequeued buffer, or `None` if it isn't a whole one: buffers without data, a
@@ -983,7 +984,7 @@ mod tests {
 			unsafe { damage(Some(&m), size) }
 		};
 		assert_eq!(read([98, 60, 2, 20, 0, 0, 0, 0], 32), Some(vec![[98, 60, 100, 80]]));
-		assert_eq!(read([0; 8], 32), None);
+		assert_eq!(read([0; 8], 32), Some(vec![]));
 		assert_eq!(read([1; 8], 31), None);
 		assert_eq!(read([1, 1, 1, 1, 99, 0, 2, 3], 32), None);
 		assert_eq!(read([u32::MAX, 0, 1, 1, 0, 0, 0, 0], 32), None);
