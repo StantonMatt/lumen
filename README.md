@@ -8,6 +8,7 @@ on both devices. [Install the host](#install-on-linux) and
 [build the Mac app](#build-on-macos) or [install the Kubuntu viewer](#kubuntu-viewer)
 on the other device. Open Lumen there, click **Pair…**
 and click **Allow** on the unlocked desktop. The stream starts automatically.
+You can also [open a Mac or a phone](#open-a-mac-or-a-phone).
 
 - `bench/` measures latency and quality across isolated network links.
 - [`linux/`](#kubuntu-viewer) contains the Kubuntu viewer.
@@ -163,6 +164,20 @@ until it disconnects, and start programs. Window titles are sent only while the
 viewer shows the list, never while the desktop is locked, and are never logged.
 Setting `input = false` disables native input, clipboard
 sync, cursor metadata and this list.
+
+## Open a Mac or a phone
+
+Every viewer can open a Mac, and the Mac and Kubuntu viewers can open an Android
+phone. On the Mac, turn on **Control from my devices** in Home and allow the two
+macOS permissions. On a phone with Android 16 or newer, tap **Share** in Lumen. The
+phone can be opened until you tap **Stop**, its screen turns off or Tailscale
+disconnects. Allow a new device only if both screens show the same six digits.
+
+Picture, mouse and keyboard work on both. A phone also needs the Accessibility
+permission for Lumen, or you can only watch. A Mac sends its sound, a phone doesn't.
+Neither syncs the clipboard or lists its open windows, and Lumen never wakes or
+unlocks them. While a password field is on the phone's screen, Android makes the
+picture black.
 
 ## Kubuntu viewer
 
