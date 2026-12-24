@@ -464,7 +464,9 @@ pub async fn lend(mut orders: mpsc::Receiver<Order>) -> Result<(), String> {
 				None => return Ok(()),
 				Some((None, steps)) => {
 					lender.settle(usize::MAX).await?;
-					let back = lender.silent || lender.give_back().await?;
+					// KWin may not have answered the last time either.
+					let back = (lender.silent || lender.give_back().await?)
+						&& (lender.state.unanswered == 0 || lender.sync().await?);
 					let _ = steps.send(Step::Done(back)).await;
 				},
 				Some((Some(text), steps)) => {

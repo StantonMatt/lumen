@@ -128,6 +128,10 @@ the host releases held keys and buttons after 300 ms without a heartbeat.
 Press them again after the connection recovers. Initial connection attempts to an
 unreachable host can now take up to five seconds.
 
+Viewers send their newest keys, clicks and scroll steps again for 200 ms, and longer while the
+desktop is silent, so a lost packet doesn't hold up typing. The host acts on each one once, in
+order. When the pointer stops, its last position is sent twice more.
+
 The native host streams the selected monitor at its current resolution and
 up to 60 Hz. The video budget starts at up to 5.5 Mbps, rises during
 demanding motion and backs off when packets queue. After congestion clears,
