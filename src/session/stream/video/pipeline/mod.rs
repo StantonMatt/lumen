@@ -1100,6 +1100,10 @@ struct StaticRefine {
 	ack_floor: u32,
 	/// The newest encoded picture, and whether it answers a loss.
 	newest: (u32, bool),
+	/// It's a change too small to earn passes, such as a caret's, and answers no loss.
+	small: bool,
+	/// Such pictures since the round began.
+	beside: Vec<u32>,
 	/// The passes of the current screen, by picture.
 	passes: Vec<u32>,
 	/// The last picture the viewer had confirmed when nothing came back in time.
@@ -1122,6 +1126,8 @@ impl StaticRefine {
 			ack_due: now,
 			ack_floor: 0,
 			newest: (0, false),
+			small: false,
+			beside: Vec::new(),
 			passes: Vec::new(),
 			asked: None,
 			last_cap: None,
@@ -1153,6 +1159,7 @@ impl StaticRefine {
 	/// has only those up to `base`.
 	fn encoded(&mut self, id: u32, capture: Option<(Instant, Option<usize>)>, base: Option<u32>) {
 		self.newest = (id, base.is_some());
+		self.small = base.is_none() && capture.is_some_and(|(_, allowance)| allowance == Some(0));
 		let new = capture.is_some_and(|(at, allowance)| Some(at) > self.last_cap && allowance != Some(0));
 		self.passes.retain(|&pass| !new && base.is_none_or(|base| pass <= base));
 		// Such as the first picture of another view. It gets a round of its own, not the rest of the session's first one.
@@ -1173,6 +1180,13 @@ impl StaticRefine {
 		if sent_ok && let Some(id) = recovery {
 			self.ack_floor = id.saturating_sub(1);
 		}
+		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
+		// A caret or a spinner must not restart the wait for the rest of the screen.
+		if self.small && sent_ok && self.step > 0 && now < self.stop_at && !self.opening {
+			self.last_cap = Some(cap);
+			self.beside.push(self.newest.0);
+			return;
+		}
 		// A recovery reuses the capture timestamp and must not change the measured cadence.
 		if arm
 			&& let Some(prev) = self.last_cap.replace(cap)
@@ -1190,6 +1204,10 @@ impl StaticRefine {
 			} else {
 				self.start.saturating_sub(ms(4)).max(target)
 			};
+			// What repainted during the last round and goes on starts no other.
+			if self.small && sent_ok && !self.beside.is_empty() && gap <= ms(100) {
+				self.remaining = Some(0);
+			}
 		}
 		let (id, repair) = self.newest;
 		let mut late = Duration::ZERO;
@@ -1199,8 +1217,8 @@ impl StaticRefine {
 			late = now.saturating_duration_since(cap);
 		} else if arm {
 			self.step = 0;
+			self.beside.clear();
 		}
-		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
 		let wait = pace.max(Duration::from_millis(4));
 		let stop = if arm {
 			let round = Duration::from_millis(if self.opening { 3000 } else { 500 });
@@ -1262,7 +1280,10 @@ impl StaticRefine {
 			if now >= self.stop_at {
 				self.step = 0;
 			} else {
-				let inflight = frame_number.saturating_sub(ack.max(self.ack_floor));
+				let seen = ack.max(self.ack_floor);
+				// At 60 a second, more than three of these small pictures are always on their way.
+				let small = self.beside.iter().filter(|&&id| id > seen).count() as u32;
+				let inflight = frame_number.saturating_sub(seen + small);
 				let cap = if ack < self.ack_floor { 2 } else { 3 };
 				self.due = now + Duration::from_millis(if inflight > cap { 16 } else { 20 });
 				return (inflight <= cap).then_some(Command::Refine(now));
@@ -1492,6 +1513,50 @@ mod tests {
 				let case = (last, bytes, damage, sent, base, repairs, itself);
 				assert_eq!(count, passes, "{case:?}");
 			}
+		}
+	}
+
+	#[test]
+	fn a_small_spot_that_keeps_repainting_delays_no_pass_and_starts_no_second_round() {
+		let (t, ms, small, large) = (Instant::now(), Duration::from_millis, Some(0), Some(400_000));
+		let (sent, unsent) = ((None, Some(2_000)), (None, Some(0)));
+		// Picture 10 is a new window, and another comes after 1.6 s. Something repaints every `gap` ms, and that may go wrong
+		// once, after two passes. Each pass takes `long` ms.
+		for (mut r, gap, damage, third, long, passes, by) in [
+			(StaticRefine::new(t), 40, small, sent, 40, 8, 400),
+			(StaticRefine::new(t), 16, small, sent, 40, 8, 400), // A spinner. Four or five of its pictures are unanswered.
+			(StaticRefine::new(t), 16, small, sent, 62, 7, 500), // The half second is over before the eighth pass.
+			(StaticRefine::new(t), 40, small, (Some(12), Some(20_000)), 40, 9, 500), // The second pass was lost.
+			(StaticRefine::new(t), 40, small, unsent, 40, 10, 600),
+			(StaticRefine::new(t), 40, large, sent, 40, 0, 0), // The whole window keeps changing.
+			(StaticRefine::new(t), 200, small, sent, 40, 20, 1100), // A blinking caret: another round until the bytes are spent.
+			(StaticRefine::opening(t), 40, small, sent, 40, 9, 500), // It ends the first picture's long round.
+		] {
+			let (mut id, mut seen, mut at, mut out) = (10, 9, Vec::new(), vec![(0, 10)]);
+			send(&mut r, id, Some((t, large)), None, Some(20_000), t);
+			for n in 1..3000 {
+				let now = t + ms(n);
+				if n % gap == 0 {
+					id += 1;
+					out.push((n, id));
+					let (base, bytes) = if n == 120 { third } else { sent };
+					let damage = if n == 1600 { large } else { damage };
+					send(&mut r, id, Some((now, damage)), base, bytes, now);
+				}
+				if let Some(answer) = out.iter().rfind(|o| o.0 + 60 == n) {
+					seen = answer.1;
+				}
+				if let Some(Command::Refine(_)) = r.on_timeout(seen, id, now) {
+					id += 1;
+					at.push(n);
+					out.push((n + long, id)); // The next one waits for its turn on the link.
+					send(&mut r, id, None, None, Some(20_000), now + ms(long));
+				}
+			}
+			let first = at.iter().filter(|&&n| n < by).count();
+			let next = at.iter().filter(|&&n| n > 1600).count();
+			assert_eq!((first, at.len() - first), (passes, next), "{gap} {damage:?} {at:?}");
+			assert_eq!(next > 0, damage == small, "{gap} {damage:?} {at:?}");
 		}
 	}
 
