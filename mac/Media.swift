@@ -109,14 +109,18 @@ struct Timings {
 
 struct VideoStats {
     var start: Double?
-    var received = 0, lastID = 0, failed = 0, submitted = 0, skipped = 0
+    var received = 0, lastID = 0, failed = 0, submitted = 0, skipped = 0, rested = 0
     var decode = Timings(), toScreen = Timings(), interval = Timings(), active = Timings(), jitter = Timings()
     private var previous: Double?
     private(set) var path = 0.0, measured = 0.0
     private(set) var late = 0, gaps = 0, reordered = 0
 
-    mutating func presented(_ time: Double, receivedAt: Double, held: Double = 0) {
-        guard time > 0 else { skipped += 1; return }
+    // macOS shows the first picture after a rest, but gives no time for it.
+    mutating func presented(_ time: Double, receivedAt: Double, held: Double = 0, rested: Bool = false) {
+        guard time > 0 else {
+            if rested { self.rested += 1 } else { skipped += 1 }
+            return
+        }
         toScreen.record(time - receivedAt)
         if time - receivedAt > 1.0 / 60 { late += 1 }
         if let previous {
@@ -141,7 +145,8 @@ struct VideoStats {
         return "seconds=\(Int(end - start)) received=\(received) rx_fps=\(fps(received)) seq_gaps=\(lastID - received) " +
             "presented=\(toScreen.count) presented_fps=\(fps(toScreen.count)) late_60hz=\(late) gaps_100ms=\(gaps) " +
             "decode_failed=\(failed) decode_pending=\(received - failed - decode.count) unsubmitted=\(decode.count - submitted) " +
-            "metal_skipped=\(skipped) metal_pending=\(submitted - skipped - toScreen.count) reordered=\(reordered) " +
+            "metal_skipped=\(skipped) after_rest=\(rested) metal_pending=\(submitted - skipped - rested - toScreen.count) " +
+            "reordered=\(reordered) " +
             "ms_p50/p95/p99 decode=\(decode.percentiles) rx_to_screen=\(toScreen.percentiles) " +
             "interval=\(interval.percentiles) interval_lt100=\(active.percentiles) jitter_lt100_p95=\(jitter.ms(95))"
     }
@@ -301,6 +306,9 @@ final class Screen: NSView {
     private var rendering: CAMetalDrawable?
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical, .normal], queue: .main)
     private var constrained = false, published = -1.0
+    // The last picture drawn, and when.
+    private var last: VideoFrame?, drawn = 0.0
+    private static let rest = 0.7
 
     @discardableResult
     func resetWatching() -> VideoFrame? {
@@ -321,7 +329,17 @@ final class Screen: NSView {
         let result = forward()
         withExtendedLifetime(retained) {} // Release the decoder surfaces only after dispatch.
         if let newest { restore?(newest) }
+        if CACurrentMediaTime() - drawn > Self.rest { stayAwake() }
         return result
+    }
+
+    /// A second without a new picture puts the layer to sleep, and macOS shows the next one 15 ms later or more. So the
+    /// last one is shown again and again until a minute after the last input. Then an answer never has to wait for that.
+    private func stayAwake() {
+        guard clock == nil, pending?() == nil, window?.occlusionState.contains(.visible) == true,
+              let last, let (command, drawable) = draw(last) else { return }
+        command.present(drawable)
+        command.commit()
     }
 
     private func target(_ frame: VideoFrame, _ now: Double) -> Double? {
@@ -411,7 +429,7 @@ final class Screen: NSView {
     }
 
     func clearVideo() {
-        published = -1
+        (published, last) = (-1, nil)
         video.removeFromSuperlayer()
         video = CAMetalLayer()
         video.device = painter?.queue.device
@@ -433,6 +451,16 @@ final class Screen: NSView {
         }
     }
 
+    private func draw(_ frame: VideoFrame) -> (MTLCommandBuffer, CAMetalDrawable)? {
+        guard let command = painter?.queue.makeCommandBuffer(), let drawable = video.nextDrawable(),
+              painter?.paint(frame.buffer, on: drawable.texture, command) == true else { return nil }
+        (last, drawn) = (frame, CACurrentMediaTime())
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.rest) { [weak self, drawn] in
+            if let self, self.drawn == drawn, drawn - history.activity < 60 { stayAwake() }
+        }
+        return (command, drawable)
+    }
+
     func drawFrame(_ frame: VideoFrame, held: Double = 0, watching: CADisplayLink? = nil) -> Bool {
         if frame.receivedAt == published { return true }
         let size = CGSize(width: CVPixelBufferGetWidth(frame.buffer), height: CVPixelBufferGetHeight(frame.buffer))
@@ -441,11 +469,11 @@ final class Screen: NSView {
             needsLayout = true
             layoutSubtreeIfNeeded()
         }
-        guard let command = painter?.queue.makeCommandBuffer(), let drawable = video.nextDrawable(),
-              painter?.paint(frame.buffer, on: drawable.texture, command) == true else { return false }
+        let rested = CACurrentMediaTime() - drawn > Self.rest
+        guard let (command, drawable) = draw(frame) else { return false }
         frame.stats.withLock { $0.submitted += 1 }
         let presented: MTLDrawablePresentedHandler = { [stats = frame.stats, receivedAt = frame.receivedAt] drawable in
-            stats.withLock { $0.presented(drawable.presentedTime, receivedAt: receivedAt, held: held) }
+            stats.withLock { $0.presented(drawable.presentedTime, receivedAt: receivedAt, held: held, rested: rested) }
         }
         if let watching {
             // Wait for the GPU off the input path. Only the current display link can publish a held picture.
