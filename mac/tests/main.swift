@@ -54,9 +54,14 @@ do {
     check(PermissionStep.next(input: true, screen: false) == .screen)
     check(PermissionStep.next(input: true, screen: true) == nil)
 
-    let suite = "org.lumen.permissions-test." + UUID().uuidString
-    let defaults = UserDefaults(suiteName: suite)!
-    defer { defaults.removePersistentDomain(forName: suite) }
+    // Only in memory. For a suite of its own, macOS leaves an empty file behind, and writes it again if it's deleted.
+    final class Defaults: UserDefaults {
+        var values = [String: Any]()
+        override func object(forKey key: String) -> Any? { values[key] }
+        override func set(_ value: Any?, forKey key: String) { values[key] = value }
+        override func removeObject(forKey key: String) { values[key] = nil }
+    }
+    let defaults = Defaults(suiteName: nil)!
     let now = Date()
     for (delay, quiet, resume) in [(2.0, false, true), (20, false, false), (-1, false, false), (1, true, false)] {
         PermissionStep.prepareRestart(defaults, now: now)
@@ -66,7 +71,7 @@ do {
     PermissionStep.prepareRestart(defaults)
     PermissionStep.cancelRestart(defaults)
     check(!PermissionStep.takeRestart(defaults, quiet: false))
-    check(!defaults.bool(forKey: "Hosting"))
+    check(defaults.values.isEmpty)
 
     let display = CGRect(x: -1024, y: 60, width: 1024, height: 768)
     let pane = CGRect(x: -920, y: 180, width: 800, height: 640)
