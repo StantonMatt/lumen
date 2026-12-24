@@ -50,6 +50,8 @@ void *lumen_offer(const char *address, const uint8_t *credentials, size_t length
 // clipboard sync once the first frame is displayed, in place of 7 and event 6.
 // 11 list of windows after event 19 (a = 5 open, 0 close, 1 bring window b, 2 start program b,
 // 3 send icon of program b, 4 send the programs that can be started). Ignored while the list is closed.
+// 13 how long the sound output itself takes (a = 0 to 1000 ms), again whenever it may have changed. Any thread.
+// Until it's known, nothing is kept in hand for pauses of the connection.
 // Empty data for other kinds.
 // Serialize kinds 1-7 on one thread.
 // If kind 7 fails, skip its paste shortcut. Only accepted copies count.

@@ -129,7 +129,10 @@ void* monitor(void* context) {
             bool playing = !s->stopping && AAudioStream_requestStart(stream) == AAUDIO_OK;
             while (playing && !s->stopping && !s->failed && !s->quiet) {
                 s->timing = measure(stream);
-                if (s->timing) attempt = 0;
+                if (s->timing) {
+                    attempt = 0;
+                    lumen_send(s->core, 13, uint32_t(s->timing) / 1000000, 0, 0, nullptr, 0);
+                }
                 usleep(10000);
             }
             s->timing = 0;

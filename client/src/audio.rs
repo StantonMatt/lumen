@@ -35,6 +35,10 @@ const WAIT_S: f64 = 0.03;
 /// The source itself paused if this long after the first packet behind the timeline still none came at
 /// or after it. At the end of a stall of the network the newer ones follow within milliseconds.
 const PAUSE_S: f64 = 0.02;
+/// Keep enough in hand for the pauses that the connection had lately, up to this much.
+const MAX_PAUSE: f64 = 0.165;
+/// The viewers hold the picture back by at most this much until the sound is audible.
+const MAX_HOLD: f64 = 0.3;
 /// Arrival-to-playout telemetry in 1 ms bins.
 const BINS: usize = 512;
 
@@ -152,6 +156,8 @@ pub struct Playout {
 	/// time for Opus in-band FEC.
 	copy_distance: u16,
 	jitter: Jitter,
+	/// The output's own delay in seconds. Pauses don't count until it's known.
+	pub output: f64,
 	pub stats: Stats,
 }
 
@@ -179,7 +185,10 @@ impl Playout {
 				histogram: [0.0; 101],
 				samples: 0.0,
 				stall: f64::MIN,
+				pauses: [0.0; 2],
+				since: 0.0,
 			},
+			output: f64::INFINITY,
 			stats: Stats {
 				delay: vec![0; BINS],
 				ratio: (1.0, 1.0),
@@ -310,7 +319,10 @@ impl Playout {
 		let copy = lateness.quantile(COPY_QUANTILE) + f64::from(self.copy_distance) * PACKET_S;
 		let need = jitter.max(if now < self.lossy_until { copy } else { 0.0 });
 		let start = if self.jitter.samples < 50.0 { START_TARGET } else { 0.0 };
-		let target = (need + reach + MARGIN).clamp(start, MAX_TARGET);
+		// The picture must be able to wait as long as the sound takes, so a slow output has less room for pauses.
+		let room = MAX_PAUSE.min(MAX_HOLD - self.output);
+		let pause = lateness.pauses[0].max(lateness.pauses[1]) + reach + MARGIN;
+		let target = (need + reach + MARGIN).clamp(start, MAX_TARGET).max(pause.min(room));
 		(self.stats.jitter, self.stats.target) = (jitter, target);
 		let delay = self.delay(now);
 		if !self.playing {
@@ -428,6 +440,9 @@ struct Jitter {
 	samples: f64,
 	/// When the last stalled packet arrived.
 	stall: f64,
+	/// The longest pause of the connection in these 20 s and in those before, and when these began.
+	pauses: [f64; 2],
+	since: f64,
 }
 
 impl Jitter {
@@ -449,8 +464,16 @@ impl Jitter {
 		}
 		// A stall is concealed and skipped, not sized for: ignore packets over 100 ms late and the burst
 		// released with them, or the delay would hold up to 100 ms for 14 s.
-		let bin = ((transit - self.base) * 1000.0) as usize;
+		let late = transit - self.base;
+		let bin = (late * 1000.0) as usize;
+		if at - self.since > 20.0 {
+			(self.pauses, self.since) = ([0.0, self.pauses[0]], at);
+		}
 		if bin >= self.histogram.len() {
+			// The first packet after a pause is late by all of it. The later portions of a longer one may count too.
+			if at - self.stall >= 0.005 && late <= MAX_PAUSE {
+				self.pauses[0] = self.pauses[0].max(late);
+			}
 			self.stall = at;
 		}
 		if at - self.stall < 0.005 {
@@ -506,16 +529,16 @@ mod tests {
 
 	/// Deliver `packets` with `delay(n)` (None drops) and pull 512-frame blocks at `rate` until `end`.
 	fn run(packets: &[(u16, Vec<u8>)], rate: f64, delay: impl Fn(usize) -> Option<f64>) -> (Playout, Vec<f32>) {
-		play(packets, |_| (512, 512.0 / rate), delay)
+		play(Playout::new().unwrap(), packets, |_| (512, 512.0 / rate), delay)
 	}
 
 	/// The same for an output whose request `n` asks for `ask(n).0` frames, `ask(n).1` seconds before the next.
 	fn play(
+		mut playout: Playout,
 		packets: &[(u16, Vec<u8>)],
 		ask: impl Fn(usize) -> (usize, f64),
 		delay: impl Fn(usize) -> Option<f64>,
 	) -> (Playout, Vec<f32>) {
-		let mut playout = Playout::new().unwrap();
 		let mut arrivals: Vec<Arrival> = packets
 			.iter()
 			.enumerate()
@@ -615,9 +638,9 @@ mod tests {
 		};
 		let packets = packets(0, 2500, true);
 		for (playout, _) in [
-			play(&packets, phone, |_| Some(0.02)),
-			play(&packets, four, |_| Some(0.02)),
-			play(&packets, losing, |_| Some(0.02)),
+			play(Playout::new().unwrap(), &packets, phone, |_| Some(0.02)),
+			play(Playout::new().unwrap(), &packets, four, |_| Some(0.02)),
+			play(Playout::new().unwrap(), &packets, losing, |_| Some(0.02)),
 		] {
 			let s = &playout.stats;
 			assert_eq!((s.concealed, s.errors), (0, 0), "{}", s.summary());
@@ -657,6 +680,49 @@ mod tests {
 		let s = &playout.stats;
 		assert_eq!((s.resyncs, s.underruns, s.errors), (0, 1, 0), "{}", s.summary());
 		assert!(playout.delay(s.last) < s.target + 0.02, "{}", s.summary());
+	}
+
+	#[test]
+	fn pauses_of_the_connection_are_bridged_while_the_picture_can_wait() {
+		let packet = packets(0, 1, false).remove(0).1;
+		let packets: Vec<_> = (0..12_000).map(|n| (n as u16, packet.clone())).collect();
+		let run = |output: Option<f64>, seconds: usize, delay: fn(usize) -> f64| {
+			let mut playout = Playout::new().unwrap();
+			playout.output = output.unwrap_or(playout.output);
+			play(
+				playout,
+				&packets[..100 * seconds],
+				|_| (512, 512.0 / RATE),
+				|n| Some(delay(n)),
+			)
+		};
+		// Neither a packet that is 90 ms late nor an outage of 300 ms counts: not one sample changes.
+		let other = |n: usize| match n {
+			1000..1030 => 0.3 - 0.01 * (n - 1000) as f64,
+			_ if n % 500 == 499 => 0.09,
+			_ => 0.01 * (n % 3) as f64,
+		};
+		assert!(run(Some(0.02), 20, other).1 == run(None, 20, other).1);
+		// For 50 s, nothing arrives for 150 ms every 7 s, and then everything at once.
+		let pauses = |n: usize| {
+			if n < 5000 {
+				(0.15 - 0.01 * (n % 700) as f64).max(0.0)
+			} else {
+				0.0
+			}
+		};
+		let end = |output, seconds| run(output, seconds, pauses).0.stats;
+		let [unknown, fast, bluetooth] = [None, Some(0.02), Some(0.225)].map(|output| end(output, 56));
+		assert_eq!(
+			fast.concealed,
+			end(Some(0.02), 36).concealed,
+			"bridged after half a minute"
+		);
+		assert!(unknown.target < 0.02 && fast.target > 0.16 && fast.target <= MAX_PAUSE);
+		// The picture can wait for 300 ms, so Bluetooth gets what is left of that.
+		assert!((bluetooth.target - 0.075).abs() < 1e-9);
+		let after = [None, Some(0.02)].map(|output| end(output, 120).target);
+		assert_eq!(after[0], after[1], "back to normal a minute later");
 	}
 
 	#[test]

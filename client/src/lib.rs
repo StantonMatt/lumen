@@ -145,6 +145,8 @@ pub struct Session {
 /// The worker queues received audio. Only the output device's render thread plays it.
 struct Output {
 	timing: AtomicU64,
+	/// The device's own delay in milliseconds, a very long one until it's known.
+	device: AtomicU64,
 	epoch: Instant,
 	/// Packets the worker received, and those it could not queue.
 	arrived: AtomicU64,
@@ -157,6 +159,7 @@ impl Output {
 		Self {
 			epoch: Instant::now(),
 			timing: AtomicU64::new(0),
+			device: AtomicU64::new(u64::MAX),
 			arrived: AtomicU64::new(0),
 			dropped: AtomicU64::new(0),
 			state: Mutex::new((queued, None)),
@@ -486,6 +489,10 @@ pub unsafe extern "C" fn lumen_send(
 			tx.copies.fetch_add(1, Ordering::Relaxed);
 			true
 		},
+		(13, 0..=1000, 0, 0) => {
+			session.audio.device.store(a as u64, Ordering::Relaxed);
+			true
+		},
 		(8, _, 0 | 1, 0) => tx.decoded.try_send((a as u32, b == 0)).is_ok(),
 		(11, 0..=5, 0..=65535, 0) => tx.apps.send((a as u8, b as u16)).is_ok(),
 		_ => return -1,
@@ -517,6 +524,7 @@ pub unsafe extern "C" fn lumen_audio(session: *mut Session, frames: u32, left: *
 		&& let (packets, Some(playout)) = &mut *state
 	{
 		let elapsed = audio.epoch.elapsed();
+		playout.output = audio.device.load(Ordering::Relaxed) as f64 / 1e3;
 		playout.render(packets.try_iter(), left, right, elapsed.as_secs_f64());
 		if cfg!(any(target_os = "macos", target_os = "android")) {
 			let sample = playout.audible_delay(left, right).map_or(0, |delay| {
