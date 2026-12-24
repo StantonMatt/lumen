@@ -24,3 +24,4 @@ aws-lc-rs = { version = "1", default-features = false }
 
 [dev-dependencies]
 aws-lc-rs = { version = "1", default-features = false }
+tokio = { version = "1.52.3", features = ["test-util"] }

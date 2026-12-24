@@ -1,5 +1,6 @@
 //! One worker and one set of queues per Lumen.h session. The caller owns reconnects.
 use std::{
+	collections::VecDeque,
 	ffi::{CStr, c_char, c_void},
 	io::{self, ErrorKind},
 	net::SocketAddr,
@@ -29,7 +30,7 @@ use tokio::{
 	runtime::Builder,
 	select,
 	sync::{mpsc, watch},
-	time::{sleep, timeout},
+	time::{sleep, sleep_until, timeout},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -709,6 +710,135 @@ async fn paste_count(requests: &mpsc::Sender<tokio::sync::oneshot::Sender<bool>>
 	Some(copies.load(Ordering::Relaxed))
 }
 
+/// One lost packet holds up the input stream for a round trip or more. Repeat the newest records
+/// beside it through a short outage, and through a longer one until the desktop is heard.
+struct Copies {
+	before: u32,
+	recent: VecDeque<(Instant, Bytes)>,
+	due: Option<Instant>,
+	/// The rhythm allows no copy before this.
+	turn: Instant,
+	received: u64,
+	heard: Instant,
+}
+
+impl Copies {
+	const FIRST: Duration = Duration::from_millis(3);
+	const NEXT: Duration = Duration::from_millis(25);
+	/// At most 60 copies a second while input goes on, one to spare. So a key after a rest is still quick.
+	const RHYTHM: Duration = Duration::from_micros(16_667);
+	/// Covers an outage of 0.2 s. Packets that are only held up arrive no later than their copies.
+	const KEEP: Duration = Duration::from_millis(200);
+	const SILENCE: Duration = Duration::from_millis(100);
+
+	fn new(now: Instant) -> Self {
+		Self {
+			before: 0,
+			recent: VecDeque::new(),
+			due: None,
+			turn: now,
+			received: 0,
+			heard: now,
+		}
+	}
+
+	fn forget(&mut self) {
+		if let Some((_, record)) = self.recent.pop_front() {
+			self.before = u32::from_be_bytes(record[..4].try_into().unwrap());
+		}
+	}
+
+	fn add(&mut self, record: Bytes, now: Instant) {
+		if self.recent.is_empty() {
+			self.heard = now;
+		}
+		// Together they must fit in one datagram.
+		if self.recent.len() == 64 {
+			self.forget();
+		}
+		self.recent.push_back((now, record));
+		let first = self.turn.max(now + Self::FIRST);
+		self.due = Some(self.due.map_or(first, |due| due.min(first)));
+	}
+
+	/// Call when due, with the number of packets received so far.
+	fn next(&mut self, received: u64, now: Instant) -> Option<Bytes> {
+		self.turn = now.max(self.turn + Self::RHYTHM);
+		if received != self.received {
+			if now - self.heard >= Self::SILENCE {
+				self.recent.iter_mut().for_each(|(at, _)| *at = now); // None of it may have arrived.
+			}
+			(self.received, self.heard) = (received, now);
+		}
+		let silent = now - self.heard;
+		while silent < Self::SILENCE && self.recent.front().is_some_and(|(at, _)| now - *at >= Self::KEEP) {
+			self.forget();
+		}
+		let long = silent >= 3 * Self::SILENCE;
+		let next = if long { Self::SILENCE } else { Self::NEXT };
+		self.due = (!self.recent.is_empty()).then(|| now + next);
+		self.due?;
+		let mut copy = BytesMut::with_capacity(5 + 14 * self.recent.len());
+		copy.put_u8(media::COPY);
+		copy.put_u32(self.before);
+		for (_, record) in &self.recent {
+			copy.extend_from_slice(record);
+		}
+		Some(copy.freeze())
+	}
+}
+
+/// Send pointer moves. Nothing would correct a lost last one, so repeat it twice, and for as long as
+/// the desktop is silent. A repeat keeps the number of the original, so the host uses only one of them.
+async fn point(
+	moves: &mut watch::Receiver<Bytes>,
+	required: &AtomicU32,
+	received: impl Fn() -> u64,
+	idle: impl Fn() -> bool,
+	send: impl AsyncFn(Bytes) -> bool,
+) {
+	use tokio::time::Instant;
+	let (mut left, mut heard, mut again) = (0u32, 0, Instant::now());
+	loop {
+		let packet = select! {
+			moved = moves.changed() => {
+				if moved.is_err() {
+					break;
+				}
+				(left, again) = (2, Instant::now() + Duration::from_millis(30));
+				moves.borrow_and_update().clone()
+			},
+			_ = sleep_until(again), if left > 0 => {
+				again = Instant::now() + Duration::from_millis(120);
+				let (new, packet) = {
+					let position = moves.borrow();
+					(position.has_changed(), position.clone())
+				};
+				// One that arrives just now goes out by itself and gets repeats of its own.
+				if new {
+					continue;
+				}
+				// A later click or scroll brought its own position.
+				if packet[9..] != required.load(Ordering::Relaxed).to_be_bytes() {
+					left = 0;
+					continue;
+				}
+				// Something waits for the congestion window, perhaps the original itself.
+				if !idle() {
+					continue;
+				}
+				let count = received();
+				left = (left - 1).max(u32::from(count == heard));
+				heard = count;
+				packet
+			},
+		};
+		if !send(packet).await {
+			break;
+		}
+	}
+}
+
 async fn stream(
 	conn: &Connection,
 	commands: &OnceLock<Controls>,
@@ -748,8 +878,12 @@ async fn stream(
 	let (paste, requests) = mpsc::channel(1);
 	#[cfg(all(target_os = "linux", feature = "wayland"))]
 	let copies = &commands.get().unwrap().copies;
+	let received = || conn.stats().udp_rx.datagrams;
+	let room = conn.datagram_send_buffer_space();
+	let idle = || conn.datagram_send_buffer_space() >= room;
 	let keys = async {
 		let mut held = std::collections::HashSet::new();
+		let mut repeats = Copies::new(Instant::now());
 		loop {
 			// Keep the lease alive while a Wayland paste waits for the current selection.
 			#[cfg(not(all(target_os = "linux", feature = "wayland")))]
@@ -769,17 +903,29 @@ async fn stream(
 					return Some(packet);
 				}
 			});
+			let mut pulse = Instant::now() + Duration::from_millis(90);
 			let packet = loop {
 				select! {
 					packet = &mut next => break packet,
-					_ = sleep(Duration::from_millis(90)), if !held.is_empty() => {
-						let pulse = conn.send_datagram_wait(Bytes::from_static(media::HELD));
-						let _ = timeout(Duration::from_millis(10), pulse).await;
+					_ = sleep_until(pulse.into()), if !held.is_empty() => {
+						let beat = conn.send_datagram_wait(Bytes::from_static(media::HELD));
+						let _ = timeout(Duration::from_millis(10), beat).await;
+						pulse = Instant::now() + Duration::from_millis(90);
+					}
+					_ = sleep_until(repeats.due.unwrap_or(pulse).into()), if repeats.due.is_some() => {
+						// Skip a copy while the congestion window holds anything back.
+						let copy = repeats.next(received(), Instant::now());
+						if let Some(copy) = copy.filter(|_| idle()) {
+							let _ = conn.send_datagram(copy);
+						}
 					}
 				}
 			};
 			let Some(packet) = packet else { break };
 			timeout(Duration::from_secs(1), input.write_all(&packet)).await??;
+			if flags & media::INPUT_COPIES != 0 {
+				repeats.add(packet.clone(), Instant::now());
+			}
 			if packet[5] != 0 {
 				let (code, down) = match packet[4] {
 					2 => (u16::from(packet[11]), packet[10] != 0),
@@ -800,14 +946,11 @@ async fn stream(
 		}
 		Ok(())
 	};
-	let pointer = async {
-		while moves.changed().await.is_ok() {
-			let packet = moves.borrow_and_update().clone();
-			if let Ok(Err(_)) = timeout(Duration::from_millis(10), conn.send_datagram_wait(packet)).await {
-				break;
-			}
-		}
-	};
+	let required = &commands.get().unwrap().required;
+	let pointer = point(&mut moves, required, received, idle, async |packet| {
+		let sent = timeout(Duration::from_millis(10), conn.send_datagram_wait(packet)).await;
+		!matches!(sent, Ok(Err(_)))
+	});
 	let sync = async {
 		if flags & 2 != 0 {
 			#[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -1197,6 +1340,178 @@ mod tests {
 		assert_eq!(&keys.try_recv().unwrap()[10..], &[0, u8::from(!NATIVE_CLIPBOARD)]); // Starting sync is not a copy.
 		assert_eq!(send(3, 30, 1, 0), -1);
 		unsafe { lumen_stop(session) };
+	}
+
+	#[test]
+	fn copies_outlast_a_gap_and_stop_once_the_desktop_answers() {
+		let start = Instant::now();
+		let record = |seq: u32| [&seq.to_be_bytes()[..], &[3, 1, 0, 30, 0, 1, 0, 0]].concat();
+		// Play until nothing is due. The desktop is heard until the first time given and again from the second.
+		let play = |copies: &mut Copies, from: u64, silent: std::ops::Range<u64>| {
+			let mut sent = Vec::new();
+			while let Some(due) = copies.due {
+				let ms = (due - start).as_millis() as u64;
+				let received = if silent.contains(&ms) { silent.start } else { ms };
+				sent.extend(copies.next(received, due).map(|copy| (ms - from, copy)));
+			}
+			sent
+		};
+		let mut copies = Copies::new(start);
+		copies.add(record(7).into(), start);
+		let sent = play(&mut copies, 0, 0..0);
+		assert_eq!(
+			sent.iter().map(|c| c.0).collect::<Vec<_>>(),
+			[3, 28, 53, 78, 103, 128, 153, 178]
+		);
+		assert!(
+			sent.iter()
+				.all(|c| c.1[..5] == [media::COPY, 0, 0, 0, 0] && c.1[5..] == record(7))
+		);
+
+		// Nothing arrives from 1000 to 3000 ms. Copies continue, further apart, and go on for a while after that.
+		copies.add(record(9).into(), start + Duration::from_millis(1000));
+		let sent = play(&mut copies, 1000, 1000..3000);
+		let after: Vec<_> = sent.iter().filter(|c| c.0 >= 2000).collect();
+		assert!(sent.len() < 40 && after.len() == 8 && after[0].0 <= 2100 && after[7].0 < 2300);
+		assert!(
+			after
+				.iter()
+				.all(|c| c.1[1..5] == 7u32.to_be_bytes() && c.1[5..] == record(9))
+		);
+
+		// Keep one datagram's worth, always without a hole.
+		let now = start + Duration::from_secs(5);
+		(100..200).for_each(|seq| copies.add(record(seq).into(), now));
+		let copy = copies.next(0, now).unwrap();
+		assert_eq!((copy.len(), &copy[1..5]), (5 + 64 * 12, &135u32.to_be_bytes()[..]));
+		assert!(copy[5..].chunks(12).zip(136..200).all(|(r, seq)| r == record(seq)));
+	}
+
+	#[test]
+	fn a_key_after_a_rest_gets_a_quick_copy_and_constant_scrolling_sixty_a_second() {
+		// Typing, scrolling at 60 and at 120 a second: the longest wait for a first copy, in microseconds.
+		for (step, longest) in [(70_000, 3_000), (16_667, 3_000), (8_333, 17_000)] {
+			let start = Instant::now();
+			let at = |micros: u64| start + Duration::from_micros(micros);
+			let (mut copies, mut waiting, mut sent, mut wait) = (Copies::new(start), VecDeque::new(), 0u64, 0);
+			for n in 0..3_000_000 / step {
+				let now = n * step;
+				while let Some(due) = copies.due.filter(|&due| due <= at(now)) {
+					sent += u64::from(copies.next(sent, due).is_some());
+					let due = (due - start).as_micros() as u64;
+					wait = waiting.drain(..).map(|from| due - from).max().unwrap_or(0).max(wait);
+				}
+				copies.add(vec![0; 12].into(), at(now));
+				waiting.push_back(now);
+			}
+			assert!(sent <= 181 && wait <= longest, "{step}: {sent} copies, {wait} us");
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_resting_pointer_repeats_its_newest_position_and_never_an_older_one() {
+		use std::cell::{Cell, RefCell};
+		// Chance decides between two things due at the same moment. Meet both.
+		for _ in 0..30 {
+			let start = tokio::time::Instant::now();
+			let until = |ms| tokio::time::sleep_until(start + Duration::from_millis(ms));
+			let (hand, mut moves) = watch::channel(Bytes::new());
+			let (required, sent) = (AtomicU32::new(0), RefCell::new(Vec::new()));
+			let (busy, silent, count) = (Cell::new(false), Cell::new(false), Cell::new(1));
+			let at = |n: u8, required: u8| Bytes::from(vec![0x90, 0, 0, 0, n, 0, n, 0, n, 0, 0, 0, required]);
+			let received = || {
+				count.set(count.get() + u64::from(!silent.get()));
+				count.get()
+			};
+			let play = async {
+				hand.send_replace(at(1, 0));
+				until(150).await; // The last repeat of 1 is due as well.
+				hand.send_replace(at(2, 0));
+				until(1000).await;
+				hand.send_replace(at(3, 0));
+				until(1010).await;
+				required.store(4, Ordering::Relaxed); // A click brings its own position.
+				until(2000).await;
+				hand.send_replace(at(5, 4));
+				until(2010).await;
+				busy.set(true); // The first repeat has to wait.
+				until(2100).await;
+				busy.set(false);
+				until(3000).await;
+				silent.set(true); // The link is down for a second.
+				hand.send_replace(at(6, 4));
+				until(4000).await;
+				silent.set(false);
+				until(5000).await;
+			};
+			let send = async |packet| {
+				sent.borrow_mut().push((start.elapsed().as_millis(), packet));
+				true
+			};
+			select! {
+				() = point(&mut moves, &required, received, || !busy.get(), send) => unreachable!(),
+				() = play => {},
+			}
+			let sent = sent.borrow();
+			let times = |packet: Bytes| sent.iter().filter(|s| s.1 == packet).map(|s| s.0).collect::<Vec<_>>();
+			assert!(times(at(1, 0)).starts_with(&[0, 30]));
+			assert_eq!(times(at(2, 0)), [150, 180, 300]);
+			assert_eq!((times(at(3, 0)), times(at(5, 4))), (vec![1000], vec![2000, 2150, 2270]));
+			assert!(times(at(6, 4)).len() >= 10 && times(at(6, 4)).ends_with(&[3990, 4110]));
+			assert!(sent.is_sorted_by_key(|s| s.1[4]));
+		}
+	}
+
+	#[tokio::test]
+	async fn a_held_key_stays_held_while_copies_go_out_and_older_hosts_get_none() {
+		unsafe extern "C" fn event(_: *mut c_void, _: u32, _: u32, _: *const u8, _: usize) -> i32 {
+			0
+		}
+		let ip = "127.0.0.1".parse().unwrap();
+		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
+		for flags in [media::INPUT_LEASE, media::INPUT_LEASE | media::INPUT_COPIES] {
+			let (desktop, conn) = tokio::join!(
+				async { listener.request().await.unwrap().admit().await.unwrap() },
+				lumen_protocol::connect(ip, &viewer, listener.local_addr().unwrap(), &host.certificate)
+			);
+			media::display(&desktop, 1280, 720, flags).await.unwrap();
+			let (conn, commands, (packets, queued)) = (conn.unwrap(), OnceLock::new(), sync_channel(1));
+			let output = Output::new(queued);
+			let sink = Sink {
+				callback: event,
+				context: ptr::null_mut(),
+			};
+			let press = [0, 0, 0, 1, 3, 1, 0, 30, 0, 1, 0, 0];
+			let hold = async {
+				while commands.get().is_none() {
+					sleep(Duration::from_millis(1)).await;
+				}
+				let commands: &Controls = commands.get().unwrap();
+				commands.ordered.send(Bytes::copy_from_slice(&press)).await.unwrap();
+				let (start, mut sign, mut longest, mut copies) = (Instant::now(), Instant::now(), Duration::ZERO, 0);
+				while start.elapsed() < Duration::from_millis(600) {
+					let packet = desktop.read_datagram().await.unwrap();
+					if packet == media::HELD {
+						(longest, sign) = (longest.max(sign.elapsed()), Instant::now());
+					} else if packet[0] == media::COPY {
+						assert!(packet[1..5] == [0; 4] && packet[5..] == press);
+						copies += 1;
+					}
+				}
+				(longest.max(sign.elapsed()), copies)
+			};
+			let (longest, copies) = select! {
+				_ = stream(&conn, &commands, &sink, &output, packets) => panic!("the session ended"),
+				result = hold => result,
+			};
+			// The desktop lets go after 300 ms without a sign of life.
+			assert!(
+				!longest.is_zero() && longest < Duration::from_millis(250),
+				"{longest:?}"
+			);
+			assert_eq!(copies > 0, flags & media::INPUT_COPIES != 0);
+		}
 	}
 
 	#[tokio::test]
