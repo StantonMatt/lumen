@@ -461,10 +461,9 @@ async fn stream(
 			None => ignored.1.is_some_and(|end| end <= Instant::now()),
 		};
 		if steps.is_none() && over && !ignored.0.is_empty() {
-			steps = lending.order(Some(std::mem::take(&mut ignored.0)));
-			if steps.is_none() {
-				refuse();
-			}
+			// Not through the clipboard yet: if the app is slow, the user's own copy can end up in the text.
+			ignored.0.clear();
+			refuse();
 		}
 		tokio::select! {
 			_ = tokio::time::sleep_until(ignored.1.unwrap_or_else(Instant::now).into()), if steps.is_none() && !ignored.0.is_empty() => {},
