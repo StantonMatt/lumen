@@ -12,8 +12,10 @@ mod fec;
 mod known;
 mod tiles;
 
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering, mpsc};
 use std::time::{Duration, Instant};
 
@@ -21,8 +23,9 @@ use ash::vk;
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
 use pixelforge::{DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
+use tokio::sync::watch;
 
-use super::{Native, NativeTelemetry};
+use super::{Native, NativeTelemetry, View};
 use crate::capture::{self, Buffer, Screencast};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
@@ -60,6 +63,8 @@ pub(crate) enum Command {
 	/// A picture held by the frame rate may go now.
 	Due,
 	Pause(bool),
+	/// The part to show has changed.
+	Show,
 	/// End the stream.
 	Stop,
 }
@@ -160,15 +165,15 @@ pub(super) fn run(
 	mut destination: Native,
 	commands_tx: pw::channel::Sender<Command>,
 	commands_rx: pw::channel::Receiver<Command>,
+	wanted: watch::Receiver<Option<[i32; 4]>>,
 	stop: &ShutdownManager<SessionShutdownReason>,
 ) -> Result<(), String> {
 	let max_wire = ctx.configured_bitrate.max(ctx.bitrate);
 	let rate_init = AdaptiveRate::new(max_wire, ctx.bitrate, ctx.fps, Instant::now());
 	let cursor = destination.cursor.clone();
 	// Creating a device takes longer than waking the sound card, so the sound needn't wait then.
-	let capturing = destination.capturing.take().filter(|_| crate::gpu::is_ready());
+	let mut capturing = destination.capturing.take().filter(|_| crate::gpu::is_ready());
 	let telemetry = destination.telemetry.clone();
-	let initial_bitrate = rate_init.encoder_bps();
 	let adaptive = Arc::new(Mutex::new(rate_init));
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
 	let (commands, runtime) = (commands_tx.clone(), destination.runtime.clone());
@@ -180,62 +185,90 @@ pub(super) fn run(
 		})
 		.map_err(|e| format!("Failed to start the send thread: {e}"))?;
 
-	let open = || {
-		let context = crate::gpu::video_context()?;
-		let encoder = StreamEncoder::new(&context, &ctx).inspect_err(|_| crate::gpu::forget())?;
-		Ok::<_, String>((context, encoder))
-	};
-	// The kept device can fail long after its last stream. Try once more with a new one.
-	let (context, mut encoder) = open().or_else(|_| open())?;
-	encoder.set_bitrate(initial_bitrate, false);
 	telemetry.sync_rate(lock_rate(&adaptive).snapshot());
-	telemetry
-		.encoder
-		.store(u64::from(encoder.current_bitrate()), Ordering::Relaxed);
-	let modifiers = encoder.modifiers()?;
-	let screencast = Screencast::start(output, cursor)?;
-	if screencast.size != (ctx.width, ctx.height) {
-		return Err(format!(
-			"{output} is {}x{}, the client asked for {}x{}; lumen cannot scale yet",
-			screencast.size.0, screencast.size.1, ctx.width, ctx.height
-		));
-	}
-
-	let encoding = Encoding {
-		copy: FrameCopy::new(&context, ctx.width, ctx.height)?,
-		hash: None,
-		known: Known::default(),
-		held: None,
-		capturing,
-		capture_pause: Duration::ZERO,
-		dirty: vec![0; ctx.width.div_ceil(32) as usize * ctx.height.div_ceil(32) as usize],
-		imports: HashMap::new(),
-		fps: ctx.fps,
-		size: (ctx.width, ctx.height),
-		encoder,
-		context,
-		frames: frames_tx,
-		in_flight: 0,
-		adaptive,
-		telemetry,
-		stop: stop.clone(),
-		owes_frame: false,
-		paused: false,
-		stale: false,
-		submitted_count: 0,
-		last_invalidation: None,
-		last_capture: None,
-		turns: Turns {
-			interval: Duration::from_millis(960 / u64::from(ctx.fps)),
-			next: Instant::now(),
+	// Each view has its own capture and encoder. The send thread, the pictures' numbers and the rate go on.
+	let next = Rc::new(Cell::new(Some((0, 0))));
+	let mut waiting = (commands_rx, VecDeque::new());
+	let result = loop {
+		let Some((before, in_flight)) = next.take() else {
+			break Ok(());
+		};
+		// Only the newest wish counts, however many came while the last view ended.
+		let part = *wanted.borrow();
+		let screencast = Screencast::start(output, part, cursor.clone())?;
+		let ((x, y), (width, height)) = (screencast.at, screencast.size);
+		let view = View {
+			part,
+			pixels: [x, y, width, height].map(|n| n as u16),
+			before,
+		};
+		if part.is_none() && (width, height) != (ctx.width, ctx.height) {
+			return Err(format!(
+				"{output} is {width}x{height}, the client asked for {}x{}; lumen cannot scale yet",
+				ctx.width, ctx.height
+			));
+		}
+		// The viewer can already move there while the encoder starts.
+		telemetry.view.send_replace(view);
+		let size = VideoStreamContext {
+			width,
+			height,
+			..ctx.clone()
+		};
+		let open = || {
+			let context = crate::gpu::video_context()?;
+			let encoder = StreamEncoder::new(&context, &size).inspect_err(|_| crate::gpu::forget())?;
+			Ok::<_, String>((context, encoder))
+		};
+		// The kept device can fail long after its last stream. Try once more with a new one.
+		let (context, mut encoder) = open().or_else(|_| open())?;
+		encoder.set_bitrate(lock_rate(&adaptive).encoder_bps(), false);
+		telemetry
+			.encoder
+			.store(u64::from(encoder.current_bitrate()), Ordering::Relaxed);
+		let modifiers = encoder.modifiers()?;
+		let encoding = Encoding {
+			copy: FrameCopy::new(&context, width, height)?,
+			hash: None,
+			known: Known::default(),
 			held: None,
-			timer: false,
-		},
-		commands,
-		runtime,
+			capturing: capturing.take(),
+			capture_pause: Duration::ZERO,
+			dirty: vec![0; width.div_ceil(32) as usize * height.div_ceil(32) as usize],
+			imports: HashMap::new(),
+			fps: ctx.fps,
+			size: (width, height),
+			encoder,
+			context,
+			frames: frames_tx.clone(),
+			in_flight,
+			adaptive: adaptive.clone(),
+			telemetry: telemetry.clone(),
+			stop: stop.clone(),
+			owes_frame: false,
+			paused: false,
+			stale: true,
+			view,
+			part: wanted.clone(),
+			next: next.clone(),
+			submitted_count: before,
+			last_invalidation: None,
+			last_capture: None,
+			turns: Turns {
+				interval: Duration::from_millis(960 / u64::from(ctx.fps)),
+				next: Instant::now(),
+				held: None,
+				timer: false,
+			},
+			commands: commands.clone(),
+			runtime: runtime.clone(),
+		};
+		match capture::run(&screencast, ctx.fps, &modifiers, waiting, encoding) {
+			Ok(rest) => waiting = rest,
+			Err(e) => break Err(e),
+		}
 	};
-	let result = capture::run(&screencast, ctx.fps, &modifiers, commands_rx, encoding);
-	drop(screencast);
+	drop(frames_tx);
 	// The encoding is gone, so the send thread ends after the frames it has.
 	let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 	let _ = sender.join();
@@ -276,8 +309,14 @@ struct Encoding {
 	/// next captured frame is that frame, and it isn't held back by the in-flight limit.
 	owes_frame: bool,
 	paused: bool,
-	/// From a pause until the next picture: the last one may show a screen that's gone.
+	/// Until a view's first picture, and from a pause until the next one: there is none before, or it may show a screen
+	/// that's gone.
 	stale: bool,
+	view: View,
+	/// The part to show next.
+	part: watch::Receiver<Option<[i32; 4]>>,
+	/// Set when this view has ended for another: the frames submitted so far, and those still in flight.
+	next: Rc<Cell<Option<(u64, usize)>>>,
 	/// The display order the next submitted frame gets. The send thread numbers the frames it
 	/// sends from 1, so the client's frame index `n` is display order `n - 1`.
 	submitted_count: u64,
@@ -359,9 +398,10 @@ impl Encoding {
 		(self.encoder.current_bitrate() / 8 / self.fps) as usize
 	}
 
-	/// Predict the next picture from the one before `first`.
+	/// Predict the next picture from the one before `first`. When no older one of this view is left, the encoder makes it
+	/// a key frame itself. Each encoder counts from 0.
 	fn without(&mut self, first: u64) {
-		let survives = self.encoder.invalidate_reference_frames(first);
+		let survives = self.encoder.invalidate_reference_frames(first - self.view.before);
 		self.last_invalidation = Some((first, self.submitted_count));
 		self.known.back_to(first, survives);
 	}
@@ -369,7 +409,7 @@ impl Encoding {
 	/// Wait for the hashes of `image`, KWin's or ours, and look its tiles up. If the picture was `sent`,
 	/// it is on its way already.
 	fn look(&mut self, image: vk::Image, kwin: bool, sent: bool, captured_at: Instant) {
-		if sent && self.submitted_count == 1 {
+		if sent && self.submitted_count == self.view.before + 1 {
 			// Only now, because it can take 20 ms.
 			match TileHash::new(&self.context, self.size.0, self.size.1) {
 				Ok(hash) => self.hash.insert(hash).start(image, kwin),
@@ -419,7 +459,7 @@ impl Encoding {
 		let n = self.submitted_count;
 		let mut skip = false;
 		let admitted = self.telemetry.priority.send_if_modified(|p| {
-			skip = n > 0 && p.retired == n as u32;
+			skip = n > self.view.before && p.retired == n as u32;
 			p.admit(n as u32 + 1, optional, at)
 		});
 		if admitted && skip {
@@ -445,9 +485,10 @@ impl Encoding {
 			}
 			return None;
 		}
-		let idle_gap = self
-			.last_capture
-			.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(150));
+		// A new view starts like a picture after a pause.
+		let idle_gap = self.last_capture.map_or(self.view.before > 0, |t| {
+			now.saturating_duration_since(t) >= Duration::from_millis(150)
+		});
 		let (bitrate, burst_bps) = {
 			let rate = self.rate_ready(now);
 			if self.in_flight >= QUEUE_CAPACITY
@@ -508,7 +549,7 @@ impl Encoding {
 	}
 
 	fn repeat(&mut self, captured_at: Instant, arm_refresh: bool, refine: bool, bps: u32) {
-		if !arm_refresh && self.telemetry.priority.send_if_modified(|p| p.defer(captured_at)) {
+		if self.stale || !arm_refresh && self.telemetry.priority.send_if_modified(|p| p.defer(captured_at)) {
 			return;
 		}
 		self.set_bitrate(bps, refine);
@@ -552,7 +593,8 @@ impl capture::Handler for Encoding {
 	}
 
 	fn frame(&mut self, buffer: &Buffer) {
-		if self.paused {
+		// PipeWire finishes its round after the view has ended. The next one counts from the numbers handed over.
+		if self.paused || self.next.get().is_some() {
 			return;
 		}
 		let now = Instant::now();
@@ -625,6 +667,15 @@ impl capture::Handler for Encoding {
 }
 
 impl Encoding {
+	/// Whether this view is still the one to show. If not, it hands over to the next.
+	fn stays(&self) -> bool {
+		let stays = *self.part.borrow() == self.view.part;
+		if !stays {
+			self.next.set(Some((self.submitted_count, self.in_flight)));
+		}
+		stays
+	}
+
 	/// False ends the stream.
 	fn handle(&mut self, command: Command) -> bool {
 		let pending = self.held.is_some();
@@ -639,9 +690,11 @@ impl Encoding {
 				self.held = None; // It shows the screen from before the pause.
 				self.encoder.request_idr();
 				self.known.forget(); // The app may have lost its pictures, and losses aren't reported meanwhile.
-				return true; // KWin sends a whole picture when its stream resumes.
+				// KWin sends a whole picture when its stream resumes, or the next view's stream starts.
+				return paused || self.stays();
 			},
 			_ if self.paused => return true,
+			Command::Show => return self.stays(),
 			Command::Refine(issued) => {
 				if self.in_flight == 0 && !pending && !self.owes_frame {
 					let now = Instant::now();
@@ -665,7 +718,10 @@ impl Encoding {
 				self.owes_frame = true;
 			},
 			Command::Again(id) => {
-				if let Some(first) = drop_from(self.last_invalidation, u64::from(id) - 1) {
+				let thrown = u64::from(id) - 1;
+				if thrown >= self.view.before
+					&& let Some(first) = drop_from(self.last_invalidation, thrown)
+				{
 					self.without(first);
 					self.owes_frame = true;
 				}
@@ -673,6 +729,11 @@ impl Encoding {
 			Command::Invalidate(first, last) => {
 				let first = u64::from(first.max(1)) - 1;
 				let last = u64::from(last.max(1)) - 1;
+				// This view started with a key frame, so earlier losses don't matter any more.
+				if last < self.view.before {
+					return true;
+				}
+				let first = first.max(self.view.before);
 				let now = Instant::now();
 				if covered_by(self.last_invalidation, first, last) {
 					lock_rate(&self.adaptive).note_invalidation(now, true);
@@ -685,13 +746,11 @@ impl Encoding {
 					rate.note_invalidation(now, false);
 				}
 				self.telemetry.invalidations.fetch_add(1, Ordering::Relaxed);
-				// When no reference from before the loss is left, the encoder makes the next frame
-				// a key frame itself.
 				self.without(first);
 				self.owes_frame = true;
 			},
 		}
-		if self.owes_frame && !self.stale && !pending && self.submitted_count > 0 && self.in_flight < QUEUE_CAPACITY {
+		if self.owes_frame && !pending && self.in_flight < QUEUE_CAPACITY {
 			let now = Instant::now();
 			let cap = self.last_capture;
 			let (normal, rfi) = {

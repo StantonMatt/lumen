@@ -1,12 +1,15 @@
 package org.lumen
 
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.MotionEvent.*
+import android.view.SurfaceControl
 import android.view.SurfaceView
 import android.view.View
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlin.math.roundToInt
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -19,7 +22,7 @@ class StreamTest {
     private var touched = false
     private var downTime = 0L
 
-    private fun start(land: Boolean = false, paste: (String) -> Boolean = { false }) {
+    private fun start(land: Boolean = false, width: Int = 2560, height: Int = 1440, paste: (String) -> Boolean = { false }) {
         val context = runner.targetContext.createConfigurationContext(Configuration().apply {
             orientation = if (land) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
         })
@@ -28,7 +31,7 @@ class StreamTest {
             if (k == 2 && c == 257) leftDown.add(android.os.SystemClock.uptimeMillis())
             commands += listOf(k,a,b,c)
         },{ touched = true },{ fail() },{ fail() },{ fail() },paste)
-        stream.size(2560,1440)
+        stream.size(width,height)
         val d = context.resources.displayMetrics.density
         val w = ((if (land) 860 else 412)*d).toInt()
         val h = ((if (land) 412 else 860)*d).toInt()
@@ -140,6 +143,45 @@ class StreamTest {
         stream.close()
         assertEquals(listOf(3,29,1,0),commands.first())
         assertEquals(5,kinds.last())
+    }
+    @Test fun aWindowThatFillsThePhone() {
+        val part = Rect(2020,574,2560,1440)
+        runner.runOnMainSync {
+            start(); stream.live()
+            touch(ACTION_DOWN,0,100); touch(ACTION_MOVE,420,140)
+            commands.clear()
+            stream.show(part)
+            touch(ACTION_MOVE,440,200); touch(ACTION_UP,460,200); tap(100)
+            assertEquals(listOf(5),kinds) // The button is let go, and nothing more until the window is on screen.
+            stream.cover(part,SurfaceControl.Transaction())
+        }
+        for (i in 0..100) { if (kinds.size > 1) break; android.os.SystemClock.sleep(20); runner.runOnMainSync { tap(100) } }
+        runner.runOnMainSync {
+            // From the middle of the monitor the pointer went to the window's left edge. Positions count from its corner.
+            assertEquals(listOf(2,0,((720-574)*65535f/865).roundToInt(),257),commands[1])
+            assertTrue(stream.back())
+            assertEquals(listOf(12,0,0,0),commands.last())
+            // Two fingers from one distance to the next, in dp. However far they close, a pinch that unzooms the window doesn't leave it.
+            fun pinch(vararg gaps: Int) {
+                touch(ACTION_DOWN,0,100); touch(ACTION_POINTER_DOWN,20,100,second=100+gaps[0])
+                for (gap in gaps) touch(ACTION_MOVE,40,100,second=100+gap)
+                touch(ACTION_POINTER_UP,60,100,second=100+gaps.last()); touch(ACTION_UP,70,100)
+            }
+            commands.clear()
+            pinch(100,200); pinch(200,80,60)
+            assertTrue(commands.isEmpty())
+            pinch(100,60)
+            assertEquals(listOf(listOf(12,0,0,0)),commands)
+        }
+    }
+    @Test fun aPartOnePixelHighDoesNoHarm() {
+        runner.runOnMainSync { start(width=5120,height=2880); stream.live() }
+        val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
+        for ((part, visible) in listOf(Rect(0,2879,5120,2880) to 1,Rect(0,0,5120,2880) to picture.height)) {
+            runner.runOnMainSync { stream.show(part) }
+            android.os.SystemClock.sleep(600) // The zoom.
+            assertEquals(visible,picture.clipBounds.height())
+        }
     }
     @Test fun virtualKeysPreserveLinuxModifierGaps() = runner.runOnMainSync {
         start(); stream.live()

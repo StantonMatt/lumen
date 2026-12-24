@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
+use tokio::sync::watch;
 
 use crate::session::manager::SessionShutdownReason;
 
@@ -47,7 +48,7 @@ pub struct VideoStreamContext {
 
 /// Sends the running video pipeline what the client reports.
 #[derive(Clone)]
-pub(crate) struct VideoStreamHandle(pw::channel::Sender<Command>);
+pub(crate) struct VideoStreamHandle(pw::channel::Sender<Command>, watch::Sender<Option<[i32; 4]>>);
 
 impl VideoStreamHandle {
 	/// Request reference frame invalidation for the inclusive client frame-index
@@ -69,16 +70,34 @@ impl VideoStreamHandle {
 		let _ = self.0.send(Command::Pause(paused));
 	}
 
+	/// Show a part of the output from now on, or all of it, starting with a keyframe of that size.
+	pub fn show(&self, part: Option<[i32; 4]>) {
+		self.1.send_replace(part);
+		let _ = self.0.send(Command::Show);
+	}
+
 	/// End the stream.
 	pub fn stop(&self) {
 		let _ = self.0.send(Command::Stop);
 	}
 }
 
+/// What the pictures show: a part of the output, or all of it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct View {
+	/// x, y, width and height on the output.
+	pub part: Option<[i32; 4]>,
+	/// The same in pixels.
+	pub pixels: [u16; 4],
+	/// The number of the last picture before this view.
+	pub before: u64,
+}
+
 /// Session-local counters shared by the capture, sender and logging tasks.
 #[derive(Default)]
 pub(crate) struct NativeTelemetry {
-	priority: tokio::sync::watch::Sender<Priority>,
+	priority: watch::Sender<Priority>,
+	pub view: watch::Sender<View>,
 	pub captured: AtomicU64,
 	pub coalesced: AtomicU64,
 	/// Buffers of KWin that never arrived, indexed by `capture::Missed`.
@@ -240,7 +259,8 @@ pub(crate) fn start(
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Result<VideoStreamHandle, ()> {
 	let (commands_tx, commands_rx) = pw::channel::channel();
-	let handle = VideoStreamHandle(commands_tx.clone());
+	let (part, wanted) = watch::channel(None);
+	let handle = VideoStreamHandle(commands_tx.clone(), part);
 	let delay = stop
 		.delay_shutdown_token()
 		.map_err(|e| tracing::warn!("The session is stopping: {e:?}"))?;
@@ -248,7 +268,7 @@ pub(crate) fn start(
 		.name("video-capture".to_string())
 		.spawn(move || {
 			let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::VideoStopped);
-			if let Err(e) = pipeline::run(&output, context, destination, commands_tx, commands_rx, &stop) {
+			if let Err(e) = pipeline::run(&output, context, destination, commands_tx, commands_rx, wanted, &stop) {
 				tracing::error!("Video stream failed: {e}");
 			}
 			drop(delay);
