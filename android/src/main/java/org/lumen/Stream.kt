@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.*
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.shapes.PathShape
 import android.hardware.HardwareBuffer
@@ -69,6 +71,9 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private var ox = 0f
     private var oy = 0f
     private var keys = false
+    private var own = true
+    /** Whether a keyboard on screen is for this window. It can be for one in front of it, and for a moment after that one has closed. */
+    val typing get() = keys || own
 
     private fun label(title: String, sp: Float = 14f) = TextView(context).apply {
         text = title; gravity = Gravity.CENTER; textSize = sp; setTextColor(0xffd9e3f2.toInt())
@@ -92,16 +97,17 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         quality.visibility = if (milliseconds == null) INVISIBLE else VISIBLE
         quality.text = milliseconds?.let { " $it ms" } ?: ""
     }
-    private val tools = LinearLayout(context)
+    val tools = LinearLayout(context)
     private val row = LinearLayout(context).apply { setBackgroundColor(0xff161e28.toInt()) }
     private val mods = mutableSetOf<Int>()
     private val ime = WindowInsets.Type.ime()
     private val hide = Runnable {
-        if (land && !keys && !tools.hasFocus() && !context.getSystemService(AccessibilityManager::class.java)!!.isTouchExplorationEnabled)
+        if (land && focused && !keys && !tools.hasFocus() && !context.getSystemService(AccessibilityManager::class.java)!!.isTouchExplorationEnabled)
             tools.visibility = GONE
     }
     private fun idle() { removeCallbacks(hide); if (!closed && land) postDelayed(hide, 3500) }
     private fun tool(name: String, path: String, action: () -> Unit) = label(name, 13f).apply {
+        includeFontPadding = false
         contentDescription = name
         isFocusable = true
         if (name == "Disconnect") setTextColor(0xffffafaa.toInt())
@@ -109,6 +115,19 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         compoundDrawablePadding = dp(6)
         setOnClickListener { input(); release(); action(); idle() }
         tools.addView(this, LinearLayout.LayoutParams(-1,-1,1f))
+    }
+    /** The desktop can list its windows. Older ones can't, and then there is no such tool. */
+    fun offer(open: () -> Unit) {
+        if (tools.childCount > 4) return
+        val path = "M4 3.5H15.3Q17.5 3.5 17.5 5.7V13.8Q17.5 16 15.3 16H4.2Q2 16 2 13.8V5.7Q2 3.5 4.2 3.5M2 7.5H17.5M6.5 19Q6.5 20.5 8.2 20.5H19.8Q22 20.5 22 18V9.8Q22 8.1 20.5 8.1"
+        tool("Open apps",path) { windowInsetsController?.hide(ime); open() }.apply {
+            tools.removeView(this); tools.addView(this,2)
+            setTextColor(0xff9ac4ff.toInt()); typeface = Typeface.create(Typeface.DEFAULT,600,false)
+            val tile = GradientDrawable().apply { setColor(0xff1e3d63.toInt()); cornerRadius = dp(13).toFloat() }
+            setCompoundDrawablesWithIntrinsicBounds(null,LayerDrawable(arrayOf(tile,icon(context,path,currentTextColor))).apply {
+                setLayerInset(0,-dp(13),-dp(6),-dp(13),-dp(6))
+            },null,null)
+        }
     }
     private val keyboard = tool("Keyboard","M3 5H21Q23 5 23 7V17Q23 19 21 19H3Q1 19 1 17V7Q1 5 3 5M6 9h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M6 12h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M8 15h8") {
         if (keys) back() else { this@Stream.requestFocus(); windowInsetsController?.show(ime) }
@@ -178,7 +197,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         layout(l,t,l+w,t+h)
     }
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        val open = rootWindowInsets?.isVisible(ime) == true
+        val open = rootWindowInsets?.isVisible(ime) == true && typing
         val restoring = keys && !open
         val center = changed || keys != open
         if (center) {
@@ -206,13 +225,16 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         mark.place(dp(18),dp(17),dp(40),if (land) 0 else dp(30)); state.place(dp(69),dp(37),dp(120),if (land) 0 else dp(19))
         quality.place(width-dp(90),0,dp(74),head)
         tools.orientation = if (land) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        for (i in 0..3) (tools.getChildAt(i) as TextView).apply {
+        val count = if (land && keys) 4 else tools.childCount
+        if (tools.childCount > 4) tools.getChildAt(2).visibility = if (count == 4) GONE else VISIBLE // No room beside the keyboard.
+        for (i in 0 until tools.childCount) (tools.getChildAt(i) as TextView).apply {
             (layoutParams as LinearLayout.LayoutParams).apply { width = if (land) -1 else 0; height = if (land) 0 else -1 }
             val title = if (land && area < dp(260)) "" else contentDescription
             textSize = if (land) 12f else 13f
+            if (!land && textSize > 72.5f/count*unitPx) setTextSize(TypedValue.COMPLEX_UNIT_DIP,72.5f/count) // So that the names fit side by side.
             if (text != title) text = title
             val content = dp(24) + if (title.isNullOrEmpty()) 0 else compoundDrawablePadding + lineHeight
-            val inset = max(0, ((if (land) area / 4 else bar) - content) / 2)
+            val inset = max(0, ((if (land) area / count else bar) - content) / 2)
             setPadding(0,inset,0,inset)
         }
         tools.place(if (land) width-side else 0,head+if (land) 0 else area,if (land) side else width,if (land) area else bar)
@@ -469,7 +491,16 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     override fun onWindowFocusChanged(focus: Boolean) {
         super.onWindowFocusChanged(focus)
         focused = focus
-        if (!focus) release()
+        if (!focus) own = windowVisibility != VISIBLE else if (rootWindowInsets?.isVisible(ime) != true) own = true
+        if (focus) idle() else release()
+    }
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        if (focused && !insets.isVisible(ime)) own = true
+        return super.onApplyWindowInsets(insets)
+    }
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) own = true // The other window closes with the app.
     }
     private val pointerVisible get() = zoom == 1f ||
         frame.contains(floor(ox+rx*scale).toInt(),floor(oy+ry*scale).toInt())
