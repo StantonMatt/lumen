@@ -132,6 +132,34 @@ impl Stats {
 	}
 }
 
+/// What the desktop's players are told about the way to the viewer's ear, in ms. Every change makes a film
+/// adjust for some seconds, so small and short ones don't count.
+#[derive(Default)]
+pub struct Later {
+	told: u32,
+	device: Option<u32>,
+	off: u32,
+}
+
+impl Later {
+	/// Call once a second with the sound's delay in here and that of the output.
+	pub fn next(&mut self, sound: u32, device: u32) -> u32 {
+		// A picture takes about 20 ms from here to the screen.
+		let delay = (sound + device).saturating_sub(20);
+		let late = delay as i32 - self.told as i32;
+		self.off = if (-45..=55).contains(&late) { 0 } else { self.off + 1 };
+		if self.off == 5 || self.device.is_none_or(|known| known.abs_diff(device) > 45) {
+			// People notice early sound sooner than late sound.
+			*self = Self {
+				told: delay.saturating_sub(10),
+				device: Some(device),
+				off: 0,
+			};
+		}
+		self.told
+	}
+}
+
 pub struct Playout {
 	last_original: Option<(f64, f64)>,
 	decoder: opus::Decoder,
@@ -156,7 +184,7 @@ pub struct Playout {
 	/// time for Opus in-band FEC.
 	copy_distance: u16,
 	jitter: Jitter,
-	/// The output's own delay in seconds. Pauses don't count until it's known.
+	/// The output's own delay in seconds, as far as the picture waits for it here. Pauses don't count until it's known.
 	pub output: f64,
 	pub stats: Stats,
 }
@@ -440,7 +468,7 @@ struct Jitter {
 	samples: f64,
 	/// When the last stalled packet arrived.
 	stall: f64,
-	/// The longest pause of the connection in these 20 s and in those before, and when these began.
+	/// The longest pause of the connection in this minute and in the one before, and when this one began.
 	pauses: [f64; 2],
 	since: f64,
 }
@@ -466,7 +494,7 @@ impl Jitter {
 		// released with them, or the delay would hold up to 100 ms for 14 s.
 		let late = transit - self.base;
 		let bin = (late * 1000.0) as usize;
-		if at - self.since > 20.0 {
+		if at - self.since > 60.0 {
 			(self.pauses, self.since) = ([0.0, self.pauses[0]], at);
 		}
 		if bin >= self.histogram.len() {
@@ -500,13 +528,12 @@ impl Jitter {
 mod tests {
 	use super::*;
 
-	/// A steady two-tone signal as host packets (Opus Audio with in-band FEC), with copies if asked.
+	/// A steady two-tone signal as host packets, with copies if asked.
 	fn packets(start: u16, count: usize, copies: bool) -> Vec<(u16, Vec<u8>)> {
-		let mut encoder = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio).unwrap();
+		let mut encoder = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::LowDelay).unwrap();
 		encoder.set_vbr(false).unwrap();
 		encoder.set_bitrate(opus::Bitrate::Bits(96_000)).unwrap();
-		encoder.set_inband_fec(true).unwrap();
-		encoder.set_packet_loss_perc(3).unwrap();
+		encoder.set_packet_loss_perc(20).unwrap();
 		let mut sent: Vec<Vec<u8>> = Vec::new();
 		(0..count)
 			.map(|n| {
@@ -571,6 +598,17 @@ mod tests {
 			s.resyncs,
 			s.errors,
 		]
+	}
+
+	#[test]
+	fn players_are_told_only_about_lasting_changes_of_the_delay() {
+		let mut later = Later::default();
+		let mut told = |seconds: usize, sound, device| (0..seconds).map(|_| later.next(sound, device)).last().unwrap();
+		assert_eq!(told(1, 130, 1), 101); // At once, and then nothing up to 45 ms early or 55 late.
+		assert_eq!((told(60, 175, 1), told(60, 76, 1)), (101, 101));
+		assert_eq!((told(4, 185, 1), told(1, 130, 1), told(4, 185, 1)), (101, 101, 101)); // Too short.
+		assert_eq!((told(1, 185, 1), told(60, 190, 1)), (156, 156));
+		assert_eq!(told(1, 190, 183), 343); // Headphones on.
 	}
 
 	#[test]
@@ -656,7 +694,7 @@ mod tests {
 		let (playout, _) = run(&packets(0, 3000, true), RATE, |n| (!lost.contains(&n)).then_some(0.02));
 		let s = &playout.stats;
 		assert_eq!(counts(s), [4, 1, 0, 0, 0, 0, 0, 0], "{}", s.summary());
-		// Without copies every loss is concealed, by in-band FEC when the next packet is buffered. That
+		// Without copies every loss is concealed, with the help of the next packet if it's buffered. That
 		// is kept in time, so only the pair finds nothing buffered.
 		let (plain, _) = run(&packets(0, 3000, false), RATE, |n| (!lost.contains(&n)).then_some(0.02));
 		let p = &plain.stats;
@@ -685,7 +723,7 @@ mod tests {
 	#[test]
 	fn pauses_of_the_connection_are_bridged_while_the_picture_can_wait() {
 		let packet = packets(0, 1, false).remove(0).1;
-		let packets: Vec<_> = (0..12_000).map(|n| (n as u16, packet.clone())).collect();
+		let packets: Vec<_> = (0..13_000).map(|n| (n as u16, packet.clone())).collect();
 		let run = |output: Option<f64>, seconds: usize, delay: fn(usize) -> f64| {
 			let mut playout = Playout::new().unwrap();
 			playout.output = output.unwrap_or(playout.output);
@@ -721,8 +759,8 @@ mod tests {
 		assert!(unknown.target < 0.02 && fast.target > 0.16 && fast.target <= MAX_PAUSE);
 		// The picture can wait for 300 ms, so Bluetooth gets what is left of that.
 		assert!((bluetooth.target - 0.075).abs() < 1e-9);
-		let after = [None, Some(0.02)].map(|output| end(output, 120).target);
-		assert_eq!(after[0], after[1], "back to normal a minute later");
+		let after = [None, Some(0.02)].map(|output| end(output, 130).target);
+		assert_eq!(after[0], after[1], "back to normal some time later");
 	}
 
 	#[test]
