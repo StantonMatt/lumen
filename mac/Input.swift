@@ -14,7 +14,8 @@ private let evdev: [Int32] = [
 
 final class Input {
     typealias Sender = (UInt32, Int32, Int32, Int32) -> Void
-    private let send: Sender
+    private let sender: Sender
+    private var waiting = [(UInt32, Int32, Int32, Int32)]()
     private var modifiers = Set<Int32>()
     private var held = Set<Int32>()
     private var buttons = Set<Int32>()
@@ -28,11 +29,46 @@ final class Input {
     var paused = false { didSet { if paused { release() } } }
     /// After a click in that list, for the time of a double click.
     var noClicksUntil = 0.0
+    private let phone: Bool
 
-    init(suppressing flags: NSEvent.ModifierFlags = [], _ send: @escaping Sender) {
+    init(suppressing flags: NSEvent.ModifierFlags = [], phone: Bool = false, _ send: @escaping Sender) {
         suppressed = flags
-        self.send = send
+        self.phone = phone
+        sender = send
     }
+
+    private func send(_ kind: UInt32, _ a: Int32, _ b: Int32, _ c: Int32) {
+        if waiting.isEmpty { return sender(kind, a, b, c) }
+        if kind == 1, waiting.last?.0 == 1 { waiting.removeLast() } // Only the newest place of the mouse counts.
+        waiting.append((kind, a, b, c))
+    }
+
+    /// A long text goes out in small parts, or it would fill the library's queue and the phone's. What follows waits behind it.
+    private func flow() {
+        let part = waiting.prefix(8)
+        waiting.removeFirst(part.count)
+        for (kind, a, b, c) in part { sender(kind, a, b, c) }
+        if !waiting.isEmpty { DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.flow() } }
+    }
+
+    /// A phone takes characters, so that no keyboard layout has to match. Its own keys are KEYS in android Control.kt.
+    /// While an accent or a word is being composed, AppKit gets those as well.
+    func writes(_ code: UInt16, _ flags: NSEvent.ModifierFlags, composing: Bool = false) -> Bool {
+        guard phone, code < evdev.count, flags.isDisjoint(with: [.command, .control]) else { return false }
+        return composing || ![1, 14, 15, 28, 96, 111].contains(evdev[Int(code)]) && !(102...109).contains(evdev[Int(code)])
+    }
+
+    func type(_ text: String) {
+        let idle = waiting.isEmpty
+        // AppKit gives arrows and function keys private characters from F700 on.
+        for c in text.unicodeScalars.map(\.value) where c >= 32 && c != 127 && !(0xf700...0xf8ff).contains(c) {
+            waiting.append((3, Int32(c & 0xffff), 0, Int32(2 + (c >> 16))))
+        }
+        if idle { flow() }
+    }
+
+    /// The phone's own Back, Home and Apps.
+    func tap(_ key: Int32) { for down: Int32 in [1, 0] { send(3, key, down, 0) } }
 
     private func active(_ flags: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
         suppressed.formIntersection(flags)

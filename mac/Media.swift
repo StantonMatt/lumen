@@ -63,7 +63,8 @@ final class Decoder {
             guard sets.count == 3 else { return false }
             let description = try CMVideoFormatDescription(hevcParameterSets: (32...34).map { sets[$0]! })
             let size = description.dimensions
-            guard size.width == dimensions >> 16, size.height == dimensions & 0xffff else { return false }
+            // A phone may be turned while it's streamed.
+            guard [size.width, size.height].sorted() == [Int32(dimensions >> 16), Int32(dimensions & 0xffff)].sorted() else { return false }
             format = description
             let spec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true]
             let attrs: [CFString: Any] = [kCVPixelBufferMetalCompatibilityKey: true,
@@ -156,6 +157,7 @@ struct VideoFrame {
     let buffer: CVPixelBuffer
     let receivedAt: Double
     let stats: OSAllocatedUnfairLock<VideoStats>
+    var size: NSSize { NSSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)) }
 }
 
 func fitted(_ size: CGSize, in bounds: CGRect) -> CGRect {
@@ -309,6 +311,7 @@ final class Screen: NSView {
     // The last picture drawn, and when.
     private var last: VideoFrame?, drawn = 0.0
     private static let rest = 0.7
+    private var composing = ""
 
     @discardableResult
     func resetWatching() -> VideoFrame? {
@@ -388,6 +391,31 @@ final class Screen: NSView {
     }
 
     override var acceptsFirstResponder: Bool { true }
+
+    /// A desktop gets keys, as ever. Only for a phone does AppKit look for text here.
+    var writes = false
+    override var inputContext: NSTextInputContext? { writes ? super.inputContext : nil }
+    private var pressed: NSEvent?
+
+    /// For a phone AppKit turns keys into characters, with dead keys and input methods.
+    func press(_ event: NSEvent, compose: ((NSEvent) -> Void)? = nil) -> Bool {
+        guard let input else { return false }
+        if event.type == .keyDown, input.writes(event.keyCode, event.modifierFlags, composing: hasMarkedText()) {
+            pressed = event
+            if let compose { compose(event) } else { interpretKeyEvents([event]) }
+            pressed = nil
+            return true
+        }
+        return input.key(event.type, event.keyCode, event.modifierFlags,
+                         repeatKey: event.type == .keyDown && event.isARepeat)
+    }
+
+    /// A key AppKit has no use for, such as Return after an accent, is the phone's.
+    override func doCommand(by selector: Selector) {
+        guard let event = pressed else { return }
+        pressed = nil
+        _ = input?.key(.keyDown, event.keyCode, event.modifierFlags, repeatKey: event.isARepeat)
+    }
 
     private func pointer(_ event: NSEvent) {
         guard let input, window?.isKeyWindow == true, NSApp.isActive else { return }
@@ -501,6 +529,26 @@ final class Screen: NSView {
         }
         command.commit()
         return true
+    }
+}
+
+/// AppKit composes the characters for a phone here, dead keys included.
+extension Screen: NSTextInputClient {
+    private func plain(_ text: Any) -> String { (text as? NSAttributedString)?.string ?? text as? String ?? "" }
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        composing = ""
+        input?.type(plain(string))
+    }
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) { composing = plain(string) }
+    func unmarkText() { composing = "" }
+    func hasMarkedText() -> Bool { !composing.isEmpty }
+    func markedRange() -> NSRange { NSRange(location: composing.isEmpty ? NSNotFound : 0, length: composing.utf16.count) }
+    func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? { nil }
+    func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        window?.convertToScreen(convert(bounds, to: nil)) ?? .zero
     }
 }
 

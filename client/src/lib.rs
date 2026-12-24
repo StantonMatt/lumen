@@ -610,27 +610,38 @@ async fn destination<'a>(net: &'a Network, address: &str, saved: bool) -> Option
 
 #[cfg(not(target_os = "android"))]
 async fn discover(net: Network, sink: &Sink) -> Result<(), u32> {
+	let hosts = net.peers.into_iter().filter(Device::can_host);
+	let (phones, computers): (Vec<_>, Vec<_>) = hosts.partition(|d| d.os == "android");
+	let probe = |device: Device| async move {
+		let answer = pair::probe(device.local, (device.ip, PORT).into()).await;
+		answer.ok().map(|_| device)
+	};
+	let report = |found: &mut Vec<Device>, more: u32| {
+		found.sort_by_key(|d| (d.name.clone(), d.ip.is_ipv6()));
+		found.dedup_by(|a, b| a.id == b.id);
+		let row = |d: &Device| d.token() + if d.os == "android" { "/phone" } else { "" };
+		let tokens = found.iter().map(row).collect::<Vec<_>>().join("\n");
+		sink.emit(10, more, tokens.as_bytes());
+	};
+	// A phone is often asleep and answers late or never. It must not hold up the computers.
+	let mut late: tokio::task::JoinSet<_> = phones.into_iter().map(probe).collect();
 	let mut found = Vec::new();
-	let mut peers = net.peers.into_iter().filter(Device::can_host);
+	let mut peers = computers.into_iter();
 	let mut probes = tokio::task::JoinSet::new();
 	loop {
 		for device in peers.by_ref().take(8 - probes.len()) {
-			probes.spawn(async move {
-				pair::probe(device.local, (device.ip, PORT).into())
-					.await
-					.ok()
-					.map(|_| device)
-			});
+			probes.spawn(probe(device));
 		}
 		let Some(result) = probes.join_next().await else { break };
-		if let Ok(Some(device)) = result {
-			found.push(device);
-		}
+		found.extend(result.ok().flatten());
 	}
-	found.sort_by_key(|d| (d.name.clone(), d.ip.is_ipv6()));
-	found.dedup_by(|a, b| a.id == b.id);
-	let tokens = found.iter().map(Device::token).collect::<Vec<_>>().join("\n");
-	sink.emit(10, 0, tokens.as_bytes());
+	if !late.is_empty() {
+		report(&mut found, 1);
+	}
+	while let Some(result) = late.join_next().await {
+		found.extend(result.ok().flatten());
+	}
+	report(&mut found, 0);
 	Ok(())
 }
 
@@ -677,7 +688,7 @@ async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u3
 		Ok(())
 	};
 	verify().await.map_err(|_: io::Error| NO_TAILNET)?;
-	pair_device(tcp, device.os == "macOS", sink, verify).await
+	pair_device(tcp, device.os != "linux", sink, verify).await
 }
 
 // Event 16 reads only this request's local decision. The protocol still

@@ -26,6 +26,11 @@ public:
 private:
     bool open(AVPixelFormat format);
     std::shared_ptr<AVFrame> receive();
+    // A phone may be turned while it's streamed.
+    bool expects(int width, int height) const
+    {
+        return dimensions == QSize(width, height) || dimensions == QSize(height, width);
+    }
 
     QSize dimensions;
     AVCodecContext *context = nullptr;

@@ -6,13 +6,14 @@
 // Events 1 awaiting approval (seq 1 if replacing, 32-byte TLS exporter for
 // SSH stdin only, empty for a local-only host, or six ASCII digits for manual comparison), 2 paired credentials (binary,
 // save in Keychain then connect), 3 admitted (seq = width << 16 | height,
-// one byte of display flags: bit 0 audio, bit 1 clipboard),
+// one byte of display flags: bit 0 audio, bit 1 clipboard, bit 4 a phone accepts input),
 // 4 HEVC Annex B access unit (seq = frame number), 5 unused (audio is
 // pulled with lumen_audio), 6 clipboard UTF-8, 7 disconnected/error (seq = reason below),
 // 8 unavailable feature (seq 1 audio, 2 clipboard), 9 cursor (four BE u16s
 // width, height, hotspot x, hotspot y followed by premultiplied RGBA8,
-// empty restores arrow), 10 discovery snapshot (UTF-8 name/id/ip tokens
-// separated by newlines, empty if none), 11 stage approved credentials (binary),
+// empty restores arrow), 10 discovery snapshot (UTF-8 name/id/ip tokens, a phone's
+// followed by /phone, separated by newlines, empty if none. seq 1: phones may still
+// follow, and another snapshot comes), 11 stage approved credentials (binary),
 // 12 status from lumen_check (seq 0 free or a reason below, optional resolved
 // name/id/ip token for legacy records), 13 path quality
 // when sampled (seq = round trip ms << 16 | desktop-to-Mac loss per mille).
@@ -47,7 +48,7 @@ void *lumen_check(const char *address, const uint8_t *credentials, size_t length
 void *lumen_offer(const char *address, const uint8_t *credentials, size_t length, LumenEvent event, void *context);
 // kind 1 pointer (a,b = normalized x,y 0..65535), 2 button (a,b = x,y,
 // c = 1 left, 2 middle, 3 right; OR 0x100 for pressed), 3 key (a = evdev,
-// b = pressed; c = 1 with a = 58 sets Caps Lock to b), 4 scroll (a vertical, b horizontal, signed 120/detent,
+// b = pressed; c = 1 with a = 58 sets Caps Lock to b; c >= 2 types the character (c - 2) << 16 | a on a phone), 4 scroll (a vertical, b horizontal, signed 120/detent,
 // positive up/right, c = (int32_t)((uint32_t)x << 16 | (uint32_t)y)), 5 release all, 6 shortcut (a evdev C/X/V/A/Z, b = shift),
 // 7 clipboard (UTF-8 data up to 64 KiB), 8 decoded (a = frame number,
 // b 0 success or 1 decoder error). Wayland builds use kind 9 to begin native

@@ -7,7 +7,29 @@
 #include <linux/input-event-codes.h>
 #include <utility>
 
-Input::Input(std::function<void(int, int, int, int)> send) : send(std::move(send)) {}
+Input::Input(std::function<void(int, int, int, int)> sink, bool phone) : sink(std::move(sink)), phone(phone)
+{
+    pace.setSingleShot(true);
+    pace.callOnTimeout([this] { flow(); });
+}
+
+void Input::send(int kind, int a, int b, int c)
+{
+    if (waiting.empty()) return sink(kind, a, b, c);
+    if (kind == 1 && waiting.back()[0] == 1) waiting.pop_back(); // Only the newest place of the mouse counts.
+    waiting.push_back({kind, a, b, c});
+}
+
+// A long text goes out in small parts, or it would fill the library's queue and the phone's. What follows waits behind it.
+void Input::flow()
+{
+    for (int i = 0; i < 8 && !waiting.empty(); ++i) {
+        auto [kind, a, b, c] = waiting.front();
+        waiting.pop_front();
+        sink(kind, a, b, c);
+    }
+    if (!waiting.empty()) pace.start(30);
+}
 
 void Input::release()
 {
@@ -40,10 +62,44 @@ static bool supported(int code)
         || (code >= 121 && code <= 127) || (code >= 183 && code <= 190);
 }
 
+// A phone takes characters, so that no keyboard layout has to match.
+bool Input::type(const QString &text)
+{
+    const auto before = waiting.size();
+    for (uint c : text.toUcs4())
+        if (c >= 32 && c != 127) waiting.push_back({3, int(c & 0xffff), 0, int(2 + (c >> 16))});
+    const bool typed = waiting.size() > before;
+    if (!before) flow();
+    return typed;
+}
+
+// The phone's own Back, Home and Apps.
+void Input::tap(int code)
+{
+    for (int down : {1, 0}) send(3, code, down, 0);
+}
+
+// The keys a phone knows. Match KEYS and MODIFIERS in android Control.kt.
+static bool phoneKey(int code)
+{
+    static const std::set<int> known{KEY_ESC, KEY_BACKSPACE, KEY_TAB, KEY_ENTER, KEY_KPENTER, KEY_DELETE,
+        KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTCTRL, KEY_RIGHTCTRL};
+    return known.contains(code) || (code >= KEY_HOME && code <= KEY_PAGEDOWN);
+}
+
 bool Input::key(QKeyEvent *event)
 {
     // Qt Wayland passes XKB keycodes (evdev + 8), independent of the active layout.
     const int code = int(event->nativeScanCode() - 8);
+    if (phone && event->type() == QEvent::KeyPress && !phoneKey(code)) {
+        const auto mods = event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+        if (!mods) return type(event->text());
+        for (auto [key, edit] : {std::pair(Qt::Key_A, KEY_A), {Qt::Key_C, KEY_C}, {Qt::Key_V, KEY_V},
+                                 {Qt::Key_X, KEY_X}, {Qt::Key_Z, KEY_Z}})
+            if (mods == Qt::ControlModifier && event->key() == key && !event->isAutoRepeat())
+                send(6, edit, key == Qt::Key_Z && event->modifiers() & Qt::ShiftModifier, 0);
+        return true;
+    }
     if (!supported(code))
         return false;
     if (event->isAutoRepeat())
@@ -75,7 +131,7 @@ bool Input::key(QKeyEvent *event)
     // XKB Lock is bit 1. Reconcile on the first remote key after focus and
     // after a lock change. Caps itself still travels as a physical key.
     const bool locked = event->nativeModifiers() & 2;
-    if (caps != locked && !held.contains(KEY_CAPSLOCK)) {
+    if (!phone && caps != locked && !held.contains(KEY_CAPSLOCK)) {
         caps = locked;
         send(3, KEY_CAPSLOCK, locked, 1);
     }

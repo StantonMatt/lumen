@@ -3,9 +3,25 @@
 #include <QCloseEvent>
 #include <QDBusConnection>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QtEndian>
+#include <linux/input-event-codes.h>
+
+static QIcon icon(int code, const QColor &color)
+{
+    QPixmap image(32, 32);
+    image.setDevicePixelRatio(2);
+    image.fill(Qt::transparent);
+    QPainter p(&image);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::SquareCap, Qt::RoundJoin));
+    if (code == KEY_BACK) p.drawPolygon(QPolygonF{{10.5, 3}, {5, 8}, {10.5, 13}});
+    else if (code == KEY_HOMEPAGE) p.drawEllipse(3, 3, 10, 10);
+    else p.drawRoundedRect(QRectF(3.5, 3.5, 9, 9), 1.5, 1.5);
+    return image;
+}
 
 Stream::Stream(Home &home) : home(home)
 {
@@ -46,9 +62,30 @@ Stream::Stream(Home &home) : home(home)
     connect(menu, &QMenu::aboutToHide, this, [this] { screen->setFocus(); showBar(); });
     controls->addWidget(launcher);
     controls->addStretch();
+    watching = new QLabel("View only");
     status = new QLabel;
-    controls->addWidget(status);
-    status->hide();
+    for (QWidget *w : {watching, status}) {
+        controls->addWidget(w);
+        w->hide();
+    }
+    keys = new QWidget(this);
+    keys->setAutoFillBackground(true);
+    auto row = new QHBoxLayout(keys);
+    row->setContentsMargins(8, 0, 8, 0);
+    for (auto [name, code] : {std::pair("Back", KEY_BACK), {"Home", KEY_HOMEPAGE}, {"Apps", KEY_APPSELECT}}) {
+        auto b = new QToolButton;
+        b->setText(name);
+        b->setIcon(icon(code, palette().windowText().color()));
+        b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        b->setAutoRaise(true);
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        row->addWidget(b);
+        connect(b, &QToolButton::clicked, this, [this, code] {
+            if (input) input->tap(code);
+        });
+    }
+    keys->hide();
     shade = new QWidget(this);
     shade->setObjectName("shade");
     shade->setStyleSheet("#shade{background:rgba(12,16,20,145)} #shade QLabel{color:white}");
@@ -95,6 +132,15 @@ void Stream::begin(Pairing pairing, bool takeover)
 {
     device = std::move(pairing);
     drops = attempts = 0;
+    picture = {};
+    const bool was = std::exchange(phone, settings.value(deviceId(device.token) + "/phone").toBool());
+    screen->setAttribute(Qt::WA_InputMethodEnabled, phone); // Composes dead keys.
+    // A phone has its own size. Between two desktops the window stays as it is.
+    if (was || phone) {
+        setWindowState(Qt::WindowNoState); // First, because resize() takes full screen only off the widget, not off its window.
+        setMinimumSize(phone ? QSize(260, 300) : QSize(480, 300));
+        resize(settings.value(key("size"), phone ? QSize(430, 900) : QSize(1280, 750)).toSize());
+    }
     setWindowTitle(device.token.section('/', 0, 0));
     attempt(takeover);
 }
@@ -120,6 +166,7 @@ void Stream::stop()
     disabled.clear();
     band = nextBand = -1;
     status->hide();
+    watching->hide();
     toast->hide();
 }
 
@@ -152,8 +199,8 @@ void Stream::finish(int reason, bool quit)
         }
         home.outcome(summary, end, lost);
         if (reason != 4 && reason != 3 && reason != 13) reason = 0;
-        if (!isFullScreen() && !isMaximized()) settings.setValue("size", size());
-        settings.setValue("full", isFullScreen());
+        if (!isFullScreen() && !isMaximized()) settings.setValue(key("size"), size());
+        settings.setValue(key("full"), isFullScreen());
     }
     stop();
     for (auto timer : {&grace, &deadline, &tick, &hideMenu, &hideToast}) timer->stop();
@@ -244,10 +291,14 @@ void Stream::resume()
     }
     waking = false;
     dropped = {};
-    input = std::make_unique<Input>([this](int kind, int a, int b, int c) { link->send(kind, a, b, c); });
+    const bool control = !phone || offered & 16;
+    watching->setVisible(!control);
+    input = std::make_unique<Input>([this, control](int kind, int a, int b, int c) {
+        if (control) link->send(kind, a, b, c);
+    }, phone);
     screen->setFocus();
     if ((offered & 1) && !disabled.contains(1)) link->sound();
-    if ((offered & 2) && !disabled.contains(2) && !link->send(9)) disable(2);
+    if (control && (offered & 2) && !disabled.contains(2) && !link->send(9)) disable(2);
     frames = 0;
     sample.start();
     QStringList messages;
@@ -259,7 +310,13 @@ void Stream::resume()
 void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AVFrame> frame)
 {
     switch (kind) {
-    case 3: offered = data.isEmpty() ? 0 : data.front(); watchdog.start(5000); break;
+    case 3:
+        offered = data.isEmpty() ? 0 : data.front();
+        keys->setVisible(phone);
+        keys->setEnabled(offered & 16);
+        resizeEvent(nullptr);
+        watchdog.start(5000);
+        break;
     case 4:
         if (!frame) {
             if (!watchdog.isActive()) watchdog.start(5000);
@@ -280,11 +337,12 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
                 });
             };
             if (!started.isValid()) {
-                if (settings.value("full").toBool()) showFullScreen();
+                if (settings.value(key("full")).toBool()) showFullScreen();
                 else showNormal();
                 showBar();
             }
         }
+        if (const QSize size(frame->width, frame->height); phone && size != std::exchange(picture, size)) fit();
         screen->present(frame);
         ++frames;
         break;
@@ -365,11 +423,31 @@ void Stream::toggle()
 void Stream::resizeEvent(QResizeEvent *)
 {
     bar->setGeometry(0, 0, width(), 30);
-    int top = isFullScreen() ? 0 : 30;
-    screen->setGeometry(0, top, width(), height() - top);
+    int top = isFullScreen() ? 0 : 30, bottom = keys->isHidden() ? 0 : 38;
+    keys->setGeometry(0, height() - bottom, width(), bottom);
+    screen->setGeometry(0, top, width(), height() - top - bottom);
     shade->setGeometry(screen->geometry());
     toast->move((width() - toast->width()) / 2, 50);
     full->setText(isFullScreen() ? "Exit Full Screen\tCtrl+Alt+Shift+F" : "Enter Full Screen\tCtrl+Alt+Shift+F");
+}
+
+// The window takes the shape of the phone's picture and turns with it. Its long side stays as it was.
+void Stream::fit()
+{
+    if (picture.isEmpty() || isFullScreen() || isMaximized()) return; // No phone, or not any more.
+    const QSize frame(0, height() - screen->height());
+    const auto room = QWidget::screen()->availableSize() * .94 - frame;
+    const int tall = qMax(screen->width(), screen->height());
+    auto size = picture.scaled(tall, tall, Qt::KeepAspectRatio);
+    if (size.width() > room.width() || size.height() > room.height()) size = size.scaled(room, Qt::KeepAspectRatio);
+    resize(size + frame);
+}
+
+// The phone may have been turned while the window was full screen or maximized. KWin first gives back the old size.
+void Stream::changeEvent(QEvent *event)
+{
+    if (event->type() == QEvent::WindowStateChange && phone) QTimer::singleShot(200, this, &Stream::fit);
+    QWidget::changeEvent(event);
 }
 
 void Stream::showBar()
@@ -392,6 +470,9 @@ bool Stream::eventFilter(QObject *sender, QEvent *event)
         return false;
     case QEvent::ShortcutOverride:
         event->accept();
+        return true;
+    case QEvent::InputMethod:
+        if (input) input->type(static_cast<QInputMethodEvent *>(event)->commitString());
         return true;
     case QEvent::KeyPress: case QEvent::KeyRelease: {
         auto key = static_cast<QKeyEvent *>(event);

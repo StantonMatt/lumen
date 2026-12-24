@@ -16,7 +16,7 @@ extern "C" {
 QString hint(int code);
 QString deviceId(const QString &token);
 QString issue(int code);
-QPixmap monitor();
+QPixmap monitor(bool phone);
 QPushButton *button(const QString &text, bool primary = false);
 
 class Request : public QObject {
@@ -85,7 +85,7 @@ private:
     void menu(const QString &id, QPoint position);
     void forget(const QString &id);
     void select();
-    void snapshot(const QString &text);
+    void snapshot(const QString &text, bool more);
     Vault vault;
     QSettings settings;
     QMap<QString, Pairing> paired;

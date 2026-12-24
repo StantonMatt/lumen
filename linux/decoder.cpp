@@ -59,7 +59,7 @@ bool Decoder::open(AVPixelFormat format)
     context->opaque = this;
     context->get_format = [](AVCodecContext *ctx, const AVPixelFormat *formats) {
         auto &decoder = *static_cast<Decoder *>(ctx->opaque);
-        if (ctx->sw_pix_fmt != AV_PIX_FMT_YUV420P || QSize(ctx->width, ctx->height) != decoder.dimensions)
+        if (ctx->sw_pix_fmt != AV_PIX_FMT_YUV420P || !decoder.expects(ctx->width, ctx->height))
             return AV_PIX_FMT_NONE;
         for (; *formats != AV_PIX_FMT_NONE; ++formats)
             if (*formats == decoder.target)
@@ -98,7 +98,7 @@ std::shared_ptr<AVFrame> Decoder::receive()
 {
     if (avcodec_send_packet(context, packet) < 0 || avcodec_receive_frame(context, surface) < 0
         || surface->format != target || surface->decode_error_flags || (surface->flags & AV_FRAME_FLAG_CORRUPT)
-        || QSize(surface->width, surface->height) != dimensions)
+        || !expects(surface->width, surface->height))
         return nullptr;
 
     std::shared_ptr<AVFrame> frame(av_frame_alloc(), [](AVFrame *p) { av_frame_free(&p); });

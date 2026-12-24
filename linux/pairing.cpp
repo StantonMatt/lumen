@@ -121,7 +121,7 @@ void Approval::receive(int kind, int code, QByteArray payload)
         if (payload.size() == 6) {
             comparing = true;
             auto digits = QString::fromLatin1(payload).insert(3, ' ');
-            return page("Pair with " + name, digits, "Codes match", "Confirm only if all six digits match on the Mac.");
+            return page("Pair with " + name, digits, "Codes match", "Confirm only if all six digits match on " + name + ".");
         }
         page("Approve on " + name, "Click Allow for control, audio and clipboard access.");
         if (payload.size() == 32) {
@@ -170,7 +170,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         layout()->addWidget(l);
         return l;
     };
-    label({}, 13)->setPixmap(monitor());
+    label({}, 13)->setPixmap(monitor(QSettings().value(deviceId(token) + "/phone").toBool()));
     QString wrapped = name;
     for (auto i = name.size() - 18; i > 0; i -= 18) wrapped.insert(i, QChar(0x200b));
     label(title.replace(name, wrapped), 16);
@@ -192,7 +192,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
                 connect(act, &QPushButton::clicked, request.get(), [this, detail] {
                     if (!comparing) return;
                     request->compared = true;
-                    page("Pair with " + name, detail, {}, "Waiting for approval on the Mac…");
+                    page("Pair with " + name, detail, {}, "Waiting for approval on " + name + "…");
                 });
             } else {
                 connect(act, &QPushButton::clicked, this, proof.isEmpty() ? &Approval::start : &Approval::approve);

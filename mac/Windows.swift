@@ -107,9 +107,8 @@ extension App {
         behind.ignoresMouseEvents = true
         behind.setAccessibilityElement(false)
         NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .keyUp]) { [weak self] event in
-            guard let self, stream.isKeyWindow, NSApp.isActive, let input = screen.input else { return event }
-            return screen.interact(input: true) { input.key(event.type, event.keyCode, event.modifierFlags,
-                             repeatKey: event.type == .keyDown && event.isARepeat) } ? nil : event
+            guard let self, stream.isKeyWindow, NSApp.isActive, screen.input != nil else { return event }
+            return screen.interact(input: true) { self.screen.press(event) } ? nil : event
         }
     }
 
@@ -120,6 +119,46 @@ extension App {
         corner.views.forEach(corner.removeView)
         corner.setViews(apps ? [quality, appsButton] : [quality], in: apps ? .trailing : .leading)
         corner.frame.size.width = apps ? 120 + appsButton.fittingSize.width : 120
+    }
+
+    /// A phone has its own window: its place, its shape and three buttons below the picture. Desktops keep theirs.
+    func dress(phone: Bool) {
+        screen.writes = phone
+        guard phone == (stream.contentView === screen) else { return }
+        stream.setFrameAutosaveName("")
+        stream.contentMinSize = phone ? NSSize(width: 260, height: 300) : NSSize(width: 400, height: 225)
+        if phone {
+            let bar = NSStackView()
+            bar.distribution = .fillEqually
+            for (name, symbol, key) in [("Back", "arrowtriangle.backward", 158), ("Home", "circle", 172), ("Apps", "square", 580)] {
+                let button = NSButton(title: name, image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)!,
+                                      target: self, action: #selector(navigate(_:)))
+                button.tag = key
+                button.isBordered = false
+                button.refusesFirstResponder = true
+                button.imagePosition = .imageLeading
+                bar.addArrangedSubview(button)
+            }
+            let body = NSStackView()
+            body.orientation = .vertical
+            body.distribution = .fill
+            body.spacing = 0
+            stream.contentView = body
+            for view in [screen, bar] {
+                body.addArrangedSubview(view)
+                view.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true
+            }
+            bar.heightAnchor.constraint(equalToConstant: 38).isActive = true
+            navigation = bar.arrangedSubviews.compactMap { $0 as? NSButton }
+        } else {
+            screen.removeFromSuperview()
+            screen.translatesAutoresizingMaskIntoConstraints = true
+            stream.contentView = screen
+            navigation = []
+        }
+        let name = phone ? "Phone" : "Stream"
+        if !stream.setFrameUsingName(name) { stream.setContentSize(NSSize(width: phone ? 400 : 1280, height: phone ? 900 : 720)) }
+        stream.setFrameAutosaveName(name)
     }
 
     func clear() {

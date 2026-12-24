@@ -24,6 +24,7 @@ struct Row {
     var enabled = true
     var paired: Bool
     var primary = false
+    var phone = false
 }
 
 struct Banner {
@@ -321,7 +322,7 @@ final class Home: Flipped {
         let height = max(58, heights.reduce(18, +) + CGFloat(lines.count - 1) * 1.5)
         view.frame.size = NSSize(width: width, height: height)
         view.autoresizingMask = .width
-        let icons = NSImageView(image: mark(local ? .laptop : .desktop))
+        let icons = NSImageView(image: mark(local ? .laptop : row.phone ? .phone : .desktop))
         icons.frame = NSRect(x: 12, y: (height - 27) / 2, width: 36, height: 27)
         var y = (height - heights.reduce(0, +) - CGFloat(lines.count - 1) * 1.5) / 2
         let textWidth = action.frame.minX - 70

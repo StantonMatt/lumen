@@ -27,6 +27,7 @@ struct Candidate {
     let name: String
     let token: String
     let ip: String
+    var phone = false
     var id: Substring { token.split(separator: "/")[1] }
 
     init?(_ token: String) {
@@ -45,7 +46,12 @@ struct Candidate {
     static func snapshot(_ text: String) -> [Candidate]? {
         if text.isEmpty { return [] }
         let rows = text.split(separator: "\n", omittingEmptySubsequences: false)
-        let choices = rows.compactMap { Candidate(String($0)) }
+        let choices = rows.compactMap { row -> Candidate? in
+            let phone = row.hasSuffix("/phone")
+            var choice = Candidate(String(phone ? row.dropLast(6) : row))
+            choice?.phone = phone
+            return choice
+        }
         guard choices.count == rows.count, Set(choices.map(\.name)).count == rows.count else { return nil }
         return choices
     }
@@ -238,6 +244,7 @@ struct Info: Codable {
     var display: String?
     var refused = false
     var last: Outcome?
+    var phone: Bool?
 }
 
 func span(_ seconds: TimeInterval) -> String {

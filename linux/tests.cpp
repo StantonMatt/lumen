@@ -6,6 +6,7 @@
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QWindow>
 #include <thread>
 
 // Fake both boundaries. No real wallet, Tailscale or desktop is needed.
@@ -30,6 +31,7 @@ bool Vault::forget(const QString &id)
 }
 
 static QByteArray snapshot;
+static bool more;
 static int status, requests, checks, offers, confirmed;
 struct Call {
     LumenEvent callback;
@@ -46,7 +48,7 @@ void *lumen_start(const char *address, const uint8_t *, size_t, LumenEvent event
     auto call = new Call{event, context};
     if (*address) { ++requests; pending = call; }
     else if (snapshot.isNull()) call->send(7, 1);
-    else call->send(10, 0, snapshot);
+    else call->send(10, more, snapshot);
     return call;
 }
 void *lumen_offer(const char *address, const uint8_t *, size_t n, LumenEvent event, void *context)
@@ -107,6 +109,7 @@ std::shared_ptr<AVFrame> Decoder::decode(const uint8_t *data, size_t size)
 {
     if (!size || !data[0]) return {};
     auto f = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *frame) { av_frame_free(&frame); });
+    if (data[0] == 't') dimensions.transpose();
     f->width = dimensions.width();
     f->height = dimensions.height();
     f->format = AV_PIX_FMT_NV12;
@@ -266,6 +269,114 @@ static void sessionTest(Home &home)
     }
 }
 
+static void phoneTest(Home &home)
+{
+    // A sleeping phone holds up only itself.
+    auto list = home.findChild<QListWidget *>();
+    more = true;
+    snapshot = ("early/E/" + QHostAddress(0x64400005).toString()).toUtf8();
+    home.open();
+    settle();
+    QTest::keyClicks(&home, "early");
+    CHECK(list->currentItem()->data(Qt::AccessibleTextRole).toString().startsWith("early"));
+    more = false;
+    snapshot = ("galaxy/P/" + QHostAddress(0x64400003).toString() + "/phone").toUtf8();
+    stored = {{QString::fromUtf8(snapshot).section('/', 0, 2), "key"}};
+    status = 2;
+    home.open();
+    settle();
+    QTest::qWait(1100); // Letters typed within a second belong together.
+    QTest::keyClicks(&home, "gal");
+    CHECK(list->currentItem()->data(Qt::AccessibleTextRole) == "galaxy, Not shared");
+    Stream stream(home);
+    auto screen = stream.findChild<QOpenGLWidget *>();
+    auto picture = [&](int features, const char *data = "picture") {
+        static int id = 0;
+        if (features >= 0) pending->send(3, (90 << 16) | 200, QByteArray(1, char(features)));
+        sent.clear();
+        pending->send(4, ++id, data);
+        CHECK(QTest::qWaitFor([] { return sent.contains({8, id, 0, 0}); }));
+        settle();
+    };
+    auto key = [&](int code, int symbol, QString text = {}, Qt::KeyboardModifiers mods = {}) {
+        for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+            QKeyEvent event(type, symbol, mods, code + 8, 0, 0, text);
+            QApplication::sendEvent(screen, &event);
+        }
+    };
+    auto back = [&] {
+        for (auto b : stream.findChildren<QToolButton *>()) if (b->text() == "Back") return b;
+        qFatal("No Back button");
+    };
+    stream.setWindowState(Qt::WindowFullScreen); // As a desktop's session left it.
+    QTest::keyClick(&home, Qt::Key_Return);
+    picture(16);
+    CHECK(QTest::qWaitFor([&] { return !home.isVisible(); }));
+    auto shape = [&] { return double(screen->width()) / screen->height(); };
+    QTest::qWait(300); // Qt brings back the full screen a moment later.
+    CHECK(back()->isVisible() && back()->isEnabled() && qAbs(shape() - .45) < .01 && !stream.isFullScreen());
+    sent.clear();
+    back()->click();
+    key(KEY_SEMICOLON, Qt::Key_Ntilde, "ñ");
+    key(KEY_ENTER, Qt::Key_Return, "\r");
+    key(KEY_Q, Qt::Key_A, "\x01", Qt::ControlModifier); // The letter counts, not its place on the keyboard.
+    QInputMethodEvent composed;
+    composed.setCommitString("é😀");
+    QApplication::sendEvent(screen, &composed);
+    CHECK((sent == QList<Packet>{{3, KEY_BACK, 1}, {3, KEY_BACK, 0}, {3, 0xf1, 0, 2}, {3, KEY_ENTER, 1}, {3, KEY_ENTER, 0},
+                                 {6, KEY_A}, {3, 0xe9, 0, 2}, {3, 0xf600, 0, 3}}));
+    sent.clear();
+    composed.setCommitString(QString(200, u'a')); // It goes out in parts, and what follows waits for its end.
+    QApplication::sendEvent(screen, &composed);
+    key(KEY_ENTER, Qt::Key_Return, "\r");
+    CHECK(sent.size() == 8);
+    CHECK(QTest::qWaitFor([] { return sent.size() == 202; }) && sent.last() == Packet({3, KEY_ENTER, 0}));
+    stream.showFullScreen();
+    picture(-1, "turned");
+    stream.showNormal();
+    CHECK(QTest::qWaitFor([&] { return shape() > 2; }));
+    pending->send(7, 2); // Reconnected, and meanwhile the phone took control away. The clipboard goes with it.
+    settle();
+    picture(2);
+    auto watching = [&] {
+        for (auto l : stream.findChildren<QLabel *>()) if (l->text() == "View only") return l->isVisible();
+        return false;
+    };
+    CHECK(QTest::qWaitFor([&] { return watching() && !back()->isEnabled(); }));
+    CHECK(!sent.contains({9}));
+    sent.clear();
+    key(KEY_SEMICOLON, Qt::Key_Ntilde, "ñ");
+    CHECK(sent.isEmpty());
+    auto end = [] { pending->send(7, 17); settle(); };
+    end();
+    // Both come back the way they were left, whatever the other one did meanwhile.
+    const auto desk = "studio/A/" + QHostAddress(0x64400001).toString();
+    snapshot += "\n" + desk.toUtf8();
+    stored.append({desk, "key"});
+    home.open();
+    settle();
+    auto opens = [&](const char *name) {
+        for (int i = 0; i < list->count(); ++i)
+            if (list->item(i)->data(Qt::AccessibleTextRole).toString().startsWith(name)) list->setCurrentRow(i);
+        QTest::keyClick(&home, Qt::Key_Return);
+        picture(0);
+        return stream.windowHandle()->windowStates(); // On Wayland this counts, whatever the widget says.
+    };
+    CHECK(opens("galaxy") == Qt::WindowNoState);
+    qApp->sync(); // No window manager confirms the full screen here, so a late event from X11 would take it back.
+    stream.showFullScreen();
+    end();
+    CHECK(opens("galaxy") == Qt::WindowFullScreen);
+    end();
+    CHECK(opens("studio") == Qt::WindowNoState);
+    stream.resize(700, 500);
+    stream.showMaximized(); // So this size isn't stored.
+    end();
+    opens("studio");
+    CHECK(stream.size() == QSize(700, 500)); // Between two desktops nothing touches the window.
+    end();
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -386,5 +497,6 @@ int main(int argc, char **argv)
     home.finished();
     settle();
     sessionTest(home);
+    phoneTest(home);
     return 0;
 }

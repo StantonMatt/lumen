@@ -55,6 +55,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var interruption: UInt32 = 2
     private var audio: Audio?, clipboard: Clipboard?
     private var offered: UInt8 = 0
+    private var phone = false
+    private var picture = NSSize.zero
+    var navigation = [NSButton]()
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
     private var proof: Data?
@@ -76,6 +79,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Holding a letter repeats it, also on a phone. Otherwise macOS offers accents and types a second letter.
+        defaults.register(defaults: ["ApplePressAndHoldEnabled": false])
         configure()
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(sleep), name: NSWorkspace.willSleepNotification, object: nil)
@@ -167,11 +172,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidResize(_ notification: Notification) { apps?.close(); placeBehind() } // The list has lost its place.
     func windowWillEnterFullScreen(_ notification: Notification) { placeBehind(entering: true) }
     func windowDidEnterFullScreen(_ notification: Notification) {
-        defaults.set(true, forKey: "FullScreen")
+        if !phone { defaults.set(true, forKey: "FullScreen") }
         placeBehind()
     }
     func windowDidExitFullScreen(_ notification: Notification) {
-        if streaming { defaults.set(false, forKey: "FullScreen") }
+        if phone { fit() } else if streaming { defaults.set(false, forKey: "FullScreen") }
         placeBehind()
     }
 
@@ -284,6 +289,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                       last: info.last, button: info.refused ? "Pair Again…" : "Connect", paired: true)
         let check = statuses[key]
         row.enabled = link == nil && (!tailnetOff || failedForget.contains(key))
+        row.phone = info.phone == true
         if target == key, case .pair = link?.request {
             waiting(&row)
         } else if target == key, link != nil {
@@ -294,7 +300,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if let reason = failures[key] {
             let (title, hint) = issue(reason)
             (row.mark, row.tint, row.status, row.tone) = (.dot, .systemRed, title, .systemRed)
-            row.hint = hint.isEmpty ? nil : hint
+            row.hint = hint.isEmpty ? nil : info.phone == true && reason == 2 ? "Open Lumen on the phone and tap Share." : hint
             row.button = "Retry"
             if reason == 14 { (row.button, row.tint, row.tone, row.detail) = ("Take Over…", .systemOrange, .inUse, "Timed out") }
         } else if tailnetOff || check.map({ Date().timeIntervalSince($0.1) > 15 || $0.0 == .unknown }) == true {
@@ -307,6 +313,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 (row.tint, row.status, row.tone) = (.systemOrange, "In use", .inUse)
                 if pairing { row.detail = "pairing in progress" }
                 else { row.button = "Take Over…" }
+            case .silent where info.phone == true:
+                (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Not shared", .secondaryLabelColor)
             case .silent: (row.mark, row.tint, row.status) = (.ring, .systemYellow, "Not responding")
             case .offline, .refused, .unknown:
                 (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Offline", .secondaryLabelColor)
@@ -318,6 +326,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func row(_ candidate: Candidate) -> Row {
         var row = Row(id: String(candidate.id), name: candidate.name, status: "Online", detail: "not paired",
                       button: "Pair…", enabled: link == nil && !tailnetOff, paired: false)
+        row.phone = candidate.phone
         if target == row.id, case .pair = link?.request { waiting(&row) }
         return row
     }
@@ -439,12 +448,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard probes[key] == nil else { return }
         probes[key] = Link(request) { [weak self] sender, event in
             guard let self, self.probes[key] === sender else { return }
+            if case let .snapshot(text, true) = event {
+                // The computers. A phone takes longer to answer, so it isn't missing yet, and another list follows.
+                found += (Candidate.snapshot(text) ?? []).filter { new in !self.found.contains { $0.0.id == new.id } }.map { ($0, 0) }
+                return render()
+            }
             self.probes[key] = nil
             sender.stop()
             switch event {
-            case let .snapshot(text):
+            case let .snapshot(text, _):
                 guard let list = Candidate.snapshot(text) else { return }
                 (tailnetOff, found) = (false, merge(found, list))
+                for candidate in list {
+                    guard let key = paired.first(where: { self.matches($0, candidate) })?.key,
+                          (infos[key]?.phone ?? false) != candidate.phone else { continue }
+                    infos[key, default: Info()].phone = candidate.phone
+                    persist()
+                }
             case .lost(1) where key.isEmpty: (tailnetOff, found) = (true, [])
             case let .status(code, candidate):
                 if let candidate { resolved[key] = candidate }
@@ -612,7 +632,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let code = String(decoding: binding, as: UTF8.self)
                 label("Pair with \(candidate.name)", y: 158)
                 label("\(code.prefix(3))  \(code.suffix(3))", y: 88, size: 32)
-                label("Confirm only if all six digits match on the other Mac.", y: 65, size: 12, color: .secondaryLabelColor)
+                label("Confirm only if all six digits match on \(candidate.name).", y: 65, size: 12, color: .secondaryLabelColor)
                 buttons("Codes match", #selector(codesMatch(_:)), candidate: candidate)
                 return
             }
@@ -637,7 +657,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for record in old { resolved[record.desktop.key] = nil }
             // History moves with the desktop. A new pairing may be a different display.
             var info = old.first.flatMap { infos.removeValue(forKey: $0.desktop.key) } ?? Info()
-            (info.refused, info.display) = (false, nil)
+            (info.refused, info.display, info.phone) = (false, nil, candidate.phone || info.phone == true)
             infos[desktop.key] = info
             persist()
             stop()
@@ -673,6 +693,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return
             }
             if screen.input == nil { resume(sender) }
+            if phone, picture != image.size {
+                picture = image.size
+                fit()
+            }
             sender.send(8, Int32(bitPattern: seq))
         case .clipboard(let bytes):
             if clipboard?.receive(bytes) == false { disable(2) }
@@ -722,10 +746,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             small.orderOut(nil)
             stopProbes()
             stream.title = session.desktop.address
+            phone = infos[session.desktop.key]?.phone == true
+            picture = .zero
+            dress(phone: phone)
             closeItem.title = "Disconnect"
             stream.makeKeyAndOrderFront(nil)
             stream.makeFirstResponder(screen)
-            if defaults.object(forKey: "FullScreen") as? Bool == true, !stream.styleMask.contains(.fullScreen) {
+            if !phone, defaults.object(forKey: "FullScreen") as? Bool == true, !stream.styleMask.contains(.fullScreen) {
                 stream.toggleFullScreen(nil)
             } else { placeBehind() }
         }
@@ -751,8 +778,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             deferredFrame = frame
             presentLatest(live: true)
         }
-        screen.input = Input(suppressing: resuming ? NSEvent.modifierFlags : []) { [weak self, weak sender] kind, a, b, c in
-            guard let self, let sender else { return }
+        let control = !phone || offered & 16 != 0
+        stream.subtitle = control ? "" : "View only"
+        navigation.forEach { $0.isEnabled = control }
+        screen.input = Input(suppressing: resuming ? NSEvent.modifierFlags : [], phone: phone) { [weak self, weak sender] kind, a, b, c in
+            guard let self, let sender, control else { return }
             if kind == 6 && a == 47 && !syncClipboard(sender) { return }
             sender.send(kind, a, b, c)
         }
@@ -767,7 +797,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 screen.timing = { [weak output, weak sender] in (sender?.audioDelay ?? 0, output?.deviceDelay ?? 0) }
             } catch { disable(1) }
         }
-        if offered & 2 != 0 && !unavailable.contains(2) {
+        if control && offered & 2 != 0 && !unavailable.contains(2) {
             clipboard = Clipboard(board: pasteboard)
             let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
                 _ = self?.syncClipboard(sender)
@@ -777,6 +807,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let recovered { toast(recovered + (unavailable.isEmpty ? "" : " · " + warning)) }
         else if !unavailable.isEmpty { toast(warning) }
+    }
+
+    // The window takes the shape of the phone's picture and turns with it. Its long side stays as it was.
+    private func fit() {
+        guard picture.width > 0, let room = stream.screen?.visibleFrame.size, !stream.styleMask.contains(.fullScreen) else { return }
+        stream.layoutIfNeeded()
+        let extra = stream.frame.height - screen.frame.height
+        let scale = min(max(screen.frame.width, screen.frame.height) / max(picture.width, picture.height),
+                        room.width / picture.width, (room.height - extra) / picture.height)
+        var frame = stream.frame
+        frame.size = NSSize(width: (picture.width * scale).rounded(), height: (picture.height * scale).rounded() + extra)
+        frame.origin.y = stream.frame.maxY - frame.height
+        stream.setFrame(stream.constrainFrameRect(frame, to: stream.screen), display: true)
+    }
+
+    @objc func navigate(_ button: NSButton) {
+        screen.input?.tap(Int32(button.tag))
     }
 
     private func syncClipboard(_ sender: Link) -> Bool {
@@ -991,7 +1038,7 @@ func issue(_ reason: UInt32) -> (String, String) {
     case 5: ("Pairing declined", "")
     case 6: ("Pairing expired", "Make sure the other device is unlocked, then retry.")
     case 7: ("Display unavailable", "")
-    case 17: ("Disconnected on the other computer", "")
+    case 17: ("Disconnected on the other device", "")
     case 8: ("HEVC video decoder unavailable", "")
     case 9: ("Keychain unavailable", "Check access to your login keychain.")
     case 10: ("Metal display unavailable", "")

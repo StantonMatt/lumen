@@ -20,7 +20,7 @@ QString issue(int code)
     case 5: return "Pairing declined";
     case 6: return "Pairing expired";
     case 7: return "Display unavailable";
-    case 17: return "Disconnected on the other computer";
+    case 17: return "Disconnected on the other device";
     case 8: return "HEVC video decoder unavailable";
     case 9: return "KDE Wallet unavailable";
     case 10: return "Video display unavailable";
@@ -43,25 +43,29 @@ QString hint(int code)
     }
 }
 
-QPixmap monitor()
+QPixmap monitor(bool phone)
 {
     QPixmap icon(84, 64);
     icon.setDevicePixelRatio(2);
     icon.fill(Qt::transparent);
     QPainter p(&icon);
     p.setRenderHint(QPainter::Antialiasing);
-    p.setPen(QPen(QColor("#697881"), 2));
-    p.drawLine(21, 24, 21, 30);
-    p.drawLine(13, 30, 29, 30);
     QLinearGradient blue(5, 0, 37, 25);
     blue.setColorAt(0, QColor("#1959c7"));
     blue.setColorAt(.5, QColor("#1785d6"));
     blue.setColorAt(1, QColor("#61d6cf"));
     p.setPen(Qt::NoPen);
     p.setBrush(blue);
-    p.drawRoundedRect(1, 0, 40, 26, 4, 4);
+    p.drawRoundedRect(phone ? QRect(12, 0, 18, 32) : QRect(1, 0, 40, 26), 4, 4);
     p.setPen(QPen(Qt::white, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    if (phone) {
+        p.drawLine(19, 28, 23, 28);
+        return icon;
+    }
     p.drawPolyline(QPolygon{{6, 21}, {16, 9}, {21, 16}, {29, 11}, {36, 21}});
+    p.setPen(QPen(QColor("#697881"), 2));
+    p.drawLine(21, 27, 21, 30);
+    p.drawLine(13, 30, 29, 30);
     return icon;
 }
 
@@ -186,9 +190,13 @@ void Home::inspect(const Pairing &device)
     if (checks.contains(id))
         return;
     checks[id] = new Request(device, !id.isEmpty(), [this, id](int kind, int code, QByteArray data) {
+        if (kind == 10 && code) {
+            snapshot(QString::fromUtf8(data), true);
+            return render();
+        }
         delete checks.take(id);
         if (id.isEmpty()) {
-            if (kind == 10) snapshot(QString::fromUtf8(data));
+            if (kind == 10) snapshot(QString::fromUtf8(data), false);
             else if (code == 1) { offline = true; found.clear(); }
         } else {
             statuses[id] = {kind == 12 ? code : 1, QDeadlineTimer(15000)};
@@ -202,26 +210,30 @@ void Home::inspect(const Pairing &device)
     });
 }
 
-void Home::snapshot(const QString &text)
+// More: the computers. A phone takes longer to answer, so it isn't missing yet.
+void Home::snapshot(const QString &text, bool more)
 {
     QMap<QString, QString> tokens;
-    const auto items = text.split('\n', Qt::SkipEmptyParts);
-    for (const auto &token : items) {
+    auto items = text.split('\n', Qt::SkipEmptyParts);
+    for (auto &token : items) {
+        const bool phone = token.endsWith("/phone");
+        if (phone) token.chop(6);
         auto id = deviceId(token);
         if (id.isEmpty() || tokens.contains(id))
             return;
         tokens[id] = token;
+        if (settings.value(id + "/phone").toBool() != phone) settings.setValue(id + "/phone", phone);
     }
     offline = false;
     QSet<QString> missing;
     for (auto it = found.begin(); it != found.end();) {
         auto id = deviceId(*it);
         if (tokens.contains(id)) *it = tokens.take(id);
-        else if (absent.contains(id)) { it = found.erase(it); continue; }
+        else if (!more && absent.contains(id)) { it = found.erase(it); continue; }
         else missing.insert(id);
         ++it;
     }
-    absent = missing;
+    if (!more) absent = missing;
     for (const auto &token : items)
         if (tokens.contains(deviceId(token))) found.append(token);
 }
@@ -361,6 +373,7 @@ void Home::render()
             history = history.arg(days == 1 ? "Yesterday " + time : time);
         }
         auto display = settings.value(id + "/display").toString();
+        const bool phone = settings.value(id + "/phone").toBool();
         bool refused = !failedForget.contains(id) && settings.value(id + "/refused").toBool();
         auto text = saved ? QString("Checking…") : QString("Online   ·   not paired");
         auto action = saved ? QString("Connect") : QString("Pair…");
@@ -388,10 +401,13 @@ void Home::render()
             case 3: text = "In use"; action = "Take Over…"; color = "#cf8a08"; break;
             case 11: text = "In use   ·   pairing in progress"; color = "#cf8a08"; break;
             case 12: text = "Offline"; break;
-            default: text = "Not responding"; color = "#cf8a08";
+            default:
+                if (phone) { text = "Not shared"; break; }
+                text = "Not responding"; color = "#cf8a08";
             }
         }
-        const QString help = target != id ? hint(errors.value(id)) : QString();
+        const QString help = target == id ? QString() : phone && errors.value(id) == 2
+                ? "Open Lumen on the phone and tap Share." : hint(errors.value(id));
         auto row = new QWidget;
         row->setObjectName("device");
         const bool first = i == 0 || i == paired.size();
@@ -407,7 +423,7 @@ void Home::render()
         line->setContentsMargins(12, 4, 8, 4);
         line->setSpacing(12);
         auto icon = new QLabel;
-        icon->setPixmap(monitor());
+        icon->setPixmap(monitor(phone));
         line->addWidget(icon);
         auto info = new QVBoxLayout;
         info->setSpacing(2);

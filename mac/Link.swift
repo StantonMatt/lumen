@@ -13,7 +13,7 @@ final class Link {
 
     enum Event {
         case offer(Data)
-        case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32, UInt8), frame(UInt32, VideoFrame?)
+        case snapshot(String, more: Bool), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32, UInt8), frame(UInt32, VideoFrame?)
         case submissionFailed, clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32), status(UInt32, Candidate?), quality(UInt32)
         case offers(UInt32), apps(UInt32, Data)
     }
@@ -124,7 +124,7 @@ final class Link {
             post(.lost(seq))
         case 8: post(.unavailable(seq))
         case 9: post(.cursor(Data(bytes)))
-        case 10: post(.snapshot(String(decoding: bytes, as: UTF8.self)))
+        case 10: post(.snapshot(String(decoding: bytes, as: UTF8.self), more: seq == 1))
         case 11:
             guard case let .pair(candidate) = request, !decided.exchange(true, ordering: .acquiringAndReleasing) else { return -1 }
             // The host may replace the old pin as soon as we acknowledge. Stage separately until SAVED.

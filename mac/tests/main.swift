@@ -175,6 +175,7 @@ let longName = String(repeating: "w", count: 63)
 let other = "\(longName)/Z9/fd7a:115c:a1e0::2"
 check(Candidate.snapshot("")?.isEmpty == true)
 check(Candidate.snapshot(token)?.first?.token == token)
+check(Candidate.snapshot(token + "/phone").map { $0[0].phone && $0[0].token == token } == true)
 let choices = Candidate.snapshot("\(token)\n\(other)")
 check(choices?.map(\.name) == ["studio", longName] && choices?.last?.token == other)
 for invalid in ["studio", "a/b", "/abc/100.70.0.1", "a//100.70.0.1", "a/b/127.0.0.1",
@@ -405,6 +406,57 @@ key(.keyDown, 0, .shift)
 key(.keyUp, 0, .shift)
 key(.flagsChanged, 60)
 check(events == [[3,42,1,0], [3,30,1,0], [3,30,0,0], [3,42,0,0]])
+do {
+    // A phone gets what was typed, and keeps its own keys and shortcuts.
+    var sent = [[Int32]]()
+    let phone = Input(phone: true) { sent.append([Int32($0), $1, $2, $3]) }
+    check(phone.writes(41, []) && phone.writes(14, [.option, .shift]) && !input.writes(41, []))
+    for (code, flags) in [(36, []), (51, []), (123, .shift), (8, .command), (0, .control)] as [(UInt16, NSEvent.ModifierFlags)] {
+        check(!phone.writes(code, flags))
+    }
+    phone.type("ñ😀\r\u{f702}")
+    check(sent == [[3,0xf1,0,2], [3,0xf600,0,3]])
+    check(phone.key(.keyDown, 36, [], repeatKey: false) && sent.last == [3,28,1,0])
+    phone.release()
+
+    // AppKit's part of accents and input methods, played by hand. What does the phone get?
+    let screen = Screen(frame: .zero)
+    screen.input = phone
+    check(screen.inputContext == nil)
+    func press(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], appKit: ((Screen) -> Void)? = nil) {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,
+                                         context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+            check(screen.press(event) { _ in appKit!(screen) })
+        }
+    }
+    let none = NSRange(location: NSNotFound, length: 0)
+    func accent() { press(14, .option) { $0.setMarkedText("´", selectedRange: none, replacementRange: none) } }
+    sent = []
+    accent() // Backspace takes only the accent away, the next one is the phone's.
+    press(51) { $0.setMarkedText("", selectedRange: none, replacementRange: none) }
+    check(sent.isEmpty)
+    press(51)
+    check(sent == [[3,14,1,0], [3,14,0,0]])
+    sent = []
+    accent() // Return ends the accent first.
+    press(36) { $0.insertText("´", replacementRange: none); $0.doCommand(by: #selector(NSResponder.insertNewline(_:))) }
+    check(sent == [[3,0xb4,0,2], [3,28,1,0], [3,28,0,0]])
+    sent = []
+    press(40) { $0.setMarkedText("か", selectedRange: none, replacementRange: none) }
+    press(36) { $0.insertText("か", replacementRange: none) } // An input method keeps the Return that confirms.
+    check(sent == [[3,0x304b,0,2]])
+
+    // A dictated text goes out in parts, and what follows waits for its end.
+    sent = []
+    phone.type(String(repeating: "a", count: 200))
+    for x in 100..<200 { phone.mouse(.mouseMoved, button: 0, at: CGPoint(x: x, y: 600), in: rect) }
+    press(36)
+    check(sent.count == 8)
+    let limit = Date() + 10
+    while sent.count < 203 && Date() < limit { RunLoop.main.run(until: Date() + 0.05) }
+    check(sent == Array(repeating: [3,97,0,2], count: 200) + [[1,8151,32768,0], [3,28,1,0], [3,28,0,0]])
+}
 
 // "Open apps" stays on the Mac only where the desktop offers it, and nothing reaches the desktop while it's open.
 events.removeAll()

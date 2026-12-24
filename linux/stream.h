@@ -43,6 +43,7 @@ public:
 protected:
     bool eventFilter(QObject *, QEvent *) override;
     void closeEvent(QCloseEvent *) override;
+    void changeEvent(QEvent *) override;
     void resizeEvent(QResizeEvent *) override;
 private slots:
     void sleep(bool preparing);
@@ -62,13 +63,15 @@ private:
     void disable(int feature);
     QString warning() const;
     void cursor(const QByteArray &data);
+    QString key(const char *name) const { return (phone ? "phone-" : "") + QString(name); }
+    void fit();
 
     Home &home;
     Screen *screen;
-    QWidget *bar, *shade;
+    QWidget *bar, *shade, *keys;
     QMenu *menu;
     QAction *full;
-    QLabel *status, *title, *detail, *toast;
+    QLabel *status, *watching, *title, *detail, *toast;
     QTimer retry, grace, deadline, tick, watchdog, hideMenu, hideToast;
     Pairing device;
     std::unique_ptr<Link> link;
@@ -79,5 +82,7 @@ private:
     bool suspended = false, waking = false;
     QSet<int> disabled;
     int offered = 0;
+    bool phone = false;
+    QSize picture;
     QSettings settings;
 };

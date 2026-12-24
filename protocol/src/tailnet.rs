@@ -27,7 +27,7 @@ pub struct Device {
 
 impl Device {
 	pub fn can_host(&self) -> bool {
-		matches!(self.os.as_str(), "linux" | "macOS")
+		matches!(self.os.as_str(), "linux" | "macOS" | "android")
 	}
 
 	pub fn token(&self) -> String {
@@ -780,7 +780,7 @@ mod tests {
 			data["Peer"]["key"]["OS"] = if os.is_empty() { Value::Null } else { json!(os) };
 			let other = &parse(&data).unwrap().peers[0];
 			assert_eq!(other.os, os);
-			assert_eq!(other.can_host(), os == "macOS");
+			assert_eq!(other.can_host(), matches!(os, "macOS" | "android"));
 			assert_ne!(other, peer);
 		}
 		assert!(peer.matches("studio/other/100.64.0.2", false));
