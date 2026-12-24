@@ -15,6 +15,9 @@ struct Session {
 
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let small: NSWindow, sheet: NSWindow, stream: NSWindow
+    /// Still and black, right behind a stream that fills the screen. Another window there would show through at the round
+    /// corners, and while it repaints, macOS shows our pictures one to three refreshes later.
+    let behind = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
     let screen = Screen(frame: .zero)
     let home = Home(frame: .zero)
     @MainActor lazy var hosting = Hosting(self)
@@ -123,6 +126,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard (notification.object as? NSWindow) === stream else { return }
+        placeBehind()
         if !stream.occlusionState.contains(.visible) {
             screen.interact {}
             apps?.close() // No titles where nobody sees the picture.
@@ -145,10 +149,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) {
         if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.syncCaps() } }
     }
-    func windowDidResize(_ notification: Notification) { apps?.close() } // Its place has moved.
-    func windowDidEnterFullScreen(_ notification: Notification) { defaults.set(true, forKey: "FullScreen") }
+    /// Not behind a smaller window, where it would be seen, in full screen, where it would cover the picture, or while this
+    /// Mac's own screen is shared. It goes in once the stream can be seen, so never alone or on another Space.
+    func placeBehind(entering: Bool = false) {
+        if let room = stream.screen?.visibleFrame, streaming, stream.isVisible, !entering,
+           !stream.styleMask.contains(.fullScreen), stream.frame.insetBy(dx: -24, dy: -24).contains(room),
+           MainActor.assumeIsolated({ hosting.capture == nil }) {
+            behind.setFrame(room, display: true)
+            if behind.parent == nil, stream.occlusionState.contains(.visible) { stream.addChildWindow(behind, ordered: .below) }
+        } else if behind.parent != nil {
+            stream.removeChildWindow(behind)
+            behind.orderOut(nil)
+        }
+    }
+    func applicationDidChangeScreenParameters(_ notification: Notification) { placeBehind() }
+    func windowDidMove(_ notification: Notification) { placeBehind() }
+    func windowDidResize(_ notification: Notification) { apps?.close(); placeBehind() } // The list has lost its place.
+    func windowWillEnterFullScreen(_ notification: Notification) { placeBehind(entering: true) }
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        defaults.set(true, forKey: "FullScreen")
+        placeBehind()
+    }
     func windowDidExitFullScreen(_ notification: Notification) {
         if streaming { defaults.set(false, forKey: "FullScreen") }
+        placeBehind()
     }
 
     // MARK: Home
@@ -703,7 +727,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stream.makeFirstResponder(screen)
             if defaults.object(forKey: "FullScreen") as? Bool == true, !stream.styleMask.contains(.fullScreen) {
                 stream.toggleFullScreen(nil)
-            }
+            } else { placeBehind() }
         }
         let resuming = session.started != nil
         var recovered: String?
@@ -905,6 +929,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         streaming = false
         closeItem.title = "Close"
         MainActor.assumeIsolated { hosting.closing(stream) }
+        placeBehind() // Never alone on the screen.
         stream.close()
         screen.clearVideo()
         return true

@@ -103,6 +103,9 @@ extension App {
         stream.acceptsMouseMovedEvents = true
         stream.collectionBehavior = .fullScreenPrimary
         stream.setFrameAutosaveName("Stream")
+        behind.backgroundColor = .black
+        behind.ignoresMouseEvents = true
+        behind.setAccessibilityElement(false)
         NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .keyUp]) { [weak self] event in
             guard let self, stream.isKeyWindow, NSApp.isActive, let input = screen.input else { return event }
             return screen.interact(input: true) { input.key(event.type, event.keyCode, event.modifierFlags,

@@ -5,7 +5,7 @@ import Network
 import ServiceManagement
 
 @MainActor final class Hosting: NSObject {
-    private var capture: Capture?
+    private(set) var capture: Capture? { didSet { app.placeBehind() } }
     unowned let app: App
     private(set) var run: HostRun?
     private var monitor: NWPathMonitor?, path: NWPath?
