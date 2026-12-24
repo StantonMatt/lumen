@@ -65,6 +65,11 @@ impl VideoStreamHandle {
 		let _ = self.0.send(Command::Path(rtt, forward_queue, fec));
 	}
 
+	/// The first packet of picture `latest` waited `queue` ms. A standstill held back those up to `held`.
+	pub fn learn(&self, latest: u32, queue: u32, held: u32) {
+		let _ = self.0.send(Command::Learn(latest, queue, held));
+	}
+
 	/// Stop capturing and encoding, or start again with a new picture.
 	pub fn pause(&self, paused: bool) {
 		let _ = self.0.send(Command::Pause(paused));

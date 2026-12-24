@@ -437,6 +437,7 @@ async fn stream(
 	let mut records = Records::default();
 	let mut floor = (Instant::now(), i32::MAX, i32::MAX);
 	let mut last_path = (Instant::now(), 0, u32::MAX);
+	let mut standstill = (None, 0);
 	let mut quality = (Instant::now(), connection.stats().path);
 	let mut input = std::pin::pin!(read_input(connection, None, &copies));
 	let mut leased = false;
@@ -619,6 +620,14 @@ async fn stream(
 					if queue.max(last_path.2) >= 10 || rtt != last_path.1 || last_path.0.elapsed() >= Duration::from_millis(100) {
 						last_path = (Instant::now(), rtt, queue);
 						video.report_path(rtt, queue, report.fec);
+					}
+					let resumed = lumen_protocol::resumed(connection);
+					if resumed != standstill.0 {
+						standstill = (resumed, sent.load(Ordering::Relaxed));
+					}
+					// Neither lost pictures nor those that a standstill held back show what the link carries.
+					if report.lost == 0 {
+						video.learn(report.latest, queue, standstill.1);
 					}
 					if report.lost > 0 && report.lost <= report.latest {
 						video.invalidate_reference_frames(report.lost, report.latest);

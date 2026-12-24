@@ -7,15 +7,30 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use quinn::congestion::{Controller, ControllerFactory};
+use quinn::{
+	Connection,
+	congestion::{Controller, ControllerFactory},
+};
 use quinn_proto::RttEstimator;
 
 const INITIAL: u64 = 96 * 1024;
 const BURST: u64 = 48 * 1024;
 /// Without an ACK, let two more packets out each time this passes.
 const KNOCK: Duration = Duration::from_millis(100);
+/// From here on, silence is a standstill. Even at 1 Mbps an ACK comes about every 20 ms.
+const STANDSTILL: Duration = Duration::from_millis(60);
 
 pub(super) struct Media;
+
+/// When the path last moved again after a standstill. Everything sent before that arrived at once.
+pub fn resumed(connection: &Connection) -> Option<Instant> {
+	connection
+		.congestion_state()
+		.into_any()
+		.downcast::<Window>()
+		.ok()?
+		.resumed
+}
 
 impl ControllerFactory for Media {
 	fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
@@ -28,6 +43,7 @@ struct Window {
 	mtu: u16,
 	cwnd: u64,
 	last_ack: Instant,
+	resumed: Option<Instant>,
 	outstanding: u64,
 	since: Instant,
 	acked: u64,
@@ -47,6 +63,7 @@ impl Window {
 			mtu,
 			cwnd: INITIAL,
 			last_ack: now,
+			resumed: None,
 			outstanding: 0,
 			since: now,
 			acked: 0,
@@ -62,6 +79,10 @@ impl Window {
 	}
 
 	fn delivered(&mut self, now: Instant, bytes: u64, rtt: Duration) {
+		// A slow link differs from a standstill: its ACKs keep trickling in.
+		if now.duration_since(self.last_ack) >= STANDSTILL && rtt >= self.min_rtt.saturating_add(STANDSTILL) {
+			self.resumed = Some(now);
+		}
 		// A Tailscale route can change without reconnecting. Age out both the
 		// previous path's low RTT and its peak delivery rate after two halves.
 		let age = now.duration_since(self.rotate);
@@ -114,8 +135,11 @@ impl Controller for Window {
 
 	fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
 		if persistent {
-			*self = Self::new(now, self.mtu);
-			self.cwnd = 4 * u64::from(self.mtu);
+			*self = Self {
+				cwnd: 4 * u64::from(self.mtu),
+				resumed: self.resumed,
+				..Self::new(now, self.mtu)
+			};
 		} else if lost == 0 {
 			// ECN marks from the same flight count once.
 			if self.backoff.is_none_or(|t| sent > t) {
@@ -200,6 +224,25 @@ mod tests {
 			assert!((least..=INITIAL * 2 + 240_000).contains(&w.window()));
 			w.on_end_acks(now + Duration::from_secs(60), outstanding, false, None);
 			assert_eq!(w.window(), INITIAL);
+		}
+	}
+
+	#[test]
+	fn only_a_standstill_counts_as_one() {
+		let (now, ms) = (Instant::now(), Duration::from_millis);
+		// No ACK for this long, then one with this round trip: a long and a short standstill, two slow links, an idle host.
+		for (silent, rtt, held) in [
+			(143, 180, true),
+			(70, 100, true),
+			(45, 180, false),
+			(20, 180, false),
+			(2000, 35, false),
+		] {
+			let mut w = Window::new(now, 1200);
+			w.delivered(now, 1200, ms(30));
+			w.on_end_acks(now + ms(100), 0, false, None);
+			w.delivered(now + ms(100 + silent), 1200, ms(rtt));
+			assert_eq!(w.resumed.is_some(), held, "{silent} ms");
 		}
 	}
 

@@ -58,6 +58,8 @@ pub(crate) enum Command {
 	/// Progressive static refinement repeat for native streams when spare bandwidth is available.
 	Refine(Instant),
 	Path(u32, u32, bool),
+	/// The newest picture, how many ms its first packet waited, and the last picture a standstill held back.
+	Learn(u32, u32, u32),
 	/// This frame came out oversized and was not sent. Encode the screen again without it.
 	Again(u32),
 	/// A picture held by the frame rate may go now.
@@ -669,8 +671,10 @@ impl capture::Handler for Encoding {
 	}
 
 	fn command(&mut self, command: Command) -> bool {
+		// It only measures, so no picture may go sooner because of it.
+		let learns = matches!(command, Command::Learn(..));
 		let go_on = self.handle(command);
-		if go_on {
+		if go_on && !learns {
 			self.release_held();
 		}
 		go_on
@@ -721,6 +725,10 @@ impl Encoding {
 				rate.peer_fec = fec;
 				rate.report_path(rtt, queue, Instant::now());
 				self.telemetry.sync_rate(rate.snapshot());
+			},
+			Command::Learn(latest, queue, held) => {
+				lock_rate(&self.adaptive).learn(latest, queue, held, Instant::now());
+				return true;
 			},
 			// This view started with a key frame, so a failed picture of the one before doesn't matter any more.
 			Command::Idr(id) if u64::from(id) <= self.view.before => {},
@@ -927,13 +935,18 @@ fn run_sender(
 		);
 	}
 	{
-		let (f, ratio) = lock_rate(&adaptive).fec_telemetry();
+		let ((f, ratio), (most, full)) = {
+			let rate = lock_rate(&adaptive);
+			(rate.fec_telemetry(), rate.link_seen)
+		};
 		let ovh_pm = f.parity_wire.saturating_mul(1000).checked_div(f.data_wire).unwrap_or(0);
 		tracing::info!(
 			target: "lumen::native",
 			"Native FEC summary: planned frames={} protected={} data_pkts={} parity_pkts={} data_wire={} parity_wire={} ovh_pm={} ratio={ratio:.3} headroom_waits={} (completed sends) blackouts={}",
 			f.frames, f.protected, f.data_pkts, f.parity_pkts, f.data_wire, f.parity_wire, ovh_pm, f.headroom_waits, f.blackouts
 		);
+		// Zero means never measured, or never full.
+		tracing::info!(target: "lumen::native", "Native link summary: most_carried_kbps={} last_full_kbps={}", most / 1000, full / 1000);
 	}
 	tracing::debug!("Video send thread stopped.");
 }
@@ -1003,6 +1016,14 @@ impl Native {
 		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
 		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
 		let mut handed = (0, 0);
+		let mut begun = !optional;
+		// Asked before every packet, right after the first one got its time.
+		let proceed = || {
+			if !std::mem::replace(&mut begun, true) {
+				lock_rate(rate).begin_optional(id, Instant::now());
+			}
+			proceed()
+		};
 		let result = self.runtime.block_on(async {
 			let mut input = priority.subscribe();
 			let send = async {
