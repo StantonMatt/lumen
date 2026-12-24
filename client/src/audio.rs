@@ -132,29 +132,24 @@ impl Stats {
 	}
 }
 
-/// What the desktop's players are told about the way to the viewer's ear, in ms. Every change makes a film
-/// adjust for some seconds, so small and short ones don't count.
+/// How much later the desktop's players are told to show their pictures, in ms.
 #[derive(Default)]
 pub struct Later {
 	told: u32,
 	device: Option<u32>,
-	off: u32,
 }
 
 impl Later {
 	/// Call once a second with the sound's delay in here and that of the output.
 	pub fn next(&mut self, sound: u32, device: u32) -> u32 {
-		// A picture takes about 20 ms from here to the screen.
-		let delay = (sound + device).saturating_sub(20);
-		let late = delay as i32 - self.told as i32;
-		self.off = if (-45..=55).contains(&late) { 0 } else { self.off + 1 };
-		if self.off == 5 || self.device.is_none_or(|known| known.abs_diff(device) > 45) {
-			// People notice early sound sooner than late sound.
-			*self = Self {
-				told: delay.saturating_sub(10),
-				device: Some(device),
-				off: 0,
-			};
+		// A picture takes about 20 ms from here to the screen. Late sound is noticed less than early sound, so 10 more.
+		let wanted = (sound + device).saturating_sub(30);
+		if self.device.is_none_or(|known| known.abs_diff(device) > 45) {
+			// Another output, such as headphones. A film is out of step anyway then.
+			(self.told, self.device) = (wanted, Some(device));
+		} else if self.told.abs_diff(wanted) > 10 {
+			// Otherwise in steps too small to be seen in a film.
+			self.told = wanted.clamp(self.told.saturating_sub(10), self.told + 10);
 		}
 		self.told
 	}
@@ -601,14 +596,16 @@ mod tests {
 	}
 
 	#[test]
-	fn players_are_told_only_about_lasting_changes_of_the_delay() {
-		let mut later = Later::default();
-		let mut told = |seconds: usize, sound, device| (0..seconds).map(|_| later.next(sound, device)).last().unwrap();
-		assert_eq!(told(1, 130, 1), 101); // At once, and then nothing up to 45 ms early or 55 late.
-		assert_eq!((told(60, 175, 1), told(60, 76, 1)), (101, 101));
-		assert_eq!((told(4, 185, 1), told(1, 130, 1), told(4, 185, 1)), (101, 101, 101)); // Too short.
-		assert_eq!((told(1, 185, 1), told(60, 190, 1)), (156, 156));
-		assert_eq!(told(1, 190, 183), 343); // Headphones on.
+	fn players_follow_the_sound_in_steps_too_small_to_see() {
+		// The playout is cautious at first, so its first number says little. It must not matter for long.
+		for (first, soon) in [(50, 40), (100, 80), (160, 130)] {
+			let mut later = Later::default();
+			let mut told = |seconds: usize, sound, device| (0..seconds).map(|_| later.next(sound, device)).last();
+			assert_eq!(told(1, first, 10), Some(first - 20));
+			assert_eq!(told(1, 90, 10), Some(soon));
+			assert!((60..=80).contains(&told(20, 90, 10).unwrap()));
+			assert_eq!(told(1, 90, 183), Some(243)); // Headphones on.
+		}
 	}
 
 	#[test]
