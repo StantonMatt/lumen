@@ -697,7 +697,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak output, weak sender] timer in
                     guard let output, let sender else { return timer.invalidate() }
                     let delay = output.deviceDelay
-                    if delay > 0 { sender.send(13, Int32(delay * 1000)) }
+                    if delay > 0 { sender.send(13, Int32(min(delay, 1) * 1000)) }
                 }
             } catch { disable(1) }
         }

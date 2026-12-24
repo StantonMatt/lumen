@@ -437,7 +437,8 @@ final class Audio {
 
     var deviceDelay: Double {
         let now = CACurrentMediaTime()
-        if now - sampled > 0.25 {
+        // Asking macOS holds up the main thread for 3 ms. A change of the output resets `sampled`.
+        if now - sampled > (latency > 0 ? 5 : 0.25) {
             // AVAudioIONode reports the device and stream latency together in seconds.
             latency = engine.isRunning ? engine.outputNode.presentationLatency : 0
             sampled = now
