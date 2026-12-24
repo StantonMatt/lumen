@@ -17,7 +17,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
 	Identity, apps, features,
 	media::{self, Event, QUALITY, Receiver},
-	pair,
+	pair, part,
 	tailnet::{self, PORT},
 };
 use quinn::{
@@ -131,6 +131,8 @@ struct Controls {
 	apps: mpsc::UnboundedSender<(u8, u16)>,
 	paused: std::sync::atomic::AtomicBool,
 	pauses: tokio::sync::Notify,
+	/// The shape of the monitor's part the app wants to see, zeros for the whole monitor.
+	shape: watch::Sender<part::Shape>,
 }
 
 pub struct Session {
@@ -488,6 +490,7 @@ pub unsafe extern "C" fn lumen_send(
 		},
 		(8, _, 0 | 1, 0) => tx.decoded.try_send((a as u32, b == 0)).is_ok(),
 		(11, 0..=5, 0..=65535, 0) => tx.apps.send((a as u8, b as u16)).is_ok(),
+		(12, 0, 0, 0) | (12, 200..=65535, 200..=65535, 0) => tx.shape.send([a as u16, b as u16]).is_ok(),
 		_ => return -1,
 	};
 	if !sent && matches!(kind, 2..=6 | 8) {
@@ -725,6 +728,7 @@ async fn stream(
 	let (decoded, feedback) = mpsc::channel(32);
 	let (clipboard, mut text) = mpsc::channel(2);
 	let (list, taps) = mpsc::unbounded_channel();
+	let (shape, shapes) = watch::channel([0; 2]);
 	if flags & 2 == 0 {
 		text.close();
 	}
@@ -740,6 +744,7 @@ async fn stream(
 		apps: list,
 		paused: false.into(),
 		pauses: Default::default(),
+		shape,
 	});
 	let Controls { paused, pauses, .. } = commands.get().unwrap();
 	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[flags]);
@@ -854,39 +859,119 @@ async fn stream(
 		} => unreachable!(),
 		result = play(receiver, feedback, pauses, flags, sink, output, packets) => result,
 		() = quality => unreachable!(),
-		() = open_apps(conn, flags, taps, sink) => unreachable!(),
+		() = extras(conn, flags, taps, shapes, [width, height], sink) => unreachable!(),
 	}
 }
 
-/// Event 19 says what the desktop offers. The app then opens and closes the list with kind 11.
-async fn open_apps(conn: &Connection, flags: u8, mut requests: mpsc::UnboundedReceiver<(u8, u16)>, sink: &Sink) {
-	let offer = if flags & features::ASK != 0 {
-		let features = features::ask(conn).await.unwrap_or_default();
-		features.get(&features::APPS).and_then(|value| value.first().copied())
-	} else {
-		None
+/// Event 19 says what the desktop offers. An older one offers nothing, and lumen_send then refuses kinds 11 and 12.
+async fn extras(
+	conn: &Connection,
+	flags: u8,
+	taps: mpsc::UnboundedReceiver<(u8, u16)>,
+	shapes: watch::Receiver<part::Shape>,
+	monitor: [u16; 2],
+	sink: &Sink,
+) {
+	let features = match flags & features::ASK {
+		0 => Default::default(),
+		_ => features::ask(conn).await.unwrap_or_default(),
 	};
-	if let Some(offer @ 1..) = offer {
-		sink.emit(19, offer.into(), &[]);
-		while let Some((request, _)) = requests.recv().await {
-			if request == 5 && show_apps(conn, &mut requests, sink).await.is_err() {
-				sink.emit(20, 0, &[]);
+	let offered = |kind| {
+		features
+			.get(&kind)
+			.and_then(|value| value.first().copied())
+			.unwrap_or(0)
+	};
+	let (apps, part) = (offered(features::APPS) & 7, offered(features::PART) & 1);
+	if apps | part != 0 {
+		sink.emit(19, u32::from(apps | part << 3), &[]);
+	}
+	let shape = (part != 0).then(|| shapes.clone());
+	let list = async {
+		if apps != 0 {
+			open_apps(conn, taps, shape, sink).await;
+		}
+	};
+	let look = async {
+		if part != 0 {
+			let _ = show_part(conn, shapes, monitor, sink).await;
+		}
+	};
+	tokio::join!(list, look);
+	std::future::pending().await
+}
+
+/// Kind 12 says which shape the app wants, event 21 which part of the monitor the pictures show from now on.
+async fn show_part(
+	conn: &Connection,
+	mut shapes: watch::Receiver<part::Shape>,
+	monitor: [u16; 2],
+	sink: &Sink,
+) -> io::Result<()> {
+	if shapes.wait_for(|shape| *shape != [0; 2]).await.is_err() {
+		return Ok(());
+	}
+	let (mut output, mut input) = conn.open_bi().await?;
+	output.write_all(&[part::STREAM]).await?;
+	let send = async {
+		loop {
+			let shape = *shapes.borrow_and_update();
+			part::write(&mut output, shape).await?;
+			if shapes.changed().await.is_err() {
+				return Ok(());
 			}
 		}
+	};
+	let receive = async {
+		loop {
+			let part: part::Part = part::read(&mut input).await?;
+			if !part::fits(part, monitor) {
+				return Err(ErrorKind::InvalidData.into());
+			}
+			let bytes: Vec<u8> = part.into_iter().flat_map(u16::to_be_bytes).collect();
+			sink.emit(21, 0, &bytes);
+			tokio::task::yield_now().await;
+		}
+	};
+	select! {
+		result = send => result,
+		result = receive => result,
 	}
-	drop(requests); // An older desktop: refuse them in lumen_send.
-	std::future::pending().await
+}
+
+/// The app opens and closes the list with kind 11.
+async fn open_apps(
+	conn: &Connection,
+	mut requests: mpsc::UnboundedReceiver<(u8, u16)>,
+	shape: Option<watch::Receiver<part::Shape>>,
+	sink: &Sink,
+) {
+	while let Some((request, _)) = requests.recv().await {
+		if request == 5 && show_apps(conn, &mut requests, &shape, sink).await.is_err() {
+			sink.emit(20, 0, &[]);
+		}
+	}
 }
 
 async fn show_apps(
 	conn: &Connection,
 	requests: &mut mpsc::UnboundedReceiver<(u8, u16)>,
+	shape: &Option<watch::Receiver<part::Shape>>,
 	sink: &Sink,
 ) -> io::Result<()> {
+	use apps::request::{BRING, HEIGHT, START, WIDTH};
 	let (mut output, mut input) = conn.open_bi().await?;
 	output.write_all(&[apps::STREAM]).await?;
 	let send = async {
 		while let Some((request @ 1.., id)) = requests.recv().await {
+			let shape = shape.as_ref().map_or([0; 2], |shape| *shape.borrow());
+			if shape != [0; 2] && matches!(request, BRING | START) {
+				for (request, length) in [(WIDTH, shape[0]), (HEIGHT, shape[1])] {
+					output
+						.write_all(&[&[request][..], &length.to_be_bytes()].concat())
+						.await?;
+				}
+			}
 			if request < 5 {
 				output.write_all(&[&[request][..], &id.to_be_bytes()].concat()).await?;
 			}
@@ -1155,6 +1240,7 @@ mod tests {
 			apps: mpsc::unbounded_channel().0,
 			paused: false.into(),
 			pauses: Default::default(),
+			shape: watch::channel([0; 2]).0,
 		});
 		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
 		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
@@ -1237,7 +1323,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn the_list_of_windows_lives_from_open_to_close() {
+	async fn the_list_of_windows_lives_from_open_to_close_and_a_part_follows_its_shape() {
 		type Events = Mutex<Vec<(u32, u32, Vec<u8>)>>;
 		unsafe extern "C" fn event(ctx: *mut c_void, kind: u32, seq: u32, data: *const u8, len: usize) -> i32 {
 			let data = unsafe { slice::from_raw_parts(data, len) }.to_vec();
@@ -1256,7 +1342,7 @@ mod tests {
 			let session = listener.request().await.unwrap().admit().await.unwrap();
 			let (output, mut input) = session.accept_bi().await.unwrap();
 			assert_eq!(input.read_u8().await.unwrap(), features::QUESTION);
-			let offer = [features::APPS, 1, 7];
+			let offer = [features::APPS, 1, 7, features::PART, 1, 1];
 			features::answer(output, input, &offer).await.unwrap();
 			let (mut output, mut input) = session.accept_bi().await.unwrap();
 			assert_eq!(input.read_u8().await.unwrap(), apps::STREAM);
@@ -1272,7 +1358,16 @@ mod tests {
 			let (output, mut input) = session.accept_bi().await.unwrap();
 			assert_eq!(input.read_u8().await.unwrap(), apps::STREAM);
 			drop((output, input)); // Ended by the desktop.
-			session.closed().await;
+			let (mut output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), part::STREAM);
+			assert_eq!(part::read(&mut input).await.unwrap(), [540, 890]);
+			part::write(&mut output, [2020, 550, 540, 890]).await.unwrap();
+			// The shape comes right before the window, on the same stream.
+			let (_output, mut input) = session.accept_bi().await.unwrap();
+			let mut requests = [0; 10];
+			input.read_exact(&mut requests).await.unwrap();
+			assert_eq!(requests, [apps::STREAM, 5, 2, 28, 6, 3, 122, 1, 0, 7]);
+			session.close(0u32.into(), b"");
 		};
 		let events = Events::default();
 		let sink = Sink {
@@ -1284,6 +1379,7 @@ mod tests {
 				.await
 				.unwrap();
 			let (requests, queue) = mpsc::unbounded_channel();
+			let (shape, shapes) = watch::channel([0; 2]);
 			let seen = async |count| {
 				while events.lock().unwrap().len() < count {
 					sleep(Duration::from_millis(2)).await;
@@ -1298,9 +1394,14 @@ mod tests {
 				requests.send((0, 0)).unwrap();
 				requests.send((5, 0)).unwrap();
 				seen(4).await;
+				shape.send([540, 890]).unwrap();
+				seen(5).await;
+				requests.send((5, 0)).unwrap();
+				requests.send((1, 7)).unwrap();
+				conn.closed().await;
 			};
 			select! {
-				() = open_apps(&conn, features::ASK, queue, &sink) => unreachable!(),
+				() = extras(&conn, features::ASK, queue, shapes, [2560, 1440], &sink) => unreachable!(),
 				() = taps => conn.close(0u32.into(), b""),
 			}
 		};
@@ -1309,8 +1410,14 @@ mod tests {
 			.unwrap();
 		let result = vec![apps::request::BRING, 1, 2, apps::DONE];
 		assert_eq!(
-			*events.lock().unwrap(),
-			[(19, 7, vec![]), (20, 1, list), (20, 4, result), (20, 0, vec![])]
+			events.lock().unwrap()[..5],
+			[
+				(19, 15, vec![]),
+				(20, 1, list),
+				(20, 4, result),
+				(20, 0, vec![]),
+				(21, 0, vec![7, 228, 2, 38, 2, 28, 3, 122])
+			]
 		);
 	}
 }

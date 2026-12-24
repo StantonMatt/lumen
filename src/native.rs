@@ -15,6 +15,7 @@ use lumen_protocol::{
 	clipboard::wayland::{Order, Step, Streams, lend},
 	features,
 	media::{self, Feedback},
+	part,
 	tailnet::{self, PORT},
 };
 use quinn::Connection;
@@ -414,8 +415,9 @@ async fn stream(
 	}
 	let mut injector = if config.input {
 		let output = config.output.clone();
+		let (view, decoded) = (telemetry.view.subscribe(), decoded.clone());
 		Some(
-			tokio::task::spawn_blocking(move || Injector::new(&output))
+			tokio::task::spawn_blocking(move || Injector::new(&output, view, decoded))
 				.await?
 				.map_err(Error::other)?,
 		)
@@ -426,7 +428,7 @@ async fn stream(
 	let mut sync_pointer = config.input;
 	let (applied, copies) = watch::channel(0);
 	let (opened, text) = oneshot::channel();
-	let mut streams = std::pin::pin!(sort_streams(connection, opened, windows));
+	let mut streams = std::pin::pin!(sort_streams(connection, opened, windows, (&video, &telemetry.view)));
 	let mut clipboard = std::pin::pin!(lumen_protocol::clipboard::wayland::host(connection, text, applied));
 	let mut sync_text = config.input;
 	let mut pointer = Pointer::default();
@@ -446,6 +448,7 @@ async fn stream(
 	let refuse = || {
 		let _ = try_send(connection, media::REFUSED.to_vec());
 	};
+	let mut views = telemetry.view.subscribe();
 	loop {
 		if steps.is_none()
 			&& (waiting.is_some() || ignored.1.is_some_and(|end| end <= Instant::now()))
@@ -460,6 +463,10 @@ async fn stream(
 			_ = tokio::time::sleep_until(ignored.1.unwrap_or_else(Instant::now).into()), if steps.is_none() && !ignored.0.is_empty() => {},
 			step = async { steps.as_mut().unwrap().recv().await }, if steps.is_some() => match step {
 				Some(Step::Paste(pressed)) => {
+					// By now something may lie over the window a phone shows, or it may show another.
+					if let Some(windows) = windows {
+						windows.uncover().await;
+					}
 					let _ = pressed.send(injector.as_mut().is_some_and(Injector::paste));
 				},
 				// The character is still on the clipboard, and a paste would repeat it. Drop what waits.
@@ -478,6 +485,12 @@ async fn stream(
 				},
 			},
 			_ = &mut pointers, if sync_pointer => sync_pointer = false,
+			// A held button must not drag from one view into the next.
+			Ok(()) = views.changed() => {
+				if let Some(handler) = &mut injector {
+					handler.release_buttons();
+				}
+			},
 			() = &mut streams => unreachable!(),
 			// Quinn looks at a full window only when woken. Repeating a limit does that and sends nothing.
 			_ = wake.tick() => connection.set_max_concurrent_uni_streams(100u32.into()),
@@ -554,10 +567,17 @@ async fn stream(
 					if let Some(windows) = windows {
 						windows.record(record[4], arg(6), arg(8), arg(10));
 					}
-					if record[4] == 4 {
+					// Something may lie over the window a phone shows. Then a tap or scroll only brings that window back,
+					// and keys go there.
+					let touch = record[4] == 4 || record[4] == 2 && arg(10) & 0x100 != 0;
+					let covered = match windows {
+						Some(windows) if touch || matches!(record[4], 3 | 6) => windows.uncover().await,
+						_ => false,
+					};
+					if record[4] == 4 && !covered {
 						handler.native(1, arg(10), arg(12), 0);
 						handler.native(4, arg(6), arg(8), 0);
-					} else {
+					} else if !(touch && covered) {
 						handler.native(record[4], arg(6), arg(8), arg(10));
 						if handler.refused() && let Some(c) = character {
 							ignored = (c.into(), Some(Instant::now() + RUN));
@@ -620,14 +640,19 @@ async fn stream(
 
 /// The viewer's two-way streams, told apart by their first byte. Each is read by itself, so a lost packet in one never
 /// holds up another. Unknown ones are reset.
-async fn sort_streams(connection: &Connection, clipboard: oneshot::Sender<Streams>, windows: Option<&follow::Follow>) {
+async fn sort_streams(
+	connection: &Connection,
+	clipboard: oneshot::Sender<Streams>,
+	windows: Option<&follow::Follow>,
+	video: (&video::VideoStreamHandle, &watch::Sender<video::View>),
+) {
 	let programs = crate::apps::Programs::new();
 	let mut clipboard = Some(clipboard);
 	let mut open = FuturesUnordered::new();
 	loop {
 		tokio::select! {
 			streams = connection.accept_bi() => match streams {
-				Ok(streams) => open.push(serve_stream(streams, windows, &programs)),
+				Ok(streams) => open.push(serve_stream(streams, windows, &programs, video)),
 				Err(_) => std::future::pending().await, // The session is ending.
 			},
 			Some(text) = open.next() => {
@@ -644,16 +669,25 @@ async fn serve_stream(
 	(output, mut input): Streams,
 	windows: Option<&follow::Follow>,
 	programs: &crate::apps::Programs,
+	video: (&video::VideoStreamHandle, &watch::Sender<video::View>),
 ) -> Option<Streams> {
 	match (input.read_u8().await.ok()?, windows) {
 		(b'C', _) => return Some((output, input)),
 		(features::QUESTION, _) => {
+			// A phone that was cut off may have left its shape behind.
 			let ready = match windows {
-				Some(windows) => windows.order("").await.is_some(),
+				Some(windows) => windows.shape([0; 2]).await,
 				None => false,
 			};
 			let offer: &[u8] = if ready {
-				&[features::APPS, 1, apps::WINDOWS | apps::STARTS | apps::ICONS]
+				&[
+					features::APPS,
+					1,
+					apps::WINDOWS | apps::STARTS | apps::ICONS,
+					features::PART,
+					1,
+					1,
+				]
 			} else {
 				&[]
 			};
@@ -662,9 +696,46 @@ async fn serve_stream(
 		(apps::STREAM, Some(windows)) => {
 			let _ = crate::apps::show(windows, programs, output, input).await;
 		},
+		(part::STREAM, Some(windows)) => {
+			let _ = show_part(windows, video, (output, input)).await;
+			windows.shape([0; 2]).await;
+			video.0.show(None);
+		},
 		_ => {},
 	}
 	None
+}
+
+/// A phone says which shape it has, and hears which part of the monitor the pictures show from now on.
+async fn show_part(
+	windows: &follow::Follow,
+	(video, view): (&video::VideoStreamHandle, &watch::Sender<video::View>),
+	(mut output, mut input): Streams,
+) -> io::Result<()> {
+	let (mut parts, mut views) = (windows.part.subscribe(), view.subscribe());
+	// The first window can have come before this stream.
+	parts.mark_changed();
+	let asked = async {
+		loop {
+			let shape = part::read(&mut input).await?;
+			windows.shape(shape).await;
+		}
+	};
+	let shown = async {
+		loop {
+			tokio::select! {
+				Ok(()) = parts.changed() => video.show(*parts.borrow_and_update()),
+				Ok(()) = views.changed() => {
+					let part = views.borrow_and_update().pixels;
+					part::write(&mut output, part).await?;
+				},
+			}
+		}
+	};
+	tokio::select! {
+		result = asked => result,
+		result = shown => result,
+	}
 }
 
 async fn log_rates(connection: &Connection, t: &video::NativeTelemetry) {

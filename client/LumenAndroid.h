@@ -13,6 +13,7 @@ extern "C" {
 // offer. Discard on dismissal, network change or expiry (30 s). Never log payloads.
 // Key (kind 3) with b = 0 and c = 2..18 types the character (c - 2) << 16 | a. Older desktops ignore it.
 // 3 carries the display flags. With 32, kind 5 with a = 1 pauses picture and sound, a = 2 resumes them.
+// Event 21 waits during a pause too. After it, the first picture shows the part as it is by then.
 // 17 says whether the link is silent (seq 1, after 0.5 s) or back (seq 0).
 // 18: the active app on the desktop ignored a typed character.
 // Close the list of windows (kind 11) when the app leaves the screen, and forget its titles.

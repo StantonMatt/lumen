@@ -1,10 +1,17 @@
 //! Native keyboard and mouse input, injected through KWin's `org_kde_kwin_fake_input`.
 
+use std::sync::{
+	Arc,
+	atomic::{AtomicU32, Ordering},
+};
+
 use fake::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
+use tokio::sync::watch;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, backend::ObjectId};
 use wayland_protocols_plasma::keystate::client::org_kde_kwin_keystate::{self as keystate, OrgKdeKwinKeystate};
 
 use crate::capture::{self, Wayland};
+use crate::session::stream::video::View;
 
 mod focus;
 
@@ -113,6 +120,9 @@ pub(crate) struct Injector {
 	device: OrgKdeKwinFakeInput,
 	/// The streamed output's index in `state.outputs`.
 	output: usize,
+	/// What the pictures show now, and the last picture the client has decoded.
+	view: watch::Receiver<View>,
+	decoded: Arc<AtomicU32>,
 	keys: Vec<u32>,
 	buttons: Vec<u32>,
 	focus: Option<(EventQueue<focus::Focus>, focus::Focus)>,
@@ -124,7 +134,7 @@ pub(crate) struct Injector {
 
 impl Injector {
 	/// A fake input device on KWin for the client streaming `output`.
-	pub fn new(output: &str) -> Result<Self, String> {
+	pub fn new(output: &str, view: watch::Receiver<View>, decoded: Arc<AtomicU32>) -> Result<Self, String> {
 		let (connection, queue, state, output) = capture::connect(output, true)?;
 		let device = state.fake_input.clone().ok_or(
 			"KWin did not offer org_kde_kwin_fake_input: run ./install.sh, then \
@@ -141,6 +151,8 @@ impl Injector {
 			state,
 			device,
 			output,
+			view,
+			decoded,
 			keys: Vec::new(),
 			buttons: Vec::new(),
 			focus,
@@ -189,6 +201,11 @@ impl Injector {
 	/// Inject a native input record. A click carries its own position in case a motion datagram was lost.
 	pub fn native(&mut self, kind: u8, a: u16, b: u16, c: u16) {
 		self.refresh();
+		// Until the client has seen the current view, its pointer means another place.
+		let before = self.view.borrow().before;
+		if matches!(kind, 1 | 2 | 4) && before != 0 && u64::from(self.decoded.load(Ordering::Relaxed)) <= before {
+			return;
+		}
 		match (kind, a, b, c) {
 			(1, _, _, 0) | (2, _, _, 1..=3 | 0x101..=0x103) => {
 				let extent = i32::from(u16::MAX);
@@ -256,6 +273,10 @@ impl Injector {
 
 	fn move_to(&self, x: i32, y: i32, width: i32, height: i32) {
 		let output = self.state.outputs.get(self.output).map(|o| o.logical);
+		let output = output.map(|whole| {
+			let part = |[x, y, width, height]: [i32; 4]| (whole.0 + x, whole.1 + y, width, height);
+			self.view.borrow().part.map_or(whole, part)
+		});
 		if let Some((x, y)) = output.and_then(|output| to_global(x, y, width, height, output)) {
 			self.device.pointer_motion_absolute(x, y);
 		}
@@ -322,9 +343,15 @@ impl Injector {
 		for code in self.keys.drain(..) {
 			self.device.keyboard_key(code, 0);
 		}
+		self.release_buttons();
+	}
+
+	/// End a drag where it is.
+	pub fn release_buttons(&mut self) {
 		for code in self.buttons.drain(..) {
 			self.device.button(code, 0);
 		}
+		self.flush();
 	}
 }
 
