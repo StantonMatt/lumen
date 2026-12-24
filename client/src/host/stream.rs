@@ -320,7 +320,7 @@ mod tests {
 
 			// A viewer goes out of reach with a key held, and then Disconnect is pressed. The key ends with its lease,
 			// and once more with the session. When the viewer comes back by itself, it's told.
-			let (awake, asleep) = std::sync::mpsc::channel::<()>();
+			let (tell, mut told) = tokio::sync::mpsc::channel(1);
 			let (gone, away) = tokio::sync::oneshot::channel();
 			let press = record(1, 3, 30, 1, 0);
 			let lost = std::thread::spawn({
@@ -332,27 +332,35 @@ mod tests {
 						.unwrap();
 					let _open = runtime.block_on(async {
 						let conn = connect(ip, &viewer, addr, &pin).await.unwrap();
-						conn.read_datagram().await.unwrap(); // The first picture.
+						told.recv().await.unwrap(); // The first picture is out.
 						let mut keys = conn.open_uni().await.unwrap();
 						keys.write_all(&[b"I", &press[..]].concat()).await.unwrap();
-						sleep(Duration::from_millis(50)).await;
+						told.recv().await.unwrap(); // The key is down.
 						(conn, keys)
 					});
 					gone.send(()).unwrap();
-					let _ = asleep.recv();
+					told.blocking_recv();
 				}
 			});
 			let app_side = opened().await;
 			app.input.take();
 			picture(app_side).await;
+			tell.send(()).await.unwrap();
+			while app.input.borrow().is_empty() {
+				sleep(Duration::from_millis(1)).await;
+			}
+			tell.send(()).await.unwrap();
 			away.await.unwrap();
-			sleep(Duration::from_millis(50)).await; // Its last packets arrive.
+			// Its last packets arrive. In small steps: on a busy machine one long sleep can be over before they're read.
+			for _ in 0..10 {
+				sleep(Duration::from_millis(5)).await;
+			}
 			end(app_side, true);
 			let error = connect(ip, &viewer, addr, &host.certificate).await.unwrap_err();
 			assert_eq!(connect_error(error), HOST_DISCONNECTED);
 			let release = (5, vec![0; 6]);
 			assert_eq!(app.input.take(), [(3, press[6..].to_vec()), release.clone(), release]);
-			drop(awake);
+			drop(tell);
 			lost.join().unwrap();
 			shutdown.trigger_shutdown(()).unwrap();
 		};
