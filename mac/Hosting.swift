@@ -195,7 +195,8 @@ import ServiceManagement
         NSApp.activate()
     }
 
-    @objc private func disconnect() { capture?.end(byUser: true) }
+    // The session may wait up to a second for the viewer. The capture and the menu don't.
+    @objc private func disconnect() { capture?.end(byUser: true); disconnected() }
     func connected(_ media: HostMedia, node: String) {
         guard usable, let run, let device = devices.first(where: { $0.node == node }) else {
             lumen_media_end(media.pointer, false)

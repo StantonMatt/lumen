@@ -232,6 +232,19 @@ final class HostInput {
             guard (1...3).contains(button), buttons.contains(button) != down else { break }
             if down { buttons.insert(button) } else { buttons.remove(button) }
             mouse(button, down: down)
+        case 3 where c > 1:
+            // A character, sent as text. A held modifier would make a shortcut of it, so let go for that moment.
+            guard let character = Unicode.Scalar(UInt32(c - 2) << 16 | UInt32(a)),
+                  character.properties.generalCategory != .control else { break }
+            let held = keys.filter { Self.modifiers[$0] != nil }
+            for code in held { keys.remove(code); key(code, down: false) }
+            let text = Array(String(character).utf16)
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
+                event?.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text)
+                send(event)
+            }
+            for code in held { keys.insert(code); key(code, down: true) }
         case 3:
             let down = b != 0
             if a == 58 && c == 1 {

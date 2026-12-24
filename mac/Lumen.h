@@ -76,7 +76,8 @@ size_t lumen_audio_summary(void *session, uint8_t *buffer, size_t capacity);
 // are serial. Save 1 identity and 2 grants synchronously, returning zero on success.
 // 3 compare (six digits, one byte 0 generic/1 desktop/2 laptop/3 phone, then name, seq request ID),
 // 4 withdraw, 5 ready, 6 failed,
-// 8 disconnected, 9 input (seq kind, three BE u16s, return holding | dragging << 1).
+// 8 disconnected, 9 input (seq kind, three BE u16s, return holding | dragging << 1). Kind 3 with c >= 2
+// is the character (c - 2) << 16 | a.
 typedef void (*LumenConnected)(void *, const void *media, const uint8_t *node, size_t length);
 void *lumen_host_start(uint16_t width, uint16_t height, const uint8_t *key, size_t keyLen,
                        const uint8_t *pins, size_t pinsLen, LumenEvent event, LumenConnected connected, void *context);

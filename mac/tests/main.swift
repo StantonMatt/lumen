@@ -133,6 +133,21 @@ do {
     }
     check(host.apply(3, 30, 1, 0) == 1 && posted.last!.flags.contains(.maskControl))
     check(host.apply(5, 0, 0, 0) == 0)
+    // Characters arrive as text in one event each, not as a shortcut, and the modifier is held again afterwards.
+    for (low, high, text) in [(0xf1, 2, "ñ"), (0xf600, 3, "😀")] as [(UInt16, UInt16, String)] {
+        check(host.apply(3, 42, 1, 0) == 1)
+        posted = []
+        check(host.apply(3, low, 0, high) == 1)
+        check(posted.map(\.type) == [.flagsChanged, .keyDown, .keyUp, .flagsChanged])
+        check(posted.map { $0.flags.contains(.maskShift) } == [false, false, false, true])
+        var units = [UniChar](repeating: 0, count: 4), n = 0
+        posted[1].keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &n, unicodeString: &units)
+        check(String(decoding: units.prefix(n), as: UTF16.self) == text)
+        check(host.apply(3, 42, 0, 0) == 0)
+    }
+    posted = []
+    for (low, high) in [(27, 2), (0xd800, 2), (0, 19)] as [(UInt16, UInt16)] { check(host.apply(3, low, 0, high) == 0) }
+    check(posted.isEmpty) // Escape, half a character and a number beyond Unicode.
     for edge: UInt16 in [0, .max] {
         for _ in 0..<2 { check(host.apply(1, edge, edge, 0) == 0) }
         let move = posted.last!

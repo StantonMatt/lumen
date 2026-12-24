@@ -60,16 +60,15 @@ impl Streams {
 pub(crate) struct Injector(Rc<Sink>, i32, Arc<Media>);
 impl Injector {
 	pub fn native(&mut self, kind: u8, a: u16, b: u16, c: u16) {
-		let character = kind == 3 && c > 1;
-		if character || kind != 5 && (self.2.stop.is_shutdown_triggered() || !self.2.video.started()) {
+		if kind != 5 && (self.2.stop.is_shutdown_triggered() || !self.2.video.started()) {
 			return;
 		}
 		let args = [a.to_be_bytes(), b.to_be_bytes(), c.to_be_bytes()];
 		self.1 = self.0.emit(9, kind.into(), args.as_flattened());
 	}
-	/// Asked after a character. The app takes only keys so far, and the viewer says so.
+	/// Asked after a character. macOS types all of them.
 	pub fn refused(&self) -> bool {
-		true
+		false
 	}
 	/// Both are asked only while a clipboard is lent.
 	pub fn paste(&mut self) -> bool {
@@ -238,6 +237,11 @@ mod tests {
 			lumen_media_end(&*(media as *const Media), menu);
 			lumen_media_release(media as *const Media);
 		};
+		let picture = async |app_side: usize| {
+			let send =
+				move || unsafe { lumen_video_packet(&*(app_side as *const Media), [7; 3000].as_ptr(), 3000, true) };
+			assert!(tokio::task::spawn_blocking(send).await.unwrap());
+		};
 		let play = async {
 			for (menu, reason) in [(true, HOST_DISCONNECTED), (false, DISPLAY)] {
 				app.input.borrow_mut().clear();
@@ -248,9 +252,7 @@ mod tests {
 
 				// The first picture has repair data.
 				let app_side = opened().await;
-				let send =
-					move || unsafe { lumen_video_packet(&*(app_side as *const Media), [7; 3000].as_ptr(), 3000, true) };
-				assert!(tokio::task::spawn_blocking(send).await.unwrap());
+				picture(app_side).await;
 				let mut kinds = [0; 3];
 				while kinds[1] + kinds[2] < 5 {
 					kinds[usize::from(conn.read_datagram().await.unwrap()[0])] += 1;
@@ -267,40 +269,55 @@ mod tests {
 					sleep(Duration::from_millis(1)).await;
 				}
 				keys.write_all(&press).await.unwrap();
-				// The viewer hears that an ñ isn't accepted.
-				keys.write_all(&record(2, 3, 0xf1, 0, 2)).await.unwrap();
-				assert_eq!(conn.read_datagram().await.unwrap(), media::REFUSED);
+				let character = record(2, 3, 0xf1, 0, 2); // ñ
+				keys.write_all(&character).await.unwrap();
 				// A pause that was never offered only lets go.
 				keys.write_all(&record(3, 5, media::PAUSE, 0, 0)).await.unwrap();
-				while app.input.borrow().len() < 2 {
+				while app.input.borrow().len() < 3 {
 					sleep(Duration::from_millis(1)).await;
 				}
 				let input = app.input.take();
-				assert_eq!(input[0], (3, press[6..].to_vec()));
-				assert!(input[1..].iter().all(|i| *i == (5, vec![0; 6])), "{input:?}");
+				assert_eq!(input[..2], [&press, &character].map(|r| (3, r[6..].to_vec())));
+				assert!(input[2..].iter().all(|i| *i == (5, vec![0; 6])), "{input:?}");
 
 				end(app_side, menu);
 				assert_eq!(close_reason(&conn.closed().await), reason);
 			}
 
-			// A viewer is out of reach when Disconnect is pressed. When it comes back by itself, it's told.
+			// A viewer goes out of reach with a key held, and then Disconnect is pressed. The key ends with its lease,
+			// and once more with the session. When the viewer comes back by itself, it's told.
 			let (awake, asleep) = std::sync::mpsc::channel::<()>();
+			let (gone, away) = tokio::sync::oneshot::channel();
+			let press = record(1, 3, 30, 1, 0);
 			let lost = std::thread::spawn({
-				let (viewer, pin) = (viewer.clone(), host.certificate.clone());
+				let (viewer, pin, press) = (viewer.clone(), host.certificate.clone(), press.clone());
 				move || {
 					let runtime = tokio::runtime::Builder::new_current_thread()
 						.enable_all()
 						.build()
 						.unwrap();
-					let _conn = runtime.block_on(connect(ip, &viewer, addr, &pin)).unwrap();
+					let _open = runtime.block_on(async {
+						let conn = connect(ip, &viewer, addr, &pin).await.unwrap();
+						conn.read_datagram().await.unwrap(); // The first picture.
+						let mut keys = conn.open_uni().await.unwrap();
+						keys.write_all(&[b"I", &press[..]].concat()).await.unwrap();
+						sleep(Duration::from_millis(50)).await;
+						(conn, keys)
+					});
+					gone.send(()).unwrap();
 					let _ = asleep.recv();
 				}
 			});
 			let app_side = opened().await;
-			sleep(Duration::from_millis(200)).await; // Its last packets arrive.
+			app.input.take();
+			picture(app_side).await;
+			away.await.unwrap();
+			sleep(Duration::from_millis(50)).await; // Its last packets arrive.
 			end(app_side, true);
 			let error = connect(ip, &viewer, addr, &host.certificate).await.unwrap_err();
 			assert_eq!(connect_error(error), HOST_DISCONNECTED);
+			let release = (5, vec![0; 6]);
+			assert_eq!(app.input.take(), [(3, press[6..].to_vec()), release.clone(), release]);
 			drop(awake);
 			lost.join().unwrap();
 			shutdown.trigger_shutdown(()).unwrap();

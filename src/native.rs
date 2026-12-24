@@ -262,7 +262,13 @@ pub(crate) async fn sessions(
 								tokio::time::sleep(Duration::from_millis(5)).await;
 							}
 						};
-						let silent = tokio::time::timeout(Duration::from_secs(1), answer).await.is_err();
+						// The session goes on meanwhile, so a held key still ends with its lease. Never end it here:
+						// its input stream would close before the connection, and the viewer would reconnect by itself.
+						let silent = tokio::select! {
+							biased;
+							_ = &mut media => true,
+							answered = tokio::time::timeout(Duration::from_secs(1), answer) => answered.is_err(),
+						};
 						unaware = silent.then(|| (connection.clone(), heard, Instant::now()));
 						// If the close gets lost, the answer to this makes Quinn repeat it.
 						let _ = try_send(&connection, vec![]);
