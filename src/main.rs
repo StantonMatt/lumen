@@ -46,6 +46,7 @@ fn main() -> ExitCode {
 		["unpair", id] if !id.is_empty() => return enrollment::command(Some(id)),
 		["pair", "--approve"] => return enrollment::approve(),
 		["paired"] => return enrollment::paired(),
+		["restore-sound"] => return u8::from(session::stream::outputs::restore().is_err()).into(),
 		["icon", file] => {
 			let icon = apps::draw(Path::new(file)).unwrap_or_default();
 			let written = std::io::stdout().write_all(&icon);
@@ -117,6 +118,7 @@ fn main() -> ExitCode {
 async fn run(config: Arc<Config>) -> Result<(), ()> {
 	let shutdown = ShutdownManager::new();
 	let mut terminate = signal(SignalKind::terminate()).map_err(|e| tracing::error!("Failed to watch SIGTERM: {e}"))?;
+	std::thread::spawn(session::stream::outputs::restore);
 	native::serve(config, Desktop::default(), shutdown.clone())?;
 	tokio::spawn({
 		let shutdown = shutdown.clone();
