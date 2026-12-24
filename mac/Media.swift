@@ -1,7 +1,6 @@
 import AppKit
 import AVFoundation
 import CoreAudio
-import CoreImage
 import CryptoKit
 import os
 import VideoToolbox
@@ -160,9 +159,61 @@ func fitted(_ size: CGSize, in bounds: CGRect) -> CGRect {
     return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
 }
 
-// Core Image already orients a CAMetalLayer drawable for display.
-func metalImage(_ buffer: CVPixelBuffer) -> CIImage {
-    CIImage(cvPixelBuffer: buffer)
+/// Draws decoded pictures with the screen's own values, as the hosts send them. Their streams claim BT.709's curve.
+final class Painter {
+    let queue: MTLCommandQueue
+    private var pipeline: MTLRenderPipelineState?
+    // The first time on a Mac this takes half a second. A picture that comes sooner waits for it.
+    private let compiler = DispatchQueue(label: "org.lumen.shader", qos: .userInteractive)
+    private static let shader = """
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 corner(uint i [[vertex_id]]) { // One triangle covers the picture.
+            return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1);
+        }
+        fragment float4 paint(float4 at [[position]], texture2d<float> luma [[texture(0)]],
+                              texture2d<float> chroma [[texture(1)]]) {
+            // Colour sits on the left one of two columns, midway between two rows.
+            constexpr sampler smooth(coord::pixel, filter::linear);
+            float2 c = (chroma.sample(smooth, (at.xy + float2(0.5, 0)) / 2).rg * 255 - 128) / 224;
+            float y = (luma.read(uint2(at.xy)).r * 255 - 16) / 219;
+            return float4(y + 1.5748 * c.y, y - 0.187324 * c.x - 0.468124 * c.y, y + 1.8556 * c.x, 1);
+        }
+        """
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
+        self.queue = queue
+        compiler.async { [self] in
+            guard let library = try? device.makeLibrary(source: Self.shader, options: nil) else { return }
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "corner")
+            descriptor.fragmentFunction = library.makeFunction(name: "paint")
+            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            pipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
+        }
+    }
+
+    func paint(_ picture: CVPixelBuffer, on target: MTLTexture, _ command: MTLCommandBuffer) -> Bool {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .dontCare
+        guard let pipeline = compiler.sync(execute: { pipeline }),
+              let surface = CVPixelBufferGetIOSurface(picture)?.takeUnretainedValue(),
+              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        encoder.setRenderPipelineState(pipeline)
+        for plane in 0..<2 {
+            let shape = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: plane == 0 ? .r8Unorm : .rg8Unorm,
+                width: CVPixelBufferGetWidthOfPlane(picture, plane), height: CVPixelBufferGetHeightOfPlane(picture, plane),
+                mipmapped: false)
+            encoder.setFragmentTexture(queue.device.makeTexture(descriptor: shape, iosurface: surface, plane: plane), index: plane)
+        }
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        // The decoder must not reuse its picture before it has been read.
+        command.addCompletedHandler { _ in withExtendedLifetime(picture) {} }
+        return true
+    }
 }
 
 final class Cursors {
@@ -237,8 +288,7 @@ struct Watching<Picture> {
 
 final class Screen: NSView {
     private var video = CAMetalLayer()
-    private var context: CIContext?
-    private var queue: MTLCommandQueue?
+    private let painter = Painter()
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private let cursors = Cursors()
     private var cursor = Data()
@@ -357,9 +407,6 @@ final class Screen: NSView {
         pressure.resume()
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return }
-        self.queue = queue
-        context = CIContext(mtlCommandQueue: queue, options: [.cacheIntermediates: false])
         clearVideo()
     }
 
@@ -367,8 +414,7 @@ final class Screen: NSView {
         published = -1
         video.removeFromSuperlayer()
         video = CAMetalLayer()
-        video.device = queue?.device
-        video.framebufferOnly = false
+        video.device = painter?.queue.device
         video.displaySyncEnabled = false
         video.colorspace = colorSpace
         layer?.insertSublayer(video, at: 0)
@@ -389,16 +435,14 @@ final class Screen: NSView {
 
     func drawFrame(_ frame: VideoFrame, held: Double = 0, watching: CADisplayLink? = nil) -> Bool {
         if frame.receivedAt == published { return true }
-        let image = metalImage(frame.buffer)
-        if video.drawableSize != image.extent.size {
-            video.drawableSize = image.extent.size
+        let size = CGSize(width: CVPixelBufferGetWidth(frame.buffer), height: CVPixelBufferGetHeight(frame.buffer))
+        if video.drawableSize != size {
+            video.drawableSize = size
             needsLayout = true
             layoutSubtreeIfNeeded()
         }
-        guard let context, let command = queue?.makeCommandBuffer(), let drawable = video.nextDrawable() else {
-            return false
-        }
-        context.render(image, to: drawable.texture, commandBuffer: command, bounds: image.extent, colorSpace: colorSpace)
+        guard let command = painter?.queue.makeCommandBuffer(), let drawable = video.nextDrawable(),
+              painter?.paint(frame.buffer, on: drawable.texture, command) == true else { return false }
         frame.stats.withLock { $0.submitted += 1 }
         let presented: MTLDrawablePresentedHandler = { [stats = frame.stats, receivedAt = frame.receivedAt] drawable in
             stats.withLock { $0.presented(drawable.presentedTime, receivedAt: receivedAt, held: held) }

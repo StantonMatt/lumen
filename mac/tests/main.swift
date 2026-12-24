@@ -1,7 +1,6 @@
 import AppKit
 import AVFoundation
 import VideoToolbox
-import CoreImage
 
 var checks = 0
 func check(_ value: Bool, line: UInt = #line) {
@@ -754,48 +753,49 @@ do {
     check(stats.toScreen.ms(99) == "100+")
 }
 
-// Core Image renders a plain Metal texture and a layer drawable with opposite row order.
-if let device = MTLCreateSystemDefaultDevice() {
-    let corners: [UInt32] = [0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00]
+// The first row is the top one, and the colours are the desktop's own values, also the grey.
+if let painter = Painter() {
     var pixels: CVPixelBuffer?
-    check(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &pixels) == kCVReturnSuccess)
+    check(CVPixelBufferCreate(nil, 8, 8, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        [kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any]()] as CFDictionary, &pixels) == kCVReturnSuccess)
     let buffer = pixels!
     check(CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess)
-    let address = CVPixelBufferGetBaseAddress(buffer)!
-    for (i, color) in corners.enumerated() {
-        let offset = (i / 2) * CVPixelBufferGetBytesPerRow(buffer) + (i % 2) * 4
-        address.storeBytes(of: color, toByteOffset: offset, as: UInt32.self)
+    let quarters: [[UInt8]] = [[63, 102, 240], [173, 42, 26], [32, 240, 118], [126, 128, 128]]
+    for plane in 0..<2 {
+        let bytes = CVPixelBufferGetBaseAddressOfPlane(buffer, plane)!.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<8 >> plane {
+            for x in 0..<8 {
+                let color = quarters[y / (4 >> plane) * 2 + x / 4]
+                bytes[y * CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) + x] = color[plane == 0 ? 0 : 1 + x % 2]
+            }
+        }
     }
     CVPixelBufferUnlockBaseAddress(buffer, [])
 
     let layer = CAMetalLayer()
-    layer.device = device
+    layer.device = painter.queue.device
     layer.framebufferOnly = false
-    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    layer.colorspace = colorSpace
-    let image = metalImage(buffer)
-    layer.drawableSize = image.extent.size
+    layer.drawableSize = CGSize(width: 8, height: 8)
     let drawable = layer.nextDrawable()!
-    let queue = device.makeCommandQueue()!
-    let command = queue.makeCommandBuffer()!
-    let context = CIContext(mtlCommandQueue: queue, options: [.cacheIntermediates: false])
-    context.render(image, to: drawable.texture, commandBuffer: command,
-                   bounds: image.extent, colorSpace: colorSpace)
-
-    let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 2, height: 2, mipmapped: false)
+    let command = painter.queue.makeCommandBuffer()!
+    check(painter.paint(buffer, on: drawable.texture, command))
+    let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 8, height: 8, mipmapped: false)
     descriptor.storageMode = .shared
-    let target = device.makeTexture(descriptor: descriptor)!
+    let target = painter.queue.device.makeTexture(descriptor: descriptor)!
     let blit = command.makeBlitCommandEncoder()!
     blit.copy(from: drawable.texture, to: target)
     blit.endEncoding()
     command.commit()
     command.waitUntilCompleted()
     check(command.status == .completed)
-    var actual = [UInt32](repeating: 0, count: 4)
-    target.getBytes(&actual, bytesPerRow: 8, from: MTLRegionMake2D(0,0,2,2), mipmapLevel: 0)
-    check(actual == corners)
+    var seen = [UInt8](repeating: 0, count: 256)
+    target.getBytes(&seen, bytesPerRow: 32, from: MTLRegionMake2D(0, 0, 8, 8), mipmapLevel: 0)
+    // Blue, green, red. Pixel 4 shows whether the colour sits on the left one of two columns.
+    for (pixel, expected) in [(0, [0, 0, 255]), (4, [0, 255, 0]), (7, [0, 255, 0]), (56, [255, 0, 0]), (63, [128, 128, 128])] {
+        check((0..<3).allSatisfy { abs(Int(seen[pixel * 4 + $0]) - expected[$0]) <= 1 })
+    }
 } else {
-    print("No Metal device available. Skipping the drawable orientation check.")
+    print("No Metal device available. Skipping the drawing check.")
 }
 
 // Optional single-frame 2560x1440 Annex B fixture for headless hardware decode.
