@@ -15,6 +15,7 @@ final class Link {
         case offer(Data)
         case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32, UInt8), frame(UInt32, VideoFrame?)
         case submissionFailed, clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32), status(UInt32, Candidate?), quality(UInt32)
+        case offers(UInt32), apps(UInt32, Data)
     }
 
     let request: Request
@@ -136,6 +137,8 @@ final class Link {
         case 13: post(.quality(seq))
         case 15: post(.offer(Data(bytes)))
         case 16: return compared.load(ordering: .acquiring) ? 1 : 0
+        case 19: post(.offers(seq))
+        case 20: post(.apps(seq, Data(bytes)))
         default: return -1
         }
         return 0

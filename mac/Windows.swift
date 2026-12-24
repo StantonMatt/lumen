@@ -74,6 +74,7 @@ extension App {
         }
         let window = menu("Window")
         window.addItem(closeItem)
+        window.addItem(appsItem)
         window.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)),
                        keyEquivalent: "f").keyEquivalentModifierMask = [.command,.control]
         NSApp.mainMenu = bar
@@ -90,11 +91,13 @@ extension App {
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = .right
         quality.isHidden = true
-        let holder = NSStackView(views: [quality])
-        holder.edgeInsets.right = 10
-        holder.frame.size = NSSize(width: 120, height: 28)
-        accessory.view = holder
+        (corner.edgeInsets.right, corner.spacing) = (10, 12)
+        corner.frame.size = NSSize(width: 120, height: 28)
+        accessory.view = corner
         stream.addTitlebarAccessoryViewController(accessory)
+        (appsButton.bezelStyle, appsButton.bezelColor, appsButton.tintProminence) = (.accessoryBarAction, .linkColor, .none)
+        (appsButton.target, appsItem.target) = (self, self)
+        offer(apps: false)
         stream.contentView = screen
         stream.contentMinSize = NSSize(width: 400, height: 225)
         stream.acceptsMouseMovedEvents = true
@@ -105,6 +108,15 @@ extension App {
             return screen.interact(input: true) { input.key(event.type, event.keyCode, event.modifierFlags,
                              repeatKey: event.type == .keyDown && event.isARepeat) } ? nil : event
         }
+    }
+
+    /// The button, the shortcut and its menu item are there while the desktop offers its windows.
+    func offer(apps: Bool) {
+        appsItem.isHidden = !apps
+        screen.input?.apps = apps
+        corner.views.forEach(corner.removeView)
+        corner.setViews(apps ? [quality, appsButton] : [quality], in: apps ? .trailing : .leading)
+        corner.frame.size.width = apps ? 120 + appsButton.fittingSize.width : 120
     }
 
     func clear() {

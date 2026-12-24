@@ -402,6 +402,239 @@ key(.keyUp, 0, .shift)
 key(.flagsChanged, 60)
 check(events == [[3,42,1,0], [3,30,1,0], [3,30,0,0], [3,42,0,0]])
 
+// "Open apps" stays on the Mac only where the desktop offers it, and nothing reaches the desktop while it's open.
+events.removeAll()
+key(.keyDown, 31, [.command,.shift])
+check(events.contains([3,24,1,0]))
+input.apps = true
+check(!input.key(.keyDown, 31, [.command,.shift], repeatKey: false))
+key(.keyDown, 31, .command)
+input.mouse(.leftMouseDown, button: 0, at: CGPoint(x: 800, y: 600), in: rect)
+events.removeAll()
+input.paused = true
+check(events == [[5,0,0,0]])
+check(!input.key(.keyDown, 8, .command, repeatKey: false) && !input.key(.keyUp, 31, [], repeatKey: false))
+for type in [NSEvent.EventType.mouseMoved, .leftMouseDown, .leftMouseUp, .scrollWheel] {
+    input.mouse(type, button: 0, at: CGPoint(x: 800, y: 600), in: rect, scroll: CGSize(width: 0, height: 1))
+}
+input.paused = false
+input.mouse(.leftMouseUp, button: 0, at: CGPoint(x: 800, y: 600), in: rect)
+check(events.count == 1)
+key(.keyDown, 0)
+check(events.last == [3,30,1,0])
+
+/// A message of protocol/src/apps.rs: three monitors, you see the middle one.
+func message(_ names: [String], _ windows: [(id: UInt8, program: UInt8, monitor: UInt8, flags: UInt8, title: String)]? = nil) -> Data {
+    var data = Data(windows == nil ? [] : [0, 3, 1, 0, UInt8(names.count)])
+    func put(_ bytes: [UInt8], _ text: String) { data += bytes + [UInt8(text.utf8.count)] + Array(text.utf8) }
+    for (id, name) in names.enumerated() { put([0, UInt8(id)], name) }
+    for w in windows ?? [] { put([0, w.id, 0, w.program, w.monitor, w.flags], w.title) }
+    return data
+}
+let names = ["Text Editor", "Photos", "Music", "Mail"]
+let open = message(names, [(10, 0, 1, 4, "Trip notes.txt"), (13, 2, 2, 1, "Coast radio"), (11, 1, 0, 0, "North coast.jpg"),
+                           (12, 3, 0, 8, "Canción"), (14, 3, 2, 3, ""), (15, 0, 1, 0, "To do")])
+do {
+    var list = AppList()
+    list.starts = true
+    check(list.chosen == nil && list.nothing == nil)
+    list.search("coast") // Before the desktop has answered.
+    list.read(1, open)
+    check(list.rows.map(\.title) == ["Coast radio", "North coast.jpg"] && list.rows.map(\.beside) == ["Right", "Left"] && list.chosen == 0)
+    check(list.rows[0].below == "Music · Minimized")
+    for (text, found) in [("CANCION", ["Canción"]), ("ＣＯＡＳＴ photos", ["North coast.jpg"]), ("coast mail", []), ("mail", ["Canción", "Mail"])] {
+        list.search(text)
+        check(list.rows.map(\.title) == found)
+    }
+    check(list.rows[1].below == "Minimized" && list.rows[1].beside == "Other desktop" && list.marks("Mail").compactMap { $0 }.count == 1)
+    list.search(" ")
+    check(list.rows.map(\.title) == ["Here", "Trip notes.txt", "To do", "Left monitor", "North coast.jpg", "Canción",
+                                     "Right monitor", "Coast radio", "Other desktop", "Mail"])
+    check(list.rows.filter { $0.key < 0 }.map(\.monitors) == [[1], [0], [2], [2]] && list.rows.filter(\.alert).map(\.title) == ["Canción"])
+
+    // Return alone brings what was used last somewhere else. If everything is here, not the window in use.
+    check(list.chosen == 7 && list.rows[7].title == "Coast radio")
+    for (windows, chosen) in [([(1, 0, 1, 4, "a"), (2, 0, 1, 0, "b"), (3, 0, 0, 2, "c")], "c"), ([(1, 0, 1, 4, "a"), (2, 0, 1, 0, "b")], "b"),
+                              ([(1, 0, 1, 0, "a"), (2, 0, 1, 4, "b")], "a"), ([(1, 0, 1, 4, "a")], "a")]
+        as [([(UInt8, UInt8, UInt8, UInt8, String)], String)] {
+        var fresh = AppList()
+        fresh.read(1, message(names, windows))
+        check(fresh.rows[fresh.chosen!].title == chosen)
+    }
+
+    // Arrow keys go over the headings, and through the button below back to the top.
+    var way = [Int?]()
+    for step in [1, 1, 1, 1, 1, 1, 1, -1, -1, -1] { list.move(step); way.append(list.chosen) }
+    check(way == [9, 10, 1, 2, 4, 5, 7, 5, 4, 2] && list.pick()! == (1, 15))
+
+    // Nothing moves by itself, but a row follows its window. The next letter shows the rest.
+    let later = message(names, [(16, 1, 1, 0, "New"), (11, 1, 1, 1, "South coast.jpg"), (14, 3, 2, 3, "")])
+    let before = list.rows.map(\.key)
+    list.read(1, later)
+    check(list.rows.map(\.key) == before && list.rows[4].title == "South coast.jpg" && list.rows[1].title == "Trip notes.txt")
+    list.search("")
+    check(list.rows.map(\.title) == ["Here", "New", "South coast.jpg", "Other desktop", "Mail"])
+
+    // A row waits for its own answer, says why it failed and can be tried again. Others don't have to wait.
+    list.choose(1)
+    list.choose(0) // A heading.
+    check(list.chosen == 1 && list.pick()! == (1, 16) && list.pick() == nil)
+    check(list.answer(1, 11, 0) == (false, nil) && list.answer(1, 16, 2) == (false, "Already closed"))
+    list.read(1, later)
+    check(list.rows[1].beside == "Already closed" && list.rows[1].failed && list.pick()! == (1, 16))
+    list.choose(2)
+    check(list.pick()! == (1, 11) && list.answer(1, 16, 0) == (false, nil) && list.answer(1, 11, 3) == (false, "Couldn’t move"))
+    check(list.rows[2].beside == "Couldn’t move" && list.pick() != nil && list.answer(1, 11, 1) == (true, nil))
+    check(list.answer(1, 11, 0) == (true, "Photos moved here"))
+    list.choose(1) // It never got its answer. That doesn't block it for good.
+    check(list.rows[1].waits && list.pick()! == (1, 16))
+
+    // Typing on doesn't undo a request, even if the row is no longer there. But the row can be picked again.
+    list.search("coast")
+    check(list.pick()! == (1, 11) && list.pick() == nil)
+    list.search("zz")
+    check(list.answer(1, 11, 0) == (true, "Photos moved here") && list.answer(1, 11, 2) == (false, "Already closed"))
+    list.search("coast")
+    check(list.pick()! == (1, 11))
+
+    // What isn't open can be started under the same name.
+    list.search("calc")
+    check(list.nothing == "No matches" && list.chosen == list.rows.count)
+    list.turn()
+    check(list.starting && list.query == "calc" && list.chosen == nil && list.nothing == nil)
+    list.read(2, message(["Calculator", "Files"]))
+    check(list.rows.map(\.title) == ["Calculator"] && list.pick()! == (2, 0) && list.pick() == nil && list.rows[0].beside == "Starting…")
+    check(list.answer(1, 0, 0) == (false, nil) && list.answer(2, 0, 3) == (false, "Couldn’t start") && list.rows[0].beside == "Couldn’t start")
+    check(list.pick()! == (2, 0) && list.answer(2, 0, 0) == (true, "Calculator started"))
+    list.turn()
+    check(!list.starting && list.query == "" && list.rows.count == 5)
+
+    list.read(1, Data([1]))
+    check(list.nothing == "The desktop is locked" && list.rows.isEmpty && !list.turns && list.chosen == nil)
+    list.read(1, message(names, []))
+    check(list.nothing == "No open apps" && list.turns)
+}
+
+do {
+    // The real list, but its popover never comes on screen.
+    final class Hidden: NSPopover {
+        var works = true
+        override var isShown: Bool { works }
+        override func show(relativeTo rect: NSRect, of view: NSView, preferredEdge edge: NSRectEdge) {}
+        override func close() {}
+    }
+    let screen = Screen(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
+    let window = NSWindow(contentRect: screen.frame, styleMask: .titled, backing: .buffered, defer: true)
+    window.contentView = screen
+    var sent = [[Int]](), said = [String]()
+    let popover = Hidden()
+    let apps = Apps(7, button: NSButton(), screen: screen, popover: popover, send: { sent.append([$0, $1]) }, say: { said.append($0) })
+    apps.toggle()
+    check(sent.isEmpty) // Not before the first picture.
+    screen.input = Input { _, _, _, _ in }
+    apps.toggle()
+    check(screen.input!.paused && sent == [[5, 0]])
+    apps.receive(1, open)
+    let page = apps.page!
+    func press(_ key: Selector) { check(page.control(page.field, textView: NSTextView(), doCommandBy: key)) }
+    page.view.frame.size = page.preferredContentSize
+    page.view.layoutSubtreeIfNeeded()
+    // Every program on screen is asked for its icon once, and only that icon is taken.
+    check(sent.dropFirst().sorted { $0[1] < $1[1] } == [[3, 0], [3, 1], [3, 2], [3, 3]] && page.table.selectedRow == 7)
+    apps.receive(3, Data([0, 1]))
+    apps.receive(3, Data([0, 9]))
+    check(apps.icon(.init(id: 1, name: "Photos")) != nil && apps.icon(.init(id: 9, name: "Other")) == nil && sent.last == [3, 9])
+    press(#selector(NSResponder.moveUp))
+    press(#selector(NSResponder.moveUp))
+    check(page.table.selectedRow == 4)
+    press(#selector(NSResponder.insertNewline))
+    check(sent.last == [1, 11] && apps.page != nil)
+    apps.receive(4, Data([1, 0, 11, 0]))
+    check(apps.page == nil && !screen.input!.paused && sent.last == [0, 0] && said == ["Photos moved here"])
+    apps.receive(1, open) // Too late.
+    check(apps.page == nil)
+
+    // A double or triple click on a row: the answer comes before the last click, which then lands on the picture.
+    var desktop = [UInt32]()
+    screen.input = Input { kind, _, _, _ in desktop.append(kind) }
+    func mouse(_ types: NSEvent.EventType...) {
+        for type in types { screen.input!.mouse(type, button: 0, at: CGPoint(x: 9, y: 9), in: screen.bounds) }
+    }
+    func handling(_ click: Int) { // What AppKit calls the current event.
+        NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                           eventNumber: 0, clickCount: click, pressure: 0)!, atStart: true)
+        _ = NSApp.nextEvent(matching: .leftMouseUp, until: nil, inMode: .default, dequeue: true)
+    }
+    for clicks in 1...2 {
+        apps.toggle()
+        apps.receive(1, open)
+        for click in 1...clicks {
+            screen.input!.noClicksUntil = 0 // Any click before was too long ago.
+            handling(click)
+            apps.page!.pick(byMouse: true)
+        }
+        handling(1)
+        apps.receive(4, Data([1, 0, 13, 0]))
+        desktop.removeAll()
+        mouse(.leftMouseDown, .leftMouseUp, .mouseMoved)
+        check(apps.page == nil && desktop == [1])
+        screen.input!.noClicksUntil -= NSEvent.doubleClickInterval
+        mouse(.leftMouseDown, .leftMouseUp)
+        check(desktop == [1, 2, 2])
+    }
+    // Caps Lock pressed while the list is open: closing it tells the desktop, once, and only if it changed.
+    let caps = NSEvent.modifierFlags.contains(.capsLock)
+    var told = [[Int32]]()
+    screen.input = Input { told.append([Int32($0), $1, $2, $3]) }
+    for before in [caps, !caps] {
+        screen.input!.syncCaps(before ? .capsLock : [])
+        apps.toggle()
+        told.removeAll()
+        apps.toggle()
+        check(told == (before == caps ? [] : [[3, 58, caps ? 1 : 0, 1]]))
+    }
+    // With the window in the Dock the list can't be shown. That cuts nothing off, and the next time it opens again.
+    popover.works = false
+    apps.toggle()
+    check(apps.page == nil && !screen.input!.paused && sent.last == [0, 0])
+    popover.works = true
+
+    // Another app comes to the front: the list goes, and its titles with it.
+    apps.toggle()
+    NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+    check(apps.page == nil && !screen.input!.paused)
+
+    // Of many windows, the chosen one and its heading are on screen from the start.
+    apps.toggle()
+    apps.receive(1, message(names, (0..<60).map { (UInt8($0), 0, $0 < 59 ? 1 : 2, 0, "Window \($0)") }))
+    let far = apps.page!.table, seen = far.enclosingScrollView!.documentVisibleRect
+    check(far.selectedRow == 61 && [1, 60, 61].map { seen.contains(far.rect(ofRow: $0)) } == [false, true, true])
+    apps.toggle()
+
+    // Real keys, typed so fast that Return comes before anything else: it must see what was typed.
+    apps.toggle()
+    apps.receive(1, open)
+    let typing = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: true)
+    typing.contentView = apps.page!.view
+    typing.makeFirstResponder(apps.page!.field)
+    for (code, text) in [(6, "z"), (6, "z"), (36, "\r")] as [(UInt16, String)] {
+        typing.firstResponder!.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
+    }
+    check(apps.page!.list.query == "zz" && apps.page!.list.starting && sent.last == [4, 0])
+    apps.receive(0, Data())
+    check(apps.page == nil && said.last == "Open apps isn’t available right now")
+    weak var titles: AppsPage?
+    autoreleasepool {
+        apps.toggle()
+        apps.receive(1, open)
+        titles = apps.page
+        apps.toggle()
+    }
+    RunLoop.main.run(until: Date() + 0.1)
+    check(titles == nil && !screen.input!.paused && sent.last == [0, 0]) // They're gone with the list.
+}
+
 do {
     // The device pulls deinterleaved stereo from the render callback, without a real device.
     var pulled = 0

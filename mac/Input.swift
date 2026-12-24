@@ -19,7 +19,15 @@ final class Input {
     private var held = Set<Int32>()
     private var buttons = Set<Int32>()
     private var inPicture = false
+    private var caps = false // What the desktop was last told.
     private var suppressed: NSEvent.ModifierFlags
+    /// The desktop offers its windows, so the shortcut for their list stays here.
+    var apps = false
+    /// While that list is open, everything stays here and nothing stays held there. AppKit doesn't see to that:
+    /// for it, the picture's window still has the keyboard then.
+    var paused = false { didSet { if paused { release() } } }
+    /// After a click in that list, for the time of a double click.
+    var noClicksUntil = 0.0
 
     init(suppressing flags: NSEvent.ModifierFlags = [], _ send: @escaping Sender) {
         suppressed = flags
@@ -40,8 +48,11 @@ final class Input {
     }
 
     // Older hosts ignore this. Newer ones toggle only when the desktop disagrees.
-    func syncCaps(_ flags: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
-        send(3, 58, flags.contains(.capsLock) ? 1 : 0, 1)
+    func syncCaps(_ flags: NSEvent.ModifierFlags = NSEvent.modifierFlags, ifChanged: Bool = false) {
+        let on = flags.contains(.capsLock)
+        if ifChanged && on == caps { return }
+        caps = on
+        send(3, 58, on ? 1 : 0, 1)
     }
 
     private static let sides: [(NSEvent.ModifierFlags, Int32, Int32)] = [
@@ -75,7 +86,7 @@ final class Input {
     }
 
     func key(_ type: NSEvent.EventType, _ code: UInt16, _ flags: NSEvent.ModifierFlags, repeatKey: Bool) -> Bool {
-        guard code < evdev.count else { return false }
+        guard !paused, code < evdev.count else { return false }
         let key = evdev[Int(code)]
         guard key != 0 else { return false }
         let physical = flags.intersection([.command, .shift, .option, .control])
@@ -93,7 +104,8 @@ final class Input {
         }
         if type == .keyUp { up(key); return true }
         if (physical == .command && [16,17,15,57,41].contains(key)) ||
-            (physical == [.control, .command] && key == 33) { return false }
+            (physical == [.control, .command] && key == 33) ||
+            (apps && physical == [.shift, .command] && key == 24) { return false }
         if repeatKey { return true }
         if (mods == .command && [46,45,47,30,44].contains(key)) ||
             (mods == [.command, .shift] && key == 44) {
@@ -109,6 +121,7 @@ final class Input {
 
     func mouse(_ type: NSEvent.EventType, button: Int, at point: CGPoint, in rect: CGRect,
                scroll: CGSize = .zero, precise: Bool = false, flags: NSEvent.ModifierFlags = []) {
+        if paused { return }
         let inside = type != .mouseExited && rect.contains(point)
         let leaving = inPicture && !inside && buttons.isEmpty && (type == .mouseMoved || type == .mouseExited)
         inPicture = inside
@@ -136,7 +149,7 @@ final class Input {
             let code = Int32([1, 3, 2][button])
             switch type {
             case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-                guard rect.contains(point) else { return }
+                guard rect.contains(point), CACurrentMediaTime() >= noClicksUntil else { return }
                 pressModifiers(active(flags))
                 buttons.insert(code)
                 send(2, x, y, code | 0x100)

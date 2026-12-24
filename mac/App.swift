@@ -19,7 +19,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let home = Home(frame: .zero)
     @MainActor lazy var hosting = Hosting(self)
     let quality = NSTextField(labelWithString: "")
+    let corner = NSStackView()
     let closeItem = NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    let appsItem = NSMenuItem(title: "Open Apps", action: #selector(App.showApps), keyEquivalent: "O")
+    let appsButton = NSButton(title: "Open apps ⇧⌘O", image: NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "Open apps")!,
+                              target: nil, action: #selector(App.showApps))
     let vault: Vault
     let defaults: UserDefaults
     let pasteboard: NSPasteboard
@@ -52,6 +56,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
     private var proof: Data?
     private var ssh: Process?
+    private var apps: Apps? { didSet { offer(apps: apps != nil) } }
     private var overlay: NSView?, notice: NSView?, attempt: NSTextField?
     private var level = Quality(), frames = 0, sampleStart = 0.0
 
@@ -118,8 +123,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard (notification.object as? NSWindow) === stream else { return }
-        if !stream.occlusionState.contains(.visible) { screen.interact {} }
-        else { presentLatest() }
+        if !stream.occlusionState.contains(.visible) {
+            screen.interact {}
+            apps?.close() // No titles where nobody sees the picture.
+        } else { presentLatest() }
     }
 
     // A hidden window can block nextDrawable. Keep the final update even if
@@ -131,12 +138,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else { failure(10) }
     }
 
+    func windowWillBeginSheet(_ notification: Notification) { apps?.close() } // It takes the keyboard.
     func windowDidResignKey(_ notification: Notification) {
         if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.release() } }
     }
     func windowDidBecomeKey(_ notification: Notification) {
         if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.syncCaps() } }
     }
+    func windowDidResize(_ notification: Notification) { apps?.close() } // Its place has moved.
     func windowDidEnterFullScreen(_ notification: Notification) { defaults.set(true, forKey: "FullScreen") }
     func windowDidExitFullScreen(_ notification: Notification) {
         if streaming { defaults.set(false, forKey: "FullScreen") }
@@ -646,12 +655,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .unavailable(let feature): disable(feature)
         case .cursor(let shape): screen.setCursor(shape)
         case let .quality(value): show(quality: Int(value >> 16), loss: Double(value & 0xffff) / 1000)
+        case let .offers(what) where what & 1 != 0:
+            apps = Apps(Int(what), button: appsButton, screen: screen,
+                        send: { [weak sender] in sender?.send(11, Int32($0), Int32($1)) }, say: { [weak self] in self?.toast($0) })
+        case let .apps(kind, data): apps?.receive(Int(kind), data)
         case .lost(let reason):
             if streaming && (reason == 1 || reason == 2) { recover(reason) }
             else { failure(reason) }
-        case .snapshot, .status: break
+        case .snapshot, .status, .offers: break
         }
     }
+
+    @objc func showApps() { apps?.toggle() }
 
     private func show(quality rtt: Int, loss: Double) {
         guard screen.input != nil else { return }
@@ -717,6 +732,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if kind == 6 && a == 47 && !syncClipboard(sender) { return }
             sender.send(kind, a, b, c)
         }
+        screen.input?.apps = apps != nil
         screen.input?.syncCaps()
         if offered & 1 != 0 && audio == nil && !unavailable.contains(1) {
             let output = Audio(sender.render)
@@ -782,6 +798,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let ssh, ssh.isRunning { ssh.terminate() }
         ssh = nil
         proof = nil
+        apps?.close()
+        apps = nil
         screen.resetWatching()
         (screen.pending, screen.restore, screen.timing) = (nil, nil, nil)
         screen.input?.release()

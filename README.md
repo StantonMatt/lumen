@@ -239,7 +239,9 @@ the round-trip time once the desktop reports its packet loss. Hover over
 the indicator for desktop-to-Mac loss and frame rate.
 
 The entire monitor fits in the window. Use Control-Command-F for full screen,
-Command-W (**Window → Disconnect**) to return to Home and Command-Q to quit. Command-C, X, V, A, Z and
+Command-W (**Window → Disconnect**) to return to Home and Command-Q to quit.
+Shift-Command-O (**Open apps** in the title bar) lists the desktop's open windows
+and brings the one you pick to the monitor in view. Command-C, X, V, A, Z and
 Shift-Command-Z map to Linux Control shortcuts. Copy and paste in a recognized
 standalone terminal add Shift. Embedded terminals use their editor’s mapping.
 
