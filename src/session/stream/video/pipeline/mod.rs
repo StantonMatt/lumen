@@ -93,6 +93,12 @@ fn drop_from(answered: Option<(u64, u64)>, thrown: u64) -> Option<u64> {
 	}
 }
 
+/// Whether a decoder can place the picture `next` when the last one it surely has is the one before `first`. It gets
+/// only 8 bits of a number that grows by two with each picture, and takes the nearest number that fits.
+fn in_reach(first: u64, next: u64) -> bool {
+	2 * (next + 1 - first) < 256 / 2
+}
+
 /// A little over one redraw at 100 Hz.
 const REDRAW: Duration = Duration::from_millis(11);
 
@@ -363,7 +369,12 @@ impl Encoding {
 	fn without(&mut self, first: u64) {
 		let survives = self.encoder.invalidate_reference_frames(first);
 		self.last_invalidation = Some((first, self.submitted_count));
-		self.known.back_to(first, survives);
+		// A still picture is repeated until the viewer answers, so a long outage gets this far.
+		let near = in_reach(first, self.submitted_count);
+		if !near {
+			self.encoder.request_idr();
+		}
+		self.known.back_to(first, survives && near);
 	}
 
 	/// Wait for the hashes of `image`, KWin's or ours, and look its tiles up. If the picture was `sent`,
@@ -1338,6 +1349,25 @@ mod tests {
 		] {
 			assert_eq!(super::drop_from(answered, 20), first, "{answered:?}");
 		}
+	}
+
+	#[test]
+	fn a_decoder_finds_the_number_of_every_picture_in_reach() {
+		// HEVC 8.3.1.
+		let found = |last: i64, next: i64| match next % 256 - last % 256 {
+			ahead if ahead <= -128 => last + ahead + 256,
+			ahead if ahead > 128 => last + ahead - 256,
+			ahead => last + ahead,
+		};
+		for last in 0..128 {
+			for next in last + 1..last + 64 {
+				assert!(super::in_reach(last as u64 + 1, next as u64));
+				assert_eq!(found(2 * last, 2 * next), 2 * next);
+			}
+			assert!(!super::in_reach(last as u64 + 1, last as u64 + 64));
+		}
+		// Recorded after seven seconds without a link: 70 pictures ahead.
+		assert_eq!(found(106, 246), -10);
 	}
 
 	#[test]
