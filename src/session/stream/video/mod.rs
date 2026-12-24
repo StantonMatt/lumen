@@ -1,78 +1,26 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use async_shutdown::ShutdownManager;
-use pipewire as pw;
+#[path = "pipeline/adaptive.rs"]
+mod adaptive;
+#[path = "pipeline/fec.rs"]
+mod fec;
+use adaptive::AdaptiveRate;
 
-use crate::session::manager::SessionShutdownReason;
-
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::Sender;
+#[cfg(target_os = "linux")]
 mod pipeline;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::*;
 
-pub(crate) use pipeline::Command;
-
-/// How long ago a lost frame can be and still be recovered by reference invalidation.
-const INVALIDATION_WINDOW_MS: u32 = 150;
-const MIN_INVALIDATION_REFERENCES: u32 = 4;
-const MAX_REFERENCES: u32 = 16;
-
-/// Reference frames held so invalidation can reach back to a frame before a loss.
-pub(crate) fn reference_frames(fps: u32) -> u32 {
-	(fps * INVALIDATION_WINDOW_MS)
-		.div_ceil(1000)
-		.clamp(MIN_INVALIDATION_REFERENCES, MAX_REFERENCES)
-}
-
-/// Parameters for a native HEVC SDR 4:2:0 video stream.
-#[derive(Clone, Debug)]
-pub struct VideoStreamContext {
-	/// Width of the video stream in pixels.
-	pub width: u32,
-
-	/// Height of the video stream in pixels.
-	pub height: u32,
-
-	/// Frames per second of the video stream.
-	pub fps: u32,
-
-	/// Total stream bitrate ceiling in bits per second.
-	pub configured_bitrate: usize,
-
-	/// Target bitrate for the video stream in bits per second.
-	pub bitrate: usize,
-
-	/// Maximum number of reference frames for the video encoder.
-	pub max_reference_frames: u32,
-}
-
-/// Sends the running video pipeline what the client reports.
-#[derive(Clone)]
-pub(crate) struct VideoStreamHandle(pw::channel::Sender<Command>);
-
-impl VideoStreamHandle {
-	/// Request reference frame invalidation for the inclusive client frame-index
-	/// range `[first, last]` the client reported it could not decode.
-	///
-	/// The encoder drops the affected references and recovers by predicting from
-	/// a surviving reference where possible, falling back to an IDR only when no
-	/// reference survives — much cheaper than always re-sending a keyframe.
-	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
-		let _ = self.0.send(Command::Invalidate(first, last));
-	}
-
-	pub fn report_path(&self, rtt: u32, forward_queue: u32, fec: bool) {
-		let _ = self.0.send(Command::Path(rtt, forward_queue, fec));
-	}
-
-	/// Stop capturing and encoding, or start again with a new picture.
-	pub fn pause(&self, paused: bool) {
-		let _ = self.0.send(Command::Pause(paused));
-	}
-
-	/// End the stream.
-	pub fn stop(&self) {
-		let _ = self.0.send(Command::Stop);
-	}
+fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
+	rate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Session-local counters shared by the capture, sender and logging tasks.
@@ -219,6 +167,7 @@ impl NativeTelemetry {
 }
 
 pub(crate) struct Native {
+	#[cfg(target_os = "linux")]
 	pub cursor: Option<tokio::sync::watch::Sender<Option<crate::capture::Cursor>>>,
 	pub connection: quinn::Connection,
 	pub decoded: Arc<AtomicU32>,
@@ -228,33 +177,103 @@ pub(crate) struct Native {
 	pub audio: bool,
 	pub datagram_capacity: usize,
 	/// Dropped with the first captured picture, or at once if that takes a while.
-	pub capturing: Option<mpsc::Sender<()>>,
+	#[cfg(target_os = "linux")]
+	pub capturing: Option<std::sync::mpsc::Sender<()>>,
 }
 
-/// Start capturing `output`, encoding and sending to the client, on threads of their
-/// own. Triggers `stop` when they end, and holds it open until they have.
-pub(crate) fn start(
-	output: String,
-	context: VideoStreamContext,
-	destination: Native,
-	stop: ShutdownManager<SessionShutdownReason>,
-) -> Result<VideoStreamHandle, ()> {
-	let (commands_tx, commands_rx) = pw::channel::channel();
-	let handle = VideoStreamHandle(commands_tx.clone());
-	let delay = stop
-		.delay_shutdown_token()
-		.map_err(|e| tracing::warn!("The session is stopping: {e:?}"))?;
-	std::thread::Builder::new()
-		.name("video-capture".to_string())
-		.spawn(move || {
-			let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::VideoStopped);
-			if let Err(e) = pipeline::run(&output, context, destination, commands_tx, commands_rx, &stop) {
-				tracing::error!("Video stream failed: {e}");
+impl Native {
+	fn ack(&self) -> u32 {
+		self.decoded.load(Ordering::Relaxed)
+	}
+
+	fn transmit(
+		&self,
+		mut picture: lumen_protocol::media::Picture<'_>,
+		(refine, burst, optional): (bool, bool, bool),
+		rate: &Mutex<AdaptiveRate>,
+	) -> std::io::Result<bool> {
+		let id = picture.id;
+		let priority = &self.telemetry.priority;
+		let proceed = || !optional || priority.borrow().retired != id;
+		if !proceed() {
+			return Ok(false);
+		}
+		let mtu = self
+			.connection
+			.max_datagram_size()
+			.filter(|size| *size >= 600)
+			.ok_or(std::io::ErrorKind::Unsupported)?;
+		let (now, is_key) = (Instant::now(), picture.base == 0);
+		let recovery = is_key || picture.base != picture.id - 1;
+		let path = self.connection.stats().path;
+		let (parity, bytes, pace, delay) = {
+			let mut rate = lock_rate(rate);
+			let used_burst = burst && rate.consume_idle_burst(picture.data.len(), now);
+			if burst {
+				tracing::debug!(id, used_burst, "Idle bonus: >=150ms, free slot, outside input hold");
 			}
-			drop(delay);
-		})
-		.map_err(|e| tracing::error!("Failed to start the video thread: {e}"))?;
-	Ok(handle)
+			let stats = [path.sent_packets, path.lost_packets, path.congestion_events];
+			let (parity, bytes, (bps, at)) = rate.plan_native_frame(
+				(picture.data_shards(mtu), picture.wire_size(mtu)),
+				|m| picture.wire_size_with_parity(mtu, m),
+				(recovery, refine || used_burst, optional),
+				stats,
+				now,
+			);
+			let tight = is_key
+				|| ((refine || used_burst) && path.rtt > Duration::from_millis(8))
+				|| rate.congested_burst(now)
+				|| picture.id <= 30;
+			let burst = if tight { 4_800 } else { 8_400 };
+			self.telemetry.sync_rate(rate.snapshot());
+			let delay = if bytes > 8_000 {
+				at.saturating_duration_since(now).min(Duration::from_millis(45))
+			} else {
+				Duration::ZERO
+			};
+			// Losing one packet of the first picture would cost a second one, and no loss is known yet.
+			// Viewers that can't use parity ignore it.
+			let parity = if picture.id > 1 {
+				parity
+			} else {
+				(picture.data_shards(mtu) / 10).max(2)
+			};
+			// The first keyframe has no earlier media to protect.
+			let pace = (picture.id > 1).then_some((if is_key { bps.max(1_000_000) } else { bps }, burst));
+			(parity, bytes, pace, delay)
+		};
+		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));
+		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
+		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
+		let mut handed = (0, 0);
+		let result = self.runtime.block_on(async {
+			let mut input = priority.subscribe();
+			let send = async {
+				if delay >= Duration::from_millis(1) {
+					let t0 = Instant::now();
+					tokio::time::sleep(delay).await;
+					picture.sent_ms = picture.sent_ms.wrapping_add(t0.elapsed().as_millis() as u32);
+				}
+				let audio = (self.datagram_capacity, self.audio);
+				picture
+					.send_paced_fec(&self.connection, (mtu, parity), pace, audio, &mut handed, proceed)
+					.await
+			};
+			tokio::select! {
+				biased;
+				_ = input.wait_for(|p| p.retired == id), if optional => Ok(0),
+				r = tokio::time::timeout(Duration::from_millis(wait), send) => r?,
+			}
+		});
+		if optional {
+			lock_rate(rate).charge_optional(handed, (picture.wire_size(mtu), picture.data_shards(mtu)), now);
+		}
+		let waits = result?;
+		if waits > 0 {
+			lock_rate(rate).note_headroom_waits(waits);
+		}
+		Ok(handed.1 >= picture.data_shards(mtu))
+	}
 }
 
 #[cfg(test)]
@@ -324,6 +343,7 @@ mod tests {
 		});
 	}
 
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn reference_frames_hold_the_invalidation_window() {
 		assert_eq!(reference_frames(24), 4);

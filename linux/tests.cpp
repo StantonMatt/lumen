@@ -98,7 +98,8 @@ int32_t lumen_send(void *session, uint32_t kind, int32_t a, int32_t b, int32_t c
     return 0;
 }
 
-Audio::Audio(void *, std::function<void()>) {}
+static int audioStarts;
+Audio::Audio(void *, std::function<void()>) { ++audioStarts; }
 Audio::~Audio() = default;
 Decoder::Decoder(QSize size) : dimensions(size) {}
 Decoder::~Decoder() = default;
@@ -117,24 +118,64 @@ std::shared_ptr<AVFrame> Decoder::decode(const uint8_t *data, size_t size)
 
 static void sessionTest(Home &home)
 {
+    Input pointer([](int kind, int x, int y, int c) { sent.append({kind, x, y, c}); });
+    for (QPointF p : {QPointF(12.5, 28.5), QPointF(811, 627), QPointF(811, 627)}) {
+        QMouseEvent move(QEvent::MouseMove, p, p, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        CHECK(pointer.pointer(&move, QRect(12, 28, 800, 600)));
+    }
+    CHECK((sent == QList<Packet>{{1, 0, 0, 0}, {1, 65535, 65535, 0}, {1, 65535, 65535, 0}}));
+    const QRect video(12, 28, 800, 600);
+    auto move = [&](QPointF p) {
+        QMouseEvent event(QEvent::MouseMove, p, p, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        pointer.pointer(&event, video);
+    };
+    sent.clear();
+    move({412, 328});
+    pointer.leave({412, 328}, video); // A notification covered the pointer.
+    CHECK((sent == QList<Packet>{{1, 32768, 32768, 0}}));
+    sent.clear();
+    move({811, 627});
+    sent.clear();
+    move({412, 640});
+    move({412, 650});
+    pointer.leave({412, 660}, video);
+    CHECK((sent == QList<Packet>{{1, 32768, 65535, 0}}));
+    move({21, 328});
+    pointer.leave({21, 328}, video); // Wayland may have no newer position.
+    pointer.leave({0, 328}, video);
+    CHECK((sent.size() == 3 && sent.last() == Packet{1, 0, 32768, 0}));
+    QMouseEvent down(QEvent::MouseButtonPress, {100, 100}, {}, Qt::LeftButton, Qt::LeftButton, {});
+    pointer.pointer(&down, video);
+    pointer.leave({900, 100}, video);
+    CHECK(sent.size() == 4 && sent.last()[0] == 2);
+    pointer.release();
+    pointer.leave({100, 0}, video);
+    CHECK(sent.last() == Packet{5});
     Stream stream(home);
     auto screen = stream.findChild<QOpenGLWidget *>();
     CHECK(screen);
-    auto picture = [&] {
+    auto picture = [&](int features = 3) {
         CHECK(pending);
         sent.clear();
-        pending->send(3, (64 << 16) | 48);
+        const int before = audioStarts;
+        pending->send(3, (64 << 16) | 48, QByteArray(1, char(features)));
         pending->send(4, 1, QByteArray(1, 0));
         CHECK(QTest::qWaitFor([] { return sent.contains({8, 1, 1, 0}); }));
         CHECK(!sent.contains({9}));
         pending->send(4, 2, "picture");
-        CHECK(QTest::qWaitFor([] { return sent.contains({9}); }));
+        CHECK(QTest::qWaitFor([&] { return audioStarts > before; }));
+        CHECK(sent.contains({9}) == bool(features & 2));
         CHECK(screen->isValid() && !home.isVisible() && sent.contains({8, 2, 0, 0}));
     };
     auto key = [&](int code, bool down, int symbol = Qt::Key_unknown, Qt::KeyboardModifiers mods = {}) {
         QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, symbol, mods, code + 8, 0, 0);
         QApplication::sendEvent(screen, &event);
     };
+    QTest::keyClick(&home, Qt::Key_Return);
+    picture();
+    pending->send(7, 17);
+    settle();
+    CHECK(!pending && home.isVisible() && QSettings().value("A/last").toString().startsWith(issue(17)));
     QTest::keyClick(&home, Qt::Key_Return);
     picture();
     sent.clear();
@@ -163,7 +204,7 @@ static void sessionTest(Home &home)
     CHECK(QMetaObject::invokeMethod(&stream, "sleep", Q_ARG(bool, true)));
     CHECK(!pending);
     CHECK(QMetaObject::invokeMethod(&stream, "sleep", Q_ARG(bool, false)));
-    picture();
+    picture(1);
     pending->send(7, 2);
     settle();
     key(KEY_W, true, Qt::Key_W, chord);
@@ -256,6 +297,19 @@ int main(int argc, char **argv)
     QTest::keyClick(sheet, Qt::Key_Escape);
     settle();
     CHECK(!pending && stored.isEmpty());
+    for (bool match : {false, true}) {
+        key(Qt::Key_Return);
+        pending->send(1, 0, "012345");
+        settle();
+        auto dialog = QApplication::activeModalWidget();
+        CHECK(dialog && pending->send(16) == 0);
+        if (match) dialog->findChildren<QPushButton *>().last()->click();
+        settle();
+        CHECK(pending->send(16) == int(match));
+        QTest::keyClick(dialog, Qt::Key_Escape);
+        settle();
+        CHECK(!pending && stored.isEmpty());
+    }
     key(Qt::Key_Return);
     std::thread writer([] { CHECK(!pending->send(11, 0, "old")); });
     writer.join();

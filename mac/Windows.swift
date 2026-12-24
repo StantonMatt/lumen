@@ -1,11 +1,17 @@
 import AppKit
 
-func mark(display: Bool) -> NSImage {
-    let size = display ? CGSize(width: 48, height: 36) : CGSize(width: 52, height: 52)
-    return NSImage(size: size, flipped: true) { _ in
-        let radius: CGFloat = display ? 4 : 13
-        let rect = CGRect(x: 1, y: 1, width: size.width - 2, height: display ? 28 : 50)
-        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+enum DeviceIcon: UInt8 { case generic = 0, desktop = 1, laptop = 2, phone = 3 }
+
+func mark(_ device: DeviceIcon = .desktop) -> NSImage {
+    NSImage(size: CGSize(width: 48, height: 36), flipped: true) { _ in
+        let rect: CGRect
+        switch device {
+        case .generic: rect = CGRect(x: 8, y: 2, width: 32, height: 32)
+        case .desktop: rect = CGRect(x: 1, y: 1, width: 46, height: 28)
+        case .laptop: rect = CGRect(x: 6, y: 2, width: 36, height: 25)
+        case .phone: rect = CGRect(x: 15, y: 1, width: 18, height: 34)
+        }
+        let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
         NSGradient(colors: [NSColor(srgbRed: 0.10, green: 0.35, blue: 0.78, alpha: 1),
                             NSColor(srgbRed: 0.09, green: 0.52, blue: 0.84, alpha: 1),
                             NSColor(srgbRed: 0.38, green: 0.84, blue: 0.81, alpha: 1)])?.draw(in: path, angle: 45)
@@ -21,13 +27,18 @@ func mark(display: Bool) -> NSImage {
             line.lineJoinStyle = .round
             if stroke { line.stroke() } else { line.fill() }
         }
-        if display {
+        switch device {
+        case .generic:
+            shape([(13,25),(20,16),(25,21),(30,17),(35,25)], .white, stroke: true)
+        case .desktop:
             shape([(24,29),(24,34)], .secondaryLabelColor, stroke: true)
             shape([(16,34),(32,34)], .secondaryLabelColor, stroke: true)
             shape([(6,23),(18,10),(24,18),(33,12),(42,23)], .white, stroke: true)
-        } else {
-            shape([(14,12),(14,40),(39,40),(39,34),(20,34),(20,12)], .white)
-            shape([(24,30),(39,13),(39,30)], NSColor(srgbRed: 0.77, green: 1, blue: 0.95, alpha: 1))
+        case .laptop:
+            shape([(1,30),(47,30),(43,34),(5,34)], .secondaryLabelColor)
+            shape([(11,21),(20,12),(25,18),(31,14),(38,21)], .white, stroke: true)
+        case .phone:
+            shape([(22,31),(26,31)], .white, stroke: true)
         }
         return true
     }
@@ -48,7 +59,6 @@ final class CancelOnEscape: NSView {
 
 extension App {
     func configure() {
-        NSApp.applicationIconImage = mark(display: false)
         let bar = NSMenu()
         func menu(_ title: String) -> NSMenu {
             let entry = bar.addItem(withTitle: title, action: nil, keyEquivalent: "")
@@ -162,7 +172,7 @@ extension App {
     }
 
     private func desktop(_ title: String, detail: String) {
-        let icon = NSImageView(image: mark(display: true))
+        let icon = NSImageView(image: mark())
         icon.frame = NSRect(x: 181, y: 147, width: 48, height: 36)
         sheet.contentView?.addSubview(icon)
         heading(title, detail: detail)
@@ -183,7 +193,7 @@ extension App {
         let title = label("Approve pairing with \(candidate.name)", y: 144)
         if title.frame.height <= 24 {
             title.frame.origin.y = 121
-            let icon = NSImageView(image: mark(display: true))
+            let icon = NSImageView(image: mark())
             icon.frame = NSRect(x: 181, y: 151, width: 48, height: 36)
             sheet.contentView?.addSubview(icon)
         }

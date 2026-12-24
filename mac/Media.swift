@@ -323,13 +323,16 @@ final class Screen: NSView {
     private func pointer(_ event: NSEvent) {
         guard let input, window?.isKeyWindow == true, NSApp.isActive else { return }
         let scroll = event.type == .scrollWheel
-        interact(input: true) { input.mouse(event.type, button: scroll ? 0 : event.buttonNumber,
+        let exit = event.type == .mouseExited
+        if exit && NSEvent.pressedMouseButtons != 0 { return }
+        interact(input: true) { input.mouse(event.type, button: scroll || exit ? 0 : event.buttonNumber,
             at: convert(event.locationInWindow, from: nil), in: video.frame,
             scroll: scroll ? CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY) : .zero,
             precise: scroll && event.hasPreciseScrollingDeltas, flags: event.modifierFlags) }
     }
 
     override func mouseMoved(with event: NSEvent) { pointer(event) }
+    override func mouseExited(with event: NSEvent) { pointer(event) }
     override func mouseDown(with event: NSEvent) { pointer(event) }
     override func rightMouseDown(with event: NSEvent) { pointer(event) }
     override func otherMouseDown(with event: NSEvent) { pointer(event) }
@@ -343,6 +346,8 @@ final class Screen: NSView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
         pressure.setEventHandler { [weak self] in
             guard let self else { return }
             constrained = !pressure.data.contains(.normal)

@@ -13,7 +13,7 @@ final class Link {
 
     enum Event {
         case offer(Data)
-        case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32), frame(UInt32, VideoFrame?)
+        case snapshot(String), awaitingApproval(Data, Bool), committing, paired(Data), admitted(UInt32, UInt8), frame(UInt32, VideoFrame?)
         case submissionFailed, clipboard(Data), cursor(Data), lost(UInt32), unavailable(UInt32), status(UInt32, Candidate?), quality(UInt32)
     }
 
@@ -24,6 +24,7 @@ final class Link {
     private let decoder = Decoder()
     // Exactly one of Cancel on the main thread and ACK on the worker wins.
     private let decided = Atomic(false)
+    let compared = Atomic(false)
     func mayCancel() -> Bool {
         guard case .pair = request else { return true }
         return !decided.exchange(true, ordering: .acquiringAndReleasing)
@@ -97,14 +98,14 @@ final class Link {
     private func event(_ kind: UInt32, _ seq: UInt32, _ bytes: UnsafeBufferPointer<UInt8>) -> Int32 {
         switch kind {
         case 1:
-            guard bytes.isEmpty || bytes.count == 32 else { post(.lost(2)); return -1 }
+            guard bytes.isEmpty || bytes.count == 6 || bytes.count == 32 else { post(.lost(2)); return -1 }
             post(.awaitingApproval(Data(bytes), seq == 1))
         case 2: post(.paired(Data(bytes)))
         case 3:
             guard case .connect = request else { return -1 }
             decoder.dimensions = seq
             stats.withLock { $0.start = CACurrentMediaTime() }
-            post(.admitted(seq))
+            post(.admitted(seq, bytes.first ?? 0))
         case 4:
             let receivedAt = CACurrentMediaTime()
             stats.withLock { $0.received += 1; $0.lastID = Int(seq) }
@@ -134,6 +135,7 @@ final class Link {
         case 12: post(.status(seq, Candidate(String(decoding: bytes, as: UTF8.self))))
         case 13: post(.quality(seq))
         case 15: post(.offer(Data(bytes)))
+        case 16: return compared.load(ordering: .acquiring) ? 1 : 0
         default: return -1
         }
         return 0

@@ -78,5 +78,6 @@ private:
     int attempts = 0, drops = 0, failure = 2, frames = 0, band = -1, nextBand = -1;
     bool suspended = false, waking = false;
     QSet<int> disabled;
+    int offered = 0;
     QSettings settings;
 };

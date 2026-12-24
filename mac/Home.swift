@@ -139,7 +139,7 @@ final class Home: Flipped {
     }
 
     /// Returns the content height, so the window can fit up to its limit.
-    func show(banner: Banner?, paired: [Row], found: [Row], selected: String?, width: CGFloat) -> CGFloat {
+    func show(banner: Banner?, paired: [Row], found: [Row], selected: String?, width: CGFloat, empty: NSView? = nil) -> CGFloat {
         subviews = [scroll]
         list.subviews = []
         order = (paired + found).map(\.id)
@@ -155,7 +155,8 @@ final class Home: Flipped {
         scroll.autoresizingMask = [.width, .height]
         list.frame.size.width = scroll.contentSize.width
         var bottom: CGFloat = 0
-        for (title, rows) in [("Paired", paired), ("Found on Tailscale", found)] where !rows.isEmpty {
+        let sections = [("This Mac", [app!.hosting.row]), ("Paired", paired), ("Found on Tailscale", found)]
+        for (title, rows) in sections where !rows.isEmpty {
             let header = text([(title, .systemFont(ofSize: 11.5, weight: .semibold), .secondaryLabelColor)])
             header.frame = NSRect(x: 22, y: bottom + (bottom == 0 ? 4 : 14), width: 300, height: 16)
             list.addSubview(header)
@@ -164,13 +165,15 @@ final class Home: Flipped {
             list.addSubview(box)
             bottom = box.frame.maxY
         }
-        list.frame.size.height = bottom + 18
+        list.frame.size.height = bottom + (empty == nil ? 18 : 146)
+        if let empty {
+            empty.frame.origin.y += bottom
+            list.addSubview(empty)
+        }
         return y + list.frame.height
     }
 
     func center(_ title: String, detail: String, spin: Bool, button: String? = nil, action: Selector? = nil) {
-        subviews = []
-        order = []
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.spacing = 8
@@ -190,10 +193,10 @@ final class Home: Flipped {
             stack.addArrangedSubview(retry)
         }
         let size = stack.fittingSize
-        stack.frame = NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2 - 6,
+        stack.frame = NSRect(x: (bounds.width - size.width) / 2, y: (146 - size.height) / 2,
                              width: size.width, height: size.height)
         stack.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
-        addSubview(stack)
+        _ = show(banner: nil, paired: [], found: [], selected: nil, width: bounds.width, empty: stack)
     }
 
     private func button(_ title: String, _ action: Selector?, id: String? = nil) -> NSButton {
@@ -266,10 +269,24 @@ final class Home: Flipped {
     private func row(_ row: Row, width: CGFloat) -> RowView {
         let view = RowView(row.id, app: app!)
         view.setAccessibilityLabel(row.name)
-        let action = button(row.button, #selector(App.press(_:)), id: row.id)
-        action.isEnabled = row.enabled
+        let local = row.id.isEmpty
+        let action: NSControl
+        if local {
+            view.app = nil
+            let toggle = NSSwitch()
+            toggle.target = app!.hosting
+            toggle.action = #selector(Hosting.toggle(_:))
+            toggle.state = app!.hosting.enabled || app!.hosting.settingUp ? .on : .off
+            toggle.setAccessibilityLabel(row.name)
+            toggle.sizeToFit()
+            action = toggle
+        } else {
+            let press = button(row.button, #selector(App.press(_:)), id: row.id)
+            press.isEnabled = row.enabled
+            press.keyEquivalent = row.button == "Cancel" ? "\u{1b}" : row.primary ? "\r" : ""
+            action = press
+        }
         action.autoresizingMask = .minXMargin
-        action.keyEquivalent = row.button == "Cancel" ? "\u{1b}" : row.primary ? "\r" : ""
         action.frame.origin.x = width - 44 - action.frame.width
         var lines: [NSView] = [text([(row.name, .systemFont(ofSize: 13.5, weight: .semibold), .labelColor)], truncate: .byTruncatingMiddle)]
         let glyph: NSView = switch row.mark {
@@ -304,7 +321,7 @@ final class Home: Flipped {
         let height = max(58, heights.reduce(18, +) + CGFloat(lines.count - 1) * 1.5)
         view.frame.size = NSSize(width: width, height: height)
         view.autoresizingMask = .width
-        let icons = NSImageView(image: mark(display: true))
+        let icons = NSImageView(image: mark(local ? .laptop : .desktop))
         icons.frame = NSRect(x: 12, y: (height - 27) / 2, width: 36, height: 27)
         var y = (height - heights.reduce(0, +) - CGFloat(lines.count - 1) * 1.5) / 2
         let textWidth = action.frame.minX - 70
@@ -319,11 +336,12 @@ final class Home: Flipped {
         action.frame.origin.y = (height - action.frame.height) / 2
         view.subviews = [icons, glyph] + lines + [action] + (icon.map { [$0] } ?? [])
         if row.paired {
-            let more = NSButton(image: NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "Desktop options")!,
+            let more = NSButton(image: NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)!,
                                 target: app, action: #selector(App.more(_:)))
+            if local { more.target = app!.hosting; more.action = #selector(Hosting.more(_:)) }
             more.identifier = NSUserInterfaceItemIdentifier(row.id)
             more.title = ""
-            more.setAccessibilityLabel("Desktop options")
+            more.setAccessibilityLabel(local ? "This Mac options" : "Device options")
             more.autoresizingMask = .minXMargin
             more.isBordered = false
             more.contentTintColor = .secondaryLabelColor

@@ -43,6 +43,17 @@ use lumen_protocol::{availability, open, status};
 #[cfg(any(target_os = "android", test))]
 mod android;
 mod audio;
+#[cfg(target_os = "macos")]
+#[path = "../../src/grants.rs"]
+mod grants;
+#[cfg(target_os = "macos")]
+mod host;
+#[cfg(target_os = "macos")]
+#[path = "../../src/native.rs"]
+mod native;
+#[cfg(target_os = "macos")]
+#[path = "../../src/session/mod.rs"]
+mod session;
 use audio::{Arrival, Playout};
 
 use lumen_protocol::clipboard::{self, LIMIT as MAX_TEXT};
@@ -300,6 +311,9 @@ fn launch(
 				let device = device.ok_or(if check { OFFLINE } else { LOST })?;
 				let host = SocketAddr::new(device.ip, PORT);
 				let Some(peer) = peer else {
+					if !device.can_host() {
+						return Err(LOST);
+					}
 					return enroll(device, host, &sink).await.map(|_| None);
 				};
 				if check {
@@ -597,7 +611,7 @@ async fn destination<'a>(net: &'a Network, address: &str, saved: bool) -> Option
 #[cfg(not(target_os = "android"))]
 async fn discover(net: Network, sink: &Sink) -> Result<(), u32> {
 	let mut found = Vec::new();
-	let mut peers = net.peers.into_iter().filter(|p| p.linux);
+	let mut peers = net.peers.into_iter().filter(Device::can_host);
 	let mut probes = tokio::task::JoinSet::new();
 	loop {
 		for device in peers.by_ref().take(8 - probes.len()) {
@@ -663,28 +677,66 @@ async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u3
 		Ok(())
 	};
 	verify().await.map_err(|_: io::Error| NO_TAILNET)?;
+	pair_device(tcp, device.os == "macOS", sink, verify).await
+}
+
+// Event 16 reads only this request's local decision. The protocol still
+// watches the same TLS connection and enforces the original approval deadline.
+async fn wait_for_comparison(sink: &Sink) -> io::Result<()> {
+	loop {
+		match sink.emit(16, 0, &[]) {
+			1 => return Ok(()),
+			0 => sleep(Duration::from_millis(100)).await,
+			_ => return Err(ErrorKind::PermissionDenied.into()),
+		}
+	}
+}
+
+#[cfg(not(target_os = "android"))]
+async fn pair_device(
+	tcp: tokio::net::TcpStream,
+	compare: bool,
+	sink: &Sink,
+	verify: impl AsyncFnOnce() -> io::Result<()>,
+) -> Result<(), u32> {
 	let mut pending = false;
-	let mut save_failed = false;
-	let (identity, pin) = pair::enroll(
-		tcp,
-		|binding, replacing| {
-			pending = true;
-			sink.emit(1, replacing.into(), binding.as_slice().as_flattened());
-		},
-		async |identity, pin| {
-			verify().await?;
-			let reply = sink.emit(11, 0, &Peer::encode(identity, pin));
-			if reply != 0 {
-				save_failed = reply == 9;
-				return Err(ErrorKind::ConnectionAborted.into());
-			}
-			Ok(())
-		},
-	)
-	.await
-	.map_err(|e| match e.kind() {
+	let mut failure = None;
+	let stage = async |identity: &Identity, pin: &CertificateDer<'static>| {
+		if compare {
+			wait_for_comparison(sink).await?;
+		}
+		verify().await?;
+		let reply = sink.emit(11, 0, &Peer::encode(identity, pin));
+		if reply != 0 {
+			failure = (reply == 9).then_some(9);
+			return Err(ErrorKind::ConnectionAborted.into());
+		}
+		Ok(())
+	};
+	let result = if compare {
+		pair::enroll_code(
+			tcp,
+			|digits| {
+				pending = true;
+				sink.emit(1, 0, &digits);
+			},
+			stage,
+		)
+		.await
+	} else {
+		pair::enroll(
+			tcp,
+			|binding, replacing| {
+				pending = true;
+				sink.emit(1, replacing.into(), binding.as_slice().as_flattened());
+			},
+			stage,
+		)
+		.await
+	};
+	let (identity, pin) = result.map_err(|e| match e.kind() {
 		ErrorKind::NetworkUnreachable => NO_TAILNET,
-		_ if save_failed => 9,
+		_ if failure.is_some() => failure.unwrap(),
 		ErrorKind::PermissionDenied | ErrorKind::ResourceBusy => DECLINED,
 		ErrorKind::TimedOut if pending => EXPIRED,
 		_ => LOST,
@@ -960,11 +1012,19 @@ async fn stream(
 			}
 			#[cfg(not(all(target_os = "linux", feature = "wayland")))]
 			let _ = sync_text(conn, text, sink).await;
-		}
-		if conn.close_reason().is_none() {
-			sink.emit(8, 2, &[]);
+			if conn.close_reason().is_none() {
+				sink.emit(8, 2, &[]);
+			}
 		}
 		std::future::pending::<()>().await
+	};
+	// A clipboard write can fill the window. Repeating Quinn's default limit
+	// wakes it to check for new space without sending a heartbeat.
+	let wake = async {
+		loop {
+			sleep(Duration::from_millis(100)).await;
+			conn.set_max_concurrent_uni_streams(100u32.into());
+		}
 	};
 	// Older hosts ignore the request. Never infer video loss from the return path.
 	let quality = async {
@@ -996,6 +1056,7 @@ async fn stream(
 			std::future::pending::<()>().await
 		} => unreachable!(),
 		result = play(receiver, feedback, pauses, flags, sink, output, packets) => result,
+		() = wake => unreachable!(),
 		() = quality => unreachable!(),
 		() = open_apps(conn, flags, taps, sink) => unreachable!(),
 	}
@@ -1106,7 +1167,7 @@ async fn play(
 ) -> io::Result<()> {
 	let mut audio = flags & 1 != 0
 		&& Playout::new().is_some_and(|playout| output.state.lock().map(|mut s| s.1 = Some(playout)).is_ok());
-	if !audio {
+	if flags & 1 != 0 && !audio {
 		sink.emit(8, 1, &[]);
 	}
 	// The app queues these for its main thread, so a host must not be able to flood it.
@@ -1204,6 +1265,87 @@ mod tests {
 	use super::*;
 	use pair::generate_identity;
 
+	#[tokio::test]
+	async fn comparison_waits_for_both_and_observes_withdrawal() {
+		#[derive(Default)]
+		struct View {
+			digits: Vec<u8>,
+			events: Vec<u32>,
+			decisions: std::collections::VecDeque<i32>,
+			waiting: Arc<tokio::sync::Notify>,
+		}
+		unsafe extern "C" fn event(ctx: *mut c_void, kind: u32, _: u32, data: *const u8, n: usize) -> i32 {
+			let view = unsafe { &mut *ctx.cast::<View>() };
+			view.events.push(kind);
+			if kind == 1 {
+				view.digits = unsafe { slice::from_raw_parts(data, n) }.to_vec();
+			}
+			if kind == 16 {
+				view.waiting.notify_one();
+				return view.decisions.pop_front().unwrap_or(0);
+			}
+			0
+		}
+		let ip = "127.0.0.1".parse().unwrap();
+		let host = generate_identity().unwrap();
+		let socket = pair::bind((ip, 0).into()).unwrap();
+		// Viewer first, host first, viewer cancels, host denies after Allow.
+		for (decisions, expected) in [
+			(vec![1], Ok(())),
+			(vec![0, 1], Ok(())),
+			(vec![-1], Err(DECLINED)),
+			(vec![], Err(DECLINED)),
+		] {
+			let deny = decisions.is_empty();
+			let mut view = View {
+				decisions: decisions.into(),
+				..Default::default()
+			};
+			let waiting = view.waiting.clone();
+			let sink = Sink {
+				callback: event,
+				context: ptr::from_mut(&mut view).cast(),
+			};
+			let client = pair::dial(ip, socket.local_addr().unwrap()).await.unwrap();
+			let (mut tcp, _) = socket.accept().await.unwrap();
+			let mut digits = [0; 6];
+			let mut saved = false;
+			let answer = async {
+				assert_eq!(pair::enrolling(&mut tcp).await.unwrap(), Some(true));
+				pair::request(
+					tcp,
+					&host,
+					false,
+					true,
+					async |proof| {
+						let pair::Approval::Compare(code) = proof else { panic!() };
+						digits = code;
+						Ok(Some(async {
+							if deny {
+								waiting.notified().await;
+							} else {
+								std::future::pending().await
+							}
+						}))
+					},
+					async || Ok(()),
+					async |_| {
+						saved = true;
+						Ok(())
+					},
+				)
+				.await
+			};
+			let (viewer, host) = tokio::join!(pair_device(client, true, &sink, async || Ok(())), answer);
+			assert_eq!(view.digits, digits);
+			assert_eq!(viewer, expected);
+			assert_eq!((host.is_ok(), saved), (viewer.is_ok(), viewer.is_ok()));
+			assert_eq!(view.events.contains(&11), saved);
+			assert_eq!(view.events.contains(&2), saved);
+			assert!(view.decisions.is_empty());
+		}
+	}
+
 	#[test]
 	fn desktop_close_reasons() {
 		for (code, message, expected) in [
@@ -1211,6 +1353,8 @@ mod tests {
 			(2, "session ended", DISPLAY),
 			(2, "disconnected by host", HOST_DISCONNECTED),
 			(4, "", 13),
+			(5, "", LOST),
+			(6, "disconnected by host", LOST),
 		] {
 			let close = quinn::ApplicationClose {
 				error_code: code.into(),

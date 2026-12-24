@@ -7,6 +7,7 @@ mod config;
 mod enrollment;
 mod follow;
 mod gpu;
+mod grants;
 mod input;
 mod native;
 mod notice;

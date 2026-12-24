@@ -246,8 +246,8 @@ void Stream::resume()
     dropped = {};
     input = std::make_unique<Input>([this](int kind, int a, int b, int c) { link->send(kind, a, b, c); });
     screen->setFocus();
-    if (!disabled.contains(1)) link->sound();
-    if (!disabled.contains(2) && !link->send(9)) disable(2);
+    if ((offered & 1) && !disabled.contains(1)) link->sound();
+    if ((offered & 2) && !disabled.contains(2) && !link->send(9)) disable(2);
     frames = 0;
     sample.start();
     QStringList messages;
@@ -259,7 +259,7 @@ void Stream::resume()
 void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AVFrame> frame)
 {
     switch (kind) {
-    case 3: watchdog.start(5000); break;
+    case 3: offered = data.isEmpty() ? 0 : data.front(); watchdog.start(5000); break;
     case 4:
         if (!frame) {
             if (!watchdog.isActive()) watchdog.start(5000);
@@ -385,6 +385,10 @@ bool Stream::eventFilter(QObject *sender, QEvent *event)
     switch (event->type()) {
     case QEvent::FocusOut:
         if (input) input->release();
+        return false;
+    case QEvent::Leave:
+        if (input && isActiveWindow() && !QApplication::mouseButtons())
+            input->leave(screen->mapFromGlobal(QCursor::pos()), screen->videoRect());
         return false;
     case QEvent::ShortcutOverride:
         event->accept();

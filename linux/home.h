@@ -25,6 +25,7 @@ public:
     Request(Pairing device, bool check, Handler callback, Vault *store = nullptr);
     ~Request() override;
     bool cancel() { return !decided.exchange(true); }
+    std::atomic_bool compared = false;
 private:
     Handler handler;
     Vault *vault;
@@ -52,6 +53,7 @@ private:
     std::unique_ptr<Request> request;
     QProcess *ssh = nullptr;
     QByteArray proof, confirmed;
+    bool comparing = false;
     bool reload = false, committing = false;
     QDeadlineTimer deadline;
     QTimer choice;

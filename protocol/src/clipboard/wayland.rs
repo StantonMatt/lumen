@@ -22,7 +22,7 @@ use wayland_protocols::ext::data_control::v1::client::{
 	ext_data_control_source_v1::{self as source, ExtDataControlSourceV1 as Source},
 };
 
-use super::{LIMIT, read, write};
+use super::{LIMIT, Order, Step, read, write};
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// A larger copy is not worth holding: leave it alone.
 const COPY_LIMIT: u64 = 1024 * 1024;
@@ -405,17 +405,6 @@ async fn run(
 			Some(_) = state.writes.join_next() => {},
 		}
 	}
-}
-
-/// A text to paste, or None for the user's copy back, and where the steps for it go.
-pub type Order = (Option<String>, mpsc::Sender<Step>);
-
-/// What the session must do for its order.
-pub enum Step {
-	/// The clipboard holds the text. Press Ctrl+V, and say whether you did.
-	Paste(oneshot::Sender<bool>),
-	/// Whether the program took the text, or whether the user's copy is back.
-	Done(bool),
 }
 
 /// How long a program may take to read the text, and to read it again. Chrome reads up to three times for one paste

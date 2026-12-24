@@ -16,16 +16,16 @@ QString issue(int code)
     case 3: return "In use by another device";
     case 13: return "Taken over by another device";
     case 14: return "In use   ·   Timed out";
-    case 17: return "Disconnected at the desktop";
-    case 4: return "Desktop identity changed";
+    case 4: return "Device identity changed";
     case 5: return "Pairing declined";
     case 6: return "Pairing expired";
-    case 7: return "Desktop display unavailable";
+    case 7: return "Display unavailable";
+    case 17: return "Disconnected on the other computer";
     case 8: return "HEVC video decoder unavailable";
     case 9: return "KDE Wallet unavailable";
     case 10: return "Video display unavailable";
     case 11: return "Pairing in progress";
-    default: return "Desktop unreachable";
+    default: return "Device unreachable";
     }
 }
 
@@ -36,7 +36,7 @@ QString hint(int code)
     case 2: return "Check that both devices are on Tailscale.";
     case 4: return "Pair again only if you expected this change.";
     case 5: return "No pairing was saved.";
-    case 6: return "Make sure the desktop is unlocked, then retry.";
+    case 6: return "Make sure the other device is unlocked, then retry.";
     case 9: return "Unlock your wallet and allow Lumen access.";
     case 11: return "Finish or cancel pairing on the other device.";
     default: return {};
@@ -277,10 +277,10 @@ void Home::render()
         banner = new QWidget;
         auto box = new QVBoxLayout(banner);
         box->setAlignment(Qt::AlignCenter);
-        box->addWidget(label(locked ? issue(9) : offline ? "Tailscale is off" : "Start Lumen on your desktop", 17, true),
+        box->addWidget(label(locked ? issue(9) : offline ? "Tailscale is off" : "Start Lumen on the other device", 17, true),
                        0, Qt::AlignCenter);
         if (locked || !offline)
-            box->addWidget(label(locked ? "Unlock your wallet and allow Lumen access." : "Looking for desktops on Tailscale…", 13),
+            box->addWidget(label(locked ? "Unlock your wallet and allow Lumen access." : "Looking for devices on Tailscale…", 13),
                            0, Qt::AlignCenter);
         if (locked || offline) {
             auto retry = button("Retry", true);
@@ -588,7 +588,7 @@ QDialog *Home::question(QString title, QString message, QString cancel, QString 
 void Home::forget(const QString &id)
 {
     auto dialog = question("Forget " + paired[id].token.section('/', 0, 0) + "?",
-        "This removes the saved pairing on this device. Revoke access on the desktop separately.", "Cancel", "Forget");
+        "This removes the saved pairing on this device. Revoke access on the other device separately.", "Cancel", "Forget");
     connect(dialog, &QDialog::accepted, this, [this, id] {
         delete checks.take(id);
         QList<Pairing> fresh;

@@ -1,11 +1,23 @@
 //! One reliable, bidirectional QUIC stream carries only fresh UTF-8 selections.
 use std::io::{self, ErrorKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod wayland;
 
 pub const LIMIT: usize = 64 * 1024;
+
+/// A text to paste, or None for the user's copy back, and where the steps for it go.
+pub type Order = (Option<String>, mpsc::Sender<Step>);
+
+/// What the session must do for its order.
+pub enum Step {
+	/// The clipboard holds the text. Press Ctrl+V, and say whether you did.
+	Paste(oneshot::Sender<bool>),
+	/// Whether the program took the text, or whether the user's copy is back.
+	Done(bool),
+}
 
 pub async fn write(stream: &mut quinn::SendStream, text: &[u8]) -> io::Result<()> {
 	stream.write_u32(text.len() as u32).await?;

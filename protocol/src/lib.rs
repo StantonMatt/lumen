@@ -32,7 +32,7 @@ const ALPN: &[u8] = b"lumen/1";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: u32 = 1;
 const IDLE: u32 = 5;
-/// Reason for a disconnect at the desktop, with close code 2. Older viewers retry unknown codes.
+/// Reason for a disconnect at the host, with close code 2. Older viewers retry unknown codes.
 pub const HOST_DISCONNECTED: &[u8] = b"disconnected by host";
 
 pub struct Identity {
@@ -375,10 +375,8 @@ async fn dial(
 	let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(Error::other)?));
 	// An idle desktop may produce no media for longer than QUIC's idle timeout.
 	let mut limits = transport();
-	let mut bbr = quinn::congestion::BbrConfig::default();
-	bbr.initial_window(64 * 1024);
 	limits
-		.congestion_controller_factory(Arc::new(bbr))
+		.congestion_controller_factory(Arc::new(congestion::Viewer))
 		.keep_alive_interval(Some(Duration::from_secs(1)));
 	config.transport_config(Arc::new(limits));
 	// Local socket policy errors are not evidence of a changed certificate.

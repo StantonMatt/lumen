@@ -1,5 +1,6 @@
 import AppKit
 import Network
+import Synchronization
 
 /// The desktop being streamed, from Connect until the session ends.
 struct Session {
@@ -16,6 +17,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let small: NSWindow, sheet: NSWindow, stream: NSWindow
     let screen = Screen(frame: .zero)
     let home = Home(frame: .zero)
+    @MainActor lazy var hosting = Hosting(self)
     let quality = NSTextField(labelWithString: "")
     let closeItem = NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     let vault: Vault
@@ -45,6 +47,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var deferredFrame: VideoFrame?
     private var interruption: UInt32 = 2
     private var audio: Audio?, clipboard: Clipboard?
+    private var offered: UInt8 = 0
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
     private var proof: Data?
@@ -69,6 +72,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(sleep), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+        if hosting.launch() { return }
         showHome()
         NSApp.activate()
     }
@@ -81,6 +85,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !hosting.restarting else { return false }
         if streaming { stream.makeKeyAndOrderFront(nil) }
         else if !small.isVisible { showHome() }
         else { small.makeKeyAndOrderFront(nil) }
@@ -88,10 +93,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        link?.mayCancel() == false ? .terminateCancel : .terminateNow
+        guard link?.mayCancel() != false else { return .terminateCancel }
+        hosting.prepareToQuit()
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        hosting.stop()
         end(session?.dropped == nil ? .you : .stopped)
         stopProbes()
     }
@@ -101,6 +109,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else if link?.mayCancel() != false {
             end(.you)
             closeSheet()
+            hosting.closing(small)
             small.orderOut(nil)
             stopProbes()
         }
@@ -188,7 +197,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if tailnetOff {
                 home.center("Tailscale is off", detail: "", spin: false, button: "Open Tailscale", action: #selector(openTailscale))
             } else {
-                home.center("Start Lumen on your desktop", detail: "Looking for desktops on Tailscale…", spin: true)
+                home.center("Start Lumen on the other device", detail: "Looking for devices on Tailscale…", spin: true)
             }
             return
         }
@@ -342,7 +351,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let pairing = pairings.first(where: { $0.desktop.key == id }) else { return }
         let alert = NSAlert()
         alert.messageText = "Forget \(pairing.desktop.address)?"
-        alert.informativeText = "This removes the saved pairing on this Mac. Revoke access on the desktop separately."
+        alert.informativeText = "This removes the saved pairing on this Mac. Revoke access on the other device separately."
         let cancel = alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Forget").hasDestructiveAction = true
         cancel.keyEquivalent = "\r"
@@ -426,8 +435,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Connect and pair
 
+    var canSetUpHosting: Bool { link == nil && session == nil && small.attachedSheet == nil }
+
     func connect(_ desktop: Desktop, takeover: Bool = false) {
         guard link == nil, infos[desktop.key]?.refused != true else { return }
+        MainActor.assumeIsolated { hosting.cancelSetup() }
         stopProbes()
         failedForget.remove(desktop.key)
         (failures[desktop.key], target, selected) = (nil, desktop.key, desktop.key)
@@ -459,6 +471,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func pair(_ candidate: Candidate) {
         guard link == nil else { return }
+        MainActor.assumeIsolated { hosting.cancelSetup() }
         stopProbes()
         let id = id(for: candidate)
         failedForget.remove(id)
@@ -495,6 +508,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let timer = Timer(timeInterval: seconds, repeats: repeats) { _ in body() }
         RunLoop.main.add(timer, forMode: .common)
         return timer
+    }
+
+    @objc func codesMatch(_ button: NSButton) {
+        guard button.window === sheet, let link, case .pair = link.request else { return }
+        link.compared.store(true, ordering: .releasing)
+        button.title = "Waiting…"
+        button.isEnabled = false
     }
 
     @objc func approve(_ button: NSButton) {
@@ -554,6 +574,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             approval = Date() + 120
             countdown = after(1, repeats: true) { self.render() }
             render()
+            if binding.count == 6 {
+                clear()
+                let code = String(decoding: binding, as: UTF8.self)
+                label("Pair with \(candidate.name)", y: 158)
+                label("\(code.prefix(3))  \(code.suffix(3))", y: 88, size: 32)
+                label("Confirm only if all six digits match on the other Mac.", y: 65, size: 12, color: .secondaryLabelColor)
+                buttons("Codes match", #selector(codesMatch(_:)), candidate: candidate)
+                return
+            }
             pending("Approve on \(candidate.name)", detail: "Click Allow for control, audio and clipboard access.",
                     cancel: binding.isEmpty)
             if !binding.isEmpty {
@@ -582,8 +611,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             closeSheet()
             load()
             connect(desktop)
-        case .admitted(let size):
+        case .admitted(let size, let features):
             stopOffer()
+            offered = features
             dimensions = size
             sampleStart = CACurrentMediaTime()
             watchDecoder()
@@ -649,6 +679,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard var session else { return }
         if !streaming {
             streaming = true
+            MainActor.assumeIsolated { hosting.closing(small) }
             small.orderOut(nil)
             stopProbes()
             stream.title = session.desktop.address
@@ -687,7 +718,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sender.send(kind, a, b, c)
         }
         screen.input?.syncCaps()
-        if audio == nil && !unavailable.contains(1) {
+        if offered & 1 != 0 && audio == nil && !unavailable.contains(1) {
             let output = Audio(sender.render)
             do {
                 try output.start { [weak self] in self?.disable(1) }
@@ -696,7 +727,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 screen.timing = { [weak output, weak sender] in (sender?.audioDelay ?? 0, output?.deviceDelay ?? 0) }
             } catch { disable(1) }
         }
-        if !unavailable.contains(2) {
+        if offered & 2 != 0 && !unavailable.contains(2) {
             clipboard = Clipboard(board: pasteboard)
             let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
                 _ = self?.syncClipboard(sender)
@@ -855,6 +886,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard streaming else { return false }
         streaming = false
         closeItem.title = "Close"
+        MainActor.assumeIsolated { hosting.closing(stream) }
         stream.close()
         screen.clearVideo()
         return true
@@ -911,16 +943,16 @@ func issue(_ reason: UInt32) -> (String, String) {
     case 3: ("In use by another device", "")
     case 13: ("Taken over by another device", "")
     case 14: ("In use", "")
-    case 17: ("Disconnected at the desktop", "")
     case 11: ("Pairing in progress", "Finish or cancel pairing in Lumen on the other device, then try again.")
-    case 4: ("Desktop identity changed", "Pair again only if you expected this change.")
+    case 4: ("Device identity changed", "Pair again only if you expected this change.")
     case 5: ("Pairing declined", "")
-    case 6: ("Pairing expired", "Make sure the desktop is unlocked, then retry.")
-    case 7: ("Desktop display unavailable", "")
+    case 6: ("Pairing expired", "Make sure the other device is unlocked, then retry.")
+    case 7: ("Display unavailable", "")
+    case 17: ("Disconnected on the other computer", "")
     case 8: ("HEVC video decoder unavailable", "")
     case 9: ("Keychain unavailable", "Check access to your login keychain.")
     case 10: ("Metal display unavailable", "")
-    default: ("Desktop unreachable", "Check that both devices are on Tailscale.")
+    default: ("Device unreachable", "Check that both devices are on Tailscale.")
     }
 }
 

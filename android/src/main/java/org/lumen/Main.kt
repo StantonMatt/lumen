@@ -217,7 +217,8 @@ class Main : Activity() {
         private var expires = 0L
         @Volatile private var prepared = CountDownLatch(1)
         private var size = 0
-        private var pausable = false
+        private var offered = 0 // The desktop's display flags.
+        private val pausable get() = offered and 32 != 0
         @Volatile private var pauses = 0 // Odd while paused.
         lateinit var comparison: Comparison
             private set
@@ -263,6 +264,7 @@ class Main : Activity() {
             if (closed && kind != 11 && kind != 2) return -1
             when (kind) {
                 1 -> post { approval(this, bytes.decodeToString()) }
+                16 -> return if (comparison.valid) 1 else 0
                 14 -> id = HexFormat.of().formatHex(bytes)
                 11, 2 -> try {
                     if (closed) return 9
@@ -285,7 +287,7 @@ class Main : Activity() {
                     if (kind == 2) post { failed(13) }
                     return 9
                 } finally { bytes.fill(0) }
-                3 -> post { pausable = bytes[0].toInt() and 32 != 0; admitted(seq) }
+                3 -> post { offered = bytes[0].toInt(); admitted(seq) }
                 4 -> {
                     val before = pauses // The next decoder can't use what waited for this one.
                     if (before % 2 != 0 || !prepared.await(2, TimeUnit.SECONDS) || before != pauses || video?.submit(seq, bytes) != true) return -1
@@ -411,7 +413,7 @@ class Main : Activity() {
                 requestPermissions(arrayOf(notify), 0)
             }
             clips?.close() // From before Android replaced the surface. It would still read the phone's clipboard after the session.
-            if ("Clipboard" !in warnings) clips = Clips(this@Main) { Native.copy(handle, it) == 0 }
+            if (offered and 2 != 0 && "Clipboard" !in warnings) clips = Clips(this@Main) { Native.copy(handle, it) == 0 }
             if (lostAt == 0L) return
             main.removeCallbacks(show)
             main.removeCallbacks(expire)
@@ -490,7 +492,7 @@ class Main : Activity() {
             screen.mark.setImageResource(icon(device))
             screen.size(w, h)
             play()
-            if (!Native.audio(handle)) warn(1)
+            if (offered and 1 != 0 && !Native.audio(handle)) warn(1)
         }
 
         /** Leaving the app can break the picture shortly before Android says that another app is in front. */
@@ -845,7 +847,7 @@ class Main : Activity() {
                 background = shape(neutral)
                 pad(12, 15)
             }, 15)
-            val prompt = text("Check the phone name and all six digits on your desktop. Tap Codes match here first, then click Allow there.")
+            val prompt = text("Check the phone name and all six digits on your desktop. Confirm only if they match.")
             put(prompt, 16)
             put(text("Cancel if the desktop prompt is missing or the codes differ.", 15, sub), 10)
             val time = text("", 15, blue)
@@ -864,7 +866,7 @@ class Main : Activity() {
                 put(button("Codes match") {
                     if (call === pending && !match.valid) {
                         match.decide(true)
-                        if (match.valid) prompt.text = "Now click Allow on your desktop."
+                        if (match.valid) prompt.text = "Waiting for approval on your desktop…"
                     }
                 }.apply { filterTouchesWhenObscured = true }, width = 0, weight = 1f)
             }, 16)
@@ -972,7 +974,7 @@ class Main : Activity() {
         5 -> "Pairing declined" to "The desktop declined the request. Existing pairings are unchanged."
         6 -> "Pairing expired" to "The two-minute request ended. Unlock the desktop before trying again."
         7 -> "Display unavailable" to "Check the monitor on the desktop before trying again."
-        8 -> "Pairing cancelled" to "Confirm matching codes on this phone before clicking Allow on the desktop."
+        8 -> "Pairing cancelled" to "Compare all six digits and confirm on both devices."
         9 -> "Pairing wasn’t saved" to "This phone couldn’t save the pairing securely. The host kept its existing pairings."
         10 -> "Pairing stopped" to "The desktop didn’t accept this request. Try again in a minute, or check its version."
         11 -> "Pairing in progress" to "Finish or cancel pairing on the other device, then try again."
@@ -981,7 +983,7 @@ class Main : Activity() {
         14 -> "Video unavailable" to "The HEVC decoder stopped or couldn’t start."
         15 -> "Secure storage unavailable" to "Unlock your phone and try again."
         16 -> "Unsupported device" to "Streaming requires a hardware HEVC decoder for this desktop resolution."
-        17 -> "Disconnected at the desktop" to "You can connect again."
+        17 -> "Disconnected on the other computer" to "You can connect again."
         else -> "Desktop unreachable" to "Check the name and that both devices are connected to Tailscale."
     }
 

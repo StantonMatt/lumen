@@ -7,7 +7,7 @@ mkdir -p target/release
 
 if [[ ${1:-} == test ]]; then
     shift
-    "${swift[@]}" mac/{Desktop,Input,Media}.swift mac/tests/main.swift -o target/lumen-mac-tests
+    "${swift[@]}" mac/{Desktop,Input,Media,HostEncoder,Permissions}.swift mac/tests/main.swift -o target/lumen-mac-tests
     exec target/lumen-mac-tests "$@"
 fi
 
@@ -15,14 +15,17 @@ export MACOSX_DEPLOYMENT_TARGET="$minimum"
 cargo build -p lumen-client --release --locked
 client=target/release/liblumen_client.a
 app=target/release/Lumen.app
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 libraries=("$client")
 if command -v pkg-config >/dev/null && pkg-config --exists opus; then
     libraries+=("$(pkg-config --variable=libdir opus)/libopus.a")
 fi
 "${swift[@]}" -import-objc-header mac/Lumen.h mac/*.swift "${libraries[@]}" \
     -o "$app/Contents/MacOS/Lumen"
+cp mac/Lumen.icns "$app/Contents/Resources/"
 cp mac/Info.plist "$app/Contents/"
-codesign --force --sign "${SIGN_IDENTITY:--}" --timestamp=none "$app"
+# Without the hardened runtime any program could run its code inside Lumen, with Lumen's permissions and Keychain items.
+codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" --timestamp=none "$app"
 codesign --verify --strict "$app"
+codesign -dv "$app" 2>&1 | grep -E 'flags=0x[[:xdigit:]]+\(([^,)]*,)*runtime[,)]' >/dev/null
 echo "$app"
