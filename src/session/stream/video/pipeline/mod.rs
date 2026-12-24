@@ -722,6 +722,8 @@ impl Encoding {
 				rate.report_path(rtt, queue, Instant::now());
 				self.telemetry.sync_rate(rate.snapshot());
 			},
+			// This view started with a key frame, so a failed picture of the one before doesn't matter any more.
+			Command::Idr(id) if u64::from(id) <= self.view.before => {},
 			Command::Idr(id) => {
 				tracing::debug!("IDR frame requested");
 				self.encoder.request_idr();
@@ -1153,6 +1155,10 @@ impl StaticRefine {
 		self.newest = (id, base.is_some());
 		let new = capture.is_some_and(|(at, allowance)| Some(at) > self.last_cap && allowance != Some(0));
 		self.passes.retain(|&pass| !new && base.is_none_or(|base| pass <= base));
+		// Such as the first picture of another view. It gets a round of its own, not the rest of the session's first one.
+		if base.is_some() && capture.zip(self.last_cap).is_some_and(|((at, _), last)| at > last) {
+			self.opening = false;
+		}
 	}
 
 	fn on_frame(
@@ -1401,6 +1407,13 @@ mod tests {
 			frame(&mut r, false, 10_000, 2100, 2110 + i * 50);
 		}
 		assert_eq!((r.step, r.remaining), (0, Some(20_000)));
+		// Another view starts with a key frame like the session, but takes nothing over from its first picture.
+		let mut views = StaticRefine::opening(t);
+		for (id, left) in [(1, Some(super::OPENING_BYTES)), (2, None)] {
+			let at = t + ms(100 * u64::from(id));
+			send(&mut views, id, Some((at, Some(20_000))), Some(0), Some(40_000), at);
+			assert_eq!((views.step, views.remaining), (1, left));
+		}
 	}
 
 	/// What `run_sender` does with a picture. `base` is the last one the viewer has, if this one answers a loss. `bytes` is
