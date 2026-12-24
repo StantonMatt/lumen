@@ -126,12 +126,19 @@ void* monitor(void* context) {
             AAudioStream* stream;
             s->failed = false;
             if (s->stopping || AAudioStreamBuilder_openStream(builder, &stream) != AAUDIO_OK) continue;
+            // As opened, the buffer holds up to 180 ms on Bluetooth. Two bursts play smoothly, with one more after each dropout.
+            int32_t burst = AAudioStream_getFramesPerBurst(stream), dropouts = 0;
+            AAudioStream_setBufferSizeInFrames(stream, 2 * burst);
             bool playing = !s->stopping && AAudioStream_requestStart(stream) == AAUDIO_OK;
             while (playing && !s->stopping && !s->failed && !s->quiet) {
                 s->timing = measure(stream);
                 if (s->timing) {
                     attempt = 0;
                     lumen_send(s->core, 13, uint32_t(s->timing) / 1000000, 0, 0, nullptr, 0);
+                }
+                if (int32_t count = AAudioStream_getXRunCount(stream); count > dropouts) {
+                    dropouts = count;
+                    AAudioStream_setBufferSizeInFrames(stream, AAudioStream_getBufferSizeInFrames(stream) + burst);
                 }
                 usleep(10000);
             }
