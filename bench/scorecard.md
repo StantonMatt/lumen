@@ -6,7 +6,8 @@ hardware comparison on a trusted machine for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-See [the current card](#pairing-notifications-and-rate-counters),
+See [the current card](#every-redraw-in-sessions-with-input),
+[the pairing notifications card](#pairing-notifications-and-rate-counters),
 [the device grants comparison](#device-grants-and-android-core) and
 [the earlier refinement results](#refinement-arming-and-input-priority).
 
@@ -361,9 +362,63 @@ to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
 
+## Every redraw, in sessions with input
+
+The [December 24 card](media.json) compares source `7c2d49e0` with
+`c8b9394e`. It is the first card measured with input on, as in real
+sessions, and the first with motion timed at the Linux decoder. Don't
+compare its motion latencies with earlier cards, which a Mac timed about
+5 ms later. All required checks passed without exceptions. Audio remains
+the only qualification, and the synthetic audio results match the base.
+
+The 18 workloads took 47 pairs. No run was repeated and none dropped a
+picture from its queue. Scatter was 21% within the base and 20% within
+the candidate. The table shows medians from base to candidate, including
+scheduled outages.
+
+| Workload | Pairs | Pictures/s | Frozen (%) | p50 latency (ms) | p95 latency (ms) | VMAF |
+|---|---:|---:|---:|---:|---:|---:|
+| LAN motion | 1 | 55.77 → 59.98 | 0 → 0 | 31.36 → 20.34 | 34.91 → 22.01 | 63.32 → 64.20 |
+| WAN25 motion | 1 | 55.18 → 59.92 | 0 → 0 | 50.65 → 39.64 | 55.04 → 42.85 | 63.10 → 63.81 |
+| 0.2% loss, motion | 3 | 54.32 → 58.93 | 1.65 → 1.50 | 45.75 → 34.76 | 72.85 → 63.44 | 51.79 → 52.04 |
+| 1.2% loss, motion | 6 | 53.48 → 57.78 | 1.85 → 2.22 | 45.51 → 34.76 | 71.73 → 62.07 | 51.12 → 50.82 |
+| 3% loss, motion | 8 | 53.40 → 57.02 | 2.45 → 2.60 | 44.90 → 33.39 | 73.26 → 61.25 | 50.60 → 50.49 |
+| Steady scrolling | 1 | 55.85 → 59.98 | 0 → 0 | 40.16 → 27.29 | 42.99 → 29.42 | 95.47 → 95.46 |
+| Starlink scrolling | 1 | 56.20 → 59.58 | 0.92 → 0.82 | 40.77 → 27.69 | 43.68 → 30.55 | 95.47 → 95.47 |
+| Slow scrolling | 8 | 56.30 → 59.53 | 0.97 → 0.93 | 41.31 → 28.12 | 46.78 → 36.05 | 90.89 → 89.45 |
+
+In sessions with input, the candidate takes every redraw from KWin. Until
+now KWin held a change back until 16 ms after its previous capture.
+View-only sessions keep that limit, and this card doesn't measure them.
+
+More pictures share the same bitrate. On the slow link, scrolling was less
+sharp in seven of eight pairs, by 1.45 VMAF at the median. The loss looks
+real. The rule counts one on this workload from 1.89. Two pairs lost more
+than that, but the eight together pass. Motion at 1.2% loss leans the same
+way: its median frozen time rose from 1.85% to 2.22%, and VMAF fell in four
+of six pairs. It passes as well.
+
+The card says little about two parts of the new capture. Its virtual screen
+runs at 60 Hz, below the host's own limit of 62.5 pictures a second, and
+nobody moves the pointer. Copying a picture that has to wait and recovering
+one that never arrived were checked in separate sessions at 100 Hz.
+
+WAN25 static and text settled with one pair each while other work ran on
+the machine. The card keeps these pairs. They pass, with the worst text page
+0.25 VMAF lower. The collector can't add pairs to a card that has begun, so
+both rows were measured again right after it. Those runs are not in
+`media.json`. A rule fixed beforehand judged two new pairs each, one in each
+order, without the first ones. Both rows passed, within 0.01 VMAF and 1.7 ms
+of the base.
+
+Text and FEC remain unqualified. On both sides, frozen time misses its open
+target in all runs at 0.2% and 1.2% loss and in one of eight at 3%. At 0.2%
+loss, each side missed the 500 ms text deadline in one of seven runs, in
+different pairs: the base on two pages, the candidate on one.
+
 ## Pairing notifications and rate counters
 
-The [December 22 card](media.json) compares source `5501cd0c` with
+The December 22 card compared source `5501cd0c` with
 `abf477c0`. All required checks passed without exceptions. Audio remains
 the only qualification. The synthetic audio results matched the base.
 All 16 candidate text runs met their targets. Text remains unqualified.
