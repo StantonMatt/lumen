@@ -76,7 +76,7 @@ pub(crate) type Update = (Pin, oneshot::Sender<io::Result<()>>);
 
 pub(crate) async fn accept(listener: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
 	match listener.accept().await {
-		Ok(accepted) => Some(accepted),
+		Ok(accepted) => Some(accepted).filter(|(tcp, _)| lumen_protocol::tailnet::admits(tcp)),
 		Err(e) => {
 			tracing::warn!("Failed to accept a connection: {e}");
 			tokio::time::sleep(Duration::from_millis(100)).await;

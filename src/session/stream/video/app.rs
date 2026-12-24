@@ -6,6 +6,7 @@ pub(crate) struct Sender {
 	start: Instant,
 	recovery: AtomicU32,
 	force: AtomicBool,
+	turn: AtomicU32,
 }
 
 impl Sender {
@@ -19,11 +20,21 @@ impl Sender {
 			start,
 			recovery: AtomicU32::new(0),
 			force: AtomicBool::new(true),
+			turn: AtomicU32::new(0),
 		}
 	}
 
 	pub fn started(&self) -> bool {
 		self.native.telemetry.sent.load(Ordering::Relaxed) > 0
+	}
+
+	/// The next key picture has another shape. Until the viewer has seen it, a click would land somewhere else.
+	pub fn turned(&self) {
+		self.turn.store(u32::MAX, Ordering::Relaxed);
+	}
+
+	pub fn settled(&self) -> bool {
+		self.native.ack() >= self.turn.load(Ordering::Relaxed)
 	}
 
 	pub fn report_path(&self, rtt: u32, queue: u32, fec: bool) {
@@ -70,6 +81,9 @@ impl Sender {
 		t.payload.fetch_add(data.len() as u64, Ordering::Relaxed);
 		if key {
 			self.recovery.store(id, Ordering::Relaxed);
+			let _ = self
+				.turn
+				.compare_exchange(u32::MAX, id, Ordering::Relaxed, Ordering::Relaxed);
 			self.force.store(false, Ordering::Relaxed);
 			t.keyframes.fetch_add(1, Ordering::Relaxed);
 		}

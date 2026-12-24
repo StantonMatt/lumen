@@ -24,6 +24,7 @@ impl Streams {
 	pub fn start(
 		&mut self,
 		config: &Config,
+		input: bool,
 		node: &str,
 		dest: video::Native,
 		stop: &Stop,
@@ -45,7 +46,7 @@ impl Streams {
 			)
 		};
 		// Whoever was offered no input can't send any.
-		let injector = config.input.then(|| Injector(config.sink.clone(), 0, media.clone()));
+		let injector = input.then(|| Injector(config.sink.clone(), 0, media.clone()));
 		Ok((media, injector))
 	}
 
@@ -65,10 +66,14 @@ impl Injector {
 		if kind != 5 && (self.2.stop.is_shutdown_triggered() || !self.2.video.started()) {
 			return;
 		}
+		let aims = kind == 4 || kind == 2 && c & 0x100 != 0;
+		if aims && !self.2.video.settled() {
+			return;
+		}
 		let args = [a.to_be_bytes(), b.to_be_bytes(), c.to_be_bytes()];
 		self.1 = self.0.emit(9, kind.into(), args.as_flattened());
 	}
-	/// Asked after a character. macOS types all of them.
+	/// Asked after a character. The app types all of them.
 	pub fn refused(&self) -> bool {
 		false
 	}
@@ -107,6 +112,14 @@ impl Media {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_video_refresh(media: &Media, check_ack: bool) -> bool {
 	!media.stop.is_shutdown_triggered() && media.video.needs_key(check_ack)
+}
+
+/// The phone was turned, and the next picture is a key picture in the new shape.
+/// # Safety
+/// Use one live session on the serial sender queue.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_turned(media: &Media) {
+	media.video.turned();
 }
 
 /// # Safety
@@ -165,11 +178,13 @@ pub unsafe extern "C" fn lumen_media_release(media: *const Media) {
 
 #[cfg(test)]
 mod tests {
+	use super::super::shape;
 	use super::*;
 	use crate::{DISPLAY, HOST_DISCONNECTED, close_reason, connect_error, native, session::manager::Desktop};
 	use lumen_protocol::{Listener, connect, media, pair::generate_identity};
 	use std::cell::{Cell, RefCell};
 	use std::ffi::c_void;
+	use std::sync::atomic::Ordering;
 	use std::time::Duration;
 	use tokio::time::{sleep, timeout};
 
@@ -211,10 +226,8 @@ mod tests {
 			context: std::ptr::from_ref(&app).cast_mut().cast(),
 		};
 		let config = Config {
-			width: 640,
-			height: 480,
+			shape: Arc::new(shape(640, 480, true).into()),
 			audio: true,
-			input: true,
 			native_peer: None,
 			sink: Rc::new(sink),
 			open,
@@ -286,6 +299,24 @@ mod tests {
 				end(app_side, menu);
 				assert_eq!(close_reason(&conn.closed().await), reason);
 			}
+
+			// A phone was turned and its owner took control away. The next viewer is offered no input, and has none.
+			app.input.take();
+			config.shape.store(shape(480, 640, false), Ordering::Relaxed);
+			let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
+			let (_, width, height, flags) = media::Receiver::start(&conn).await.unwrap();
+			assert_eq!((width, height, flags), (480, 640, 1 | media::FEC));
+			let app_side = opened().await;
+			picture(app_side).await;
+			let mut keys = conn.open_uni().await.unwrap();
+			keys.write_all(&[b"I", &record(1, 3, 30, 1, 0)[..]].concat())
+				.await
+				.unwrap();
+			sleep(Duration::from_millis(50)).await;
+			end(app_side, false);
+			conn.closed().await;
+			assert!(app.input.take().is_empty());
+			config.shape.store(shape(640, 480, true), Ordering::Relaxed);
 
 			// A viewer goes out of reach with a key held, and then Disconnect is pressed. The key ends with its lease,
 			// and once more with the session. When the viewer comes back by itself, it's told.

@@ -220,6 +220,11 @@ impl Listener {
 		}
 	}
 
+	/// Give the last word to the viewers a moment to leave.
+	pub async fn finish(self) {
+		let _ = timeout(Duration::from_millis(300), self.endpoint.wait_idle()).await;
+	}
+
 	/// Stop new handshakes and close existing connections for this peer.
 	pub fn revoke(self) {
 		self.endpoint.close(3u32.into(), b"revoked");

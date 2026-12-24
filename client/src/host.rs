@@ -1,7 +1,10 @@
-//! Mac host control plane. The app owns the Keychain, the prompts and the lifetime of this worker.
+//! Control plane of an app as host. The app owns the stored keys, the prompts and the lifetime of this worker.
 use std::io::{self, Error, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+	Arc, Mutex,
+	atomic::{AtomicU64, Ordering},
+};
 
 use async_shutdown::ShutdownManager;
 use lumen_protocol::Listener;
@@ -29,13 +32,25 @@ pub(crate) mod follow {
 
 pub(crate) type ShutdownReason = ();
 pub(crate) struct Config {
-	pub width: u16,
-	pub height: u16,
+	shape: Arc<AtomicU64>,
 	pub audio: bool,
-	pub input: bool,
 	pub native_peer: Option<IpAddr>,
 	sink: std::rc::Rc<Sink>,
 	open: stream::Open,
+	#[cfg(target_os = "android")]
+	local: IpAddr,
+}
+
+impl Config {
+	/// Width, height and whether input is accepted. All three can change between two sessions on a phone.
+	pub fn shape(&self) -> (u16, u16, bool) {
+		let n = self.shape.load(Ordering::Relaxed);
+		((n >> 32) as u16, (n >> 16) as u16, n & 1 != 0)
+	}
+}
+
+fn shape(width: u16, height: u16, input: bool) -> u64 {
+	u64::from(width) << 32 | u64::from(height) << 16 | u64::from(input)
 }
 
 #[derive(Default)]
@@ -69,6 +84,9 @@ pub struct Host {
 	stop: ShutdownManager<()>,
 	remove: mpsc::UnboundedSender<String>,
 	answer: Arc<Answer>,
+	shape: Arc<AtomicU64>,
+	#[cfg(target_os = "android")]
+	tunnel: tailnet::Tunnel,
 }
 
 fn identity(bytes: &[u8], sink: &Sink) -> io::Result<Identity> {
@@ -139,6 +157,8 @@ impl Enrollment<'_> {
 			return Ok(());
 		}
 		let replacing = self.pins.devices.iter().any(|g| g.node == device.id);
+		// A viewer of a phone could tap Allow for another device.
+		let alone = replacing || cfg!(target_os = "android");
 		let (sink, answer, desktop) = (self.sink, self.answer, self.desktop);
 		let mut reservation = None;
 		pair::request(
@@ -153,7 +173,7 @@ impl Enrollment<'_> {
 				// A viewer must not allow a replacement in its own stream. An unanswered request gives way
 				// to a paired viewer, or any device on the account could keep them all out.
 				let mut viewers = desktop.changes();
-				if replacing {
+				if alone {
 					let _ = viewers.wait_for(|a| *a != Some(Activity::Streaming)).await;
 				}
 				let mut rx = answer.prompt(number);
@@ -169,13 +189,13 @@ impl Enrollment<'_> {
 				}
 				tokio::select! {
 					biased;
-					_ = viewers.changed(), if replacing => return Ok(None),
+					_ = viewers.changed(), if alone => return Ok(None),
 					answered = rx.changed() => if answered.is_err() || *rx.borrow_and_update() != Some(true) {
 						return Ok(None);
 					},
 				}
 				reservation = desktop.reserve(Activity::Pairing).ok();
-				if replacing && reservation.is_none() {
+				if alone && reservation.is_none() {
 					return Ok(None);
 				}
 				Ok(Some(async move {
@@ -251,16 +271,27 @@ async fn serve(
 	answer: &Answer,
 	remove: mpsc::UnboundedReceiver<String>,
 ) -> io::Result<()> {
-	let net = tokio::select! {
-		_ = stop.wait_shutdown_triggered() => return Ok(()),
-		net = tailnet::Network::read() => net?,
+	#[cfg(target_os = "macos")]
+	let (ip, detached) = {
+		let net = tokio::select! {
+			_ = stop.wait_shutdown_triggered() => return Ok(()),
+			net = tailnet::Network::read() => net?,
+		};
+		let ip = net
+			.local
+			.into_iter()
+			.find(IpAddr::is_ipv4)
+			.ok_or(ErrorKind::AddrNotAvailable)?;
+		let index = tailnet::interface(ip)?;
+		(ip, async move {
+			while tailnet::interface(ip).ok() == Some(index) {
+				tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+			}
+		})
 	};
-	let ip = net
-		.local
-		.into_iter()
-		.find(IpAddr::is_ipv4)
-		.ok_or(ErrorKind::AddrNotAvailable)?;
-	let index = tailnet::interface(ip)?;
+	// Android tells the app when the tunnel changes or goes, and the app stops the host.
+	#[cfg(target_os = "android")]
+	let (ip, detached) = (config.local, std::future::pending::<()>());
 	let local = (ip, tailnet::PORT).into();
 	let tcp = pair::bind(local)?;
 	let mut quic = Listener::bind(local, host, ip, None)?;
@@ -276,44 +307,56 @@ async fn serve(
 		updates,
 		denied: Denials::default(),
 	};
-	let detached = async {
-		while tailnet::interface(ip).ok() == Some(index) {
-			tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-		}
-	};
 	config.sink.emit(5, 0, &[]);
 	let mut lending = crate::native::Lending::default();
-	let sessions = async {
-		while let Some((next, reply)) =
-			crate::native::sessions(&mut quic, host, config, &desktop, stop, &mut rx, &mut lending).await
-		{
-			let _ = reply.send(next.apply(&mut quic, host, None));
+	let result = {
+		let sessions = async {
+			while let Some((next, reply)) =
+				crate::native::sessions(&mut quic, host, config, &desktop, stop, &mut rx, &mut lending).await
+			{
+				let _ = reply.send(next.apply(&mut quic, host, None));
+			}
+		};
+		tokio::pin!(sessions);
+		let result = tokio::select! {
+			_ = &mut sessions => None,
+			_ = detached => Some(Err(ErrorKind::AddrNotAvailable.into())),
+			result = enrollment.listen(tcp, remove) => Some(result),
+		};
+		if result.is_some() {
+			let _ = stop.trigger_shutdown(());
+			sessions.await;
 		}
+		result.unwrap_or(Ok(()))
 	};
-	tokio::pin!(sessions);
-	let result = tokio::select! {
-		_ = &mut sessions => return Ok(()),
-		_ = detached => Err(ErrorKind::AddrNotAvailable.into()),
-		result = enrollment.listen(tcp, remove) => result,
-	};
-	let _ = stop.trigger_shutdown(());
-	sessions.await;
+	// The Mac's app waits for the end of the host on its main thread.
+	#[cfg(target_os = "android")]
+	quic.finish().await;
 	result
 }
 
+/// What only the app knows on a phone.
+#[cfg(target_os = "android")]
+struct Phone {
+	local: std::net::Ipv4Addr,
+	tunnel: tailnet::Tunnel,
+	bind: super::android::Bind,
+	network: *mut c_void,
+}
+
+// SAFETY: As for Sink, the app grants the worker use of the binder until stop joins it.
+#[cfg(target_os = "android")]
+unsafe impl Send for Phone {}
+
 /// # Safety
 /// Both buffers are readable until return. The app keeps the callback context live until stop joins.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lumen_host_start(
-	width: u16,
-	height: u16,
-	key: *const u8,
-	n: usize,
-	table: *const u8,
-	len: usize,
-	callback: Callback,
+unsafe fn start(
+	(width, height, input, audio): (u16, u16, bool, bool),
+	(key, n): (*const u8, usize),
+	(table, len): (*const u8, usize),
+	sink: Sink,
 	open: stream::Open,
-	context: *mut c_void,
+	#[cfg(target_os = "android")] phone: Phone,
 ) -> *mut Host {
 	if width == 0 || height == 0 || (n > 0 && key.is_null()) || (len > 0 && (table.is_null() || n == 0)) {
 		return ptr::null_mut();
@@ -334,26 +377,36 @@ pub unsafe extern "C" fn lumen_host_start(
 	} else {
 		Vec::new()
 	});
-	let sink = Sink { callback, context };
 	let (remove, rx) = mpsc::unbounded_channel();
 	let answer = Arc::new(Answer::default());
+	let shape = Arc::new(AtomicU64::new(shape(width, height, input)));
 	let stop = ShutdownManager::new();
-	let (cancel, prompt) = (stop.clone(), answer.clone());
+	let (cancel, prompt, current) = (stop.clone(), answer.clone(), shape.clone());
+	#[cfg(target_os = "android")]
+	let tunnel = phone.tunnel.clone();
 	let worker = thread::Builder::new().spawn(move || {
+		#[cfg(target_os = "android")]
+		let phone = phone;
 		let config = Config {
-			width,
-			height,
-			audio: true,
-			input: true,
+			shape: current,
+			audio,
 			native_peer: None,
 			sink: std::rc::Rc::new(sink),
 			open,
+			#[cfg(target_os = "android")]
+			local: phone.local.into(),
 		};
 		let run = || -> io::Result<()> {
 			let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 			let mut host = identity(&bytes, &config.sink)?;
 			drop(bytes);
-			let result = runtime.block_on(serve(&config, &host, pins, &cancel, &prompt, rx));
+			let serve = serve(&config, &host, pins, &cancel, &prompt, rx);
+			#[cfg(target_os = "android")]
+			let serve = tailnet::with_vpn(
+				move |fd, protocol| unsafe { (phone.bind)(phone.network, fd, protocol) == 0 },
+				phone.tunnel.scope(serve),
+			);
+			let result = runtime.block_on(serve);
 			host.key.zeroize();
 			result
 		};
@@ -367,7 +420,98 @@ pub unsafe extern "C" fn lumen_host_start(
 		stop,
 		remove,
 		answer,
+		shape,
+		#[cfg(target_os = "android")]
+		tunnel,
 	}))
+}
+
+/// # Safety
+/// As for `start`.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_start(
+	width: u16,
+	height: u16,
+	key: *const u8,
+	n: usize,
+	table: *const u8,
+	len: usize,
+	callback: Callback,
+	open: stream::Open,
+	context: *mut c_void,
+) -> *mut Host {
+	let sink = Sink { callback, context };
+	unsafe { start((width, height, true, true), (key, n), (table, len), sink, open) }
+}
+
+/// The fields of LumenAndroidHost.
+#[cfg(target_os = "android")]
+#[repr(C)]
+pub struct Request {
+	local: [u8; 4],
+	tunnel: u32,
+	width: u16,
+	height: u16,
+	input: bool,
+	key: *const u8,
+	key_len: usize,
+	grants: *const u8,
+	grants_len: usize,
+	bind_socket: super::android::Bind,
+	network: *mut c_void,
+	event: Callback,
+	connected: stream::Open,
+	context: *mut c_void,
+}
+
+/// Listens on exactly this address of this tunnel. Without a tunnel it fails with event 6.
+/// # Safety
+/// As for `start`. The binder is called on the worker's thread.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_android_host_start(r: &Request) -> *mut Host {
+	let phone = Phone {
+		local: r.local.into(),
+		tunnel: tailnet::Tunnel::default(),
+		bind: r.bind_socket,
+		network: r.network,
+	};
+	if phone.tunnel.set(r.tunnel).is_err() {
+		return ptr::null_mut();
+	}
+	let sink = Sink {
+		callback: r.event,
+		context: r.context,
+	};
+	let shape = (r.width, r.height, r.input, false);
+	unsafe {
+		start(
+			shape,
+			(r.key, r.key_len),
+			(r.grants, r.grants_len),
+			sink,
+			r.connected,
+			phone,
+		)
+	}
+}
+
+/// Android swapped the tunnel under the same address. The session goes on. False: stop the host.
+/// # Safety
+/// The host must be live.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_android_host_tunnel(host: &Host, index: u32) -> bool {
+	host.tunnel.set(index).is_ok()
+}
+
+/// What the next viewer is told: the picture's size and whether input is accepted.
+/// # Safety
+/// The host must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_shape(host: &Host, width: u16, height: u16, input: bool) {
+	host.shape.store(shape(width, height, input), Ordering::Relaxed);
 }
 
 /// # Safety

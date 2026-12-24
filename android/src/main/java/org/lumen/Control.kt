@@ -116,7 +116,10 @@ class Control : AccessibilityService() {
         service = this
         Share.current?.controls()
     }
-    override fun onUnbind(intent: android.content.Intent?) = false.also { service = null }
+    override fun onUnbind(intent: android.content.Intent?) = false.also {
+        service = null
+        Share.current?.controls()
+    }
     override fun onDestroy() { hand.looper.quit() }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
     override fun onInterrupt() = Unit

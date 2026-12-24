@@ -289,6 +289,7 @@ impl Network {
 	}
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 fn attributed(peer: &Device, who: &Value) -> bool {
 	let node = &who["Node"];
 	let cidr = format!("{}/{}", peer.ip, if peer.ip.is_ipv4() { 32 } else { 128 });
@@ -304,7 +305,29 @@ fn attributed(peer: &Device, who: &Value) -> bool {
 			.is_some_and(|list| list.iter().any(|addr| addr == &cidr))
 }
 
+/// An app can't ask Tailscale on a phone. The address stands for the device, and only comparing the code proves whose it is.
+#[cfg(target_os = "android")]
+pub async fn identify(local: IpAddr, remote: SocketAddr, _: &str) -> io::Result<Device> {
+	check_path(local, remote.ip())?;
+	// Another app on this phone.
+	if remote.ip() == local {
+		return Err(DENY.into());
+	}
+	let name = remote.ip().to_string();
+	Ok(Device {
+		id: name.replace('.', "x"),
+		name,
+		os: String::new(),
+		ip: remote.ip(),
+		local,
+		owner: 0,
+		self_id: String::new(),
+		dns: String::new(),
+	})
+}
+
 /// Use the socket's actual tuple. WhoIs may otherwise identify a subnet router.
+#[cfg(not(target_os = "android"))]
 pub async fn identify(local: IpAddr, remote: SocketAddr, protocol: &str) -> io::Result<Device> {
 	check_path(local, remote.ip())?;
 	let tuple = remote.to_string();
@@ -322,7 +345,129 @@ pub async fn identify(local: IpAddr, remote: SocketAddr, protocol: &str) -> io::
 }
 
 #[cfg(any(target_os = "android", test))]
-tokio::task_local! { static VPN: Box<dyn Fn(i32, i32) -> bool>; }
+tokio::task_local! {
+	static VPN: Box<dyn Fn(i32, i32) -> bool>;
+}
+
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+tokio::task_local! {
+	static TUNNEL: Tunnel;
+}
+
+/// The interface of the tunnel that Android's last callback named, for everything that listens on the phone.
+/// Android itself blocks foreign packets for the tunnel's address only most of the time.
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[derive(Clone, Default)]
+pub struct Tunnel(std::sync::Arc<std::sync::Mutex<(u32, Option<Socket>)>>);
+
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+impl Tunnel {
+	/// Tailscale can swap its tunnel under a running session. The open socket follows. Zero shuts everything out.
+	pub fn set(&self, index: u32) -> io::Result<()> {
+		let mut state = self.0.lock().unwrap();
+		state.0 = index;
+		state.1.as_ref().map_or(Ok(()), |udp| only(udp, index))
+	}
+
+	pub async fn scope<T>(self, f: impl Future<Output = T>) -> T {
+		TUNNEL.scope(self, f).await
+	}
+
+	// Before bind, so that no packet slips in unchecked.
+	fn guard(&self, socket: &Socket, local: SocketAddr, kind: Type) -> io::Result<()> {
+		let mut state = self.0.lock().unwrap();
+		if state.0 == 0 || !local.is_ipv4() || local.ip().is_unspecified() {
+			return Err(ErrorKind::NetworkUnreachable.into());
+		}
+		if kind == Type::STREAM {
+			return arrival::report(socket);
+		}
+		only(socket, state.0)?;
+		state.1 = Some(socket.try_clone()?);
+		Ok(())
+	}
+}
+
+/// The kernel drops every datagram from another interface before the socket, and so QUIC, sees it.
+/// A packet without an interface ends the filter with zero, which drops it as well.
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn only(udp: &Socket, index: u32) -> io::Result<()> {
+	let op = |code, skip, k| socket2::SockFilter::new(code, 0, skip, k);
+	udp.attach_filter(&[
+		op(0x20, 0, 0xffff_f008), // load the number of the interface: SKF_AD_OFF + SKF_AD_IFINDEX
+		op(0x15, 1, index),       // another one: skip the next line
+		op(0x06, 0, u32::MAX),    // keep the packet
+		op(0x06, 0, 0),           // drop it
+	])
+}
+
+/// Newer Android kernels refuse that filter on TCP. They do tell which interface completed the handshake.
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod arrival {
+	use std::{io, mem::size_of, os::fd::AsRawFd, ptr};
+
+	const IP_PKTOPTIONS: libc::c_int = 9;
+
+	pub fn report(listener: &impl AsRawFd) -> io::Result<()> {
+		let on: libc::c_int = 1;
+		let size = size_of::<libc::c_int>() as libc::socklen_t;
+		// SAFETY: a readable int of the given size. Accepted connections inherit the option.
+		match unsafe {
+			libc::setsockopt(
+				listener.as_raw_fd(),
+				libc::IPPROTO_IP,
+				libc::IP_PKTINFO,
+				ptr::from_ref(&on).cast(),
+				size,
+			)
+		} {
+			0 => Ok(()),
+			_ => Err(io::Error::last_os_error()),
+		}
+	}
+
+	pub fn interface(tcp: &impl AsRawFd) -> Option<u32> {
+		let mut buffer = [0u64; 32];
+		let mut size = size_of_val(&buffer) as libc::socklen_t;
+		// SAFETY: an aligned, writable buffer of the given size, then only the control messages the kernel wrote into it.
+		unsafe {
+			if libc::getsockopt(
+				tcp.as_raw_fd(),
+				libc::IPPROTO_IP,
+				IP_PKTOPTIONS,
+				buffer.as_mut_ptr().cast(),
+				&mut size,
+			) != 0
+			{
+				return None;
+			}
+			let mut message: libc::msghdr = std::mem::zeroed();
+			message.msg_control = buffer.as_mut_ptr().cast();
+			message.msg_controllen = size as _;
+			let mut next = libc::CMSG_FIRSTHDR(&message);
+			while let Some(header) = next.as_ref() {
+				if (header.cmsg_level, header.cmsg_type) == (libc::IPPROTO_IP, libc::IP_PKTINFO) {
+					let info: libc::in_pktinfo = ptr::read_unaligned(libc::CMSG_DATA(header).cast());
+					return u32::try_from(info.ipi_ifindex).ok();
+				}
+				next = libc::CMSG_NXTHDR(&message, header);
+			}
+			None
+		}
+	}
+}
+
+/// Whether an accepted connection came in on the listener's tunnel. Ask before reading its first byte.
+pub fn admits(_tcp: &tokio::net::TcpStream) -> bool {
+	#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+	if let Ok(admitted) = TUNNEL.try_with(|t| {
+		let wanted = t.0.lock().unwrap().0;
+		wanted != 0 && arrival::interface(_tcp) == Some(wanted)
+	}) {
+		return admitted;
+	}
+	!cfg!(target_os = "android")
+}
 
 /// Scope the selected Android Network to this operation. A missing scope fails closed.
 #[cfg(any(target_os = "android", test))]
@@ -358,6 +503,13 @@ pub(crate) fn socket(local: SocketAddr, kind: Type) -> io::Result<Socket> {
 	#[cfg(any(target_os = "android", test))]
 	if cfg!(target_os = "android") || VPN.try_with(|_| ()).is_ok() {
 		bind_vpn(&socket, kind)?;
+		// Only listeners choose their port, and nothing listens without its tunnel.
+		#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+		if local.port() != 0 {
+			TUNNEL
+				.try_with(|t| t.guard(&socket, local, kind))
+				.unwrap_or(Err(ErrorKind::NetworkUnreachable.into()))?;
+		}
 	}
 	#[cfg(not(target_os = "android"))]
 	if !local.ip().is_loopback() {
@@ -538,6 +690,62 @@ mod tests {
 			ErrorKind::TimedOut
 		);
 		assert_eq!(start.elapsed(), Duration::from_secs(3));
+	}
+
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "current_thread")]
+	async fn on_a_phone_a_listener_hears_only_its_tunnel() {
+		use tokio::{net::TcpListener, time::timeout};
+		let ip = IpAddr::from([127, 0, 0, 1]);
+		let lo = if_addrs::get_if_addrs()
+			.unwrap()
+			.into_iter()
+			.find(|i| i.ip() == ip)
+			.unwrap()
+			.index
+			.unwrap();
+		let free = |kind| {
+			let socket = Socket::new(Domain::IPV4, kind, None).unwrap();
+			socket.bind(&SocketAddr::from((ip, 0)).into()).unwrap();
+			socket.local_addr().unwrap().as_socket().unwrap()
+		};
+		let (tcp, udp) = (free(Type::STREAM), free(Type::DGRAM));
+		let start = || super::socket(tcp, Type::STREAM).and_then(|t| Ok((t, super::socket(udp, Type::DGRAM)?)));
+		let closed = |r: io::Result<_>| assert_eq!(r.map(|_| ()).unwrap_err().kind(), ErrorKind::NetworkUnreachable);
+		with_vpn(|_, _| true, async {
+			closed(start());
+			closed(Tunnel::default().scope(async { start() }).await);
+			let tunnel = Tunnel::default();
+			let other = lo + 9999;
+			tunnel.set(other).unwrap();
+			let here = tunnel.clone();
+			tunnel
+				.scope(async move {
+					let v6 = ([0, 0, 0, 0, 0, 0, 0, 1], 9).into();
+					assert_eq!(
+						super::socket(v6, Type::DGRAM).unwrap_err().kind(),
+						ErrorKind::NetworkUnreachable
+					);
+					let (listener, datagrams) = start().unwrap();
+					listener.listen(8).unwrap();
+					let listener = TcpListener::from_std(listener.into()).unwrap();
+					let datagrams = tokio::net::UdpSocket::from_std(datagrams.into()).unwrap();
+					let sender = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+					// Shut from the first packet on. Then the same open sockets, while the tunnel changes.
+					for (index, open) in [(other, false), (lo, true), (0, false), (lo, true), (other, false)] {
+						if index != here.0.lock().unwrap().0 {
+							here.set(index).unwrap();
+						}
+						sender.send_to(b"x", udp).await.unwrap();
+						let heard = timeout(Duration::from_millis(200), datagrams.recv(&mut [0; 4])).await;
+						assert_eq!(heard.is_ok(), open, "UDP, tunnel {index}");
+						let (_client, accepted) = tokio::join!(tokio::net::TcpStream::connect(tcp), listener.accept());
+						assert_eq!(super::admits(&accepted.unwrap().0), open, "TCP, tunnel {index}");
+					}
+				})
+				.await;
+		})
+		.await;
 	}
 
 	#[test]

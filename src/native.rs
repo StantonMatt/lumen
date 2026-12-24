@@ -236,6 +236,11 @@ pub(crate) async fn sessions(
 			loop {
 				break tokio::select! {
 					biased;
+					// Someone stopped sharing on the phone. Anywhere else the host may come back, and the viewer should try.
+					_ = shutdown.wait_shutdown_triggered(), if cfg!(target_os = "android") => {
+						message = HOST_DISCONNECTED;
+						2
+					},
 					_ = shutdown.wait_shutdown_triggered() => 0,
 					update = pins.recv() => {
 						if let Some((grants, applied)) = update {
@@ -450,11 +455,13 @@ async fn stream(
 	};
 	// The app has no clipboard, cursor shapes, pause or further features for viewers yet.
 	#[cfg(not(target_os = "linux"))]
-	{
-		let input = media::INPUT_LEASE | media::INPUT_COPIES;
-		let flags = u8::from(config.audio) | if config.input { input } else { 0 };
-		media::display(connection, config.width, config.height, flags | media::FEC).await?;
-	}
+	let input = {
+		let (width, height, input) = config.shape();
+		let keys = media::INPUT_LEASE | media::INPUT_COPIES;
+		let flags = u8::from(config.audio) | if input { keys } else { 0 };
+		media::display(connection, width, height, flags | media::FEC).await?;
+		input
+	};
 	let decoded = Arc::new(AtomicU32::new(0));
 	let sent = Arc::new(AtomicU32::new(0));
 	#[cfg(target_os = "linux")]
@@ -495,7 +502,7 @@ async fn stream(
 		(video, injector)
 	};
 	#[cfg(not(target_os = "linux"))]
-	let (video, mut injector) = streams.start(config, _node, destination, stop)?;
+	let (video, mut injector) = streams.start(config, input, _node, destination, stop)?;
 	let (applied, copies) = watch::channel(0);
 	#[cfg(target_os = "linux")]
 	let (opened, text) = oneshot::channel();

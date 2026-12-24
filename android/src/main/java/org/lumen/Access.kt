@@ -18,6 +18,7 @@ import java.io.Closeable
 import java.io.File
 import java.net.InetAddress
 import java.nio.ByteBuffer
+import java.security.Key
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.HexFormat
@@ -154,7 +155,7 @@ private fun hostId(credentials: ByteArray): String {
 
 private fun File.install(encrypted: ByteArray, previous: ByteArray?, allowed: () -> Boolean) {
     val dir = checkNotNull(parentFile)
-    val temp = File(dir, "pairings.new")
+    val temp = File(dir, "$name.new")
     fun replace(bytes: ByteArray) {
         temp.outputStream().use {
             it.write(bytes)
@@ -177,6 +178,40 @@ private fun File.install(encrypted: ByteArray, previous: ByteArray?, allowed: ()
     } finally {
         temp.delete()
         Os.close(fd)
+    }
+}
+
+/** An AES key that never leaves the phone's Keystore and works only while the phone is unlocked. */
+private fun secret(alias: String, create: Boolean): Key {
+    val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    return store.getKey(alias, null) ?: run {
+        check(create && !store.containsAlias(alias))
+        val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(alias, purposes).setBlockModes("GCM")
+                .setEncryptionPaddings("NoPadding").setUnlockedDeviceRequired(true).build())
+        }.generateKey()
+    }
+}
+
+/** One small encrypted file: this phone's own key as a host, or the devices that may open it. */
+internal class Sealed(context: Context, private val name: String) {
+    private val file = File(context.noBackupFilesDir, name)
+    fun read(): ByteArray {
+        if (!file.exists()) return byteArrayOf()
+        val bytes = file.readBytes()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, secret("lumen.$name", false), GCMParameterSpec(128, bytes, 0, 12))
+        return cipher.doFinal(bytes, 12, bytes.size - 12)
+    }
+    fun write(data: ByteArray) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secret("lumen.$name", !file.exists()))
+        file.install(cipher.iv + cipher.doFinal(data), file.takeIf { it.exists() }?.readBytes()) { true }
+    }
+    fun delete() {
+        file.delete()
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("lumen.$name")
     }
 }
 
@@ -229,15 +264,7 @@ class Vault(private val context: Context, private val alias: String = "lumen.pai
         val exists = file.name in checkNotNull(dir.list())
         val rows = mutableListOf<Record>()
         if (!exists && !write) return@synchronized action(rows)
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val key = store.getKey(alias, null) ?: run {
-            check(!exists && !store.containsAlias(alias))
-            val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
-                init(KeyGenParameterSpec.Builder(alias, purposes).setBlockModes("GCM")
-                    .setEncryptionPaddings("NoPadding").setUnlockedDeviceRequired(true).build())
-            }.generateKey()
-        }
+        val key = secret(alias, !exists)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         try {
             val bytes = if (exists) file.readBytes() else null

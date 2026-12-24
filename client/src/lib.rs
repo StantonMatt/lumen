@@ -43,15 +43,15 @@ use lumen_protocol::{availability, open, status};
 #[cfg(any(target_os = "android", test))]
 mod android;
 mod audio;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 #[path = "../../src/grants.rs"]
 mod grants;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 mod host;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 #[path = "../../src/native.rs"]
 mod native;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 #[path = "../../src/session/mod.rs"]
 mod session;
 use audio::{Arrival, Playout};

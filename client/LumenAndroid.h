@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,6 +42,37 @@ void lumen_audio(void *, uint32_t, float *, float *);
 double lumen_audio_delay(void *);
 size_t lumen_audio_summary(void *, uint8_t *, size_t);
 void lumen_stop(void *);
+
+// This phone as a host. Events, media calls and lifetime rules as for the Mac host in mac/Lumen.h, without sound.
+// Names in event 3 are addresses, because an app can't ask Tailscale. Listens only while the handle lives, on exactly
+// this IPv4 address, and hears only what came in on the interface with this number. Zero never listens.
+typedef void (*LumenConnected)(void *, const void *media, const uint8_t *node, size_t length);
+typedef struct {
+    uint8_t local[4];
+    uint32_t tunnel;
+    uint16_t width, height;
+    bool input;
+    const uint8_t *key;
+    size_t key_len;
+    const uint8_t *grants;
+    size_t grants_len;
+    int32_t (*bind_socket)(void *network, int32_t fd, int32_t protocol);
+    void *network;
+    LumenEvent event;
+    LumenConnected connected;
+    void *context;
+} LumenAndroidHost;
+void *lumen_android_host_start(const LumenAndroidHost *);
+bool lumen_android_host_tunnel(void *host, uint32_t index);
+void lumen_host_shape(void *host, uint16_t width, uint16_t height, bool input);
+void lumen_host_answer(void *host, uint32_t request, bool allow);
+bool lumen_host_remove(void *host, const char *node);
+void lumen_host_stop(void *host);
+bool lumen_video_refresh(const void *media, bool check_ack);
+uint32_t lumen_video_budget(const void *media);
+void lumen_video_turned(const void *media);
+bool lumen_video_packet(const void *media, const uint8_t *data, size_t size, bool key);
+void lumen_media_release(const void *media);
 #ifdef __cplusplus
 }
 #endif

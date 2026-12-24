@@ -3,7 +3,7 @@ use super::*;
 use aws_lc_rs::digest::{SHA256, digest};
 use std::net::IpAddr;
 
-type Bind = unsafe extern "C" fn(*mut c_void, i32, i32) -> i32;
+pub(super) type Bind = unsafe extern "C" fn(*mut c_void, i32, i32) -> i32;
 
 #[repr(C)]
 pub struct Request {
