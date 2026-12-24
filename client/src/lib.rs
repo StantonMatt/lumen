@@ -17,7 +17,7 @@ use std::{
 use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
 	Identity, apps, features,
-	media::{self, Event, QUALITY, Receiver},
+	media::{self, Event, LATER, QUALITY, Receiver},
 	pair, part,
 	tailnet::{self, PORT},
 };
@@ -43,7 +43,7 @@ use lumen_protocol::{availability, open, status};
 #[cfg(any(target_os = "android", test))]
 mod android;
 mod audio;
-use audio::{Arrival, Playout};
+use audio::{Arrival, Later, Playout};
 
 use lumen_protocol::clipboard::{self, LIMIT as MAX_TEXT};
 const NATIVE_CLIPBOARD: bool = cfg!(all(target_os = "linux", feature = "wayland"));
@@ -150,6 +150,10 @@ struct Output {
 	timing: AtomicU64,
 	/// The device's own delay in milliseconds, a very long one until it's known.
 	device: AtomicU64,
+	/// How long sound stays in the playout, a usual value until some has played, in milliseconds.
+	sound: AtomicU64,
+	/// How long the desktop's players wait for all that, in milliseconds.
+	waited: AtomicU64,
 	epoch: Instant,
 	/// Packets the worker received, and those it could not queue.
 	arrived: AtomicU64,
@@ -163,6 +167,8 @@ impl Output {
 			epoch: Instant::now(),
 			timing: AtomicU64::new(0),
 			device: AtomicU64::new(u64::MAX),
+			sound: AtomicU64::new(100),
+			waited: AtomicU64::new(0),
 			arrived: AtomicU64::new(0),
 			dropped: AtomicU64::new(0),
 			state: Mutex::new((queued, None)),
@@ -176,6 +182,16 @@ impl Output {
 		if packet.is_none_or(|packet| packets.try_send(packet).is_err()) {
 			self.dropped.fetch_add(1, Ordering::Relaxed);
 		}
+	}
+
+	/// Seconds that heard sound took in here, without what the desktop's players wait for. That can be more.
+	fn rest(&self) -> f64 {
+		let sample = self.timing.load(Ordering::Relaxed);
+		let age = (self.epoch.elapsed().as_millis() as u32).wrapping_sub((sample >> 32) as u32);
+		if age >= 50 {
+			return 0.0;
+		}
+		sample as u32 as f64 / 1e6 - self.waited.load(Ordering::Relaxed) as f64 / 1e3
 	}
 
 	/// One line without private data, if any audio arrived, whether or not the device played it.
@@ -528,8 +544,14 @@ pub unsafe extern "C" fn lumen_audio(session: *mut Session, frames: u32, left: *
 		&& let (packets, Some(playout)) = &mut *state
 	{
 		let elapsed = audio.epoch.elapsed();
-		playout.output = audio.device.load(Ordering::Relaxed) as f64 / 1e3;
+		// The picture has to wait here only for what the desktop's players don't wait for.
+		let waited = audio.waited.load(Ordering::Relaxed) as f64;
+		playout.output = (audio.device.load(Ordering::Relaxed) as f64 - waited) / 1e3;
 		playout.render(packets.try_iter(), left, right, elapsed.as_secs_f64());
+		if playout.stats.played > 50 {
+			let ms = playout.stats.target * 1e3;
+			audio.sound.store(ms as u64, Ordering::Relaxed);
+		}
 		if cfg!(any(target_os = "macos", target_os = "android")) {
 			let sample = playout.audible_delay(left, right).map_or(0, |delay| {
 				((elapsed.as_millis() as u64) << 32) | (delay * 1e6) as u32 as u64
@@ -543,16 +565,14 @@ pub unsafe extern "C" fn lumen_audio(session: *mut Session, frames: u32, left: *
 }
 
 /// # Safety
-/// Read only while the session is alive. Zero means no recent audible output.
+/// Read only while the session is alive. Zero means no recent audible output. What the desktop's players wait for
+/// already is left out, so the rest can be below zero.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_audio_delay(session: *mut Session) -> f64 {
 	let Some(session) = (unsafe { session.as_ref() }) else {
 		return 0.0;
 	};
-	let output = &session.audio;
-	let sample = output.timing.load(Ordering::Relaxed);
-	let age = (output.epoch.elapsed().as_millis() as u32).wrapping_sub((sample >> 32) as u32);
-	if age < 50 { sample as u32 as f64 / 1e6 } else { 0.0 }
+	session.audio.rest()
 }
 
 /// # Safety
@@ -981,6 +1001,7 @@ async fn stream(
 	};
 	// Older hosts ignore the request. Never infer video loss from the return path.
 	let quality = async {
+		let mut later = Later::default();
 		loop {
 			sleep(Duration::from_secs(1)).await;
 			if paused.load(Ordering::Relaxed) {
@@ -991,6 +1012,12 @@ async fn stream(
 				conn.send_datagram_wait(Bytes::from_static(&[QUALITY])),
 			)
 			.await;
+			let device = output.device.load(Ordering::Relaxed);
+			if device != u64::MAX {
+				let ms = later.next(output.sound.load(Ordering::Relaxed) as u32, device as u32);
+				let packet = [&[LATER][..], &(ms as u16).to_be_bytes()].concat();
+				let _ = timeout(Duration::from_millis(1), conn.send_datagram_wait(packet.into())).await;
+			}
 		}
 	};
 	select! {
@@ -1245,6 +1272,7 @@ async fn play(
 			Event::Quality { rtt_ms, loss_per_mille } if due(&mut quality) => {
 				sink.emit(13, u32::from(rtt_ms) << 16 | u32::from(loss_per_mille), &[]);
 			},
+			Event::Later { ms } => output.waited.store(ms.into(), Ordering::Relaxed),
 			Event::Refused if due(&mut refused) => {
 				sink.emit(18, 0, &[]);
 			},
@@ -1368,6 +1396,51 @@ mod tests {
 			audio: Arc::new(Output::new(sync_channel(1).1)),
 		};
 		(Box::into_raw(Box::new(session)), stopped)
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn the_host_hears_how_late_the_sound_is_and_answers() {
+		unsafe extern "C" fn event(_: *mut c_void, _: u32, _: u32, _: *const u8, _: usize) -> i32 {
+			0
+		}
+		let sink = Sink {
+			callback: event,
+			context: ptr::null_mut(),
+		};
+		let ip = "127.0.0.1".parse().unwrap();
+		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
+		let (desktop, conn) = tokio::join!(
+			async { listener.request().await.unwrap().admit().await.unwrap() },
+			lumen_protocol::connect(ip, &viewer, listener.local_addr().unwrap(), &host.certificate)
+		);
+		media::display(&desktop, 1280, 720, 1).await.unwrap();
+		let (conn, commands, (packets, queued)) = (conn.unwrap(), OnceLock::new(), sync_channel(1));
+		let output = Output::new(queued);
+		output.device.store(183, Ordering::Relaxed);
+		let ms = |ms: u16| [&[LATER][..], &ms.to_be_bytes()].concat();
+		let answer = async {
+			while desktop.read_datagram().await.unwrap() != ms(100 + 183 - 30) {}
+			desktop.send_datagram(ms(270).into()).unwrap();
+			while output.waited.load(Ordering::Relaxed) != 270 {
+				sleep(Duration::from_millis(1)).await;
+			}
+		};
+		select! {
+			_ = stream(&conn, &commands, &sink, &output, packets) => panic!("the session ended"),
+			_ = timeout(Duration::from_secs(5), answer) => assert_eq!(output.waited.load(Ordering::Relaxed), 270),
+		}
+	}
+
+	#[test]
+	fn the_picture_waits_only_for_what_the_desktop_has_not_taken_over() {
+		let output = Output::new(sync_channel(1).1);
+		output.timing.store(110_000, Ordering::Relaxed); // Heard just now, 110 ms after it arrived.
+		// Older hosts take over nothing. With Bluetooth it's more than the sound takes in here.
+		for (waited, rest) in [(0, 0.11), (100, 0.01), (280, -0.17)] {
+			output.waited.store(waited, Ordering::Relaxed);
+			assert!((output.rest() - rest).abs() < 1e-9);
+		}
 	}
 
 	#[test]
