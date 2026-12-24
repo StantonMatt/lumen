@@ -885,8 +885,15 @@ async fn show_apps(
 ) -> io::Result<()> {
 	let (mut output, mut input) = conn.open_bi().await?;
 	output.write_all(&[apps::STREAM]).await?;
+	// Results and icons pass only while a question waits for them, so a desktop can't flood the app with them.
+	let (results, icons) = (AtomicU32::new(0), AtomicU32::new(0));
 	let send = async {
 		while let Some((request @ 1.., id)) = requests.recv().await {
+			match request {
+				apps::request::BRING | apps::request::START => _ = results.fetch_add(1, Ordering::Relaxed),
+				apps::request::ICON => _ = icons.fetch_add(1, Ordering::Relaxed),
+				_ => {},
+			}
 			if request < 5 {
 				output.write_all(&[&[request][..], &id.to_be_bytes()].concat()).await?;
 			}
@@ -895,10 +902,27 @@ async fn show_apps(
 	};
 	let receive = async {
 		let mut order = Vec::new();
+		// An app builds a whole page from each list. A desktop that sends them without end has to wait.
+		let mut next = Instant::now();
 		loop {
 			let (kind, content) = apps::read(&mut input).await?;
 			if let Some(content) = apps::check(kind, content, &mut order) {
-				sink.emit(20, kind.into(), &content);
+				let open = match kind {
+					apps::message::RESULT => Some(&results),
+					apps::message::ICON => Some(&icons),
+					_ => None,
+				};
+				let wanted = if let Some(open) = open {
+					open.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+						.is_ok()
+				} else {
+					sleep(next.saturating_duration_since(Instant::now())).await;
+					next = Instant::now() + Duration::from_millis(100);
+					true
+				};
+				if wanted {
+					sink.emit(20, kind.into(), &content);
+				}
 			}
 			tokio::task::yield_now().await; // Let input run between buffered messages.
 		}
@@ -1266,7 +1290,13 @@ mod tests {
 			input.read_exact(&mut request).await.unwrap();
 			assert_eq!(request, [apps::request::BRING, 1, 2]);
 			let result = [apps::request::BRING, 1, 2, apps::DONE];
-			apps::write(&mut output, apps::message::RESULT, &result).await.unwrap();
+			for _ in 0..3 {
+				apps::write(&mut output, apps::message::RESULT, &result).await.unwrap(); // Only one was asked for.
+				apps::write(&mut output, apps::message::ICON, &[0, 1]).await.unwrap(); // And none of these.
+			}
+			for _ in 0..4 {
+				apps::write(&mut output, apps::message::WINDOWS, &list).await.unwrap();
+			}
 			assert_eq!(input.read_to_end(8).await.unwrap(), b""); // Closed by the viewer.
 			drop(output);
 			let (output, mut input) = session.accept_bi().await.unwrap();
@@ -1295,9 +1325,12 @@ mod tests {
 					requests.send(request).unwrap(); // The first one comes before the list is open.
 				}
 				seen(3).await;
+				let flood = Instant::now();
+				seen(7).await;
+				assert!(flood.elapsed() >= Duration::from_millis(300));
 				requests.send((0, 0)).unwrap();
 				requests.send((5, 0)).unwrap();
-				seen(4).await;
+				seen(8).await;
 			};
 			select! {
 				() = open_apps(&conn, features::ASK, queue, &sink) => unreachable!(),
@@ -1308,9 +1341,9 @@ mod tests {
 			.await
 			.unwrap();
 		let result = vec![apps::request::BRING, 1, 2, apps::DONE];
-		assert_eq!(
-			*events.lock().unwrap(),
-			[(19, 7, vec![]), (20, 1, list), (20, 4, result), (20, 0, vec![])]
-		);
+		let mut expected = vec![(19, 7, vec![]), (20, 1, list.clone()), (20, 4, result)];
+		expected.extend(vec![(20, 1, list); 4]);
+		expected.push((20, 0, vec![]));
+		assert_eq!(*events.lock().unwrap(), expected);
 	}
 }

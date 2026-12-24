@@ -71,7 +71,7 @@ class Main : Activity() {
     }
     private var editing = false
     private var name = ""
-    private var notice: View? = null
+    private var notice: TextView? = null
     // Reconnecting as the desktop viewers do: a sign after 0.3 s, a new attempt every 0.5 s, for 10 s.
     private var lostAt = 0L
     private var cause = 2
@@ -100,7 +100,10 @@ class Main : Activity() {
         networks.registerDefaultNetworkCallback(network, main)
         root = FrameLayout(this)
         root.setOnApplyWindowInsetsListener { v, insets ->
-            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+            // The list of windows has a keyboard of its own. The picture behind it stays as it is.
+            val bars = if (stream?.typing != false || !insets.isVisible(WindowInsets.Type.ime())) WindowInsets.Type.systemBars() or WindowInsets.Type.ime()
+                else if (landscape) 0 else WindowInsets.Type.systemBars()
+            val safe = insets.getInsets(bars or WindowInsets.Type.displayCutout())
             v.setPadding(safe.left, safe.top, safe.right, safe.bottom)
             insets
         }
@@ -116,7 +119,7 @@ class Main : Activity() {
     }
 
     override fun onStart() { super.onStart(); running = true; if (away) call!!.back() else if (call?.staging != true) home() }
-    override fun onStop() { running = false; if (call?.staging != true && call?.leave() != true) clear(); super.onStop() }
+    override fun onStop() { running = false; call?.apps?.close(); if (call?.staging != true && call?.leave() != true) clear(); super.onStop() }
     override fun onDestroy() { if (away) clear(); networks.unregisterNetworkCallback(network); storage.shutdown(); if (call == null) io.shutdown(); super.onDestroy() }
     override fun onWindowFocusChanged(focus: Boolean) {
         super.onWindowFocusChanged(focus)
@@ -222,6 +225,8 @@ class Main : Activity() {
         @Volatile var video: Video? = null
         var clips: Clips? = null
             private set
+        var apps: Apps? = null
+            private set
         @Volatile var staging = false
         @Volatile private var finalizing = false
         @Volatile private var closed = false
@@ -293,6 +298,8 @@ class Main : Activity() {
                 13 -> post { stream?.header(host, seq ushr 16) }
                 17 -> post { silent(seq == 1) }
                 18 -> post { say("This app doesn’t accept that character") }
+                19 -> post { if (seq and 1 != 0) offer(seq) }
+                20 -> post { apps?.receive(seq, bytes) }
             }
             return 0
         }
@@ -310,11 +317,21 @@ class Main : Activity() {
             video?.close(keep)
             clips?.close()
             clips = null
+            apps?.close()
+            apps = null
             video = null
             offer.fill(0)
             retire()
             io.execute { route?.close() }
             if (silent) io.shutdown()
+        }
+
+        private fun offer(what: Int) {
+            apps = Apps(this@Main, what, stream!!.tools, { a, b -> send(11, a, b, 0) }) { message, before, after ->
+                say(message)
+                notice!!.apply { gravity = CENTER_VERTICAL; compoundDrawablePadding = 10.dp; setCompoundDrawablesWithIntrinsicBounds(before, null, after, null) }
+            }
+            stream!!.offer { call?.apps?.open() }
         }
 
         private fun status(code: Int, bytes: ByteArray) {
