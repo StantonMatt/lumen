@@ -60,12 +60,18 @@ class Share : Service() {
         override fun onCapturedContentResize(width: Int, height: Int) {
             shown = Rect(0, 0, width, height)
             capture?.resize(width, height)
+            controls()
         }
     }
 
     // Android ends a share when the phone locks, and that can be long after the screen went dark.
     private val dark = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = end()
+    }
+
+    /** A viewer, the shape or the user's permission has come or gone. */
+    internal fun controls() {
+        Control.service?.active(viewer != null)
     }
 
     override fun onBind(intent: Intent?) = null
@@ -94,6 +100,7 @@ class Share : Service() {
         shown = screen
         lit.acquire()
         this.viewer = name
+        controls()
         capture = Capture(shared, shown.width(), shown.height(), viewer) { main.post { if (capture === it) end() } }
         getSystemService(NotificationManager::class.java).notify(2, notice(name))
         changed()
@@ -103,6 +110,7 @@ class Share : Service() {
         val old = capture ?: return
         capture = null
         viewer = null
+        controls()
         old.stop()
         lit.release()
         getSystemService(NotificationManager::class.java).notify(2, notice(null))

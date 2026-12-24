@@ -19,5 +19,9 @@
         </activity>
         <service android:name=".Keep" android:exported="false" android:foregroundServiceType="connectedDevice" />
         <service android:name=".Share" android:exported="false" android:foregroundServiceType="mediaProjection" />
+        <service android:name=".Control" android:label="Lumen" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true">
+            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/control" />
+        </service>
     </application>
 </manifest>
