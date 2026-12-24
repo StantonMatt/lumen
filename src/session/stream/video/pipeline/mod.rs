@@ -22,7 +22,7 @@ use async_shutdown::ShutdownManager;
 use pipewire as pw;
 use pixelforge::{DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
 
-use super::{Native, NativeTelemetry};
+use super::{ANSWER, Native, NativeTelemetry};
 use crate::capture::{self, Buffer, Screencast};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
@@ -102,6 +102,8 @@ struct Turns {
 	/// A little under 1/fps, so a screen at the stream's own rate never builds up a wait.
 	interval: Duration,
 	next: Instant,
+	/// For urgent pictures, which only wait for each other. Without it, a sliding panel would send every redraw.
+	next_urgent: Instant,
 	/// The capture time of a picture that came too early.
 	held: Option<Instant>,
 	timer: bool,
@@ -110,7 +112,10 @@ struct Turns {
 impl Turns {
 	/// How long a picture must wait. One that came too early gives the next redraw the chance to
 	/// replace it, and goes itself if there is none.
-	fn wait(&mut self, captured_at: Instant, now: Instant) -> Duration {
+	fn wait(&mut self, captured_at: Instant, urgent: bool, now: Instant) -> Duration {
+		if urgent && self.next_urgent <= now + self.interval {
+			return Duration::ZERO;
+		}
 		let turn = self.next.saturating_duration_since(now + self.interval);
 		let redraw = (captured_at + REDRAW).saturating_duration_since(now);
 		if turn.is_zero() && self.held != Some(captured_at) {
@@ -120,9 +125,13 @@ impl Turns {
 		turn.max(redraw)
 	}
 
-	fn sent(&mut self, now: Instant) {
-		// A picture that skipped its wait after a loss must not make the next one wait longer.
-		self.next = self.next.clamp(now, now + self.interval) + self.interval;
+	fn sent(&mut self, urgent: bool, now: Instant) {
+		// A picture that skipped its wait must not make the next one wait longer.
+		let latest = now + self.interval;
+		self.next = self.next.clamp(now, latest) + self.interval;
+		if urgent {
+			self.next_urgent = self.next_urgent.clamp(now, latest) + self.interval;
+		}
 	}
 }
 
@@ -209,6 +218,7 @@ pub(super) fn run(
 		capturing,
 		capture_pause: Duration::ZERO,
 		dirty: vec![0; ctx.width.div_ceil(32) as usize * ctx.height.div_ceil(32) as usize],
+		changed: vec![Instant::now(); ctx.width.div_ceil(32) as usize * ctx.height.div_ceil(32) as usize],
 		imports: HashMap::new(),
 		fps: ctx.fps,
 		size: (ctx.width, ctx.height),
@@ -228,6 +238,7 @@ pub(super) fn run(
 		turns: Turns {
 			interval: Duration::from_millis(960 / u64::from(ctx.fps)),
 			next: Instant::now(),
+			next_urgent: Instant::now(),
 			held: None,
 			timer: false,
 		},
@@ -246,6 +257,8 @@ pub(super) fn run(
 struct Picture {
 	captured_at: Instant,
 	damage: Option<Vec<[u32; 4]>>,
+	/// It probably answers the viewer, so it doesn't wait for its turn behind an animation.
+	urgent: bool,
 }
 
 /// The capture thread's state: KWin's frames go in, submitted frames go to the send thread.
@@ -259,6 +272,8 @@ struct Encoding {
 	capturing: Option<mpsc::Sender<()>>,
 	capture_pause: Duration,
 	dirty: Vec<u8>,
+	/// When a picture last changed each 32-pixel tile.
+	changed: Vec<Instant>,
 	/// The stream's buffers, imported. Dropped before the encoder, waiting for the frames that
 	/// read them.
 	imports: HashMap<usize, DmaBufImage>,
@@ -309,6 +324,24 @@ fn allowance(dirty: &mut [u8], width: u32, damage: Option<&[[u32; 4]]>) -> Optio
 	}
 	dirty.fill(0);
 	Some(tiles * 512)
+}
+
+/// Longer than the 40 ms between Kate's own repaints, shorter than the 60 ms between quick letters.
+const STILL: Duration = Duration::from_millis(50);
+
+/// Whether a picture changes a place that was still until now. What moves within its own place doesn't.
+fn elsewhere(changed: &mut [Instant], width: u32, damage: Option<&[[u32; 4]]>, at: Instant) -> bool {
+	let (stride, mut new) = (width.div_ceil(32) as usize, false);
+	for &[x, y, right, bottom] in damage.unwrap_or_default() {
+		for row in y / 32..bottom.div_ceil(32) {
+			let line = &mut changed[row as usize * stride..];
+			for tile in &mut line[(x / 32) as usize..right.div_ceil(32) as usize] {
+				new |= at.saturating_duration_since(*tile) > STILL;
+				*tile = at;
+			}
+		}
+	}
+	new
 }
 
 impl Encoding {
@@ -433,8 +466,8 @@ impl Encoding {
 	}
 
 	/// Whether a picture may go to the encoder now, and if so with the idle bonus or not.
-	fn turn(&mut self, captured_at: Instant, now: Instant) -> Option<bool> {
-		let wait = self.turns.wait(captured_at, now);
+	fn turn(&mut self, captured_at: Instant, urgent: bool, now: Instant) -> Option<bool> {
+		let wait = self.turns.wait(captured_at, urgent, now);
 		if !wait.is_zero() && !self.owes_frame {
 			if !std::mem::replace(&mut self.turns.timer, true) {
 				let commands = self.commands.clone();
@@ -478,7 +511,7 @@ impl Encoding {
 		match result {
 			Ok(future) => {
 				self.last_capture = Some(picture.captured_at);
-				self.turns.sent(now);
+				self.turns.sent(picture.urgent, now);
 				let credit = allowance(&mut self.dirty, self.size.0, picture.damage.as_deref());
 				self.send(picture.captured_at, future, [true, false, burst], credit);
 				true
@@ -493,8 +526,8 @@ impl Encoding {
 	/// Send the held picture if its turn has come.
 	fn release_held(&mut self) {
 		let now = Instant::now();
-		if let Some(at) = self.held.as_ref().map(|p| p.captured_at)
-			&& let Some(burst) = self.turn(at, now)
+		if let Some((at, urgent)) = self.held.as_ref().map(|p| (p.captured_at, p.urgent))
+			&& let Some(burst) = self.turn(at, urgent, now)
 			&& let Some(picture) = self.held.take()
 		{
 			let submitted = self.encoder.submit(Frame::image(self.copy.source()));
@@ -556,15 +589,20 @@ impl capture::Handler for Encoding {
 			return;
 		}
 		let now = Instant::now();
+		let at = buffer.captured_at;
+		let new = elsewhere(&mut self.changed, self.size.0, buffer.damage.as_deref(), at);
+		let acted = self.telemetry.priority.borrow().acted;
 		let mut picture = Picture {
-			captured_at: buffer.captured_at,
+			captured_at: at,
 			damage: buffer.damage.clone(),
+			urgent: new && acted.is_some_and(|t| (t..t + ANSWER).contains(&at)),
 		};
 		if let Some(old) = self.held.take() {
+			picture.urgent |= old.urgent;
 			self.telemetry.coalesced.fetch_add(1, Ordering::Relaxed);
 			picture.damage = capture::merge(old.damage, picture.damage);
 		}
-		let mut turn = self.turn(picture.captured_at, now);
+		let mut turn = self.turn(at, picture.urgent, now);
 		if turn.is_none() {
 			let Err(e) = self.copy.take(buffer) else {
 				self.held = Some(picture);
@@ -573,7 +611,7 @@ impl capture::Handler for Encoding {
 			// Better early than lost.
 			tracing::warn!("Failed to keep a captured frame: {e}");
 			self.owes_frame = true;
-			turn = self.turn(picture.captured_at, now);
+			turn = self.turn(at, picture.urgent, now);
 		}
 		let Some(burst) = turn else {
 			return;
@@ -1163,10 +1201,11 @@ mod tests {
 	#[test]
 	fn turns_pass_changes_at_once_and_limit_only_a_steady_excess() {
 		let (t, ms) = (Instant::now(), Duration::from_millis);
-		let run = |gap: u64, count: u64| {
+		let run = |gap: u64, count: u64, urgent: &dyn Fn(u64) -> bool| {
 			let mut turns = super::Turns {
 				interval: ms(16),
 				next: t,
+				next_urgent: t,
 				held: None,
 				timer: false,
 			};
@@ -1177,9 +1216,9 @@ mod tests {
 					held = Some(i);
 				}
 				if let Some(at) = held
-					&& turns.wait(t + ms(at), t + ms(i)).is_zero()
+					&& turns.wait(t + ms(at), urgent(at), t + ms(i)).is_zero()
 				{
-					turns.sent(t + ms(i));
+					turns.sent(urgent(at), t + ms(i));
 					sent.push((at, i));
 					held = None;
 				}
@@ -1187,10 +1226,10 @@ mod tests {
 			sent
 		};
 		// Two changes 5 ms apart, and a 60 Hz screen: nothing waits.
-		assert_eq!(run(5, 2), [(0, 0), (5, 5)]);
-		assert!(run(17, 600).iter().all(|(at, i)| at == i));
-		for gap in [1, 5, 10] {
-			let sent = run(gap, 1000);
+		assert_eq!(run(5, 2, &|_| false), [(0, 0), (5, 5)]);
+		assert!(run(17, 600, &|_| false).iter().all(|(at, i)| at == i));
+		for (gap, urgent) in [(1, false), (5, false), (10, false), (10, true)] {
+			let sent = run(gap, 1000, &|_| urgent);
 			let span = gap * 1000;
 			assert!(sent.len() as u64 <= span / 16 + 3, "{gap}: {}", sent.len());
 			assert!(sent.iter().all(|(at, i)| i - at <= 16));
@@ -1198,8 +1237,12 @@ mod tests {
 			assert_eq!(sent.last().unwrap().0, span - gap);
 		}
 		// At 100 Hz most pictures leave the moment they are drawn.
-		let sent = run(10, 1000);
+		let sent = run(10, 1000, &|_| false);
 		assert!(sent.iter().filter(|(at, i)| at == i).count() * 10 > sent.len() * 9);
+		// Beside such an animation, a caret and the letter behind it go at once.
+		let answer = |at: u64| at % 110 < 20;
+		let sent = run(10, 1000, &answer);
+		assert_eq!(sent.iter().filter(|(at, i)| answer(*at) && at == i).count(), 182);
 	}
 
 	#[test]
@@ -1212,6 +1255,18 @@ mod tests {
 		assert_eq!(mark(Some(&more)), Some(0));
 		assert_eq!(mark(Some(&single)), Some(72 * 512));
 		assert_eq!(mark(Some(&single)), Some(0));
+	}
+
+	#[test]
+	fn a_letter_beside_an_animation_is_elsewhere() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let (mut changed, spinner, letter) = ([t - ms(60); 160], [640, 0, 688, 48], [32, 40, 41, 60]);
+		let mut new = |rects: &[[u32; 4]], at| super::elsewhere(&mut changed, 2560, Some(rects), t + ms(at));
+		assert!(new(&[spinner], 0));
+		assert!((1..10).all(|i| !new(&[spinner], i * 10)));
+		// Together with the spinner, and again once its own place has been still.
+		assert!(new(&[spinner, letter], 100) && !new(&[letter], 110) && new(&[letter], 170));
+		assert!(!super::elsewhere(&mut changed, 2560, None, t + ms(300)));
 	}
 
 	#[test]

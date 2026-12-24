@@ -514,6 +514,10 @@ async fn stream(
 					if let Some(windows) = windows {
 						windows.record(record[4], arg(6), arg(8), arg(10));
 					}
+					// Everything a program answers at once. Most act on a button only when it's released.
+					if matches!((record[4], arg(8), arg(10)), (2 | 4 | 6, ..) | (3, 1, _) | (3, _, 2..)) {
+						telemetry.acted();
+					}
 					if record[4] == 4 {
 						handler.native(1, arg(10), arg(12), 0);
 						handler.native(4, arg(6), arg(8), 0);
