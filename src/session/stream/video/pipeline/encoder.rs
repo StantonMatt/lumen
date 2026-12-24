@@ -111,8 +111,8 @@ impl StreamEncoder {
 	}
 
 	/// Encode a frame.
-	pub fn submit(&mut self, image: &DmaBufImage) -> Result<EncodeFuture, PixelForgeError> {
-		self.encoder.submit(Frame::external(image))
+	pub fn submit(&mut self, frame: Frame<'_>) -> Result<EncodeFuture, PixelForgeError> {
+		self.encoder.submit(frame)
 	}
 
 	/// Encode the last frame again, for a client that waits for a key or recovery frame.

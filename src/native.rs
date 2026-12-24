@@ -5,6 +5,7 @@ use std::sync::{
 	Arc,
 	atomic::{AtomicU32, Ordering},
 };
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -20,7 +21,17 @@ use crate::session::{
 	manager::{Activity, Desktop, SessionShutdownReason},
 	stream::{audio, video},
 };
-use crate::{ShutdownReason, capture, config::Config, input::Injector};
+use crate::{ShutdownReason, capture, config::Config, follow, input::Injector};
+
+/// Poll once: a full shared queue costs this packet, never queued video or capture time.
+/// With audio on, video leaves it a 1200-byte reserve, so this only happens when Quinn cannot send at all.
+pub(crate) fn try_send(connection: &Connection, packet: Vec<u8>) -> Result<bool, quinn::SendDatagramError> {
+	let send = std::pin::pin!(connection.send_datagram_wait(packet.into()));
+	match send.poll(&mut Context::from_waker(Waker::noop())) {
+		Poll::Ready(sent) => sent.map(|()| true),
+		Poll::Pending => Ok(false),
+	}
+}
 
 pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<ShutdownReason>) -> Result<(), ()> {
 	let dir = crate::config::state_dir()?;
@@ -111,6 +122,9 @@ async fn sessions(
 	let mut waiting = Box::pin(authorized(listener, None, desktop));
 	let mut next = None;
 	let mut drained = false;
+	// Outlives a session, so windows stay while a lost viewer reconnects.
+	let mut windows: Option<follow::Follow> = None;
+	let mut windows_until = Instant::now();
 	loop {
 		let request = match next.take() {
 			Some(request) => request,
@@ -119,6 +133,10 @@ async fn sessions(
 				_ = shutdown.wait_shutdown_triggered() => return None,
 				update = pins.recv() => return update,
 				request = &mut waiting => request,
+				_ = tokio::time::sleep_until(windows_until.into()), if windows.is_some() => {
+					windows = None;
+					continue;
+				},
 			},
 		};
 		waiting.set(authorized(listener, None, desktop));
@@ -145,8 +163,12 @@ async fn sessions(
 			},
 		};
 		waiting.set(authorized(listener, Some(ip), desktop));
-		tracing::info!("Native session launched");
 		let started = Instant::now();
+		tracing::info!("Native session launched");
+		if config.input {
+			let windows = windows.get_or_insert_with(|| follow::Follow::new(config.output.clone()));
+			windows.record(5, 0, 0, 0);
+		}
 		let telemetry = Arc::new(video::NativeTelemetry::default());
 		let stop = ShutdownManager::new();
 		let mut video_handle = None;
@@ -154,7 +176,15 @@ async fn sessions(
 		let mut change = None;
 		let reason: u32 = {
 			let stats = telemetry.clone();
-			let media = stream(config, &connection, &stop, &mut video_handle, &mut audio_handle, stats);
+			let media = stream(
+				config,
+				&connection,
+				&stop,
+				&mut video_handle,
+				&mut audio_handle,
+				(started, stats),
+				windows.as_ref(),
+			);
 			let rates = log_rates(&connection, &telemetry);
 			tokio::pin!(media, rates);
 			loop {
@@ -192,6 +222,13 @@ async fn sessions(
 				};
 			}
 		};
+		if matches!(
+			connection.close_reason(),
+			Some(quinn::ConnectionError::ApplicationClosed(_))
+		) {
+			windows = None;
+		}
+		windows_until = Instant::now() + follow::GRACE;
 		connection.close(reason.into(), b"session ended");
 		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
 		if let Some(video) = video_handle {
@@ -242,7 +279,8 @@ async fn stream(
 	stop: &ShutdownManager<SessionShutdownReason>,
 	video_handle: &mut Option<video::VideoStreamHandle>,
 	audio_handle: &mut Option<audio::AudioStreamHandle>,
-	telemetry: Arc<video::NativeTelemetry>,
+	(started, telemetry): (Instant, Arc<video::NativeTelemetry>),
+	windows: Option<&follow::Follow>,
 ) -> io::Result<()> {
 	let output = config.output.clone();
 	let (width, height, hz) = tokio::task::spawn_blocking(move || capture::output_mode(&output))
@@ -305,9 +343,12 @@ async fn stream(
 	let mut leased = false;
 	let mut renewed = Instant::now();
 	let expiry = Duration::from_millis(300);
+	let mut wake = tokio::time::interval(Duration::from_millis(100));
 	loop {
 		tokio::select! {
 			_ = &mut pointers, if sync_pointer => sync_pointer = false,
+			// Quinn looks at a full window only when woken. Repeating a limit does that and sends nothing.
+			_ = wake.tick() => connection.set_max_concurrent_uni_streams(100u32.into()),
 			// Don't inspect new selections until the client has decoded a fresh picture.
 			result = &mut clipboard, if sync_text && decoded.load(Ordering::Relaxed) != 0 => {
 				sync_text = false;
@@ -319,6 +360,9 @@ async fn stream(
 				if let Some(handler) = &mut injector {
 					handler.native(5, 0, 0, 0);
 				}
+				if let Some(windows) = windows {
+					windows.record(5, 0, 0, 0);
+				}
 				leased = false;
 			},
 			result = &mut input => {
@@ -328,11 +372,17 @@ async fn stream(
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
 					let arg = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
+					if let Some(windows) = windows {
+						windows.record(record[4], arg(6), arg(8), arg(10));
+					}
 					if record[4] == 4 {
 						handler.native(1, arg(10), arg(12), 0);
 						handler.native(4, arg(6), arg(8), 0);
 					} else {
 						handler.native(record[4], arg(6), arg(8), arg(10));
+						if handler.refused() {
+							let _ = try_send(connection, media::REFUSED.to_vec());
+						}
 					}
 					leased = record[5] != 0 && handler.holding();
 					renewed = Instant::now();
@@ -349,7 +399,9 @@ async fn stream(
 					if report.latest > sent.load(Ordering::Relaxed) || report.decoded > report.latest {
 						continue;
 					}
-					decoded.fetch_max(report.decoded, Ordering::Relaxed);
+					if report.decoded != 0 && decoded.fetch_max(report.decoded, Ordering::Relaxed) == 0 {
+						tracing::info!("First picture decoded by the viewer after {} ms", started.elapsed().as_millis());
+					}
 					// Compare arrival offsets across two sliding 30s halves so rollover never pins a spike.
 					if floor.0.elapsed() > Duration::from_secs(30) {
 						floor = (Instant::now(), floor.2.min(report.delay_ms), report.delay_ms);
@@ -426,6 +478,7 @@ async fn log_rates(connection: &Connection, t: &video::NativeTelemetry) {
 fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Duration) {
 	let seconds = elapsed.as_secs_f64().max(0.001);
 	let [cap, coal, enc, sent, idr, inv, timeouts, _] = t.counts();
+	let [missed, rescued, refused, stale] = [0, 1, 2, 3].map(|i| t.missed[i].load(Ordering::Relaxed));
 	let stats = connection.stats();
 	let path = stats.path;
 	let avg = (stats.udp_tx.bytes as f64 * 0.008 / seconds).round() as u64;
@@ -433,7 +486,7 @@ fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Dur
 	tracing::info!(
 		"Native session summary: duration_s={seconds:.1} cap={cap} enc={enc} sent={sent} coal={coal} idr={idr} \
          inv={inv} timeouts={timeouts} avg_sent_kbps={avg} peak_target_kbps={peak} rtt_ms={} min_rtt_ms={} \
-         lost_pkts={} sent_pkts={} cong={}",
+         lost_pkts={} sent_pkts={} cong={} missed={missed} rescued={rescued} refused={refused} stale={stale}",
 		path.rtt.as_millis(),
 		path.min_rtt.as_millis(),
 		path.lost_packets,
@@ -605,6 +658,88 @@ mod tests {
 		assert!(cursor.motion(10, 8, 3, 4));
 		assert_eq!(cursor.barrier(12), None);
 		assert!(!cursor.motion(11, 8, 0, 0));
+	}
+
+	#[test]
+	fn only_windows_the_viewer_asked_for_follow() {
+		use follow::{Activated, Input};
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let wayland = Activated {
+			chosen: false,
+			pointer_here: true,
+			proven: true,
+			over_shell: false,
+			launcher_closed: 60_000,
+			used_here: 60_000,
+			opened: 60_000,
+		};
+		let x11 = Activated {
+			proven: false,
+			..wayland
+		};
+		let bar = Activated {
+			over_shell: true,
+			..x11
+		};
+		let menu = Activated {
+			launcher_closed: 900,
+			..x11
+		};
+		let click = [(2, 0, 0, 0x101), (2, 0, 0, 1)].as_slice();
+		let letter = [(3, 30, 1, 0), (3, 30, 0, 0)].as_slice();
+		let alt_tab = [(3, 56, 1, 0), (3, 15, 1, 0), (3, 15, 0, 0), (3, 56, 0, 0)].as_slice();
+		let lost_alt = [(3, 56, 1, 0), (5, 0, 0, 0), (3, 15, 1, 0), (3, 15, 0, 0), (3, 56, 0, 0)].as_slice();
+		for (events, after, window, follows) in [
+			(click, 60, wayland, true),
+			(click, 60, bar, true),
+			(click, 60, x11, false),
+			(click, 501, bar, false),
+			(click, 1_999, wayland, true),
+			(click, 2_001, wayland, false),
+			(letter, 60, bar, false),    // The pointer only rests on the taskbar.
+			(letter, 1_000, menu, true), // This key closed the launcher 900 ms ago.
+			(letter, 800, menu, false),
+			(alt_tab, 60, x11, true),
+			(&alt_tab[..3], 60, x11, false), // Still choosing.
+			(lost_alt, 60, x11, false),
+			(&[(3, 125, 1, 0), (3, 4, 1, 0)], 60, x11, true), // Meta+3
+			(&[(3, 56, 1, 0), (3, 33, 1, 0), (3, 56, 0, 0)], 60, x11, false), // Alt+F
+			(&[], 60, wayland, false),
+			(&[(4, 0, 120, 0)], 60, wayland, false),
+		] {
+			let input = || {
+				let mut input = Input::default();
+				events
+					.iter()
+					.for_each(|&(kind, a, b, c)| input.record(kind, a, b, c, t));
+				input
+			};
+			let now = t + ms(after);
+			let mut first = input();
+			assert_eq!(first.decide(window, now).0, follows, "{events:?} {after}");
+			// One click brings one window, and letting go is not another click.
+			first.record(2, 0, 0, 1, now);
+			assert!(!follows || !first.decide(wayland, now).0);
+			for never in [
+				Activated { chosen: true, ..window },
+				Activated {
+					pointer_here: false,
+					..window
+				},
+				Activated {
+					opened: after,
+					..window
+				},
+			] {
+				assert!(!input().decide(never, now).0, "{events:?} {after}");
+			}
+			// A click that did something here still lets KWin's own proof count, such as for a link.
+			let busy = Activated {
+				used_here: after - 1,
+				..window
+			};
+			assert_eq!(input().decide(busy, now).0, follows && window.proven);
+		}
 	}
 
 	#[test]

@@ -9,6 +9,7 @@ import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.shapes.PathShape
 import android.os.Handler
 import android.os.SystemClock
+import android.util.TypedValue
 import android.view.*
 import android.view.MotionEvent.*
 import android.view.accessibility.AccessibilityManager
@@ -27,7 +28,8 @@ fun icon(context: Context, path: String, tint: Int, dp: Int = 24): Drawable =
 
 private enum class Stroke { STOP, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PAN, PINCH, H, V, EDGE }
 class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, private val input: () -> Unit,
-             disconnect: () -> Unit, lostSurface: () -> Unit, help: () -> Unit) : FrameLayout(context) {
+             disconnect: () -> Unit, lostSurface: () -> Unit, help: () -> Unit,
+             private val paste: (String) -> Boolean = { false }) : FrameLayout(context) {
     private val unitPx = resources.displayMetrics.density
     private fun dp(n: Int) = (n * unitPx).roundToInt()
     private val land get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -35,6 +37,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val movie = SurfaceView(context).apply { setWillNotDraw(false) }
     private var closed = false
     private var active = false
+    var shown = false
+        private set
     private var focused = true
     private val allowed get() = active && focused
     private var pending: ((SurfaceView) -> Unit)? = null
@@ -47,6 +51,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val nx get() = (65535f * rx / (w - 1)).roundToInt()
     private val ny get() = (65535f * ry / (h - 1)).roundToInt()
     private val frame = Rect()
+    val signY get() = (frame.top+dp(12)).toFloat()
     val noticeY get() = if (land) 0f else (frame.bottom+dp(12)).toFloat()
     private var scale = 1f
     private var zoom = 1f
@@ -102,16 +107,21 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         addView(movie); addView(host); addView(quality); addView(tools); addView(row)
         tool("Gestures","M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0M9 9a3 3 0 1 1 4 3q-1 .4-1 2m0 3v.1") { windowInsetsController?.hide(ime); help() }
         tool("Disconnect","M12 2v10m-6-6a9 9 0 1 0 12 0",disconnect)
-        listOf("Esc","Tab","Ctrl","Alt","←","↑","↓","→").forEachIndexed { i, name ->
-            row.addView(label(name,15f).apply {
-                val code = intArrayOf(1,15,29,56,105,103,108,106)[i]
+        // Ten keys, each as wide as a letter key on the phone's own keyboard. The labels don't grow with the font size.
+        listOf("Esc","Tab","Super","Shift","Ctrl","Alt","←","↑","↓","→").forEachIndexed { i, name ->
+            row.addView(label(name).apply {
+                val code = intArrayOf(1,15,125,42,29,56,105,103,108,106)[i]
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP,if (i > 5) 15f else 13f)
                 setOnClickListener {
                     if (allowed) {
                         input()
-                        if (code == 29 || code == 56) {
-                            if (!mods.add(code)) mods.remove(code)
-                            setBackgroundColor(if (code in mods) 0xff265285.toInt() else 0)
-                        } else press(code)
+                        queue {
+                            if (i in 2..5 && mods.add(code)) setBackgroundColor(0xff265285.toInt())
+                            else {
+                                mods.remove(code); setBackgroundColor(0)
+                                if (i !in 3..5) press(code) // Super tapped twice is a key of its own and opens the launcher.
+                            }
+                        }
                     }
                 }
             }, LinearLayout.LayoutParams(0,-1,1f))
@@ -123,10 +133,13 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         })
     }
     fun size(w: Int, h: Int) {
+        if (shown && w == this.w && h == this.h) return
         this.w = w; this.h = h; rx = w / 2f; ry = h / 2f
         movie.holder.setFixedSize(w,h); requestLayout()
     }
-    fun live() { if (!closed) { active = true; keepScreenOn = true; idle(); invalidate() } }
+    fun live() { if (!closed) { active = true; shown = true; keepScreenOn = true; idle(); invalidate() } }
+    /** Keep the last picture without control while the connection comes back. */
+    fun hold() { release(); active = false }
     fun close() {
         release(); closed = true; active = false; keepScreenOn = false; pending = null
         removeCallbacks(hide); windowInsetsController?.hide(ime)
@@ -283,19 +296,39 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     }
 
     private fun key(code: Int, down: Boolean) = send(3,code,if (down) 1 else 0,0)
-    private fun clearMods() { mods.clear(); for (i in 2..3) row.getChildAt(i).setBackgroundColor(0) }
+    private fun clearMods() { mods.clear(); for (i in 2..5) row.getChildAt(i).setBackgroundColor(0) }
     private fun press(code: Int, shifted: Boolean = false) {
         if (shifted) mods.add(42)
         mods.forEach { key(it,true) }; key(code,true); key(code,false)
         mods.forEach { key(it,false) }; clearMods()
     }
-    private fun type(c: Char, emit: Boolean = true): Boolean {
+    private fun type(c: Int) {
         val plain = "1234567890-=\b\tqwertyuiop[]\n\u0000asdfghjkl;'`\u0000\\zxcvbnm,./"
         val upper = "!@#\$%^&*()_+\b\tQWERTYUIOP{}\n\u0000ASDFGHJKL:\"~\u0000|ZXCVBNM<>?"
-        val i = max(plain.indexOf(c),upper.indexOf(c))
-        if (c != ' ' && (i < 0 || c == '\u0000')) return false
-        if (emit) { if (c == ' ') press(57) else press(i+2,c != plain[i]) }
-        return true
+        val i = if (c in 1..126) max(plain.indexOf(c.toChar()),upper.indexOf(c.toChar())) else -1
+        if (c == ' '.code) press(57)
+        else if (i >= 0) press(i+2,c != plain[i].code)
+        else if (!Character.isISOControl(c)) {
+            val typed = if (42 in mods) Character.toUpperCase(c) else c
+            clearMods(); send(3,typed and 65535,0,2+(typed ushr 16))
+        }
+    }
+    // The core holds 128 records and a character takes up to four. Long text goes in parts, and later keys wait behind it.
+    private val waiting = ArrayDeque<() -> Unit>()
+    private val drain = Runnable { drain() }
+    private fun drain() {
+        repeat(30) { (waiting.removeFirstOrNull() ?: return)() }
+        if (waiting.isNotEmpty()) delayed.postDelayed(drain,20)
+    }
+    // Inlined, so with nothing waiting a key goes straight out.
+    private inline fun queue(crossinline key: () -> Unit) { if (waiting.isEmpty()) key() else waiting.add { key() } }
+    private fun queue(keys: List<() -> Unit>) { val idle = waiting.isEmpty(); waiting += keys; if (idle) drain() }
+    private fun keys(text: CharSequence) = text.codePoints().toArray().map { c -> { type(c) } }
+    private fun type(text: CharSequence) = if (text.length == 1) queue { type(text[0].code) } else queue(keys(text))
+    // The keyboard's own paste arrives as one text. Several lines or a long text go through the clipboard, else typed.
+    private fun write(text: String) {
+        if (text.length == 1 || text.length <= 30 && '\n' !in text) return type(text)
+        queue(listOf { if (paste(text)) { clearMods(); send(6,47,0,0) } else waiting.addAll(0,keys(text)) })
     }
     override fun onCheckIsTextEditor() = true
     override fun onCreateInputConnection(info: EditorInfo): InputConnection {
@@ -303,10 +336,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         info.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         return object : BaseInputConnection(this,false) {
             override fun commitText(text: CharSequence, pos: Int): Boolean {
-                if (!allowed || !keys || !text.all { type(it,false) }) return false
-                input(); return text.all { type(it) }
+                editable?.clear()
+                if (!allowed || !keys) return false
+                input()
+                write(text.toString()); return true
             }
-            override fun deleteSurroundingText(before: Int, after: Int) = before == 1 && after == 0 && commitText("\b",1)
+            override fun deleteSurroundingText(before: Int, after: Int) = before in 1..30 && after == 0 && commitText("\b".repeat(before),1)
         }
     }
     private val held = mutableSetOf<Int>()
@@ -315,19 +350,25 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         input()
         if (event.scanCode in 1..127) {
             val down = event.action == KeyEvent.ACTION_DOWN
-            if (if (down) event.repeatCount == 0 && held.add(event.scanCode) else held.remove(event.scanCode)) key(event.scanCode,down)
+            if (if (down) event.repeatCount == 0 && held.add(event.scanCode) else held.remove(event.scanCode))
+                event.scanCode.let { queue { key(it,down) } }
             return true
         }
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)
-            return type(if (event.keyCode == KeyEvent.KEYCODE_DEL) '\b' else event.unicodeChar.toChar())
-        return super.dispatchKeyEvent(event)
+        // A keyboard that composes ends with one event for the whole text.
+        @Suppress("DEPRECATION") if (event.action == KeyEvent.ACTION_MULTIPLE) event.characters?.let { write(it); return true }
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return super.dispatchKeyEvent(event)
+        val c = if (event.keyCode == KeyEvent.KEYCODE_DEL) '\b'.code else event.unicodeChar
+        if (c > 0) type(Character.toString(c))
+        return c > 0
     }
 
     private var stroke = Stroke.STOP
+    private var finger = 0
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var px = 0f
     private var py = 0f
     private var span = 0f
+    private var rest = 0f
     private var time = 0L
     private var onPad = false
     private var pan = false
@@ -359,7 +400,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     fun release() {
         tapAt = -301L; delayed.removeCallbacks(select)
         removeCallbacks(buzz); removeCallbacks(travel)
-        val down = stroke == Stroke.DRAG || held.isNotEmpty()
+        val down = stroke == Stroke.DRAG || held.isNotEmpty() || waiting.isNotEmpty()
+        waiting.clear(); delayed.removeCallbacks(drain)
         stroke = Stroke.STOP; held.clear(); clearMods(); invalidate()
         if (active && down) send(5,0,0,0)
     }
@@ -388,8 +430,11 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     }
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
         val action = e.actionMasked
-        val a = e.x; val b = e.y
+        // A drag follows the finger that started it, whatever other fingers do.
+        val i = if (stroke == Stroke.DRAG) max(0,e.findPointerIndex(finger)) else 0
+        val a = e.getX(i); val b = e.getY(i)
         if (action == ACTION_DOWN) {
+            finger = e.getPointerId(0)
             removeCallbacks(hide)
             val nearby = e.eventTime-tapAt in 0L..300L && hypot(a-px,b-py) <= slop
             tapAt = -301L
@@ -415,9 +460,16 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         if (action == ACTION_CANCEL) release()
         if (stroke == Stroke.STOP) return super.dispatchTouchEvent(e)
         if (action != ACTION_DOWN) input()
+        if (stroke == Stroke.DRAG && (action == ACTION_POINTER_DOWN || action == ACTION_POINTER_UP)) {
+            if (action == ACTION_POINTER_UP && e.actionIndex == i) {
+                val next = if (i == 0) 1 else 0 // It carries on from where it is.
+                finger = e.getPointerId(next); px = e.getX(next); py = e.getY(next)
+            }
+            return true
+        }
         val heldLong = e.eventTime - e.downTime >= 400
         when {
-            e.pointerCount > 2 -> release()
+            e.pointerCount > 2 && stroke != Stroke.DRAG -> release()
             action == ACTION_POINTER_DOWN -> {
                 val x = e.getX(e.actionIndex); val y = e.getY(e.actionIndex)
                 val edges = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
@@ -425,7 +477,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                     x < edges.left || x > width-edges.right || y < edges.top || y > height-edges.bottom ||
                     land && tools.visibility == GONE && x > width-edges.right-dp(28)) { release(); return true }
                 pan = pan && frame.contains(x.toInt(),y.toInt())
-                stroke = Stroke.TWO
+                stroke = Stroke.TWO; rest = 0f
                 px = (a+e.getX(1))/2; py = (b+e.getY(1))/2
                 span = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
                 onPad = !frame.contains(px.toInt(),py.toInt())
@@ -448,7 +500,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             }
             action != ACTION_MOVE -> return true
             stroke == Stroke.EDGE -> if (px-a > dp(24)) { tools.visibility = VISIBLE; stroke = Stroke.STOP }
-            e.pointerCount == 2 -> {
+            e.pointerCount == 2 && stroke != Stroke.DRAG -> {
                 val cx = (a+e.getX(1))/2; val cy = (b+e.getY(1))/2
                 val gap = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
                 val dx = cx-px; val dy = cy-py
@@ -474,8 +526,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                     ox += dx + ax * (1-next/zoom)
                     oy += dy + ay * (1-next/zoom)
                     zoom = next; viewport()
-                } else send(4,if (stroke == Stroke.V) (dy*4/unitPx).roundToInt() else 0,
-                    if (stroke == Stroke.H) (-dx*4/unitPx).roundToInt() else 0,(nx shl 16) or ny)
+                } else {
+                    // Slow fingers move less than one unit per sample. Carry the rest over.
+                    rest += (if (stroke == Stroke.V) dy else -dx)*4/unitPx
+                    val step = rest.roundToInt(); rest -= step
+                    if (step != 0) send(4,if (stroke == Stroke.V) step else 0,if (stroke == Stroke.H) step else 0,(nx shl 16) or ny)
+                }
                 px = cx; py = cy
                 if (stroke != Stroke.PAN) span = gap
             }

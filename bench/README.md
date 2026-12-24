@@ -77,11 +77,12 @@ unavailable and recorded as zero.
 
 The runner creates separate host, router and client network namespaces, private
 pairing state and an invisible 2560×1440 KWin with its own session bus. Desktop
-audio and input are disabled. Only network setup, inspection, namespace entry
-and cleanup use sudo. The host and probe run as the invoking user. No physical
-output or existing server is used. Run logs have unique directories under
-`~/.cache/agent-scratch/lumen/bench-results/`. Raw image samples and private
-identities are deleted on exit.
+audio is off. The host's input is on, as in real sessions, but it only reaches
+the private KWin, and no events are sent. Only network setup, inspection,
+namespace entry and cleanup use sudo. The host and probe run as the invoking
+user. No physical output or existing server is used. Run logs have unique
+directories under `~/.cache/agent-scratch/lumen/bench-results/`. Raw image
+samples and private identities are deleted on exit.
 
 All paths have MTU 1280 with segmentation and receive offloads disabled.
 Except for replay, each direction has 16 ms of propagation and seeded 1–5 ms release slots.

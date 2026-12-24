@@ -4,6 +4,7 @@
 mod capture;
 mod config;
 mod enrollment;
+mod follow;
 mod gpu;
 mod input;
 mod native;

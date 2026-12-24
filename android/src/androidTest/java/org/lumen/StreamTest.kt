@@ -19,7 +19,7 @@ class StreamTest {
     private var touched = false
     private var downTime = 0L
 
-    private fun start(land: Boolean = false) {
+    private fun start(land: Boolean = false, paste: (String) -> Boolean = { false }) {
         val context = runner.targetContext.createConfigurationContext(Configuration().apply {
             orientation = if (land) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
         })
@@ -27,7 +27,7 @@ class StreamTest {
             assertTrue(touched)
             if (k == 2 && c == 257) leftDown.add(android.os.SystemClock.uptimeMillis())
             commands += listOf(k,a,b,c)
-        },{ touched = true },{ fail() },{ fail() },{ fail() })
+        },{ touched = true },{ fail() },{ fail() },{ fail() },paste)
         stream.size(2560,1440)
         val d = context.resources.displayMetrics.density
         val w = ((if (land) 860 else 412)*d).toInt()
@@ -35,12 +35,12 @@ class StreamTest {
         stream.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY))
         stream.layout(0,0,w,h)
     }
-    private fun touch(action: Int, time: Long, x: Int, y: Int = 200, second: Int? = null, offsetPx: Int = 0) {
+    private fun touch(action: Int, time: Long, x: Int, y: Int = 200, second: Int? = null, offsetPx: Float = 0f, lifted: Int = 1, id: Int = 0) {
         val points = listOfNotNull(x, second)
         val scale = stream.resources.displayMetrics.density
-        val props = Array(points.size) { MotionEvent.PointerProperties().apply { id = it; toolType = TOOL_TYPE_FINGER } }
+        val props = Array(points.size) { MotionEvent.PointerProperties().apply { this.id = it+id; toolType = TOOL_TYPE_FINGER } }
         val coords = Array(points.size) { MotionEvent.PointerCoords().apply { this.x = points[it]*scale + offsetPx; this.y = y*scale } }
-        val code = if (action == ACTION_POINTER_DOWN || action == ACTION_POINTER_UP) action or (1 shl ACTION_POINTER_INDEX_SHIFT) else action
+        val code = if (action == ACTION_POINTER_DOWN || action == ACTION_POINTER_UP) action or (lifted shl ACTION_POINTER_INDEX_SHIFT) else action
         if (action == ACTION_DOWN) downTime = time
         val event = MotionEvent.obtain(downTime,time,code,points.size,props,coords,0,0,1f,1f,0,0,0,0)
         try { stream.dispatchTouchEvent(event) } finally { event.recycle() }
@@ -82,7 +82,7 @@ class StreamTest {
                 assertEquals(listOf(257,1),commands.map { it.last() })
                 val at = 70 + delay
                 touch(ACTION_DOWN,at,x)
-                if (next == "slop") touch(ACTION_MOVE,at+10,x,offsetPx=android.view.ViewConfiguration.get(stream.context).scaledTouchSlop)
+                if (next == "slop") touch(ACTION_MOVE,at+10,x,offsetPx=android.view.ViewConfiguration.get(stream.context).scaledTouchSlop.toFloat())
                 else if (next != "tap") touch(ACTION_MOVE,at+10,x+22)
                 when (next) {
                     "cancel" -> touch(ACTION_CANCEL,at+20,x+22)
@@ -114,8 +114,8 @@ class StreamTest {
         start(); stream.live()
         touch(ACTION_DOWN,0,120); touch(ACTION_MOVE,420,140)
         assertEquals(257,commands.first().last())
-        touch(ACTION_POINTER_DOWN,450,140,second=200); touch(ACTION_UP,460,140)
-        assertEquals(listOf(2,1,5),kinds)
+        touch(ACTION_UP,460,140)
+        assertEquals(listOf(2,1,2),kinds)
         touch(ACTION_DOWN,0,120); stream.release(); touch(ACTION_UP,80,120)
         assertEquals(3,commands.size)
         touch(ACTION_DOWN,0,100); touch(ACTION_MOVE,420,150); touch(ACTION_CANCEL,450,150)
@@ -135,6 +135,72 @@ class StreamTest {
             assertEquals(listOf(listOf(3, scan, 1, 0), listOf(3, scan, 0, 0)), commands)
         }
         stream.close()
+    }
+    @Test fun secondFingerKeepsTheDrag() = runner.runOnMainSync {
+        start(); stream.live()
+        touch(ACTION_DOWN,0,120); touch(ACTION_MOVE,420,140)
+        val held = commands.toList()
+        touch(ACTION_POINTER_DOWN,450,140,second=300)
+        assertEquals(held,commands)
+        touch(ACTION_MOVE,460,150,second=330)
+        assertEquals(listOf(257,0,0),commands.map { it.last() })
+        // The first finger lifts, the second goes on without a jump.
+        touch(ACTION_POINTER_UP,470,150,second=330,lifted=0)
+        val before = commands.last()
+        touch(ACTION_MOVE,480,331,id=1)
+        assertEquals(1,commands.last().first())
+        assertTrue(commands.last()[1]-before[1] in 1..900)
+        touch(ACTION_UP,490,331,id=1)
+        assertEquals(listOf(2,commands[commands.size-2][1],commands[commands.size-2][2],1),commands.last())
+        assertTrue(kinds.none { it == 4 || it == 5 })
+        stream.close()
+    }
+    @Test fun modifiersApplyToOneKey() = runner.runOnMainSync {
+        start(); stream.live()
+        fun tapKeys(vararg names: String) = names.forEach { name ->
+            ArrayList<View>().also { stream.findViewsWithText(it,name,View.FIND_VIEWS_WITH_TEXT) }.single().performClick()
+        }
+        fun type(text: String) = @Suppress("DEPRECATION") stream.dispatchKeyEvent(KeyEvent(0,text,0,0))
+        fun sent() = commands.map { it[1] to it[2] }.also { commands.clear() }
+        fun chord(vararg codes: Int) = codes.map { it to 1 } + (codes.last() to 0) + codes.dropLast(1).map { it to 0 }
+        touched = true
+        tapKeys("Super"); type("ee"); assertEquals(chord(125,18)+chord(18),sent())
+        tapKeys("Super","Super"); assertEquals(chord(125),sent())
+        tapKeys("Shift","→","→"); assertEquals(chord(42,106)+chord(106),sent())
+        tapKeys("Shift"); type("ñ"); assertEquals(listOf(listOf(3,0xd1,0,2)),commands); commands.clear()
+        tapKeys("Shift","Shift"); type("a"); assertEquals(chord(30),sent())
+        stream.close()
+    }
+    @Test fun charactersOutsideTheUsLayoutGoWhole() = runner.runOnMainSync {
+        start(); stream.live()
+        fun key(code: Int, down: Int) = listOf(3,code,down,0)
+        @Suppress("DEPRECATION") stream.dispatchKeyEvent(KeyEvent(0,"añ😀B",0,0))
+        assertEquals(listOf(key(30,1),key(30,0),listOf(3,0xf1,0,2),listOf(3,0xf600,0,3),
+            key(42,1),key(48,1),key(48,0),key(42,0)),commands)
+        stream.close()
+    }
+    @Test fun laterKeysWaitBehindLongText() {
+        fun type(c: Char) = stream.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.keyCodeFromString(when (c) {
+            ' ' -> "SPACE"; '\n' -> "ENTER"; else -> c.uppercase() })))
+        fun long() = @Suppress("DEPRECATION") stream.dispatchKeyEvent(KeyEvent(0,"a".repeat(100),0,0))
+        fun down() = commands.filter { it[2] == 1 }.map { it[1] }
+        runner.runOnMainSync {
+            start { text -> (text == "x\ny").also { if (it) commands += listOf(7,0,0,0) } }; stream.live()
+            long(); type(' '); type('\n')
+            @Suppress("DEPRECATION") stream.dispatchKeyEvent(KeyEvent(0,"x\ny",0,0))
+            ArrayList<View>().also { stream.findViewsWithText(it,"→",View.FIND_VIEWS_WITH_TEXT) }.single().performClick()
+            assertEquals(List(29) { 30 },down()) // Looking at the clipboard took one turn.
+        }
+        android.os.SystemClock.sleep(400)
+        runner.runOnMainSync {
+            assertEquals(List(100) { 30 }+57+28+106,down())
+            assertEquals(listOf(listOf(3,28,0,0),listOf(7,0,0,0),listOf(6,47,0,0),listOf(3,106,1,0)),commands.takeLast(5).dropLast(1))
+            type('b')
+            assertEquals(48,down().last())
+            commands.clear(); long(); stream.release()
+        }
+        android.os.SystemClock.sleep(100)
+        runner.runOnMainSync { assertEquals(29,down().size); assertEquals(5,kinds.last()); stream.close() }
     }
     @Test fun twoFingerLock() = runner.runOnMainSync {
         start(); stream.live()
@@ -169,6 +235,17 @@ class StreamTest {
         tap(100)
         assertEquals(listOf(1,2,2),kinds)
         assertEquals(listOf(257,1),commands.takeLast(2).map { it.last() })
+        stream.close()
+    }
+    @Test fun slowScrollAddsUp() = runner.runOnMainSync {
+        start(); stream.live()
+        val dp = stream.resources.displayMetrics.density
+        touch(ACTION_DOWN,0,100); touch(ACTION_POINTER_DOWN,20,100,second=150); touch(ACTION_MOVE,40,120,second=170)
+        commands.clear()
+        // One second at 240 samples a second and 24 dp, about 4 mm: 0.4 units a sample, 96 in all.
+        for (i in 1..240) touch(ACTION_MOVE,40+i*1000L/240,120,second=170,offsetPx=i*.1f*dp)
+        assertTrue(commands.all { it[0] == 4 && it[1] == 0 && it[2] < 0 })
+        assertEquals(-96f,commands.sumOf { it[2] }.toFloat(),1f)
         stream.close()
     }
     @Test fun zoomedPicturePansBeforePinching() = runner.runOnMainSync {

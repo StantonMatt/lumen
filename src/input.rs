@@ -1,12 +1,24 @@
 //! Native keyboard and mouse input, injected through KWin's `org_kde_kwin_fake_input`.
 
+use fake::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols_plasma::fake_input::client::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
 use wayland_protocols_plasma::keystate::client::org_kde_kwin_keystate::{self as keystate, OrgKdeKwinKeystate};
 
 use crate::capture::{self, Wayland};
 
 mod focus;
+
+/// KDE's own description. The one in `wayland-protocols-plasma` lacks version 6, `keyboard_keysym`.
+#[allow(dead_code, non_camel_case_types, unused_imports, clippy::all)]
+pub(crate) mod fake {
+	use wayland_client::{self, protocol::*};
+	pub mod __interfaces {
+		use wayland_client::{backend as wayland_backend, protocol::__interfaces::*};
+		wayland_scanner::generate_interfaces!("src/input/fake-input.xml");
+	}
+	use self::__interfaces::*;
+	wayland_scanner::generate_client_code!("src/input/fake-input.xml");
+}
 
 /// evdev codes.
 const KEY_LEFTCTRL: u32 = 29;
@@ -39,6 +51,14 @@ fn to_global(x: i32, y: i32, width: i32, height: i32, output: (i32, i32, i32, i3
 /// Physical keys on the Mac keyboard, including ISO, JIS, keypad and F13–F20.
 fn native_key(code: u16) -> bool {
 	matches!(code, 1..=69 | 71..=83 | 86..=89 | 96..=98 | 100 | 102..=111 | 117 | 121..=127 | 183..=190)
+}
+
+/// The X11 name of a character: its own code in Latin-1, a marked code point elsewhere.
+fn keysym(code: u32) -> Option<u32> {
+	char::from_u32(code).filter(|c| !c.is_control()).map(|c| match c {
+		'\0'..='ÿ' | '€' => code, // Layouts know the euro sign by its older name.
+		_ => 0x0100_0000 | code,
+	})
 }
 
 /// Toggle only when KWin reported the opposite of the client's Caps Lock, never when unknown.
@@ -85,6 +105,8 @@ pub(crate) struct Injector {
 	keys: Vec<u32>,
 	buttons: Vec<u32>,
 	focus: Option<(EventQueue<focus::Focus>, focus::Focus)>,
+	/// The active app ignored a character since the last look.
+	refused: bool,
 }
 
 impl Injector {
@@ -109,6 +131,7 @@ impl Injector {
 			keys: Vec::new(),
 			buttons: Vec::new(),
 			focus,
+			refused: false,
 		})
 	}
 
@@ -121,6 +144,10 @@ impl Injector {
 		if let Some((queue, state)) = &mut self.focus {
 			let _ = queue.dispatch_pending(state);
 		}
+	}
+
+	pub fn refused(&mut self) -> bool {
+		std::mem::take(&mut self.refused)
 	}
 
 	pub fn dragging(&self) -> bool {
@@ -151,6 +178,18 @@ impl Injector {
 			},
 			(3, _, 0..=1, 0) if native_key(a) => self.key(a.into(), b == 1),
 			(3, 58, 0..=1, 1) => self.sync_caps(b == 1),
+			(3, _, 0, 2..=18) if self.device.version() >= 6 => {
+				// KWin finds the character in the keyboard layout, or adds it for one press of a spare key.
+				if let Some(symbol) = keysym(u32::from(c - 2) << 16 | u32::from(a)) {
+					// Chromium ignores that spare key.
+					let picky = self.focus.as_mut().is_some_and(|(queue, state)| state.chromium(queue));
+					let before = self.state.layouts;
+					self.device.keyboard_keysym(symbol, 1);
+					self.device.keyboard_keysym(symbol, 0);
+					self.refused =
+						picky && self.queue.roundtrip(&mut self.state).is_ok() && self.state.layouts != before;
+				}
+			},
 			(4, _, _, 0) => {
 				if a != 0 {
 					self.scroll(a as i16, false);
@@ -296,6 +335,16 @@ mod tests {
 		}
 		for code in [0, 84, 99, 112, 113, 116, 142, 0x110, 0x130, u16::MAX] {
 			assert!(!native_key(code));
+		}
+	}
+
+	#[test]
+	fn characters_get_the_names_layouts_use() {
+		for (c, symbol) in [('ñ', 0xf1), ('€', 0x20ac), ('ő', 0x0100_0151), ('😀', 0x0101_f600)] {
+			assert_eq!(keysym(c.into()), Some(symbol));
+		}
+		for code in [0, 9, 0x7f, 0x9f, 0xd800, 0x11_0000] {
+			assert_eq!(keysym(code), None);
 		}
 	}
 

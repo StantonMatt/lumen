@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionShutdownReason {
@@ -16,28 +16,32 @@ pub(crate) enum Activity {
 
 #[derive(Clone, Default)]
 pub(crate) struct Desktop {
-	current: Arc<Mutex<Option<Activity>>>,
+	current: watch::Sender<Option<Activity>>,
 }
 
 pub(crate) struct Reservation(Desktop);
 
 impl Desktop {
 	pub fn reserve(&self, activity: Activity) -> Result<Reservation, Activity> {
-		let mut current = self.current.lock().unwrap();
-		if let Some(owner) = *current {
-			return Err(owner);
-		}
-		*current = Some(activity);
-		Ok(Reservation(self.clone()))
+		let mut owner = None;
+		self.current.send_modify(|current| {
+			owner = *current;
+			current.get_or_insert(activity);
+		});
+		owner.map_or_else(|| Ok(Reservation(self.clone())), Err)
 	}
 
 	pub fn activity(&self) -> Option<Activity> {
-		*self.current.lock().unwrap()
+		*self.current.borrow()
+	}
+
+	pub fn changes(&self) -> watch::Receiver<Option<Activity>> {
+		self.current.subscribe()
 	}
 }
 
 impl Drop for Reservation {
 	fn drop(&mut self) {
-		*self.0.current.lock().unwrap() = None;
+		self.0.current.send_replace(None);
 	}
 }

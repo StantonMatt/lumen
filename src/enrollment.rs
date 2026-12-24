@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
 	ShutdownReason,
-	session::manager::{Activity, Desktop, Reservation},
+	session::manager::{Activity, Desktop},
 	state::write_private,
 };
 
@@ -199,14 +199,6 @@ async fn accept(listener: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
 	}
 }
 
-async fn reserve_pairing(desktop: &Desktop, adding_by_code: bool) -> Option<Reservation> {
-	match desktop.reserve(Activity::Pairing) {
-		Ok(slot) => Some(slot),
-		Err(Activity::Streaming) if adding_by_code => None,
-		Err(_) => std::future::pending().await,
-	}
-}
-
 async fn run(
 	listener: &TcpListener,
 	allowed: Option<IpAddr>,
@@ -251,7 +243,13 @@ async fn run(
 					replacing,
 					code,
 					async |proof| {
-						reservation = reserve_pairing(desktop, code && !replacing).await;
+						// A viewer must not allow these in its own stream. An unanswered request gives way
+						// to a paired viewer, or any device on the account could keep them all out.
+						let alone = !code || replacing;
+						let mut viewers = desktop.changes();
+						if alone {
+							let _ = viewers.wait_for(|a| *a != Some(Activity::Streaming)).await;
+						}
 						let (tx, rx) = oneshot::channel::<UnixStream>();
 						let digits = match proof {
 							pair::Approval::Legacy(key) => {
@@ -270,6 +268,7 @@ async fn run(
 						};
 						let input = tokio::select! {
 							biased;
+							_ = viewers.changed(), if alone => return Ok(None),
 							allow = crate::notice::approve(&peer.name, replacing, digits) => {
 								if !allow { return Ok(None); }
 								None
@@ -285,6 +284,10 @@ async fn run(
 							prompt = Some(write);
 							read
 						});
+						reservation = desktop.reserve(Activity::Pairing).ok();
+						if alone && reservation.is_none() {
+							return Ok(None);
+						}
 						Ok(Some(async move {
 							if let Some(mut cli) = input {
 								let _ = cli.read_u8().await;
@@ -497,19 +500,23 @@ pub fn command(target: Option<&str>) -> ExitCode {
 mod tests {
 	use super::*;
 
-	#[tokio::test]
-	async fn pairing_preserves_the_stream_reservation() {
+	#[test]
+	fn an_unanswered_request_notices_every_viewer() {
+		use futures_util::FutureExt;
 		let desktop = Desktop::default();
-		for active in [None, Some(Activity::Streaming)] {
-			let _stream = active.map(|a| desktop.reserve(a).unwrap());
-			let pairing = futures_util::FutureExt::now_or_never(reserve_pairing(&desktop, true)).unwrap();
-			assert_eq!(
-				desktop.reserve(Activity::Streaming).err(),
-				active.or(Some(Activity::Pairing))
-			);
-			drop(pairing);
-			assert_eq!(desktop.activity(), active);
-		}
+		let mut viewers = desktop.changes();
+		let stream = desktop.reserve(Activity::Streaming).unwrap();
+		assert_eq!(desktop.reserve(Activity::Pairing).err(), Some(Activity::Streaming));
+		let idle = |a: &Option<Activity>| *a != Some(Activity::Streaming);
+		assert!(viewers.wait_for(idle).now_or_never().is_none());
+		drop(stream);
+		assert!(viewers.wait_for(idle).now_or_never().is_some());
+		assert!(viewers.changed().now_or_never().is_none());
+		// One that has left again counts too.
+		drop(desktop.reserve(Activity::Streaming));
+		assert!(viewers.changed().now_or_never().is_some());
+		let _pairing = desktop.reserve(Activity::Pairing).unwrap();
+		assert_eq!(desktop.reserve(Activity::Streaming).err(), Some(Activity::Pairing));
 	}
 
 	#[tokio::test]
