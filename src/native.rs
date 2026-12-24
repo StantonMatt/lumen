@@ -438,6 +438,7 @@ async fn stream(
 	let mut floor = (Instant::now(), i32::MAX, i32::MAX);
 	let mut last_path = (Instant::now(), 0, u32::MAX);
 	let mut quality = (Instant::now(), connection.stats().path);
+	let mut later = Instant::now();
 	let mut input = std::pin::pin!(read_input(connection, None, &copies));
 	let mut leased = false;
 	let mut renewed = Instant::now();
@@ -629,6 +630,12 @@ async fn stream(
 					let lost = path.lost_packets.saturating_sub(quality.1.lost_packets);
 					quality = (Instant::now(), path);
 					media::report_quality(connection, sent, lost).await;
+				} else if let [media::LATER, high, low] = packet[..]
+					&& let Some(audio) = audio_handle
+					&& later.elapsed() >= Duration::from_millis(500)
+				{
+					later = Instant::now();
+					audio.later(u16::from_be_bytes([high, low]));
 				} else if packet.len() == 13 && packet[0] == 0x90 && let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(packet[1..5].try_into().unwrap());
 					let x = u16::from_be_bytes([packet[5], packet[6]]);
