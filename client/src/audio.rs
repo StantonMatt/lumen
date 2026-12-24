@@ -35,9 +35,6 @@ const WAIT_S: f64 = 0.03;
 /// The source itself paused if this long after the first packet behind the timeline still none came at
 /// or after it. At the end of a stall of the network the newer ones follow within milliseconds.
 const PAUSE_S: f64 = 0.02;
-/// The concealed frame that fades to silence. Opus repeats the last sound ever more quietly, but 50 to
-/// 100 ms into a gap, depending on its version, it goes on with noise nearly as loud as the sound was.
-const FADED: usize = 5;
 /// Arrival-to-playout telemetry in 1 ms bins.
 const BINS: usize = 512;
 
@@ -141,8 +138,6 @@ pub struct Playout {
 	dry: bool,
 	/// The last frame was concealed, so dropping packets now adds no discontinuity.
 	concealing: bool,
-	/// Frames concealed in a row.
-	gap: usize,
 	/// When the first packet behind the timeline came, while none has at or after it, and the lateness
 	/// known before.
 	behind: Option<(f64, Jitter)>,
@@ -172,7 +167,6 @@ impl Playout {
 			playing: false,
 			dry: false,
 			concealing: true,
-			gap: 0,
 			behind: None,
 			spare: 0.0,
 			pcm,
@@ -392,10 +386,6 @@ impl Playout {
 				self.stats.errors += 1;
 				break self.conceal(None, &mut pcm);
 			}
-			if self.gap >= FADED {
-				ramp(&mut pcm[..FRAME], 0.0, 1.0);
-			}
-			self.gap = 0;
 			let ahead = (self.pcm.len() / 2) as f64 - self.pos;
 			let seconds = at + ahead / RATE - packet.at;
 			if !packet.copy {
@@ -416,23 +406,9 @@ impl Playout {
 		if !following.is_some_and(|p| matches!(self.decoder.decode_float(p.body(), pcm, true), Ok(FRAME))) {
 			let _ = self.decoder.decode_float(&[], pcm, false);
 		}
-		self.gap += 1;
-		match self.gap {
-			..FADED => {},
-			FADED => ramp(pcm, 1.0, 0.0),
-			_ => pcm.fill(0.0),
-		}
 		self.stats.interruptions += u64::from(!self.concealing);
 		self.stats.concealed += 1;
 		self.concealing = true;
-	}
-}
-
-/// Change the volume evenly over `pcm`.
-fn ramp(pcm: &mut [f32], from: f32, to: f32) {
-	let step = (to - from) / pcm.len() as f32;
-	for (i, x) in pcm.iter_mut().enumerate() {
-		*x *= from + step * i as f32;
 	}
 }
 
@@ -663,38 +639,6 @@ mod tests {
 		let p = &plain.stats;
 		assert_eq!(counts(p), [0, 5, 1, 0, 0, 0, 0, 0], "{}", p.summary());
 		assert!(p.target + 0.009 < s.target, "{} vs {}", p.summary(), s.summary());
-	}
-
-	#[test]
-	fn the_filler_of_a_gap_fades_and_never_comes_back() {
-		for lost in [2, 6, 12, 25] {
-			let gap = 800..800 + lost;
-			let (playout, output) = run(&packets(0, 1000, false), RATE, |n| (!gap.contains(&n)).then_some(0.02));
-			// The level of 10 ms, every millisecond from 7.5 to 9.5 s, in dB against the steady tone before.
-			let power = |ms: usize| output[48 * ms..48 * ms + 480].iter().map(|x| x * x).sum::<f32>() + 1e-9;
-			let levels: Vec<f32> = (7500..9500)
-				.map(|ms| 10.0 * (power(ms) / power(7000)).log10())
-				.collect();
-			let start = levels.iter().position(|l| *l < -0.3).unwrap();
-			let filled = 10 * playout.stats.concealed as usize;
-			assert!(filled + 10 >= 10 * lost, "{filled} of {lost}");
-			let mut lowest = 0f32;
-			for (ms, l) in levels[start..start + filled - 16].iter().enumerate() {
-				assert!(*l < lowest + 0.3, "{lost} lost: {l} dB after {ms} ms, was at {lowest}");
-				assert!(ms < 50 || *l < -60.0, "{lost} lost: {l} dB after {ms} ms");
-				lowest = lowest.min(*l);
-			}
-			assert!(levels[1999].abs() < 0.3, "{lost} lost: {} dB afterwards", levels[1999]);
-			// No click: no step is larger than the steady tone's own.
-			let step = |ms: std::ops::Range<usize>| {
-				let x = output[48 * ms.start..48 * ms.end]
-					.windows(2)
-					.map(|w| (w[1] - w[0]).abs());
-				x.fold(0.0, f32::max)
-			};
-			let (around, before) = (step(7500..9500), step(7000..7500));
-			assert!(around < 1.1 * before, "{lost} lost: {around} {before}");
-		}
 	}
 
 	#[test]
