@@ -1,5 +1,6 @@
 //! One worker and one set of queues per Lumen.h session. The caller owns reconnects.
 use std::{
+	collections::VecDeque,
 	ffi::{CStr, c_char, c_void},
 	io::{self, ErrorKind},
 	net::SocketAddr,
@@ -15,9 +16,9 @@ use std::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
-	Identity,
+	Identity, apps, features,
 	media::{self, Event, QUALITY, Receiver},
-	pair,
+	pair, part,
 	tailnet::{self, PORT},
 };
 use quinn::{
@@ -29,7 +30,7 @@ use tokio::{
 	runtime::Builder,
 	select,
 	sync::{mpsc, watch},
-	time::{sleep, timeout},
+	time::{sleep, sleep_until, timeout},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -60,6 +61,7 @@ const PAIRING: u32 = 11;
 const OFFLINE: u32 = 12;
 #[cfg(not(target_os = "android"))]
 const OFFER_EXPIRED: u32 = 14;
+const HOST_DISCONNECTED: u32 = 17;
 
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
 
@@ -126,6 +128,12 @@ struct Controls {
 	clipboard: mpsc::Sender<Vec<u8>>,
 	copies: AtomicU16,
 	decoded: mpsc::Sender<(u32, bool)>,
+	/// Never full, or the list could stay open behind a closed app.
+	apps: mpsc::UnboundedSender<(u8, u16)>,
+	paused: std::sync::atomic::AtomicBool,
+	pauses: tokio::sync::Notify,
+	/// The shape of the monitor's part the app wants to see, zeros for the whole monitor.
+	shape: watch::Sender<part::Shape>,
 }
 
 pub struct Session {
@@ -445,11 +453,15 @@ pub unsafe extern "C" fn lumen_send(
 		| (3, 58, 0 | 1, 1)
 		| (3, 0..=65535, 0, 2..=18)
 		| (4, -32768..=32767, -32768..=32767, _)
-		| (5, 0, 0, 0)
+		| (5, 0..=2, 0, 0)
 		| (6, 30 | 44..=47, 0, 0)
 		| (6, 44 | 47, 1, 0) => {
 			let seq = tx.seq.fetch_add(1, Ordering::Relaxed);
 			// A faster motion datagram must wait for preceding clicks and scrolls on the stream.
+			if kind == 5 && a != 0 {
+				tx.paused.store(a == i32::from(media::PAUSE), Ordering::Relaxed);
+				tx.pauses.notify_one();
+			}
 			if matches!(kind, 2 | 4 | 5) {
 				tx.required.store(seq, Ordering::Relaxed);
 			}
@@ -478,6 +490,8 @@ pub unsafe extern "C" fn lumen_send(
 			true
 		},
 		(8, _, 0 | 1, 0) => tx.decoded.try_send((a as u32, b == 0)).is_ok(),
+		(11, 0..=5, 0..=65535, 0) => tx.apps.send((a as u8, b as u16)).is_ok(),
+		(12, 0, 0, 0) | (12, 200..=65535, 200..=65535, 0) => tx.shape.send([a as u16, b as u16]).is_ok(),
 		_ => return -1,
 	};
 	if !sent && matches!(kind, 2..=6 | 8) {
@@ -614,6 +628,7 @@ fn close_reason(error: &ConnectionError) -> u32 {
 		ConnectionError::ApplicationClosed(close) => match close.error_code.into_inner() {
 			1 => BUSY,
 			4 => TAKEN_OVER,
+			2 if close.reason == lumen_protocol::HOST_DISCONNECTED => HOST_DISCONNECTED,
 			2 => DISPLAY,
 			3 => IDENTITY,
 			_ => LOST,
@@ -698,6 +713,135 @@ async fn paste_count(requests: &mpsc::Sender<tokio::sync::oneshot::Sender<bool>>
 	Some(copies.load(Ordering::Relaxed))
 }
 
+/// One lost packet holds up the input stream for a round trip or more. Repeat the newest records
+/// beside it through a short outage, and through a longer one until the desktop is heard.
+struct Copies {
+	before: u32,
+	recent: VecDeque<(Instant, Bytes)>,
+	due: Option<Instant>,
+	/// The rhythm allows no copy before this.
+	turn: Instant,
+	received: u64,
+	heard: Instant,
+}
+
+impl Copies {
+	const FIRST: Duration = Duration::from_millis(3);
+	const NEXT: Duration = Duration::from_millis(25);
+	/// At most 60 copies a second while input goes on, one to spare. So a key after a rest is still quick.
+	const RHYTHM: Duration = Duration::from_micros(16_667);
+	/// Covers an outage of 0.2 s. Packets that are only held up arrive no later than their copies.
+	const KEEP: Duration = Duration::from_millis(200);
+	const SILENCE: Duration = Duration::from_millis(100);
+
+	fn new(now: Instant) -> Self {
+		Self {
+			before: 0,
+			recent: VecDeque::new(),
+			due: None,
+			turn: now,
+			received: 0,
+			heard: now,
+		}
+	}
+
+	fn forget(&mut self) {
+		if let Some((_, record)) = self.recent.pop_front() {
+			self.before = u32::from_be_bytes(record[..4].try_into().unwrap());
+		}
+	}
+
+	fn add(&mut self, record: Bytes, now: Instant) {
+		if self.recent.is_empty() {
+			self.heard = now;
+		}
+		// Together they must fit in one datagram.
+		if self.recent.len() == 64 {
+			self.forget();
+		}
+		self.recent.push_back((now, record));
+		let first = self.turn.max(now + Self::FIRST);
+		self.due = Some(self.due.map_or(first, |due| due.min(first)));
+	}
+
+	/// Call when due, with the number of packets received so far.
+	fn next(&mut self, received: u64, now: Instant) -> Option<Bytes> {
+		self.turn = now.max(self.turn + Self::RHYTHM);
+		if received != self.received {
+			if now - self.heard >= Self::SILENCE {
+				self.recent.iter_mut().for_each(|(at, _)| *at = now); // None of it may have arrived.
+			}
+			(self.received, self.heard) = (received, now);
+		}
+		let silent = now - self.heard;
+		while silent < Self::SILENCE && self.recent.front().is_some_and(|(at, _)| now - *at >= Self::KEEP) {
+			self.forget();
+		}
+		let long = silent >= 3 * Self::SILENCE;
+		let next = if long { Self::SILENCE } else { Self::NEXT };
+		self.due = (!self.recent.is_empty()).then(|| now + next);
+		self.due?;
+		let mut copy = BytesMut::with_capacity(5 + 14 * self.recent.len());
+		copy.put_u8(media::COPY);
+		copy.put_u32(self.before);
+		for (_, record) in &self.recent {
+			copy.extend_from_slice(record);
+		}
+		Some(copy.freeze())
+	}
+}
+
+/// Send pointer moves. Nothing would correct a lost last one, so repeat it twice, and for as long as
+/// the desktop is silent. A repeat keeps the number of the original, so the host uses only one of them.
+async fn point(
+	moves: &mut watch::Receiver<Bytes>,
+	required: &AtomicU32,
+	received: impl Fn() -> u64,
+	idle: impl Fn() -> bool,
+	send: impl AsyncFn(Bytes) -> bool,
+) {
+	use tokio::time::Instant;
+	let (mut left, mut heard, mut again) = (0u32, 0, Instant::now());
+	loop {
+		let packet = select! {
+			moved = moves.changed() => {
+				if moved.is_err() {
+					break;
+				}
+				(left, again) = (2, Instant::now() + Duration::from_millis(30));
+				moves.borrow_and_update().clone()
+			},
+			_ = sleep_until(again), if left > 0 => {
+				again = Instant::now() + Duration::from_millis(120);
+				let (new, packet) = {
+					let position = moves.borrow();
+					(position.has_changed(), position.clone())
+				};
+				// One that arrives just now goes out by itself and gets repeats of its own.
+				if new {
+					continue;
+				}
+				// A later click or scroll brought its own position.
+				if packet[9..] != required.load(Ordering::Relaxed).to_be_bytes() {
+					left = 0;
+					continue;
+				}
+				// Something waits for the congestion window, perhaps the original itself.
+				if !idle() {
+					continue;
+				}
+				let count = received();
+				left = (left - 1).max(u32::from(count == heard));
+				heard = count;
+				packet
+			},
+		};
+		if !send(packet).await {
+			break;
+		}
+	}
+}
+
 async fn stream(
 	conn: &Connection,
 	commands: &OnceLock<Controls>,
@@ -713,6 +857,8 @@ async fn stream(
 	let (motion, mut moves) = watch::channel(Bytes::new());
 	let (decoded, feedback) = mpsc::channel(32);
 	let (clipboard, mut text) = mpsc::channel(2);
+	let (list, taps) = mpsc::unbounded_channel();
+	let (shape, shapes) = watch::channel([0; 2]);
 	if flags & 2 == 0 {
 		text.close();
 	}
@@ -725,15 +871,24 @@ async fn stream(
 		ordered,
 		decoded,
 		clipboard,
+		apps: list,
+		paused: false.into(),
+		pauses: Default::default(),
+		shape,
 	});
-	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[]);
+	let Controls { paused, pauses, .. } = commands.get().unwrap();
+	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[flags]);
 	let stopped = input.stopped();
 	#[cfg(all(target_os = "linux", feature = "wayland"))]
 	let (paste, requests) = mpsc::channel(1);
 	#[cfg(all(target_os = "linux", feature = "wayland"))]
 	let copies = &commands.get().unwrap().copies;
+	let received = || conn.stats().udp_rx.datagrams;
+	let room = conn.datagram_send_buffer_space();
+	let idle = || conn.datagram_send_buffer_space() >= room;
 	let keys = async {
 		let mut held = std::collections::HashSet::new();
+		let mut repeats = Copies::new(Instant::now());
 		loop {
 			// Keep the lease alive while a Wayland paste waits for the current selection.
 			#[cfg(not(all(target_os = "linux", feature = "wayland")))]
@@ -753,17 +908,29 @@ async fn stream(
 					return Some(packet);
 				}
 			});
+			let mut pulse = Instant::now() + Duration::from_millis(90);
 			let packet = loop {
 				select! {
 					packet = &mut next => break packet,
-					_ = sleep(Duration::from_millis(90)), if !held.is_empty() => {
-						let pulse = conn.send_datagram_wait(Bytes::from_static(media::HELD));
-						let _ = timeout(Duration::from_millis(10), pulse).await;
+					_ = sleep_until(pulse.into()), if !held.is_empty() => {
+						let beat = conn.send_datagram_wait(Bytes::from_static(media::HELD));
+						let _ = timeout(Duration::from_millis(10), beat).await;
+						pulse = Instant::now() + Duration::from_millis(90);
+					}
+					_ = sleep_until(repeats.due.unwrap_or(pulse).into()), if repeats.due.is_some() => {
+						// Skip a copy while the congestion window holds anything back.
+						let copy = repeats.next(received(), Instant::now());
+						if let Some(copy) = copy.filter(|_| idle()) {
+							let _ = conn.send_datagram(copy);
+						}
 					}
 				}
 			};
 			let Some(packet) = packet else { break };
 			timeout(Duration::from_secs(1), input.write_all(&packet)).await??;
+			if flags & media::INPUT_COPIES != 0 {
+				repeats.add(packet.clone(), Instant::now());
+			}
 			if packet[5] != 0 {
 				let (code, down) = match packet[4] {
 					2 => (u16::from(packet[11]), packet[10] != 0),
@@ -784,14 +951,11 @@ async fn stream(
 		}
 		Ok(())
 	};
-	let pointer = async {
-		while moves.changed().await.is_ok() {
-			let packet = moves.borrow_and_update().clone();
-			if let Ok(Err(_)) = timeout(Duration::from_millis(10), conn.send_datagram_wait(packet)).await {
-				break;
-			}
-		}
-	};
+	let required = &commands.get().unwrap().required;
+	let pointer = point(&mut moves, required, received, idle, async |packet| {
+		let sent = timeout(Duration::from_millis(10), conn.send_datagram_wait(packet)).await;
+		!matches!(sent, Ok(Err(_)))
+	});
 	let sync = async {
 		if flags & 2 != 0 {
 			#[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -811,6 +975,9 @@ async fn stream(
 	let quality = async {
 		loop {
 			sleep(Duration::from_secs(1)).await;
+			if paused.load(Ordering::Relaxed) {
+				continue;
+			}
 			let _ = timeout(
 				Duration::from_millis(1),
 				conn.send_datagram_wait(Bytes::from_static(&[QUALITY])),
@@ -821,7 +988,7 @@ async fn stream(
 	select! {
 		biased;
 		_ = conn.closed() => Ok(()),
-		() = silence(conn, sink), if cfg!(target_os = "android") => unreachable!(),
+		() = silence(conn, sink, paused), if cfg!(target_os = "android") => unreachable!(),
 		_ = stopped => Ok(()),
 		result = keys => result,
 		_ = pointer => Ok(()),
@@ -833,19 +1000,185 @@ async fn stream(
 			}
 			std::future::pending::<()>().await
 		} => unreachable!(),
-		result = play(receiver, feedback, flags, sink, output, packets) => result,
+		result = play(receiver, feedback, pauses, flags, sink, output, packets) => result,
 		() = quality => unreachable!(),
+		() = extras(conn, flags, taps, shapes, [width, height], sink) => unreachable!(),
+	}
+}
+
+/// Event 19 says what the desktop offers. An older one offers nothing, and lumen_send then refuses kinds 11 and 12.
+async fn extras(
+	conn: &Connection,
+	flags: u8,
+	taps: mpsc::UnboundedReceiver<(u8, u16)>,
+	shapes: watch::Receiver<part::Shape>,
+	monitor: [u16; 2],
+	sink: &Sink,
+) {
+	let features = match flags & features::ASK {
+		0 => Default::default(),
+		_ => features::ask(conn).await.unwrap_or_default(),
+	};
+	let offered = |kind| {
+		features
+			.get(&kind)
+			.and_then(|value| value.first().copied())
+			.unwrap_or(0)
+	};
+	let (apps, part) = (offered(features::APPS) & 7, offered(features::PART) & 1);
+	if apps | part != 0 {
+		sink.emit(19, u32::from(apps | part << 3), &[]);
+	}
+	let shape = (part != 0).then(|| shapes.clone());
+	let list = async {
+		if apps != 0 {
+			open_apps(conn, taps, shape, sink).await;
+		}
+	};
+	let look = async {
+		if part != 0 {
+			let _ = show_part(conn, shapes, monitor, sink).await;
+		}
+	};
+	tokio::join!(list, look);
+	std::future::pending().await
+}
+
+/// Kind 12 says which shape the app wants, event 21 which part of the monitor the pictures show from now on.
+async fn show_part(
+	conn: &Connection,
+	mut shapes: watch::Receiver<part::Shape>,
+	monitor: [u16; 2],
+	sink: &Sink,
+) -> io::Result<()> {
+	if shapes.wait_for(|shape| *shape != [0; 2]).await.is_err() {
+		return Ok(());
+	}
+	let (mut output, mut input) = conn.open_bi().await?;
+	output.write_all(&[part::STREAM]).await?;
+	let (newest, mut parts) = watch::channel([0; 4]);
+	let send = async {
+		loop {
+			let shape = *shapes.borrow_and_update();
+			part::write(&mut output, shape).await?;
+			if shapes.changed().await.is_err() {
+				return Ok(());
+			}
+		}
+	};
+	let receive = async {
+		loop {
+			let part: part::Part = part::read(&mut input).await?;
+			if !part::fits(part, monitor) {
+				return Err(ErrorKind::InvalidData.into());
+			}
+			newest.send_replace(part);
+			tokio::task::yield_now().await;
+		}
+	};
+	// An app moves its whole view for each. A desktop that sends them without end has to wait, and only the newest counts.
+	let tell = async {
+		while parts.changed().await.is_ok() {
+			let part = *parts.borrow_and_update();
+			let bytes: Vec<u8> = part.into_iter().flat_map(u16::to_be_bytes).collect();
+			sink.emit(21, 0, &bytes);
+			sleep(Duration::from_millis(100)).await;
+		}
+	};
+	select! {
+		result = send => result,
+		result = receive => result,
+		() = tell => Ok(()),
+	}
+}
+
+/// The app opens and closes the list with kind 11.
+async fn open_apps(
+	conn: &Connection,
+	mut requests: mpsc::UnboundedReceiver<(u8, u16)>,
+	shape: Option<watch::Receiver<part::Shape>>,
+	sink: &Sink,
+) {
+	while let Some((request, _)) = requests.recv().await {
+		if request == 5 && show_apps(conn, &mut requests, &shape, sink).await.is_err() {
+			sink.emit(20, 0, &[]);
+		}
+	}
+}
+
+async fn show_apps(
+	conn: &Connection,
+	requests: &mut mpsc::UnboundedReceiver<(u8, u16)>,
+	shape: &Option<watch::Receiver<part::Shape>>,
+	sink: &Sink,
+) -> io::Result<()> {
+	use apps::request::{BRING, HEIGHT, ICON, START, WIDTH};
+	let (mut output, mut input) = conn.open_bi().await?;
+	output.write_all(&[apps::STREAM]).await?;
+	// Results and icons pass only while a question waits for them, so a desktop can't flood the app with them.
+	let (results, icons) = (AtomicU32::new(0), AtomicU32::new(0));
+	let send = async {
+		while let Some((request @ 1.., id)) = requests.recv().await {
+			match request {
+				BRING | START => _ = results.fetch_add(1, Ordering::Relaxed),
+				ICON => _ = icons.fetch_add(1, Ordering::Relaxed),
+				_ => {},
+			}
+			let shape = shape.as_ref().map_or([0; 2], |shape| *shape.borrow());
+			if shape != [0; 2] && matches!(request, BRING | START) {
+				for (request, length) in [(WIDTH, shape[0]), (HEIGHT, shape[1])] {
+					output
+						.write_all(&[&[request][..], &length.to_be_bytes()].concat())
+						.await?;
+				}
+			}
+			if request < 5 {
+				output.write_all(&[&[request][..], &id.to_be_bytes()].concat()).await?;
+			}
+		}
+		Ok(())
+	};
+	let receive = async {
+		let mut order = Vec::new();
+		// An app builds a whole page from each list. A desktop that sends them without end has to wait.
+		let mut next = Instant::now();
+		loop {
+			let (kind, content) = apps::read(&mut input).await?;
+			if let Some(content) = apps::check(kind, content, &mut order) {
+				let open = match kind {
+					apps::message::RESULT => Some(&results),
+					apps::message::ICON => Some(&icons),
+					_ => None,
+				};
+				let wanted = if let Some(open) = open {
+					open.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+						.is_ok()
+				} else {
+					sleep(next.saturating_duration_since(Instant::now())).await;
+					next = Instant::now() + Duration::from_millis(100);
+					true
+				};
+				if wanted {
+					sink.emit(20, kind.into(), &content);
+				}
+			}
+			tokio::task::yield_now().await; // Let input run between buffered messages.
+		}
+	};
+	select! {
+		result = send => result,
+		result = receive => result,
 	}
 }
 
 /// Report event 17 when nothing arrives for half a second, and when packets return. A still picture
 /// can be silent too, so ask for an acknowledgement first. Hosts ignore the empty datagram.
-async fn silence(conn: &Connection, sink: &Sink) {
+async fn silence(conn: &Connection, sink: &Sink, paused: &std::sync::atomic::AtomicBool) {
 	let (mut seen, mut last, mut silent) = (0, Instant::now(), false);
 	loop {
 		sleep(Duration::from_millis(100)).await;
 		let received = conn.stats().udp_rx.datagrams;
-		if received != seen {
+		if received != seen || paused.load(Ordering::Relaxed) {
 			(seen, last) = (received, Instant::now());
 		} else if last.elapsed() >= Duration::from_millis(150) {
 			let _ = conn.send_datagram(Bytes::new());
@@ -860,6 +1193,7 @@ async fn silence(conn: &Connection, sink: &Sink) {
 async fn play(
 	mut receiver: Receiver,
 	mut feedback: mpsc::Receiver<(u32, bool)>,
+	pauses: &tokio::sync::Notify,
 	flags: u8,
 	sink: &Sink,
 	output: &Output,
@@ -870,11 +1204,24 @@ async fn play(
 	if !audio {
 		sink.emit(8, 1, &[]);
 	}
+	// The app queues these for its main thread, so a host must not be able to flood it.
+	let (mut quality, mut refused) = (Instant::now(), Instant::now());
+	let due = |last: &mut Instant| {
+		let due = last.elapsed() >= Duration::from_millis(400);
+		if due {
+			*last = Instant::now();
+		}
+		due
+	};
 	loop {
 		let frame = select! {
 			biased;
 			Some((id, success)) = feedback.recv() => {
 				receiver.decoded(id, success);
+				continue;
+			},
+			() = pauses.notified() => {
+				receiver.restart(); // The viewer's decoder doesn't outlive a pause.
 				continue;
 			},
 			frame = receiver.next() => frame?,
@@ -887,12 +1234,13 @@ async fn play(
 			},
 			Event::Audio { seq, data } if audio => output.admit(&packets, seq, &data),
 			Event::Audio { .. } => {},
-			Event::Quality { rtt_ms, loss_per_mille } => {
+			Event::Quality { rtt_ms, loss_per_mille } if due(&mut quality) => {
 				sink.emit(13, u32::from(rtt_ms) << 16 | u32::from(loss_per_mille), &[]);
 			},
-			Event::Refused => {
+			Event::Refused if due(&mut refused) => {
 				sink.emit(18, 0, &[]);
 			},
+			Event::Quality { .. } | Event::Refused => {},
 			Event::AudioUnavailable => {
 				if std::mem::take(&mut audio) {
 					sink.emit(8, 1, &[]);
@@ -952,11 +1300,16 @@ mod tests {
 	use pair::generate_identity;
 
 	#[test]
-	fn takeover_and_busy_are_distinct_on_desktop() {
-		for (code, expected) in [(1u32, BUSY), (4, 13)] {
+	fn desktop_close_reasons() {
+		for (code, message, expected) in [
+			(1u32, "", BUSY),
+			(2, "session ended", DISPLAY),
+			(2, "disconnected by host", HOST_DISCONNECTED),
+			(4, "", 13),
+		] {
 			let close = quinn::ApplicationClose {
 				error_code: code.into(),
-				reason: Bytes::new(),
+				reason: Bytes::from_static(message.as_bytes()),
 			};
 			assert_eq!(close_reason(&ConnectionError::ApplicationClosed(close)), expected);
 		}
@@ -1061,6 +1414,10 @@ mod tests {
 			ordered,
 			clipboard,
 			decoded,
+			apps: mpsc::unbounded_channel().0,
+			paused: false.into(),
+			pauses: Default::default(),
+			shape: watch::channel([0; 2]).0,
 		});
 		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
 		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
@@ -1105,6 +1462,178 @@ mod tests {
 		unsafe { lumen_stop(session) };
 	}
 
+	#[test]
+	fn copies_outlast_a_gap_and_stop_once_the_desktop_answers() {
+		let start = Instant::now();
+		let record = |seq: u32| [&seq.to_be_bytes()[..], &[3, 1, 0, 30, 0, 1, 0, 0]].concat();
+		// Play until nothing is due. The desktop is heard until the first time given and again from the second.
+		let play = |copies: &mut Copies, from: u64, silent: std::ops::Range<u64>| {
+			let mut sent = Vec::new();
+			while let Some(due) = copies.due {
+				let ms = (due - start).as_millis() as u64;
+				let received = if silent.contains(&ms) { silent.start } else { ms };
+				sent.extend(copies.next(received, due).map(|copy| (ms - from, copy)));
+			}
+			sent
+		};
+		let mut copies = Copies::new(start);
+		copies.add(record(7).into(), start);
+		let sent = play(&mut copies, 0, 0..0);
+		assert_eq!(
+			sent.iter().map(|c| c.0).collect::<Vec<_>>(),
+			[3, 28, 53, 78, 103, 128, 153, 178]
+		);
+		assert!(
+			sent.iter()
+				.all(|c| c.1[..5] == [media::COPY, 0, 0, 0, 0] && c.1[5..] == record(7))
+		);
+
+		// Nothing arrives from 1000 to 3000 ms. Copies continue, further apart, and go on for a while after that.
+		copies.add(record(9).into(), start + Duration::from_millis(1000));
+		let sent = play(&mut copies, 1000, 1000..3000);
+		let after: Vec<_> = sent.iter().filter(|c| c.0 >= 2000).collect();
+		assert!(sent.len() < 40 && after.len() == 8 && after[0].0 <= 2100 && after[7].0 < 2300);
+		assert!(
+			after
+				.iter()
+				.all(|c| c.1[1..5] == 7u32.to_be_bytes() && c.1[5..] == record(9))
+		);
+
+		// Keep one datagram's worth, always without a hole.
+		let now = start + Duration::from_secs(5);
+		(100..200).for_each(|seq| copies.add(record(seq).into(), now));
+		let copy = copies.next(0, now).unwrap();
+		assert_eq!((copy.len(), &copy[1..5]), (5 + 64 * 12, &135u32.to_be_bytes()[..]));
+		assert!(copy[5..].chunks(12).zip(136..200).all(|(r, seq)| r == record(seq)));
+	}
+
+	#[test]
+	fn a_key_after_a_rest_gets_a_quick_copy_and_constant_scrolling_sixty_a_second() {
+		// Typing, scrolling at 60 and at 120 a second: the longest wait for a first copy, in microseconds.
+		for (step, longest) in [(70_000, 3_000), (16_667, 3_000), (8_333, 17_000)] {
+			let start = Instant::now();
+			let at = |micros: u64| start + Duration::from_micros(micros);
+			let (mut copies, mut waiting, mut sent, mut wait) = (Copies::new(start), VecDeque::new(), 0u64, 0);
+			for n in 0..3_000_000 / step {
+				let now = n * step;
+				while let Some(due) = copies.due.filter(|&due| due <= at(now)) {
+					sent += u64::from(copies.next(sent, due).is_some());
+					let due = (due - start).as_micros() as u64;
+					wait = waiting.drain(..).map(|from| due - from).max().unwrap_or(0).max(wait);
+				}
+				copies.add(vec![0; 12].into(), at(now));
+				waiting.push_back(now);
+			}
+			assert!(sent <= 181 && wait <= longest, "{step}: {sent} copies, {wait} us");
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_resting_pointer_repeats_its_newest_position_and_never_an_older_one() {
+		use std::cell::{Cell, RefCell};
+		// Chance decides between two things due at the same moment. Meet both.
+		for _ in 0..30 {
+			let start = tokio::time::Instant::now();
+			let until = |ms| tokio::time::sleep_until(start + Duration::from_millis(ms));
+			let (hand, mut moves) = watch::channel(Bytes::new());
+			let (required, sent) = (AtomicU32::new(0), RefCell::new(Vec::new()));
+			let (busy, silent, count) = (Cell::new(false), Cell::new(false), Cell::new(1));
+			let at = |n: u8, required: u8| Bytes::from(vec![0x90, 0, 0, 0, n, 0, n, 0, n, 0, 0, 0, required]);
+			let received = || {
+				count.set(count.get() + u64::from(!silent.get()));
+				count.get()
+			};
+			let play = async {
+				hand.send_replace(at(1, 0));
+				until(150).await; // The last repeat of 1 is due as well.
+				hand.send_replace(at(2, 0));
+				until(1000).await;
+				hand.send_replace(at(3, 0));
+				until(1010).await;
+				required.store(4, Ordering::Relaxed); // A click brings its own position.
+				until(2000).await;
+				hand.send_replace(at(5, 4));
+				until(2010).await;
+				busy.set(true); // The first repeat has to wait.
+				until(2100).await;
+				busy.set(false);
+				until(3000).await;
+				silent.set(true); // The link is down for a second.
+				hand.send_replace(at(6, 4));
+				until(4000).await;
+				silent.set(false);
+				until(5000).await;
+			};
+			let send = async |packet| {
+				sent.borrow_mut().push((start.elapsed().as_millis(), packet));
+				true
+			};
+			select! {
+				() = point(&mut moves, &required, received, || !busy.get(), send) => unreachable!(),
+				() = play => {},
+			}
+			let sent = sent.borrow();
+			let times = |packet: Bytes| sent.iter().filter(|s| s.1 == packet).map(|s| s.0).collect::<Vec<_>>();
+			assert!(times(at(1, 0)).starts_with(&[0, 30]));
+			assert_eq!(times(at(2, 0)), [150, 180, 300]);
+			assert_eq!((times(at(3, 0)), times(at(5, 4))), (vec![1000], vec![2000, 2150, 2270]));
+			assert!(times(at(6, 4)).len() >= 10 && times(at(6, 4)).ends_with(&[3990, 4110]));
+			assert!(sent.is_sorted_by_key(|s| s.1[4]));
+		}
+	}
+
+	#[tokio::test]
+	async fn a_held_key_stays_held_while_copies_go_out_and_older_hosts_get_none() {
+		unsafe extern "C" fn event(_: *mut c_void, _: u32, _: u32, _: *const u8, _: usize) -> i32 {
+			0
+		}
+		let ip = "127.0.0.1".parse().unwrap();
+		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
+		for flags in [media::INPUT_LEASE, media::INPUT_LEASE | media::INPUT_COPIES] {
+			let (desktop, conn) = tokio::join!(
+				async { listener.request().await.unwrap().admit().await.unwrap() },
+				lumen_protocol::connect(ip, &viewer, listener.local_addr().unwrap(), &host.certificate)
+			);
+			media::display(&desktop, 1280, 720, flags).await.unwrap();
+			let (conn, commands, (packets, queued)) = (conn.unwrap(), OnceLock::new(), sync_channel(1));
+			let output = Output::new(queued);
+			let sink = Sink {
+				callback: event,
+				context: ptr::null_mut(),
+			};
+			let press = [0, 0, 0, 1, 3, 1, 0, 30, 0, 1, 0, 0];
+			let hold = async {
+				while commands.get().is_none() {
+					sleep(Duration::from_millis(1)).await;
+				}
+				let commands: &Controls = commands.get().unwrap();
+				commands.ordered.send(Bytes::copy_from_slice(&press)).await.unwrap();
+				let (start, mut sign, mut longest, mut copies) = (Instant::now(), Instant::now(), Duration::ZERO, 0);
+				while start.elapsed() < Duration::from_millis(600) {
+					let packet = desktop.read_datagram().await.unwrap();
+					if packet == media::HELD {
+						(longest, sign) = (longest.max(sign.elapsed()), Instant::now());
+					} else if packet[0] == media::COPY {
+						assert!(packet[1..5] == [0; 4] && packet[5..] == press);
+						copies += 1;
+					}
+				}
+				(longest.max(sign.elapsed()), copies)
+			};
+			let (longest, copies) = select! {
+				_ = stream(&conn, &commands, &sink, &output, packets) => panic!("the session ended"),
+				result = hold => result,
+			};
+			// The desktop lets go after 300 ms without a sign of life.
+			assert!(
+				!longest.is_zero() && longest < Duration::from_millis(250),
+				"{longest:?}"
+			);
+			assert_eq!(copies > 0, flags & media::INPUT_COPIES != 0);
+		}
+	}
+
 	#[tokio::test]
 	async fn a_still_picture_is_not_a_silent_link() {
 		unsafe extern "C" fn event(ctx: *mut c_void, kind: u32, seq: u32, _: *const u8, _: usize) -> i32 {
@@ -1132,9 +1661,126 @@ mod tests {
 			callback: event,
 			context: ptr::from_mut(&mut events).cast(),
 		};
-		let _ = timeout(Duration::from_millis(2600), silence(&conn.unwrap(), &sink)).await;
+		let _ = timeout(
+			Duration::from_millis(2600),
+			silence(&conn.unwrap(), &sink, &false.into()),
+		)
+		.await;
 		server.join().unwrap();
 		// Only the 0.9 s without answers counts.
 		assert_eq!(events, [(17, 1), (17, 0)]);
+	}
+
+	#[tokio::test]
+	async fn the_list_of_windows_lives_from_open_to_close_and_a_part_follows_its_shape() {
+		type Events = Mutex<Vec<(u32, u32, Vec<u8>)>>;
+		unsafe extern "C" fn event(ctx: *mut c_void, kind: u32, seq: u32, data: *const u8, len: usize) -> i32 {
+			let data = unsafe { slice::from_raw_parts(data, len) }.to_vec();
+			unsafe { &*ctx.cast::<Events>() }
+				.lock()
+				.unwrap()
+				.push((kind, seq, data));
+			0
+		}
+		let ip = "127.0.0.1".parse().unwrap();
+		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
+		let address = listener.local_addr().unwrap();
+		let list = apps::List::default().encode();
+		let desktop = async {
+			let session = listener.request().await.unwrap().admit().await.unwrap();
+			let (output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), features::QUESTION);
+			let offer = [features::APPS, 1, 7, features::PART, 1, 1];
+			features::answer(output, input, &offer).await.unwrap();
+			let (mut output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), apps::STREAM);
+			apps::write(&mut output, 99, b"from a newer desktop").await.unwrap();
+			apps::write(&mut output, apps::message::WINDOWS, &list).await.unwrap();
+			let mut request = [0; 3];
+			input.read_exact(&mut request).await.unwrap();
+			assert_eq!(request, [apps::request::BRING, 1, 2]);
+			let result = [apps::request::BRING, 1, 2, apps::DONE];
+			for _ in 0..3 {
+				apps::write(&mut output, apps::message::RESULT, &result).await.unwrap(); // Only one was asked for.
+				apps::write(&mut output, apps::message::ICON, &[0, 1]).await.unwrap(); // And none of these.
+			}
+			for _ in 0..4 {
+				apps::write(&mut output, apps::message::WINDOWS, &list).await.unwrap();
+			}
+			assert_eq!(input.read_to_end(8).await.unwrap(), b""); // Closed by the viewer.
+			drop(output);
+			let (output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), apps::STREAM);
+			drop((output, input)); // Ended by the desktop.
+			let (mut output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), part::STREAM);
+			assert_eq!(part::read(&mut input).await.unwrap(), [540, 890]);
+			part::write(&mut output, [2020, 550, 540, 890]).await.unwrap();
+			assert_eq!(part::read(&mut input).await.unwrap(), [890, 540]);
+			for x in 0..50 {
+				part::write(&mut output, [x, 0, 540, 890]).await.unwrap(); // The app hears of only a few of these.
+			}
+			part::write(&mut output, [1670, 900, 890, 540]).await.unwrap();
+			// The shape comes right before the window, on the same stream.
+			let (_output, mut input) = session.accept_bi().await.unwrap();
+			let mut requests = [0; 10];
+			input.read_exact(&mut requests).await.unwrap();
+			assert_eq!(requests, [apps::STREAM, 5, 3, 122, 6, 2, 28, 1, 0, 7]);
+			session.close(0u32.into(), b"");
+		};
+		let events = Events::default();
+		let sink = Sink {
+			callback: event,
+			context: ptr::from_ref(&events).cast_mut().cast(),
+		};
+		let app = async {
+			let conn = lumen_protocol::connect(ip, &viewer, address, &host.certificate)
+				.await
+				.unwrap();
+			let (requests, queue) = mpsc::unbounded_channel();
+			let (shape, shapes) = watch::channel([0; 2]);
+			let seen = async |count| {
+				while events.lock().unwrap().len() < count {
+					sleep(Duration::from_millis(2)).await;
+				}
+			};
+			let taps = async {
+				seen(1).await;
+				for request in [(1, 9), (5, 0), (1, 0x102)] {
+					requests.send(request).unwrap(); // The first one comes before the list is open.
+				}
+				seen(3).await;
+				let flood = Instant::now();
+				seen(7).await;
+				assert!(flood.elapsed() >= Duration::from_millis(300));
+				requests.send((0, 0)).unwrap();
+				requests.send((5, 0)).unwrap();
+				seen(8).await;
+				shape.send([540, 890]).unwrap();
+				seen(9).await;
+				shape.send([890, 540]).unwrap();
+				while events.lock().unwrap().last() != Some(&(21, 0, vec![6, 134, 3, 132, 3, 122, 2, 28])) {
+					sleep(Duration::from_millis(2)).await;
+				}
+				assert!(events.lock().unwrap().len() < 9 + 9);
+				requests.send((5, 0)).unwrap();
+				requests.send((1, 7)).unwrap();
+				conn.closed().await;
+			};
+			select! {
+				() = extras(&conn, features::ASK, queue, shapes, [2560, 1440], &sink) => unreachable!(),
+				() = taps => conn.close(0u32.into(), b""),
+			}
+		};
+		timeout(Duration::from_secs(5), async { tokio::join!(desktop, app) })
+			.await
+			.unwrap();
+		let result = vec![apps::request::BRING, 1, 2, apps::DONE];
+		let mut expected = vec![(19, 15, vec![]), (20, 1, list.clone()), (20, 4, result)];
+		expected.extend(vec![(20, 1, list); 4]);
+		expected.push((20, 0, vec![]));
+		expected.push((21, 0, vec![7, 228, 2, 38, 2, 28, 3, 122]));
+		assert_eq!(events.lock().unwrap()[..9], expected);
 	}
 }

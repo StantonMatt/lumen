@@ -5,15 +5,20 @@
 //! it never changes the graph's quantum; it gets the sink's buffers at that quantum.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
+use lumen_protocol::media::LATER;
 use pipewire as pw;
 use pw::spa;
 use spa::param::ParamType;
 use spa::param::audio::{AudioFormat, AudioInfoRaw};
-use spa::pod::{Object, Pod, Value, serialize::PodSerializer};
+use spa::pod::{Object, Pod};
 
+use super::outputs::{self, Outputs};
 use crate::native::try_send;
 use crate::session::manager::SessionShutdownReason;
 
@@ -22,35 +27,56 @@ const PACKET_MS: u32 = 10;
 const CHANNELS: usize = 2;
 const BITRATE: usize = 96_000;
 /// Each native packet also carries one sent at least two earlier, so a client that waits that much
-/// longer can repair up to two consecutive losses, including when Opus chooses CELT without in-band
-/// FEC. Packets kept for that: the largest distance, a power of two so sequence numbers wrap evenly.
+/// longer can repair up to two consecutive losses. Packets kept for that: the largest distance, a
+/// power of two so sequence numbers wrap evenly.
 const COPIES: usize = 4;
+/// Count at most this much lost sound, in samples per channel. After a longer gap clients start anew.
+const MAX_LOST: i64 = SAMPLE_RATE as i64 / 2;
 /// Native audio on the wire, 100 packets a second: the 3-byte header, two 120-byte CBR packets
 /// and 4 bytes of code-3 framing, plus 87 bytes of QUIC, UDP and IP overhead.
 pub(crate) const NATIVE_WIRE_BPS: usize = 100 * (3 + 2 * BITRATE / 800 + 4 + 87) * 8;
 
-/// Ends the audio stream.
+enum Command {
+	Active(bool),
+	Later(u16),
+	Stop,
+}
+
+/// Switches the audio stream on and off, or ends it.
 #[derive(Clone)]
-pub(crate) struct AudioStreamHandle(pw::channel::Sender<()>);
+pub(crate) struct AudioStreamHandle(pw::channel::Sender<Command>);
 
 impl AudioStreamHandle {
 	pub fn stop(&self) {
-		let _ = self.0.send(());
+		let _ = self.0.send(Command::Stop);
+	}
+
+	pub fn pause(&self, paused: bool) {
+		let _ = self.0.send(Command::Active(!paused));
+	}
+
+	/// Let video players here show their pictures this many ms later.
+	pub fn later(&self, ms: u16) {
+		let _ = self.0.send(Command::Later(ms));
 	}
 }
 
 /// Send 10 ms of stereo Opus per QUIC datagram until stopped. A failure ends only the audio.
+/// `picture` closes with the first captured picture, or at once if that takes a while.
 pub(crate) fn start(
 	connection: quinn::Connection,
 	stop: ShutdownManager<SessionShutdownReason>,
+	picture: mpsc::Receiver<()>,
 ) -> Result<AudioStreamHandle, ()> {
 	let on_failure = connection.clone();
 	let on_thread_failure = connection.clone();
 	spawn(stop, move |commands| {
+		let viewer = connection.clone();
 		let mut native = Native::new(connection);
 		Encoder::new()
 			.and_then(|encoder| {
-				capture(commands, encoder, move |encoder, data| {
+				capture(commands, viewer, encoder, picture, move |encoder, time, data| {
+					native.skip(encoder.lost(time, data));
 					let distance = encoder.copy_distance(data);
 					encoder.encode(data, |opus| native.send(opus, distance))
 				})
@@ -71,6 +97,7 @@ struct Native {
 	sent: [Vec<u8>; COPIES],
 	packets: u64,
 	blocked: u64,
+	lost: usize,
 }
 
 impl Native {
@@ -81,6 +108,7 @@ impl Native {
 			sent: Default::default(),
 			packets: 0,
 			blocked: 0,
+			lost: 0,
 		}
 	}
 
@@ -101,21 +129,32 @@ impl Native {
 		self.blocked += u64::from(!sent);
 		Ok(())
 	}
+
+	/// Number on past packets whose sound was never captured. Clients then fill the gap, instead of
+	/// playing everything after it that much later.
+	fn skip(&mut self, packets: usize) {
+		for _ in 0..packets {
+			self.sent[usize::from(self.sequence) % COPIES].clear();
+			self.sequence = self.sequence.wrapping_add(1);
+		}
+		self.lost += packets;
+	}
 }
 
 impl Drop for Native {
 	fn drop(&mut self) {
 		tracing::info!(
-			"Native audio summary: packets={} blocked={}",
+			"Native audio summary: packets={} blocked={} lost={}",
 			self.packets,
-			self.blocked
+			self.blocked,
+			self.lost
 		);
 	}
 }
 
 fn spawn(
 	stop: ShutdownManager<SessionShutdownReason>,
-	worker: impl FnOnce(pw::channel::Receiver<()>) -> Result<(), String> + Send + 'static,
+	worker: impl FnOnce(pw::channel::Receiver<Command>) -> Result<(), String> + Send + 'static,
 ) -> Result<AudioStreamHandle, ()> {
 	let (commands_tx, commands_rx) = pw::channel::channel();
 	let delay = stop
@@ -140,25 +179,55 @@ struct Encoder {
 	samples: Vec<f32>,
 	/// Frames per buffer PipeWire delivered last, for logging changes.
 	quantum: usize,
+	/// When the last buffer's cycle began, in nanoseconds.
+	began: Option<i64>,
+	/// Lost samples not numbered yet, less than half a packet either way.
+	owed: i64,
 }
 
 impl Encoder {
 	fn new() -> Result<Self, String> {
-		let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::Audio)
+		// 2.5 ms of look-ahead instead of 6.5. In-band FEC would need the other modes, and at this rate
+		// it puts speech and films into Opus's speech codec, which is noisier and can play a film up to
+		// 3 dB too quietly. The copies repair losses.
+		let mut encoder = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::LowDelay)
 			.map_err(|e| format!("Failed to create the Opus encoder: {e}"))?;
 		// Constant 120-byte packets for predictable datagram sizing.
 		encoder.set_vbr(false).map_err(|e| e.to_string())?;
 		encoder
 			.set_bitrate(opus::Bitrate::Bits(BITRATE as i32))
 			.map_err(|e| e.to_string())?;
-		encoder.set_inband_fec(true).map_err(|e| e.to_string())?;
-		encoder.set_packet_loss_perc(3).map_err(|e| e.to_string())?;
+		// Most packets give volumes as changes to the packet before, so after a gap the sound comes back
+		// too quiet. The more loss Opus expects, the more packets stand on their own.
+		encoder.set_packet_loss_perc(20).map_err(|e| e.to_string())?;
 		Ok(Self {
 			encoder,
 			frame: (SAMPLE_RATE / 1000 * PACKET_MS) as usize * CHANNELS,
 			samples: Vec::new(),
 			quantum: 0,
+			began: None,
+			owed: 0,
 		})
+	}
+
+	/// How many packets are missing before `data`. It holds the sound since the last cycle began, up to
+	/// `time`, when this one did. PipeWire skips the cycles that this thread is too late for, starts no new
+	/// ones while the output stalls or changes, and drops the rest of a long buffer when cycles get shorter.
+	fn lost(&mut self, time: i64, data: &[u8]) -> usize {
+		let frames = (data.len() / 4 / CHANNELS) as i64;
+		let length = frames * 1_000_000_000 / i64::from(SAMPLE_RATE);
+		let gap = time - self.began.replace(time).unwrap_or(time - length) - length;
+		let lost = gap.clamp(0, 1_000_000_000) * i64::from(SAMPLE_RATE) / 1_000_000_000;
+		if lost < frames / 2 || lost > MAX_LOST {
+			return 0;
+		}
+		// Sound from before the gap can't share a packet with what follows it.
+		self.owed += (self.samples.len() / CHANNELS) as i64 + lost;
+		self.samples.clear();
+		let packet = (self.frame / CHANNELS) as i64;
+		let packets = (self.owed + packet / 2) / packet;
+		self.owed -= packets * packet;
+		packets as usize
 	}
 
 	/// Quinn may pack every packet from one capture buffer into one UDP datagram, so copy from an
@@ -199,18 +268,27 @@ impl Encoder {
 	}
 }
 
+/// Whether any sound card is open for playback. Bluetooth is not listed there and counts as asleep.
+fn card_open() -> bool {
+	let inside = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+	inside("/proc/asound".into())
+		.flat_map(inside)
+		.filter(|pcm| pcm.to_string_lossy().ends_with('p'))
+		.flat_map(inside)
+		.any(|sub| std::fs::read_to_string(sub.join("status")).is_ok_and(|s| !s.starts_with("closed")))
+}
+
 fn capture(
-	commands: pw::channel::Receiver<()>,
+	commands: pw::channel::Receiver<Command>,
+	viewer: quinn::Connection,
 	encoder: Encoder,
-	mut process: impl FnMut(&mut Encoder, &[u8]) -> Result<(), String> + 'static,
+	picture: mpsc::Receiver<()>,
+	mut process: impl FnMut(&mut Encoder, i64, &[u8]) -> Result<(), String> + 'static,
 ) -> Result<(), String> {
-	pw::init();
 	let error = |e: pw::Error| format!("PipeWire: {e}");
-	let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
-	let pw_context = pw::context::ContextRc::new(&main_loop, None).map_err(error)?;
-	let core = pw_context.connect_rc(None).map_err(error)?;
-	let stream = pw::stream::StreamBox::new(
-		&core,
+	let (main_loop, core) = outputs::connect().map_err(error)?;
+	let stream = pw::stream::StreamRc::new(
+		core.clone(),
 		"lumen",
 		pw::properties::properties! {
 			*pw::keys::MEDIA_TYPE => "Audio",
@@ -244,12 +322,14 @@ fn capture(
 			let Some(mut buffer) = stream.dequeue_buffer() else {
 				return;
 			};
+			// PipeWire 1.2 and later hand over each cycle's buffer within that cycle, so this is its time.
+			let time = stream.time().map_or(0, |time| time.now());
 			let Some(data) = buffer.datas_mut().first_mut() else {
 				return;
 			};
 			let (offset, size) = (data.chunk().offset() as usize, data.chunk().size() as usize);
 			if let Some(bytes) = data.data().and_then(|bytes| bytes.get(offset..offset + size))
-				&& let Err(e) = process(encoder, bytes)
+				&& let Err(e) = process(encoder, time, bytes)
 			{
 				fail(e);
 			}
@@ -264,17 +344,16 @@ fn capture(
 	let mut position = [0; spa::sys::SPA_AUDIO_MAX_CHANNELS as usize];
 	position[..2].copy_from_slice(&[spa::sys::SPA_AUDIO_CHANNEL_FL, spa::sys::SPA_AUDIO_CHANNEL_FR]);
 	info.set_position(position);
-	let format = PodSerializer::serialize(
-		std::io::Cursor::new(Vec::new()),
-		&Value::Object(Object {
-			type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-			id: ParamType::EnumFormat.as_raw(),
-			properties: info.into(),
-		}),
-	)
-	.expect("serializing to memory does not fail")
-	.0
-	.into_inner();
+	let format = outputs::pod(Object {
+		type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+		id: ParamType::EnumFormat.as_raw(),
+		properties: info.into(),
+	});
+	// PipeWire opens a sleeping sound card on its main thread. That takes about 150 ms, and the first
+	// picture would wait behind it. Nothing is playing then, so let the picture go first, if one comes soon.
+	if !card_open() {
+		let _ = picture.recv_timeout(Duration::from_millis(250));
+	}
 	stream
 		.connect(
 			spa::utils::Direction::Input,
@@ -284,12 +363,29 @@ fn capture(
 		)
 		.map_err(error)?;
 
-	let _commands = commands.attach(main_loop.loop_(), {
-		let main_loop = main_loop.clone();
-		move |()| main_loop.quit()
+	let recorder = stream.clone();
+	let (outputs, _listener) = Outputs::watch(&core, move || recorder.node_id()).map_err(error)?;
+	let commands = commands.attach(main_loop.loop_(), {
+		let (main_loop, stream, outputs) = (main_loop.clone(), stream.clone(), outputs.clone());
+		let hears = Cell::new(true);
+		move |command| match command {
+			Command::Active(active) => {
+				hears.set(active);
+				let _ = stream.set_active(active);
+				outputs.tell(0); // Until the next report.
+			},
+			Command::Later(ms) => {
+				let told = outputs.tell(if hears.get() { ms } else { 0 });
+				let _ = try_send(&viewer, [&[LATER][..], &told.to_be_bytes()].concat());
+			},
+			Command::Stop => main_loop.quit(),
+		}
 	});
 	main_loop.run();
+	drop(commands); // A last report must not undo this.
+	outputs.tell(0);
 	let _ = stream.disconnect();
+	outputs::settle(&main_loop, &core);
 	failure.take().map_or(Ok(()), Err)
 }
 
@@ -397,8 +493,115 @@ mod tests {
 			buffers.push((sent.len() - start, sender.stats().udp_tx.datagrams - datagrams));
 		}
 		assert!(buffers.contains(&(3, 1)), "{buffers:?}");
+		// Two packets of sound were never captured: later ones number past them, and none copies them.
+		let gap = sent.len();
+		native.skip(2);
+		for _ in 0..2 {
+			encoder
+				.encode(&pcm[..8192], |opus| {
+					sent.push(opus.to_vec());
+					native.send(opus, 3)
+				})
+				.unwrap();
+		}
+		for n in gap..sent.len() {
+			let packet = receive().await.unwrap().unwrap();
+			assert_eq!(&packet[1..3], &u16::MAX.wrapping_add(n as u16 + 2).to_be_bytes());
+			let copy = [Some(gap - 1), None, None].get(n - gap).copied().unwrap_or(Some(n - 3));
+			assert_eq!(
+				lumen_protocol::audio::copy(&packet[3..]),
+				copy.map(|n| (3, &sent[n][..]))
+			);
+		}
 		// Without audio, a picture keeps no reserve.
 		let video = std::pin::pin!(picture.send(&sender, 970));
 		assert!(video.poll(&mut Context::from_waker(Waker::noop())).is_ready());
+	}
+
+	#[test]
+	fn sound_is_back_at_its_level_soon_after_a_gap() {
+		use std::f32::consts::{PI, TAU};
+		// Three syllables a second.
+		let sound = (0..72_000).flat_map(|i| {
+			let t = i as f32 / 48_000.0;
+			let voice: f32 = (1..9).map(|k| (TAU * 150.0 * k as f32 * t).sin() / k as f32).sum();
+			[voice * (0.05 + 0.95 * (PI * 3.0 * t).sin().powi(2)) * 0.1; CHANNELS]
+		});
+		let sound: Vec<u8> = sound.flat_map(f32::to_le_bytes).collect();
+		let mut packets = Vec::new();
+		let collect = |opus: &[u8]| {
+			packets.push(opus.to_vec());
+			Ok(())
+		};
+		Encoder::new().unwrap().encode(&sound, collect).unwrap();
+		// The power of the third packet after 250 ms of loss, and without the loss.
+		let [after, whole] = [25, 0].map(|lost| {
+			let mut decoder = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+			let mut pcm = [0.0; 960];
+			for (n, packet) in packets[..128].iter().enumerate() {
+				let lost = (100..100 + lost).contains(&n);
+				let packet = if lost { &[] } else { &packet[..] };
+				decoder.decode_float(packet, &mut pcm, false).unwrap();
+			}
+			pcm.iter().map(|x| x * x).sum::<f32>()
+		});
+		assert!(after > 0.6 * whole, "{after} of {whole}");
+	}
+
+	#[test]
+	fn lost_capture_cycles_count_in_the_numbering() {
+		const SECOND: i64 = 1_000_000_000;
+		let mut encoder = Encoder::new().unwrap();
+		// A buffer is as long as the cycle before it, plus this many milliseconds that it doesn't hold.
+		let (mut time, mut elapsed, mut numbered) = (5 * SECOND, 0, 0);
+		let mut buffer = |late: f64, frames: i64, counted: bool| {
+			time += frames * SECOND / 48_000 + (late * 1e6) as i64;
+			elapsed += frames + if counted { (late * 48.0) as i64 } else { 0 };
+			let data = vec![0; frames as usize * CHANNELS * 4];
+			let lost = encoder.lost(time, &data);
+			numbered += lost as i64;
+			let count = |_: &[u8]| {
+				numbered += 1;
+				Ok(())
+			};
+			encoder.encode(&data, count).unwrap();
+			// The numbers follow the clock to within half a packet, besides what waits for a full one.
+			let waiting = encoder.samples.len() as i64 / 2;
+			assert!(
+				(elapsed - 480 * numbered - waiting).abs() <= 256,
+				"{elapsed} {numbered} {waiting}"
+			);
+			lost
+		};
+		// In time, early or late by a little, and blocks that grow.
+		for (late, frames) in [
+			(0.0, 1024),
+			(3.0, 1024),
+			(-3.0, 1024),
+			(0.0, 256),
+			(0.0, 512),
+			(0.0, 2048),
+		] {
+			assert_eq!(buffer(late, frames, false), 0, "{late} {frames}");
+		}
+		// The rest of a long block before shorter ones, one, two and nineteen lost blocks, small ones,
+		// and an output that takes 300 ms to change.
+		for (late, frames) in [
+			(21.34, 1024),
+			(21.34, 1024),
+			(42.67, 1024),
+			(405.4, 1024),
+			(5.34, 256),
+			(16.0, 256),
+			(300.0, 1024),
+		] {
+			buffer(late, frames, true);
+			assert_eq!(buffer(0.0, frames, false), 0);
+		}
+		// A clock that jumps, a time that can't be read, or a longer silence never move the numbers.
+		for late in [600.0, 3_600_000.0, -40.0, -3_600_000.0] {
+			assert_eq!(buffer(late, 1024, false), 0, "{late}");
+			assert_eq!(buffer(0.0, 1024, false), 0);
+		}
 	}
 }

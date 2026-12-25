@@ -10,15 +10,18 @@ ash = { package = "pixelforge-ash", version = "0.38.1" }
 async-shutdown = "0.2.2"
 dirs = "6.0.0"
 futures-util = "0.3"
+ksni = "0.3.9"
+libc = "0.2"
 lumen-protocol = { path = "protocol", features = ["wayland"] }
 opus = "0.3.1"
 pipewire = { version = "0.10.1", features = ["v0_3_33"] }
 # Pinned: newer releases have regressed on NVIDIA before.
 pixelforge = { version = "=0.15.0", features = ["dmabuf"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+resvg = { version = "0.47", default-features = false }
 serde = { version = "1.0.228", features = ["derive"] }
 socket2 = "0.6.4"
-tokio = { version = "1.52.3", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1.52.3", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 toml = "1.1.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

@@ -6,7 +6,8 @@ hardware comparison on a trusted machine for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-See [the current card](#every-redraw-in-sessions-with-input),
+See [the current card](#connecting-windows-and-real-time-priority),
+[the card for every redraw](#every-redraw-in-sessions-with-input),
 [the pairing notifications card](#pairing-notifications-and-rate-counters),
 [the device grants comparison](#device-grants-and-android-core) and
 [the earlier refinement results](#refinement-arming-and-input-priority).
@@ -311,7 +312,7 @@ software fallback on any sampled frame and record one hash per binary.
 - **Audio** uses two minutes of synthetic stereo with a 1024-frame capture
   quantum and 512-frame output blocks at 48 kHz. Real Opus packets follow
   the profile's forward delay, release slots and losses. The example uses
-  the client's playout, a copy three packets later and Opus FEC or concealment.
+  the client's playout, a copy three packets later and Opus's concealment.
   The copy goes in a later capture buffer because the transport can send all
   three packets from one callback together. The traces inject losses per
   audio packet and simulate the output clock without speakers or competing
@@ -362,9 +363,76 @@ to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
 
+## Connecting, windows and real-time priority
+
+The [December 25 card](media.json) compares source `b1a5d742` with
+`7c2d49e0`, the candidate of the card before. All required checks passed
+without exceptions. Audio remains the only qualification, and the synthetic
+audio results match the base.
+
+The 18 workloads took 71 pairs, at least two each. Slow scrolling and motion
+at 3% loss had at least eight, fixed before the first run. No run was
+repeated and none dropped a picture from its queue. The table shows medians
+from base to candidate, including scheduled outages.
+
+| Workload | Pairs | Pictures/s | Frozen (%) | p50 latency (ms) | p95 latency (ms) | VMAF |
+|---|---:|---:|---:|---:|---:|---:|
+| LAN motion | 2 | 59.82 → 59.92 | 0 → 0 | 28.69 → 25.22 | 36.27 → 34.92 | 63.75 → 63.68 |
+| WAN25 motion | 2 | 59.90 → 59.89 | 0 → 0 | 45.50 → 46.12 | 51.87 → 52.57 | 63.80 → 63.80 |
+| 0.2% loss, motion | 7 | 58.57 → 58.72 | 1.83 → 1.32 | 39.37 → 39.29 | 66.55 → 67.24 | 51.64 → 51.61 |
+| 1.2% loss, motion | 9 | 58.00 → 57.68 | 2.02 → 2.30 | 35.62 → 38.28 | 64.14 → 64.36 | 50.48 → 50.21 |
+| 3% loss, motion | 9 | 57.10 → 57.02 | 2.59 → 2.60 | 36.10 → 38.72 | 64.17 → 66.27 | 50.02 → 50.62 |
+| Steady scrolling | 2 | 59.98 → 59.99 | 0 → 0 | 30.00 → 29.64 | 34.64 → 32.68 | 95.46 → 95.46 |
+| Starlink scrolling | 2 | 59.49 → 59.48 | 0.93 → 0.95 | 33.33 → 30.43 | 38.42 → 37.14 | 95.46 → 95.46 |
+| Slow scrolling | 8 | 59.52 → 59.50 | 0.94 → 0.95 | 31.40 → 33.16 | 40.67 → 40.24 | 89.31 → 89.15 |
+
+Most of this release is about connecting, windows and the phone. It also
+changes the stream: more data for short window animations, sharpening beside
+small repaints, repair data and thread priority. None of that aims at these
+workloads, so here the card looks for damage. All rows pass, but on lossy
+links several lean the wrong way:
+
+- **Motion at 3% loss** came later in eight of nine pairs, by 1.7 ms at p50
+  and 2.2 ms at p95. The rule counts 2 and 3 ms. It was frozen for longer in
+  six of nine pairs, by 0.49 points. The rule counts 0.69.
+- **Motion at 1.2% loss** was frozen for longer in seven of nine pairs, by
+  0.32 points. The rule counts 0.55. In six of nine it was less sharp, by 0.93
+  VMAF, and showed 0.5 fewer pictures a second. The rule counts 1.19 and 0.76.
+- **Motion at 0.2% loss** had a later p95 in six of seven pairs, by 1.4 ms. The
+  rule counts 2.
+- **p99 jitter in motion** rose by 3.3 ms at 1.2% loss in six of nine pairs and
+  by 4.3 ms at 3% in five of nine. The rule counts 5 and 6.2.
+- **The worst text page** was less sharp at 1.2% loss in four of six pairs, by
+  1.72 VMAF. That is just over the 1.66 the rule counts, but the six pairs
+  together pass. At 0.2% loss it was five of six pairs and 1.5 VMAF, where the
+  rule counts 2.6.
+
+All of these are medians of the paired differences. On the LAN, text settled
+later in all three pairs, by 32, 8 and 0 ms. The rule counts 10.
+
+**Slow scrolling** is as sharp as in the base, with a median difference of
++0.18 VMAF over eight pairs. It has not returned to the 90.89 it had before
+the December 24 card.
+
+Latencies scattered more than on that card, on both sides. The base has the
+same sources as that card's candidate, built again, yet its median p50 was 1
+to 8 ms later. The cause is unknown. Compare latencies only within this
+card. 28% of the differences within each side exceed the noise table's 80th
+percentile. Unchanged code gives 20% on a normal night.
+
+The card can't see most of this release. It never measures connecting, picks
+or resizes a window, pauses, plays a film or loads the machine, and nobody
+types or moves the pointer. Those parts were checked in separate sessions.
+
+Text and FEC remain unqualified. Frozen time misses its open target in all
+runs at 0.2% loss on both sides, at 1.2% loss in seven of nine runs of the
+base and all nine of the candidate, and at 3% in none of the base and two of
+nine of the candidate. At 0.2% loss, the candidate missed the 500 ms text
+deadline on one page in one of six runs, the base on none.
+
 ## Every redraw, in sessions with input
 
-The [December 24 card](media.json) compares source `7c2d49e0` with
+The December 24 card compared source `7c2d49e0` with
 `c8b9394e`. It is the first card measured with input on, as in real
 sessions, and the first with motion timed at the Linux decoder. Don't
 compare its motion latencies with earlier cards, which a Mac timed about
@@ -407,7 +475,7 @@ WAN25 static and text settled with one pair each while other work ran on
 the machine. The card keeps these pairs. They pass, with the worst text page
 0.25 VMAF lower. The collector can't add pairs to a card that has begun, so
 both rows were measured again right after it. Those runs are not in
-`media.json`. A rule fixed beforehand judged two new pairs each, one in each
+the card. A rule fixed beforehand judged two new pairs each, one in each
 order, without the first ones. Both rows passed, within 0.01 VMAF and 1.7 ms
 of the base.
 

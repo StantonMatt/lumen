@@ -1,0 +1,46 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// A 64-bit hash of every 32-pixel tile: two sums over each pixel's colour, its place and the stream's key.
+// glslc -O --target-env=vulkan1.2 tiles.comp -o tiles.spv
+layout(local_size_x = 8, local_size_y = 8) in; // One workgroup per tile, 4x4 pixels each.
+layout(binding = 0) uniform texture2D screen;
+layout(binding = 1, std430) writeonly buffer Hashes { uvec2 hashes[]; };
+layout(push_constant) uniform Stream { uvec2 key; };
+shared uint a, b;
+
+uint mix32(uint h) {
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	return h ^ (h >> 16);
+}
+
+void main() {
+	uvec2 corner = gl_WorkGroupID.xy * 32 + gl_LocalInvocationID.xy * 4;
+	uvec2 size = uvec2(textureSize(screen, 0));
+	uint x = 0, y = 0;
+	for (uint j = 0; j < 4; j++) {
+		for (uint i = 0; i < 4; i++) {
+			uvec2 at = corner + uvec2(i, j);
+			if (any(greaterThanEqual(at, size))) {
+				continue;
+			}
+			uvec4 c = uvec4(texelFetch(screen, ivec2(at), 0) * 255.0 + 0.5);
+			uint colour = c.b | c.g << 8 | c.r << 16, place = (at.y & 31) * 32 + (at.x & 31);
+			x += mix32((colour ^ key.x) + place * 0x9e3779b1u);
+			y += mix32((colour ^ key.y) + place * 0x7feb352du);
+		}
+	}
+	if (gl_LocalInvocationIndex == 0) {
+		a = 0;
+		b = 0;
+	}
+	barrier();
+	atomicAdd(a, x);
+	atomicAdd(b, y);
+	barrier();
+	if (gl_LocalInvocationIndex == 0) {
+		hashes[gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x] = uvec2(a, b);
+	}
+}

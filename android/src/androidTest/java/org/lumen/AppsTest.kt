@@ -1,0 +1,118 @@
+package org.lumen
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
+import android.view.inspector.WindowInspector
+import android.widget.ListView
+import android.widget.TextView
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+
+/** The real list, with a stand-in for the desktop. */
+class AppsTest {
+    private val runner = InstrumentationRegistry.getInstrumentation()
+    private val sent = mutableListOf<Pair<Int, Int>>()
+    private lateinit var activity: Main
+    private lateinit var apps: Apps
+
+    /** Windows by id, all of program 1, on the right of two monitors. The first [here] ones are on the one in view. */
+    private fun windows(ids: List<Int>, here: Int = 0) = ByteArrayOutputStream().also { DataOutputStream(it).run {
+        fun text(s: String) { writeByte(s.length); writeBytes(s) }
+        write(byteArrayOf(0, 2, 0)); writeShort(1); writeShort(1); text("Files")
+        ids.forEachIndexed { i, id -> writeShort(id); writeShort(1); writeByte(if (i < here) 0 else 1); writeByte(0); text("Window $id") }
+    } }.toByteArray()
+    private val programs = byteArrayOf(0, 9, 1, 'X'.code.toByte())
+
+    private fun views(v: View): List<View> = listOf(v) + if (v is ViewGroup) (0 until v.childCount).flatMap { views(v.getChildAt(it)) } else emptyList()
+    private val shown get() = WindowInspector.getGlobalWindowViews().flatMap(::views).filter { it.isShown }
+    private val list get() = shown.filterIsInstance<ListView>().single()
+    private val texts get() = shown.filterIsInstance<TextView>()
+    /** Where each window's title is on screen. */
+    private val places get() = texts.filter { it.text.startsWith("Window") }.associate { it.text to IntArray(2).also(it::getLocationOnScreen)[1] }
+    private fun click(text: String) { var v: View = texts.first { it.text == text }; while (!v.hasOnClickListeners()) v = v.parent as View; v.performClick() }
+
+    private fun <T> main(block: () -> T): T { var out: T? = null; runner.runOnMainSync { out = block() }; runner.waitForIdleSync(); @Suppress("UNCHECKED_CAST") return out as T }
+    private fun receive(kind: Int, bytes: ByteArray) = main { apps.receive(kind, bytes) }
+
+    @Before fun open() {
+        runner.uiAutomation // Accessibility is on, as with a screen reader.
+        activity = runner.startActivitySync(Intent(runner.targetContext, Main::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as Main
+        apps = Apps(activity, 7, View(activity), { a, b -> sent += a to b }) { _, _, _ -> }
+        main { apps.open() }
+        receive(1, windows((1..40).toList()))
+        while (!main { list.hasWindowFocus() }) Thread.sleep(20) // Else a key goes to the window behind.
+    }
+    @After fun close() { if (::apps.isInitialized) main { apps.close() }; if (::activity.isInitialized) activity.finish() }
+
+    @Test fun rowsStayWhereTheyAreWhateverHappensAroundThem() {
+        main { list.scrollListBy(1500) }
+        val before = main { places }
+        assertFalse("Window 1" in before)
+        for (ids in listOf(listOf(50) + (1..40), (2..40).toList(), listOf(51, 52) + (3..40), (1..41).toList(), (1..40) - listOf(before.keys.elementAt(3).split(' ')[1].toInt()))) {
+            receive(1, windows(ids))
+            assertEquals("$ids", before, main { places })
+        }
+    }
+    @Test fun rowsStayWhenASectionComesAboveTheFirst() {
+        val before = main { places }
+        receive(1, windows(listOf(50) + (1..40), here = 1))
+        assertEquals(before, main { places })
+    }
+    @Test fun aKeyboardCanPickAWindow() {
+        repeat(3) { runner.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN) }
+        val title = main { views(list.focusedChild).filterIsInstance<TextView>().first { it.text.startsWith("Window") }.text }
+        receive(1, windows((1..40).toList())) // The desktop sends the list again whenever a title changes.
+        runner.sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
+        assertEquals("Window ${sent.last().second}", title)
+        assertEquals(1, sent.last().first)
+    }
+    @Test fun aChangeWaitsForTheNextScrollNotForTheEndOfThisOne() {
+        val gone = main { places }.keys.elementAt(6)
+        main { list.smoothScrollBy(200, 500) }
+        receive(1, windows((1..40) - listOf(gone.split(' ')[1].toInt())))
+        Thread.sleep(900)
+        assertTrue(gone in main { places })
+        main { list.smoothScrollBy(100, 100) }
+        Thread.sleep(400)
+        assertFalse(gone in main { places })
+    }
+    @Test fun escapeClosesTheListOnTheDesktopToo() {
+        runner.sendKeyDownUpSync(KeyEvent.KEYCODE_ESCAPE)
+        assertEquals(0 to 0, main { sent.last() }) // A dialog posts its cancellation.
+        receive(1, windows(listOf(1)))
+        assertTrue(main { places }.isEmpty())
+    }
+    @Test fun screenReadersCanUseEveryWindow() {
+        assertTrue(activity.getSystemService(AccessibilityManager::class.java)!!.isEnabled)
+        val rows = main { (0 until list.childCount).map { list.getChildAt(it) }.filter { it.isClickable }.map { it.createAccessibilityNodeInfo() } }
+        assertTrue(rows.size > 5 && rows.all { it.isEnabled && it.isClickable })
+    }
+    @Test fun onlyIconsThatWereAskedForAreKept() {
+        val png = ByteArrayOutputStream().also { Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+        for (id in 1..100) receive(3, byteArrayOf(0, id.toByte()) + png)
+        val icons = Apps::class.java.getDeclaredField("icons").apply { isAccessible = true }.get(apps) as Map<*, *>
+        assertEquals(setOf(1), icons.filterValues { it != null }.keys)
+    }
+    @Test fun aTapWithoutAnAnswerBlocksNothingAndProgramsComeOnce() {
+        main { click("Start an app"); click("Start an app") }
+        assertEquals(1, sent.count { it.first == 4 })
+        receive(2, programs)
+        main { click("X") }
+        assertEquals(2 to 9, sent.last())
+        main { shown.first { it.contentDescription == "Back" }.performClick() }
+        receive(2, programs)
+        main { click("Start an app"); shown.first { it.contentDescription == "Search" }.performClick() }
+        receive(2, programs)
+        main { click("Window 1") }
+        assertEquals(1 to 1, sent.last())
+    }
+}

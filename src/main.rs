@@ -1,6 +1,7 @@
 // Internal host startup helpers report errors as `Result<_, ()>` after logging them.
 #![allow(clippy::result_unit_err)]
 
+mod apps;
 mod capture;
 mod config;
 mod enrollment;
@@ -9,9 +10,12 @@ mod gpu;
 mod input;
 mod native;
 mod notice;
+mod priority;
 mod session;
 mod state;
+mod tray;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,6 +29,7 @@ use crate::session::manager::Desktop;
 
 const USAGE: &str = "Usage: lumen [--config <path>]   run the host (default config: ~/.config/lumen/config.toml)
        lumen pair                 approve a waiting device from a terminal
+       lumen paired               list the paired devices
        lumen unpair [NODE|--all]  revoke one device (only if unique without NODE), or all";
 
 /// Reasons for initiating a global shutdown.
@@ -41,6 +46,13 @@ fn main() -> ExitCode {
 		["unpair"] => return enrollment::command(Some("")),
 		["unpair", id] if !id.is_empty() => return enrollment::command(Some(id)),
 		["pair", "--approve"] => return enrollment::approve(),
+		["paired"] => return enrollment::paired(),
+		["restore-sound"] => return u8::from(session::stream::outputs::restore().is_err()).into(),
+		["icon", file] => {
+			let icon = apps::draw(Path::new(file)).unwrap_or_default();
+			let written = std::io::stdout().write_all(&icon);
+			return written.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+		},
 		[] => dirs::config_dir().unwrap_or_default().join("lumen/config.toml"),
 		["--config", path] => PathBuf::from(path),
 		_ => {
@@ -107,6 +119,7 @@ fn main() -> ExitCode {
 async fn run(config: Arc<Config>) -> Result<(), ()> {
 	let shutdown = ShutdownManager::new();
 	let mut terminate = signal(SignalKind::terminate()).map_err(|e| tracing::error!("Failed to watch SIGTERM: {e}"))?;
+	std::thread::spawn(session::stream::outputs::restore);
 	native::serve(config, Desktop::default(), shutdown.clone())?;
 	tokio::spawn({
 		let shutdown = shutdown.clone();
@@ -121,5 +134,7 @@ async fn run(config: Arc<Config>) -> Result<(), ()> {
 	});
 	let _ = shutdown.wait_shutdown_triggered().await;
 	shutdown.wait_shutdown_complete().await;
+	// The runtime waits for its threads. None may be inside the graphics driver when the process ends.
+	gpu::cool();
 	Ok(())
 }

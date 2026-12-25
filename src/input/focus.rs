@@ -52,16 +52,21 @@ impl Focus {
 		self.windows.values().any(|status| status.active && status.terminal)
 	}
 
-	/// Chrome, Chromium and Electron apps ship this file beside their program.
-	pub(super) fn chromium(&mut self, queue: &mut EventQueue<Self>) -> bool {
+	pub(super) fn active(&mut self, queue: &mut EventQueue<Self>) -> Option<ObjectId> {
 		self.terminal(queue); // Brings the windows up to date.
-		let active = self.windows.values().find(|status| status.active);
-		let pid = active.map_or(0, |status| status.pid);
-		std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
-			let beside = exe.with_file_name("chrome_100_percent.pak");
-			// A Flatpak app has its own file system.
-			std::path::Path::new(&format!("/proc/{pid}/root{}", beside.display())).exists()
-		})
+		let mut windows = self.windows.iter();
+		windows.find(|(_, status)| status.active).map(|(id, _)| id.clone())
+	}
+
+	/// The active window if it belongs to Chrome, Chromium or an Electron app. They ship this file beside their program.
+	pub(super) fn chromium(&mut self, queue: &mut EventQueue<Self>) -> Option<ObjectId> {
+		let window = self.active(queue)?;
+		let pid = self.windows[&window].pid;
+		let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+		let beside = exe.with_file_name("chrome_100_percent.pak");
+		// A Flatpak app has its own file system.
+		let found = std::path::Path::new(&format!("/proc/{pid}/root{}", beside.display())).exists();
+		found.then_some(window)
 	}
 }
 

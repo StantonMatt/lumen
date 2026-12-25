@@ -1,9 +1,10 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
+use tokio::sync::watch;
 
 use crate::session::manager::SessionShutdownReason;
 
@@ -47,7 +48,7 @@ pub struct VideoStreamContext {
 
 /// Sends the running video pipeline what the client reports.
 #[derive(Clone)]
-pub(crate) struct VideoStreamHandle(pw::channel::Sender<Command>);
+pub(crate) struct VideoStreamHandle(pw::channel::Sender<Command>, watch::Sender<Option<[i32; 4]>>);
 
 impl VideoStreamHandle {
 	/// Request reference frame invalidation for the inclusive client frame-index
@@ -64,16 +65,44 @@ impl VideoStreamHandle {
 		let _ = self.0.send(Command::Path(rtt, forward_queue, fec));
 	}
 
+	/// The first packet of picture `latest` waited `queue` ms. A standstill held back those up to `held`.
+	pub fn learn(&self, latest: u32, queue: u32, held: u32) {
+		let _ = self.0.send(Command::Learn(latest, queue, held));
+	}
+
+	/// Stop capturing and encoding, or start again with a new picture.
+	pub fn pause(&self, paused: bool) {
+		let _ = self.0.send(Command::Pause(paused));
+	}
+
+	/// Show a part of the output from now on, or all of it, starting with a keyframe of that size.
+	pub fn show(&self, part: Option<[i32; 4]>) {
+		self.1.send_replace(part);
+		let _ = self.0.send(Command::Show);
+	}
+
 	/// End the stream.
 	pub fn stop(&self) {
 		let _ = self.0.send(Command::Stop);
 	}
 }
 
+/// What the pictures show: a part of the output, or all of it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct View {
+	/// x, y, width and height on the output.
+	pub part: Option<[i32; 4]>,
+	/// The same in pixels.
+	pub pixels: [u16; 4],
+	/// The number of the last picture before this view.
+	pub before: u64,
+}
+
 /// Session-local counters shared by the capture, sender and logging tasks.
 #[derive(Default)]
 pub(crate) struct NativeTelemetry {
-	priority: tokio::sync::watch::Sender<Priority>,
+	priority: watch::Sender<Priority>,
+	pub view: watch::Sender<View>,
 	pub captured: AtomicU64,
 	pub coalesced: AtomicU64,
 	/// Buffers of KWin that never arrived, indexed by `capture::Missed`.
@@ -89,6 +118,8 @@ pub(crate) struct NativeTelemetry {
 	pub estimated_video: AtomicU64,
 	pub encoder: AtomicU64,
 	pub queue_ms: AtomicU64,
+	/// Whether the last input was the wheel.
+	pub scrolled: AtomicBool,
 }
 
 // Only one optional picture may be in flight. Serialize cancellation with
@@ -96,6 +127,8 @@ pub(crate) struct NativeTelemetry {
 #[derive(Default)]
 struct Priority {
 	received: Option<Instant>,
+	/// The last input with an answer of its own.
+	pressed: Option<Instant>,
 	dispatched: Option<Instant>,
 	until: Option<Instant>,
 	quiet: Option<Instant>,
@@ -184,8 +217,13 @@ impl Drop for Dispatch<'_> {
 }
 
 impl NativeTelemetry {
-	pub fn input(&self) -> Dispatch<'_> {
-		self.priority.send_modify(|p| p.receive(Instant::now()));
+	/// `pressed` is false when somebody lets go of a key or button.
+	pub fn input(&self, pressed: bool) -> Dispatch<'_> {
+		let now = Instant::now();
+		self.priority.send_modify(|p| {
+			p.receive(now);
+			p.pressed = pressed.then_some(now).or(p.pressed);
+		});
 		Dispatch(self)
 	}
 
@@ -220,6 +258,8 @@ pub(crate) struct Native {
 	pub runtime: tokio::runtime::Handle,
 	pub audio: bool,
 	pub datagram_capacity: usize,
+	/// Dropped with the first captured picture, or at once if that takes a while.
+	pub capturing: Option<mpsc::Sender<()>>,
 }
 
 /// Start capturing `output`, encoding and sending to the client, on threads of their
@@ -231,7 +271,8 @@ pub(crate) fn start(
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Result<VideoStreamHandle, ()> {
 	let (commands_tx, commands_rx) = pw::channel::channel();
-	let handle = VideoStreamHandle(commands_tx.clone());
+	let (part, wanted) = watch::channel(None);
+	let handle = VideoStreamHandle(commands_tx.clone(), part);
 	let delay = stop
 		.delay_shutdown_token()
 		.map_err(|e| tracing::warn!("The session is stopping: {e:?}"))?;
@@ -239,7 +280,7 @@ pub(crate) fn start(
 		.name("video-capture".to_string())
 		.spawn(move || {
 			let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::VideoStopped);
-			if let Err(e) = pipeline::run(&output, context, destination, commands_tx, commands_rx, &stop) {
+			if let Err(e) = pipeline::run(&output, context, destination, commands_tx, commands_rx, wanted, &stop) {
 				tracing::error!("Video stream failed: {e}");
 			}
 			drop(delay);
@@ -255,12 +296,12 @@ mod tests {
 	#[test]
 	fn dispatch_ignores_stale_buffers_and_expires_without_damage() {
 		let (t, ms) = (NativeTelemetry::default(), Duration::from_millis);
-		let pending = t.input();
+		let pending = t.input(true);
 		let before = Instant::now();
 		assert!(t.priority.borrow().blocked(before));
 		drop(pending);
 		let first = t.priority.borrow().dispatched.unwrap();
-		drop(t.input());
+		drop(t.input(true));
 		t.priority.send_modify(|p| {
 			let at = p.dispatched.unwrap();
 			p.response(first - ms(1), false, at);
@@ -295,7 +336,7 @@ mod tests {
 		let mut updates = t.priority.subscribe();
 		let at = Instant::now();
 		t.priority.send_modify(|p| assert!(p.admit(7, true, at)));
-		drop(t.input());
+		drop(t.input(true));
 		let retired = updates.wait_for(|p| p.retired == 7);
 		let p = tokio::time::timeout(Duration::from_secs(1), retired)
 			.await

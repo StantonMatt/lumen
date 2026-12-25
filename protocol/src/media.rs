@@ -14,7 +14,15 @@ use tokio::time::timeout;
 pub const INPUT_LEASE: u8 = 1 << 4;
 /// Renew existing holds only. A late datagram must never press anything.
 pub const HELD: &[u8] = &[0x94];
+/// Hosts offering this display flag accept the newest input records again in a datagram: COPY,
+/// the number of the record before the first, then each record as on the stream.
+pub const INPUT_COPIES: u8 = 1 << 6;
+pub const COPY: u8 = 0x96;
 
+/// Hosts offering this display flag accept `PAUSE` and `RESUME` as the first field of a release record (kind 5).
+pub const PAUSABLE: u8 = 1 << 5;
+pub const PAUSE: u16 = 1;
+pub const RESUME: u16 = 2;
 /// The active app ignored a typed character. Older viewers ignore this.
 pub const REFUSED: &[u8] = &[0x95];
 
@@ -25,9 +33,14 @@ const HEADER: usize = 21;
 const WIRE_OVERHEAD: usize = HEADER + 38 + 48;
 const FEEDBACK: u8 = 0x91;
 const FEEDBACK_FEC: u8 = 0x93;
-/// Offer parity in the display flags. Only a peer returning FEEDBACK_FEC may receive it.
+/// Offer parity in the display flags. A peer gets it once it returns FEEDBACK_FEC, and before that
+/// only with the first picture. Peers without parity ignore those packets.
 pub const FEC: u8 = 1 << 3;
 pub const QUALITY: u8 = 0x92;
+/// Both ways, then 2 bytes: how many ms later the desktop's video players should show their pictures, so that the
+/// viewer sees them when it hears their sound. A picture's own way to the viewer's screen is left out already. The
+/// host answers with what its players have really been told.
+pub const LATER: u8 = 0x97;
 const MAX_FRAME: usize = 16 << 20;
 /// Maximum data shards in one FEC-protected picture (`MAX_FEC_DATA + MAX_FEC_PARITY == 256` in GF(2^8)).
 pub const MAX_FEC_DATA: usize = 240;
@@ -258,6 +271,11 @@ struct Video {
 }
 
 impl Video {
+	/// Another decoder takes over, and it knows none of the pictures before. Go on with the next complete one.
+	fn restart(&mut self) {
+		(self.current.left, self.status.lost) = (0, 1);
+	}
+
 	#[cfg(test)]
 	fn push(&mut self, packet: Bytes, now_ms: u32) -> Option<u32> {
 		self.push_packet(false, packet, now_ms)
@@ -406,6 +424,10 @@ impl Receiver {
 			height,
 			flags,
 		))
+	}
+
+	pub fn restart(&mut self) {
+		self.video.restart();
 	}
 
 	pub fn stats(&self) -> VideoStats {
@@ -636,6 +658,27 @@ mod tests {
 		small.extend_from_slice(&[7u8; 10]);
 		assert_eq!(video.push(small.freeze(), 50), Some(6));
 		assert_eq!(video.current.data, [7u8; 10]);
+	}
+
+	#[test]
+	fn after_a_restart_only_a_complete_picture_starts_again() {
+		let mut video = Video::default();
+		let picture = |video: &mut Video, id, base| {
+			assert!(video.push(fragment(id, base, 0), 0).is_none());
+			video.push(fragment(id, base, 1), 0)
+		};
+		assert_eq!(
+			(picture(&mut video, 1, 0), picture(&mut video, 2, 1)),
+			(Some(1), Some(2))
+		);
+		assert!(video.push(fragment(3, 2, 0), 0).is_none());
+		video.restart(); // Half of picture 3 is there, and 4 was sent before the desktop knew.
+		assert!(video.push(fragment(3, 2, 1), 0).is_none());
+		assert!(picture(&mut video, 4, 3).is_none());
+		assert_eq!(
+			(picture(&mut video, 5, 0), picture(&mut video, 6, 5)),
+			(Some(5), Some(6))
+		);
 	}
 
 	#[test]

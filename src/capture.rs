@@ -370,32 +370,50 @@ pub fn output_mode(name: &str) -> Result<(u32, u32, u32), String> {
 	Ok((output.size.0, output.size.1, output.refresh))
 }
 
-/// A KWin screencast of one output. Dropping it ends the screencast.
+/// A KWin screencast of one output or a part of it. Dropping it ends the screencast.
 pub struct Screencast {
 	cursor: Option<CursorSender>,
 	connection: Connection,
 	stream: ZkdeScreencastStreamUnstableV1,
-	/// The PipeWire node with the output's frames.
+	/// The PipeWire node with its frames.
 	pub node: u32,
-	/// The output's size.
+	/// Its place on the output and its size, in pixels.
+	pub at: (u32, u32),
 	pub size: (u32, u32),
 }
 
 impl Screencast {
-	/// A sender requests shape and visibility changes only. Without it, KWin embeds the pointer.
-	pub fn start(output: &str, cursor: Option<CursorSender>) -> Result<Self, String> {
+	/// Cast the output, or a part of it. A sender requests shape and visibility changes only. Without it, KWin embeds
+	/// the pointer.
+	pub fn start(output: &str, part: Option<[i32; 4]>, cursor: Option<CursorSender>) -> Result<Self, String> {
 		let (connection, mut queue, mut state, index) = connect(output, false)?;
 		let screencast = state.screencast.clone().ok_or(
 			"KWin did not offer zkde_screencast_unstable_v1: run ./install.sh, then log \
 			 out and in (or set KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 for KWin)",
 		)?;
-		let Output { wl_output, size, .. } = state.outputs[index].clone();
+		let Output {
+			wl_output,
+			size,
+			logical,
+			..
+		} = state.outputs[index].clone();
 		let pointer = if cursor.is_some() {
 			Pointer::Metadata
 		} else {
 			Pointer::Embedded
+		} as u32;
+		let handle = queue.handle();
+		let (stream, [x, y, width, height]) = if let Some(part) = part {
+			// The logical size is rounded, but scales come in steps of 1/120. With 0, KWin takes the monitor's own.
+			let scale = (f64::from(size.0) / f64::from(logical.2) * 120.0).round() / 120.0;
+			let [x, y, width, height] = part;
+			let (x, y, width, height) = (logical.0 + x, logical.1 + y, width as u32, height as u32);
+			let stream = screencast.stream_region(x, y, width, height, 0.0, pointer, &handle, ());
+			(stream, part.map(|n| (f64::from(n) * scale).round() as u32))
+		} else {
+			let stream = screencast.stream_output(&wl_output, pointer, &handle, ());
+			(stream, [0, 0, size.0, size.1])
 		};
-		let stream = screencast.stream_output(&wl_output, pointer as u32, &queue.handle(), ());
 		while state.node.is_none() {
 			queue
 				.blocking_dispatch(&mut state)
@@ -407,7 +425,12 @@ impl Screencast {
 			connection,
 			stream,
 			node,
-			size,
+			// Each number is rounded on its own.
+			at: (
+				x.min(size.0.saturating_sub(width)),
+				y.min(size.1.saturating_sub(height)),
+			),
+			size: (width, height),
 		})
 	}
 }
@@ -459,6 +482,8 @@ pub trait Handler {
 	/// Called for each valid captured frame; `coalesced` is true if it replaced an unsubmitted one.
 	fn captured(&mut self, _coalesced: bool) {}
 	fn missed(&mut self, _what: Missed, _count: u64) {}
+	/// While false, KWin draws nothing for this stream.
+	fn wanted(&self) -> bool;
 	/// The buffer goes back to KWin when this returns, so nothing may read it after that.
 	fn frame(&mut self, buffer: &Buffer);
 	/// The stream no longer uses the buffer with this key.
@@ -593,14 +618,18 @@ fn format_param(format: VideoFormat, (width, height): (u32, u32), fps: u32, modi
 	})
 }
 
-/// Run the screencast's capture stream on this thread until the handler or the stream ends it.
+/// Commands to a handler, and those it hasn't had yet.
+pub type Commands<C> = (pw::channel::Receiver<C>, VecDeque<C>);
+
+/// Run the screencast's capture stream on this thread until the handler or the stream ends it. Returns the commands for
+/// the next screencast.
 pub fn run<H: Handler + 'static>(
 	screencast: &Screencast,
 	fps: u32,
 	modifiers: &[u64],
-	commands: pw::channel::Receiver<H::Command>,
+	(commands, waiting): Commands<H::Command>,
 	handler: H,
-) -> Result<(), String> {
+) -> Result<Commands<H::Command>, String> {
 	if modifiers.is_empty() {
 		return Err("The encoder can import no DMA-BUF modifier".to_string());
 	}
@@ -827,8 +856,9 @@ pub fn run<H: Handler + 'static>(
 
 	// KWin draws the whole screen when a stream starts, and on a still screen no other picture follows. If
 	// that one is lost on the way, start the stream again until one arrives.
+	let waited = Rc::new(Cell::new(false));
 	let retry = main_loop.loop_().add_timer({
-		let (stream, waited) = (stream.clone(), Cell::new(false));
+		let (stream, started, waited) = (stream.clone(), started.clone(), waited.clone());
 		move |_| {
 			let streaming = matches!(stream.state(), pw::stream::StreamState::Streaming);
 			if waited.replace(streaming) && streaming && !started.get() {
@@ -846,23 +876,34 @@ pub fn run<H: Handler + 'static>(
 	// PipeWire's channel holds its lock while its callback runs, and other threads wait for that
 	// lock to send. So commands only queue up there, and run from a second channel that no other
 	// thread uses.
-	let queued: Rc<RefCell<VecDeque<H::Command>>> = Rc::default();
+	let queued = Rc::new(RefCell::new(waiting));
 	let (wake_tx, wake_rx) = pw::channel::channel::<()>();
+	let _ = wake_tx.send(());
 	let _wake = wake_rx.attach(main_loop.loop_(), {
 		let (main_loop, queued) = (main_loop.clone(), queued.clone());
-		let handler = handler.clone();
+		let (handler, stream) = (handler.clone(), stream.clone());
+		let active = Cell::new(true);
 		move |()| loop {
 			let Some(command) = queued.borrow_mut().pop_front() else {
 				break;
 			};
 			if !handler.borrow_mut().command(command) {
-				queued.borrow_mut().clear();
 				main_loop.quit();
 				return;
 			}
+			let wanted = handler.borrow().wanted();
+			if active.replace(wanted) != wanted {
+				// KWin draws the whole screen again after a pause, and that picture can be lost too.
+				started.set(!wanted);
+				waited.set(false);
+				if let Err(e) = stream.set_active(wanted) {
+					tracing::warn!("Failed to pause or resume the capture: {e}");
+				}
+			}
 		}
 	});
-	let _commands = commands.attach(main_loop.loop_(), move |command| {
+	let rest = queued.clone();
+	let commands = commands.attach(main_loop.loop_(), move |command| {
 		let mut queue = queued.borrow_mut();
 		queue.push_back(command);
 		if queue.len() == 1 {
@@ -874,7 +915,7 @@ pub fn run<H: Handler + 'static>(
 	let _ = stream.disconnect();
 	match failure {
 		Some(failure) => Err(failure),
-		None => Ok(()),
+		None => Ok((commands.deattach(), rest.take())),
 	}
 }
 
@@ -896,7 +937,8 @@ unsafe fn damage(meta: Option<&sys::spa_meta>, size: Rectangle) -> Option<Vec<[u
 		}
 		rects.push([x, y, right, bottom]);
 	}
-	(!rects.is_empty()).then_some(rects)
+	// An empty list is known too: nothing visible changed, such as when a spinner repaints behind another window.
+	Some(rects)
 }
 
 /// The DMA-BUF of a dequeued buffer, or `None` if it isn't a whole one: buffers without data, a
@@ -970,7 +1012,7 @@ mod tests {
 			unsafe { damage(Some(&m), size) }
 		};
 		assert_eq!(read([98, 60, 2, 20, 0, 0, 0, 0], 32), Some(vec![[98, 60, 100, 80]]));
-		assert_eq!(read([0; 8], 32), None);
+		assert_eq!(read([0; 8], 32), Some(vec![]));
 		assert_eq!(read([1; 8], 31), None);
 		assert_eq!(read([1, 1, 1, 1, 99, 0, 2, 3], 32), None);
 		assert_eq!(read([u32::MAX, 0, 1, 1, 0, 0, 0, 0], 32), None);

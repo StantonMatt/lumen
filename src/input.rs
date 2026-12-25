@@ -1,10 +1,17 @@
 //! Native keyboard and mouse input, injected through KWin's `org_kde_kwin_fake_input`.
 
+use std::sync::{
+	Arc,
+	atomic::{AtomicU32, Ordering},
+};
+
 use fake::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use tokio::sync::watch;
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, backend::ObjectId};
 use wayland_protocols_plasma::keystate::client::org_kde_kwin_keystate::{self as keystate, OrgKdeKwinKeystate};
 
 use crate::capture::{self, Wayland};
+use crate::session::stream::video::View;
 
 mod focus;
 
@@ -94,6 +101,17 @@ fn shortcut(held: &[u32], code: u16, shifted: u16, terminal: impl FnOnce() -> bo
 	chord
 }
 
+/// Whether an input record can make a program use the clipboard. Any click may hit "Paste" in a menu.
+fn may_use_clipboard(held: &[u32], kind: u8, a: u16, b: u16, c: u16) -> bool {
+	let held = |keys: [u32; 2]| keys.iter().any(|key| held.contains(key));
+	match (kind, a, b, c) {
+		(2, _, _, 0x101..) | (6, 45..=47, ..) => true, // X, C, V
+		(3, 45..=47, 1, 0) => held([KEY_LEFTCTRL, KEY_RIGHTCTRL]),
+		(3, 110, 1, 0) => held([KEY_LEFTSHIFT, KEY_RIGHTSHIFT]),
+		_ => false,
+	}
+}
+
 /// Injects a client's input into KWin. Dropping it releases what the client still holds.
 pub(crate) struct Injector {
 	connection: Connection,
@@ -102,16 +120,21 @@ pub(crate) struct Injector {
 	device: OrgKdeKwinFakeInput,
 	/// The streamed output's index in `state.outputs`.
 	output: usize,
+	/// What the pictures show now, and the last picture the client has decoded.
+	view: watch::Receiver<View>,
+	decoded: Arc<AtomicU32>,
 	keys: Vec<u32>,
 	buttons: Vec<u32>,
 	focus: Option<(EventQueue<focus::Focus>, focus::Focus)>,
 	/// The active app ignored a character since the last look.
 	refused: bool,
+	/// The window that got the last character, if its app ignores some.
+	picky: Option<ObjectId>,
 }
 
 impl Injector {
 	/// A fake input device on KWin for the client streaming `output`.
-	pub fn new(output: &str) -> Result<Self, String> {
+	pub fn new(output: &str, view: watch::Receiver<View>, decoded: Arc<AtomicU32>) -> Result<Self, String> {
 		let (connection, queue, state, output) = capture::connect(output, true)?;
 		let device = state.fake_input.clone().ok_or(
 			"KWin did not offer org_kde_kwin_fake_input: run ./install.sh, then \
@@ -128,10 +151,13 @@ impl Injector {
 			state,
 			device,
 			output,
+			view,
+			decoded,
 			keys: Vec::new(),
 			buttons: Vec::new(),
 			focus,
 			refused: false,
+			picky: None,
 		})
 	}
 
@@ -150,6 +176,16 @@ impl Injector {
 		std::mem::take(&mut self.refused)
 	}
 
+	/// Paste what the app ignored. False if another window is active by now.
+	pub fn paste(&mut self) -> bool {
+		let active = self.focus.as_mut().and_then(|(queue, state)| state.active(queue));
+		let same = active == self.picky;
+		if same {
+			self.native(6, 47, 0, 0);
+		}
+		same
+	}
+
 	pub fn dragging(&self) -> bool {
 		!self.buttons.is_empty()
 	}
@@ -158,9 +194,18 @@ impl Injector {
 		!self.keys.is_empty() || !self.buttons.is_empty()
 	}
 
+	pub fn may_use_clipboard(&self, kind: u8, a: u16, b: u16, c: u16) -> bool {
+		may_use_clipboard(&self.keys, kind, a, b, c)
+	}
+
 	/// Inject a native input record. A click carries its own position in case a motion datagram was lost.
 	pub fn native(&mut self, kind: u8, a: u16, b: u16, c: u16) {
 		self.refresh();
+		// Until the client has seen the current view, its pointer means another place.
+		let before = self.view.borrow().before;
+		if matches!(kind, 1 | 2 | 4) && before != 0 && u64::from(self.decoded.load(Ordering::Relaxed)) <= before {
+			return;
+		}
 		match (kind, a, b, c) {
 			(1, _, _, 0) | (2, _, _, 1..=3 | 0x101..=0x103) => {
 				let extent = i32::from(u16::MAX);
@@ -182,7 +227,12 @@ impl Injector {
 				// KWin finds the character in the keyboard layout, or adds it for one press of a spare key.
 				if let Some(symbol) = keysym(u32::from(c - 2) << 16 | u32::from(a)) {
 					// Chromium ignores that spare key.
-					let picky = self.focus.as_mut().is_some_and(|(queue, state)| state.chromium(queue));
+					self.picky = self.focus.as_mut().and_then(|(queue, state)| state.chromium(queue));
+					let picky = self.picky.is_some();
+					if picky && symbol == 0x20ac {
+						self.refused = true; // It may sit on a key of its own that Chromium ignores too.
+						return;
+					}
 					let before = self.state.layouts;
 					self.device.keyboard_keysym(symbol, 1);
 					self.device.keyboard_keysym(symbol, 0);
@@ -223,6 +273,10 @@ impl Injector {
 
 	fn move_to(&self, x: i32, y: i32, width: i32, height: i32) {
 		let output = self.state.outputs.get(self.output).map(|o| o.logical);
+		let output = output.map(|whole| {
+			let part = |[x, y, width, height]: [i32; 4]| (whole.0 + x, whole.1 + y, width, height);
+			self.view.borrow().part.map_or(whole, part)
+		});
 		if let Some((x, y)) = output.and_then(|output| to_global(x, y, width, height, output)) {
 			self.device.pointer_motion_absolute(x, y);
 		}
@@ -289,9 +343,15 @@ impl Injector {
 		for code in self.keys.drain(..) {
 			self.device.keyboard_key(code, 0);
 		}
+		self.release_buttons();
+	}
+
+	/// End a drag where it is.
+	pub fn release_buttons(&mut self) {
 		for code in self.buttons.drain(..) {
 			self.device.button(code, 0);
 		}
+		self.flush();
 	}
 }
 
@@ -362,6 +422,28 @@ mod tests {
 			(Some(3), false, false),
 		] {
 			assert_eq!(caps_toggle(reported, client), toggle, "{reported:?} {client}");
+		}
+	}
+
+	#[test]
+	fn only_clicks_and_clipboard_shortcuts_may_use_it() {
+		for (held, (kind, a, b, c), uses) in [
+			(None, (2, 9, 9, 0x101), true),
+			(None, (2, 9, 9, 1), false),
+			(None, (6, 47, 0, 0), true),
+			(None, (6, 44, 0, 0), false),
+			(Some(97), (3, 47, 1, 0), true),
+			(Some(29), (3, 46, 1, 0), true),
+			(Some(97), (3, 47, 0, 0), false),
+			(None, (3, 47, 1, 0), false),
+			(Some(42), (3, 110, 1, 0), true),
+			(Some(97), (3, 110, 1, 0), false),
+		] {
+			assert_eq!(
+				may_use_clipboard(held.as_slice(), kind, a, b, c),
+				uses,
+				"{held:?} {kind} {a}"
+			);
 		}
 	}
 

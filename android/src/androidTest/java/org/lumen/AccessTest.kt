@@ -111,6 +111,8 @@ class ClipsTest {
         main { swap = ClipData.newPlainText("","newer"); board.setPrimaryClip(ClipData.newPlainText("","older")) }
         assertEquals(listOf("ñ 1","newer"),sent)
         sent.remove("newer")
+        main { clips.take("from the desktop"); clips.poll() }
+        assertEquals("from the desktop",board.primaryClip!!.getItemAt(0).text)
         main { board.setPrimaryClip(ClipData.newRawUri("",Uri.parse("content://x"))) }
         assertEquals(listOf("ñ 1"),sent)
         main { board.setPrimaryClip(ClipData.newPlainText("","again")) }

@@ -129,10 +129,10 @@ fn finish(sink: &Sink, result: io::Result<Peer>, shown: bool, failure: u32) -> R
 	Ok(())
 }
 
-fn status(sink: &Sink, result: io::Result<Option<[u8; 32]>>) {
+fn status(sink: &Sink, result: io::Result<(Option<[u8; 32]>, bool)>) {
 	match result {
-		Ok(Some(ticket)) => sink.emit(12, BUSY, &ticket),
-		Ok(None) => sink.emit(12, 0, &[]),
+		Ok((Some(ticket), _)) => sink.emit(12, BUSY, &ticket),
+		Ok((None, laptop)) => sink.emit(12, 0, if laptop { &[1] } else { &[] }),
 		Err(e) if e.kind() == ErrorKind::Unsupported => sink.emit(12, 10, &[]),
 		Err(e) => sink.emit(12, connect_error(e), &[]),
 	};
@@ -141,14 +141,14 @@ fn status(sink: &Sink, result: io::Result<Option<[u8; 32]>>) {
 #[cfg(target_os = "android")]
 impl Operation {
 	pub(super) async fn begin(self, sink: &Sink) -> Result<Option<Connection>, u32> {
-		use lumen_protocol::{availability, open};
+		use lumen_protocol::{look, open};
 		let (local, host) = self.path;
 		let (bind, network) = self.vpn;
 		let bind = move |fd, proto| unsafe { bind(network, fd, proto) == 0 };
 		tailnet::with_vpn(bind, async {
 			match self.action {
-				Action::Find => status(sink, pair::probe_code(local, host).await.map(|_| None)),
-				Action::Check(p) => status(sink, availability(local, &p.0, host, &p.1, true).await),
+				Action::Find => status(sink, pair::probe_code(local, host).await.map(|_| (None, false))),
+				Action::Check(p) => status(sink, look(local, &p.0, host, &p.1, true).await),
 				Action::Open(p) => return connect(local, &p.0, host, &p.1).await.map(Some).map_err(connect_error),
 				Action::TakeOver(p, t) => {
 					let result = open(local, &p.0, host, &p.1, Some(&t)).await;
@@ -296,7 +296,9 @@ mod tests {
 				assert!(e.log[3].0 == 2 && e.log[3].2 == e.log[2].2);
 			}
 		}
-		status(&sink, Ok(Some([0; 32])));
+		status(&sink, Ok((None, true)));
+		assert_eq!(e.log.pop(), Some((12, 0, vec![1])));
+		status(&sink, Ok((Some([0; 32]), false)));
 		assert_eq!(e.log.pop(), Some((12, BUSY, vec![0; 32])));
 		for (kind, enrollment, check) in [
 			(ErrorKind::TimedOut, EXPIRED, LOST),

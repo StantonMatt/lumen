@@ -101,6 +101,7 @@ paired viewer when adding a new phone. Open the notification bell on the
 streamed screen to find the pairing request. If the name and code match,
 tap **Codes match** on the phone, then click **Allow** on the desktop.
 Cancel if either prompt is missing or the codes differ.
+After **Deny**, that device can ask again in a minute.
 The digits help the desktop user identify the requesting
 phone and check that both screens show the same pairing session. They cannot
 authenticate a host on their own. Trust still depends on Tailscale, binding
@@ -109,11 +110,15 @@ SSH approval are unavailable for these requests. Lumen checks both pins for each
 session. One viewer can stream at a time. A different viewer sees Busy and
 must explicitly confirm a takeover if its client offers one.
 
-Protect the keys in `~/.local/state/lumen/native/`. On the running host,
-use `lumen unpair NODE` with the viewer’s stable Tailscale node ID to revoke
-that device and end its stream. Other viewers keep their grants. With a
-single paired viewer, `lumen unpair` also works. Use `lumen unpair --all`
-to revoke every viewer.
+While a viewer is connected, Lumen’s icon in the system tray shows its name.
+**Disconnect** in the icon’s menu ends the session, and the viewer may connect
+again. To keep a device out, use `lumen unpair`.
+
+Protect the keys in `~/.local/state/lumen/native/`. `lumen paired` lists the
+paired viewers with their stable Tailscale node IDs and when they were paired.
+On the running host, use `lumen unpair NODE` to revoke one of them and end its
+stream. Other viewers keep their grants. With a single paired viewer,
+`lumen unpair` also works. Use `lumen unpair --all` to revoke every viewer.
 
 Both ends allow ten seconds of QUIC inactivity so a brief network outage
 can recover in the same session. The viewer keeps the last picture visible
@@ -122,6 +127,10 @@ keeps the stream slot during an outage. When both ends support input leases,
 the host releases held keys and buttons after 300 ms without a heartbeat.
 Press them again after the connection recovers. Initial connection attempts to an
 unreachable host can now take up to five seconds.
+
+Viewers send their newest keys, clicks and scroll steps again for 200 ms, and longer while the
+desktop is silent, so a lost packet doesn't hold up typing. The host acts on each one once, in
+order. When the pointer stops, its last position is sent twice more.
 
 The native host streams the selected monitor at its current resolution and
 up to 60 Hz. The video budget starts at up to 5.5 Mbps, rises during
@@ -149,8 +158,13 @@ logs per-frame latency summaries.
 
 The viewer draws the pointer locally using cursor shapes from KWin.
 An empty image restores the arrow.
+A viewer can list the desktop's open windows, bring one to the streamed monitor
+until it disconnects, and start programs. Window titles are sent only while the
+viewer shows the list, never while the desktop is locked, and are never logged.
+A phone can ask for a picked window in its own shape. The host then makes the
+window that size in the lower right corner and streams only that corner.
 Setting `input = false` disables native input, clipboard
-sync and cursor metadata.
+sync, cursor metadata and this list.
 
 ## Kubuntu viewer
 

@@ -6,6 +6,8 @@ import android.content.ClipDescription.EXTRA_IS_SENSITIVE
 import android.content.ClipboardManager
 import android.content.Context
 
+private const val FROM_DESKTOP = "Lumen"
+
 /** Plain text copied on the phone during the session, for the desktop. Nothing marked sensitive and nothing older. */
 internal class Clips(context: Context, private val read: (ClipboardManager) -> ClipData? = { it.primaryClip },
                      private val send: (ByteArray) -> Boolean) : ClipboardManager.OnPrimaryClipChangedListener {
@@ -27,12 +29,16 @@ internal class Clips(context: Context, private val read: (ClipboardManager) -> C
         ?.takeIf { it.uri == null && it.intent == null }?.text?.toString()
 
     fun poll() {
-        val time = board.primaryClipDescription?.timestamp ?: return
-        if (time <= seen) return
+        val about = board.primaryClipDescription ?: return
+        val time = about.timestamp
+        if (time <= seen || about.label == FROM_DESKTOP) return
         val clip = clip()
         seen = clip?.description?.timestamp ?: time
         text(clip)?.let { send(it.encodeToByteArray()) }
     }
+
+    /** Put the desktop's text on the phone. It doesn't go back as a copy made here. */
+    fun take(text: String) = board.setPrimaryClip(ClipData.newPlainText(FROM_DESKTOP, text))
 
     /** Send what the user just pasted with the phone's keyboard, if that is what this text is. */
     fun paste(text: String) = text(clip()) == text && send(text.encodeToByteArray())

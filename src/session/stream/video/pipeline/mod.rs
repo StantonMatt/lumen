@@ -9,17 +9,24 @@ mod adaptive;
 mod copy;
 mod encoder;
 mod fec;
+mod known;
+mod tiles;
 
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering, mpsc};
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
+use ash::vk;
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
-use pixelforge::{Codec, DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
+use pixelforge::{DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
+use tokio::sync::watch;
 
-use super::{Native, NativeTelemetry};
+use super::{Native, NativeTelemetry, View};
 use crate::capture::{self, Buffer, Screencast};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
@@ -27,6 +34,8 @@ use crate::session::stream::video::VideoStreamContext;
 use adaptive::AdaptiveRate;
 use copy::FrameCopy;
 use encoder::StreamEncoder;
+use known::Known;
+use tiles::TileHash;
 
 /// Two encoder slots and one frame of slack. Coalesce before encoding to keep the
 /// prediction chain valid and bound latency even when sending takes longer than capture.
@@ -36,10 +45,13 @@ const MAX_FRAMES_IN_FLIGHT: usize = 3;
 /// the client asked for, which aren't held back by the in-flight limit.
 const QUEUE_CAPACITY: usize = MAX_FRAMES_IN_FLIGHT + 2;
 
+/// 32-pixel tiles that make a change a large one: a new window, not typing.
+const LARGE_CHANGE: usize = 72;
+
 /// Messages from the session and video sender to capture.
 pub(crate) enum Command {
-	/// Make the next frame a key frame.
-	Idr,
+	/// This frame could not be read back and was not sent. Make the next one a key frame.
+	Idr(u32),
 	/// The client lost the frames `first..=last`.
 	Invalidate(u32, u32),
 	/// A send slot is available, even if KWin has no further damage.
@@ -47,10 +59,15 @@ pub(crate) enum Command {
 	/// Progressive static refinement repeat for native streams when spare bandwidth is available.
 	Refine(Instant),
 	Path(u32, u32, bool),
+	/// The newest picture, how many ms its first packet waited, and the last picture a standstill held back.
+	Learn(u32, u32, u32),
 	/// This frame came out oversized and was not sent. Encode the screen again without it.
 	Again(u32),
 	/// A picture held by the frame rate may go now.
 	Due,
+	Pause(bool),
+	/// The part to show has changed.
+	Show,
 	/// End the stream.
 	Stop,
 }
@@ -82,6 +99,12 @@ fn drop_from(answered: Option<(u64, u64)>, thrown: u64) -> Option<u64> {
 		Some((first, answer)) if answer == thrown => Some(first),
 		_ => Some(thrown),
 	}
+}
+
+/// Whether a decoder can place the picture `next` when the last one it surely has is the one before `first`. It gets
+/// only 8 bits of a number that grows by two with each picture, and takes the nearest number that fits.
+fn in_reach(first: u64, next: u64) -> bool {
+	2 * (next + 1 - first) < 256 / 2
 }
 
 /// A little over one redraw at 100 Hz.
@@ -139,6 +162,8 @@ struct Submitted {
 	arm_refresh: bool,
 	refine: bool,
 	burst: bool,
+	/// The wire rate for a picture of a short movement.
+	motion: Option<u64>,
 	budget: usize,
 	base: u32,
 	future: EncodeFuture,
@@ -148,16 +173,19 @@ struct Submitted {
 pub(super) fn run(
 	output: &str,
 	ctx: VideoStreamContext,
-	destination: Native,
+	mut destination: Native,
 	commands_tx: pw::channel::Sender<Command>,
 	commands_rx: pw::channel::Receiver<Command>,
+	wanted: watch::Receiver<Option<[i32; 4]>>,
 	stop: &ShutdownManager<SessionShutdownReason>,
 ) -> Result<(), String> {
 	let max_wire = ctx.configured_bitrate.max(ctx.bitrate);
 	let rate_init = AdaptiveRate::new(max_wire, ctx.bitrate, ctx.fps, Instant::now());
 	let cursor = destination.cursor.clone();
+	// Creating a device takes longer than waking the sound card, so the sound needn't wait then.
+	let mut capturing = destination.capturing.take().filter(|_| crate::gpu::is_ready());
 	let telemetry = destination.telemetry.clone();
-	let initial_bitrate = rate_init.encoder_bps();
+	let decoded = destination.decoded.clone();
 	let adaptive = Arc::new(Mutex::new(rate_init));
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
 	let (commands, runtime) = (commands_tx.clone(), destination.runtime.clone());
@@ -169,52 +197,92 @@ pub(super) fn run(
 		})
 		.map_err(|e| format!("Failed to start the send thread: {e}"))?;
 
-	let context = crate::gpu::video_context(Codec::H265)?;
-	let mut encoder = StreamEncoder::new(&context, &ctx)?;
-	encoder.set_bitrate(initial_bitrate, false);
 	telemetry.sync_rate(lock_rate(&adaptive).snapshot());
-	telemetry
-		.encoder
-		.store(u64::from(encoder.current_bitrate()), Ordering::Relaxed);
-	let modifiers = encoder.modifiers()?;
-	let screencast = Screencast::start(output, cursor)?;
-	if screencast.size != (ctx.width, ctx.height) {
-		return Err(format!(
-			"{output} is {}x{}, the client asked for {}x{}; lumen cannot scale yet",
-			screencast.size.0, screencast.size.1, ctx.width, ctx.height
-		));
-	}
-
-	let encoding = Encoding {
-		copy: FrameCopy::new(&context, ctx.width, ctx.height)?,
-		held: None,
-		capture_pause: Duration::ZERO,
-		dirty: vec![0; ctx.width.div_ceil(32) as usize * ctx.height.div_ceil(32) as usize],
-		imports: HashMap::new(),
-		fps: ctx.fps,
-		width: ctx.width,
-		encoder,
-		context,
-		frames: frames_tx,
-		in_flight: 0,
-		adaptive,
-		telemetry,
-		stop: stop.clone(),
-		owes_frame: false,
-		submitted_count: 0,
-		last_invalidation: None,
-		last_capture: None,
-		turns: Turns {
-			interval: Duration::from_millis(960 / u64::from(ctx.fps)),
-			next: Instant::now(),
+	// Each view has its own capture and encoder. The send thread, the pictures' numbers and the rate go on.
+	let next = Rc::new(Cell::new(Some((0, 0))));
+	let mut waiting = (commands_rx, VecDeque::new());
+	let result = loop {
+		let Some((before, in_flight)) = next.take() else {
+			break Ok(());
+		};
+		// Only the newest wish counts, however many came while the last view ended.
+		let part = *wanted.borrow();
+		let screencast = Screencast::start(output, part, cursor.clone())?;
+		let ((x, y), (width, height)) = (screencast.at, screencast.size);
+		let view = View {
+			part,
+			pixels: [x, y, width, height].map(|n| n as u16),
+			before,
+		};
+		if part.is_none() && (width, height) != (ctx.width, ctx.height) {
+			return Err(format!(
+				"{output} is {width}x{height}, the client asked for {}x{}; lumen cannot scale yet",
+				ctx.width, ctx.height
+			));
+		}
+		// The viewer can already move there while the encoder starts.
+		telemetry.view.send_replace(view);
+		let size = VideoStreamContext {
+			width,
+			height,
+			..ctx.clone()
+		};
+		let open = || {
+			let context = crate::gpu::video_context()?;
+			let encoder = StreamEncoder::new(&context, &size).inspect_err(|_| crate::gpu::forget())?;
+			Ok::<_, String>((context, encoder))
+		};
+		// The kept device can fail long after its last stream. Try once more with a new one.
+		let (context, mut encoder) = open().or_else(|_| open())?;
+		encoder.set_bitrate(lock_rate(&adaptive).encoder_bps(), false);
+		telemetry
+			.encoder
+			.store(u64::from(encoder.current_bitrate()), Ordering::Relaxed);
+		let modifiers = encoder.modifiers()?;
+		let encoding = Encoding {
+			copy: FrameCopy::new(&context, width, height)?,
+			hash: None,
+			known: Known::default(),
 			held: None,
-			timer: false,
-		},
-		commands,
-		runtime,
+			capturing: capturing.take(),
+			capture_pause: Duration::ZERO,
+			dirty: vec![0; width.div_ceil(32) as usize * height.div_ceil(32) as usize],
+			imports: HashMap::new(),
+			fps: ctx.fps,
+			size: (width, height),
+			encoder,
+			context,
+			frames: frames_tx.clone(),
+			in_flight,
+			adaptive: adaptive.clone(),
+			telemetry: telemetry.clone(),
+			stop: stop.clone(),
+			owes_frame: false,
+			paused: false,
+			stale: true,
+			view,
+			part: wanted.clone(),
+			next: next.clone(),
+			submitted_count: before,
+			last_invalidation: None,
+			last_capture: None,
+			motion: Motion::default(),
+			decoded: decoded.clone(),
+			turns: Turns {
+				interval: Duration::from_millis(960 / u64::from(ctx.fps)),
+				next: Instant::now(),
+				held: None,
+				timer: false,
+			},
+			commands: commands.clone(),
+			runtime: runtime.clone(),
+		};
+		match capture::run(&screencast, ctx.fps, &modifiers, waiting, encoding) {
+			Ok(rest) => waiting = rest,
+			Err(e) => break Err(e),
+		}
 	};
-	let result = capture::run(&screencast, ctx.fps, &modifiers, commands_rx, encoding);
-	drop(screencast);
+	drop(frames_tx);
 	// The encoding is gone, so the send thread ends after the frames it has.
 	let _ = stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 	let _ = sender.join();
@@ -230,8 +298,12 @@ struct Picture {
 /// The capture thread's state: KWin's frames go in, submitted frames go to the send thread.
 struct Encoding {
 	copy: FrameCopy,
+	/// `None` before the first picture, or if it doesn't work.
+	hash: Option<TileHash>,
+	known: Known,
 	/// The newest picture, if it had to wait.
 	held: Option<Picture>,
+	capturing: Option<mpsc::Sender<()>>,
 	capture_pause: Duration,
 	dirty: Vec<u8>,
 	/// The stream's buffers, imported. Dropped before the encoder, waiting for the frames that
@@ -239,7 +311,7 @@ struct Encoding {
 	imports: HashMap<usize, DmaBufImage>,
 	encoder: StreamEncoder,
 	fps: u32,
-	width: u32,
+	size: (u32, u32),
 	context: VideoContext,
 	frames: mpsc::SyncSender<Submitted>,
 	/// Frames submitted but not sent yet.
@@ -250,6 +322,15 @@ struct Encoding {
 	/// Whether the client waits for a key or recovery frame that the full queue held back. The
 	/// next captured frame is that frame, and it isn't held back by the in-flight limit.
 	owes_frame: bool,
+	paused: bool,
+	/// Until a view's first picture, and from a pause until the next one: there is none before, or it may show a screen
+	/// that's gone.
+	stale: bool,
+	view: View,
+	/// The part to show next.
+	part: watch::Receiver<Option<[i32; 4]>>,
+	/// Set when this view has ended for another: the frames submitted so far, and those still in flight.
+	next: Rc<Cell<Option<(u64, usize)>>>,
 	/// The display order the next submitted frame gets. The send thread numbers the frames it
 	/// sends from 1, so the client's frame index `n` is display order `n - 1`.
 	submitted_count: u64,
@@ -257,9 +338,43 @@ struct Encoding {
 	last_invalidation: Option<(u64, u64)>,
 	/// Timestamp of the last real captured frame, to gate idle-resume bursts and static RFI.
 	last_capture: Option<Instant>,
+	motion: Motion,
+	/// The last picture the viewer has decoded.
+	decoded: Arc<AtomicU32>,
 	turns: Turns,
 	commands: pw::channel::Sender<Command>,
 	runtime: tokio::runtime::Handle,
+}
+
+/// A short movement that starts from a calm screen, such as a window being maximized. Its pictures may go at the pace of
+/// sharpening, because they are few.
+#[derive(Default)]
+struct Motion {
+	last: Option<Instant>,
+	/// When it started, and its first picture.
+	start: Option<(Instant, u32)>,
+	/// The wire rate for the picture being submitted.
+	bps: Option<u64>,
+}
+
+impl Motion {
+	/// Whether picture `id`, a large change, may take more. Not before the viewer has shown the movement's first picture, not
+	/// for longer than such movements last, and not once somebody waits for the answer to an input.
+	fn takes_more(&mut self, id: u32, decoded: u32, pressed: Option<Instant>, now: Instant) -> bool {
+		let last = self.last.replace(now);
+		if last.is_none_or(|t| now - t > Duration::from_millis(250)) {
+			self.start = Some((now, id));
+		}
+		self.start.is_some_and(|(at, first)| {
+			decoded >= first && now - at <= Duration::from_millis(300) && pressed.is_none_or(|t| t < at)
+		})
+	}
+}
+
+/// Whether at least a fifth of the view's tiles changed, or nobody knows how much.
+fn is_large(damage: Option<&[[u32; 4]]>, tiles: usize) -> bool {
+	let area = |&[x, y, right, bottom]: &[u32; 4]| (right - x) as usize * (bottom - y) as usize;
+	damage.is_none_or(|rects| rects.iter().map(area).sum::<usize>() * 5 >= tiles * 32 * 32)
 }
 
 /// Accumulate distinct 32-pixel tiles across small changes. Repeated caret blinks cost one tile.
@@ -276,7 +391,7 @@ fn allowance(dirty: &mut [u8], width: u32, damage: Option<&[[u32; 4]]>) -> Optio
 		}
 	}
 	let tiles = dirty.iter().map(|&v| v as usize).sum::<usize>();
-	if tiles < 72 {
+	if tiles < LARGE_CHANGE {
 		return Some(0);
 	}
 	dirty.fill(0);
@@ -295,6 +410,7 @@ impl Encoding {
 		let local = !self.owes_frame && base != self.submitted_count as u32;
 		self.submitted_count += 1;
 		self.owes_frame = false;
+		self.stale = false;
 		let submitted = Submitted {
 			capture_pause: self.capture_pause,
 			local,
@@ -305,7 +421,8 @@ impl Encoding {
 			arm_refresh,
 			refine,
 			burst,
-			budget: (self.encoder.current_bitrate() / 8 / self.fps) as usize,
+			motion: self.motion.bps.take(),
+			budget: self.budget(),
 			base,
 			future,
 		};
@@ -318,9 +435,62 @@ impl Encoding {
 	fn failed(&self, what: &str, error: PixelForgeError) {
 		if matches!(error, PixelForgeError::DeviceLost) {
 			tracing::error!("{what}: the GPU was lost");
+			crate::gpu::forget();
 			let _ = self.stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 		} else {
 			tracing::warn!("{what}: {error}");
+		}
+	}
+
+	/// Bytes for a picture at the encoder's bitrate.
+	fn budget(&self) -> usize {
+		(self.encoder.current_bitrate() / 8 / self.fps) as usize
+	}
+
+	/// Predict the next picture from the one before `first`. When no older one of this view is left, the encoder makes it
+	/// a key frame itself. Each encoder counts from 0.
+	fn without(&mut self, first: u64) {
+		let survives = self.encoder.invalidate_reference_frames(first - self.view.before);
+		self.last_invalidation = Some((first, self.submitted_count));
+		// A still picture is repeated until the viewer answers, so a long outage gets this far.
+		let near = in_reach(first, self.submitted_count);
+		if !near {
+			self.encoder.request_idr();
+		}
+		self.known.back_to(first, survives && near);
+	}
+
+	/// Wait for the hashes of `image`, KWin's or ours, and look its tiles up. If the picture was `sent`,
+	/// it is on its way already.
+	fn look(&mut self, image: vk::Image, kwin: bool, sent: bool, captured_at: Instant) {
+		if sent && self.submitted_count == self.view.before + 1 {
+			// Only now, because it can take 20 ms.
+			match TileHash::new(&self.context, self.size.0, self.size.1) {
+				Ok(hash) => self.hash.insert(hash).start(image, kwin),
+				Err(e) => tracing::warn!("No tile hashes: {e}"),
+			}
+		}
+		let start = Instant::now();
+		match self.hash.as_mut().and_then(TileHash::finish) {
+			Some(Ok(tiles)) if sent => {
+				self.known.log.hashing.push(known::micros(start));
+				let input = self.telemetry.priority.borrow().received;
+				let asked = input.is_some_and(|at| captured_at < at + Duration::from_millis(500));
+				self.known.log.scrolled = self.telemetry.scrolled.load(Ordering::Relaxed);
+				self.known.picture(
+					self.submitted_count - 1,
+					captured_at,
+					Some((tiles, asked)),
+					self.budget(),
+				);
+			},
+			// With one picture unseen, nothing it knows would be true any more.
+			Some(Err(e)) => {
+				tracing::warn!("No more tile hashes: {e}");
+				self.hash = None;
+				self.known = Known::default();
+			},
+			_ => {},
 		}
 	}
 
@@ -343,7 +513,7 @@ impl Encoding {
 		let n = self.submitted_count;
 		let mut skip = false;
 		let admitted = self.telemetry.priority.send_if_modified(|p| {
-			skip = n > 0 && p.retired == n as u32;
+			skip = n > self.view.before && p.retired == n as u32;
 			p.admit(n as u32 + 1, optional, at)
 		});
 		if admitted && skip {
@@ -351,14 +521,13 @@ impl Encoding {
 				.last_invalidation
 				.filter(|&(_, answer)| answer + 1 >= n)
 				.map_or(n - 1, |(f, _)| f);
-			self.encoder.invalidate_reference_frames(first);
-			self.last_invalidation = Some((first, n));
+			self.without(first);
 		}
 		admitted
 	}
 
 	/// Whether a picture may go to the encoder now, and if so with the idle bonus or not.
-	fn turn(&mut self, captured_at: Instant, now: Instant) -> Option<bool> {
+	fn turn(&mut self, captured_at: Instant, large: bool, now: Instant) -> Option<bool> {
 		let wait = self.turns.wait(captured_at, now);
 		if !wait.is_zero() && !self.owes_frame {
 			if !std::mem::replace(&mut self.turns.timer, true) {
@@ -370,9 +539,10 @@ impl Encoding {
 			}
 			return None;
 		}
-		let idle_gap = self
-			.last_capture
-			.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(150));
+		// A new view starts like a picture after a pause.
+		let idle_gap = self.last_capture.map_or(self.view.before > 0, |t| {
+			now.saturating_duration_since(t) >= Duration::from_millis(150)
+		});
 		let (bitrate, burst_bps) = {
 			let rate = self.rate_ready(now);
 			if self.in_flight >= QUEUE_CAPACITY
@@ -388,7 +558,17 @@ impl Encoding {
 				.flatten();
 			(rate.frame_encoder_bps(self.in_flight, now), burst)
 		};
-		self.set_bitrate(burst_bps.unwrap_or(bitrate), burst_bps.is_some());
+		let (id, decoded) = (self.submitted_count as u32 + 1, self.decoded.load(Ordering::Relaxed));
+		let pressed = self.telemetry.priority.borrow().pressed;
+		let more = large
+			&& self.motion.takes_more(id, decoded, pressed, now)
+			&& burst_bps.is_none()
+			&& !self.owes_frame
+			&& self.in_flight < 2;
+		let motion = more.then(|| lock_rate(&self.adaptive).motion_bps(now)).flatten();
+		self.motion.bps = motion.map(|(wire, _)| wire);
+		let video = motion.map(|(_, video)| video).or(burst_bps);
+		self.set_bitrate(video.unwrap_or(bitrate), burst_bps.is_some());
 		self.prepare(false, now);
 		Some(burst_bps.is_some())
 	}
@@ -399,40 +579,56 @@ impl Encoding {
 		picture: Picture,
 		burst: bool,
 		now: Instant,
-	) {
+	) -> bool {
 		match result {
 			Ok(future) => {
 				self.last_capture = Some(picture.captured_at);
 				self.turns.sent(now);
-				let credit = allowance(&mut self.dirty, self.width, picture.damage.as_deref());
+				let credit = allowance(&mut self.dirty, self.size.0, picture.damage.as_deref());
 				self.send(picture.captured_at, future, [true, false, burst], credit);
+				true
 			},
-			Err(e) => self.failed("Failed to encode a frame", e),
+			Err(e) => {
+				self.failed("Failed to encode a frame", e);
+				false
+			},
 		}
 	}
 
 	/// Send the held picture if its turn has come.
 	fn release_held(&mut self) {
 		let now = Instant::now();
-		if let Some(at) = self.held.as_ref().map(|p| p.captured_at)
-			&& let Some(burst) = self.turn(at, now)
+		let tiles = self.dirty.len();
+		let held = self.held.as_ref();
+		if let Some((at, large)) = held.map(|p| (p.captured_at, is_large(p.damage.as_deref(), tiles)))
+			&& let Some(burst) = self.turn(at, large, now)
 			&& let Some(picture) = self.held.take()
 		{
 			let submitted = self.encoder.submit(Frame::image(self.copy.source()));
-			self.submitted(submitted, picture, burst, now);
+			let image = self.copy.image();
+			if let Some(hash) = &mut self.hash {
+				hash.start(image, false);
+			}
+			let sent = self.submitted(submitted, picture, burst, now);
+			self.look(image, false, sent, at);
 		}
 	}
 
 	fn repeat(&mut self, captured_at: Instant, arm_refresh: bool, refine: bool, bps: u32) {
-		if !arm_refresh && self.telemetry.priority.send_if_modified(|p| p.defer(captured_at)) {
+		if self.stale || !arm_refresh && self.telemetry.priority.send_if_modified(|p| p.defer(captured_at)) {
 			return;
 		}
 		self.set_bitrate(bps, refine);
+		self.motion.bps = None;
 		if !self.prepare(!arm_refresh, captured_at) {
 			return;
 		}
 		match self.encoder.repeat() {
-			Ok(future) => self.send(captured_at, future, [arm_refresh, refine, false], None),
+			Ok(future) => {
+				self.send(captured_at, future, [arm_refresh, refine, false], None);
+				self.known
+					.picture(self.submitted_count - 1, Instant::now(), None, self.budget());
+			},
 			Err(e) => {
 				if !arm_refresh {
 					self.telemetry.priority.send_modify(|p| p.finish_optional(false));
@@ -447,6 +643,7 @@ impl capture::Handler for Encoding {
 	type Command = Command;
 
 	fn captured(&mut self, coalesced: bool) {
+		self.capturing = None;
 		self.capture_pause = self.telemetry.priority.borrow().pause(Instant::now());
 		self.telemetry.captured.fetch_add(1, Ordering::Relaxed);
 		if coalesced {
@@ -458,7 +655,15 @@ impl capture::Handler for Encoding {
 		self.telemetry.missed[what as usize].fetch_add(count, Ordering::Relaxed);
 	}
 
+	fn wanted(&self) -> bool {
+		!self.paused
+	}
+
 	fn frame(&mut self, buffer: &Buffer) {
+		// PipeWire finishes its round after the view has ended. The next one counts from the numbers handed over.
+		if self.paused || self.next.get().is_some() {
+			return;
+		}
 		let now = Instant::now();
 		let mut picture = Picture {
 			captured_at: buffer.captured_at,
@@ -468,7 +673,8 @@ impl capture::Handler for Encoding {
 			self.telemetry.coalesced.fetch_add(1, Ordering::Relaxed);
 			picture.damage = capture::merge(old.damage, picture.damage);
 		}
-		let mut turn = self.turn(picture.captured_at, now);
+		let large = is_large(picture.damage.as_deref(), self.dirty.len());
+		let mut turn = self.turn(picture.captured_at, large, now);
 		if turn.is_none() {
 			let Err(e) = self.copy.take(buffer) else {
 				self.held = Some(picture);
@@ -477,7 +683,7 @@ impl capture::Handler for Encoding {
 			// Better early than lost.
 			tracing::warn!("Failed to keep a captured frame: {e}");
 			self.owes_frame = true;
-			turn = self.turn(picture.captured_at, now);
+			turn = self.turn(picture.captured_at, large, now);
 		}
 		let Some(burst) = turn else {
 			return;
@@ -496,11 +702,17 @@ impl capture::Handler for Encoding {
 			},
 		};
 		let submitted = self.encoder.submit(Frame::external(image));
-		// KWin draws into the buffer again once it's back, so the encoder must be done reading it.
+		// On the card this follows right behind the encoder's read, so there is hardly anything to wait for.
+		let raw = image.image();
+		if let Some(hash) = &mut self.hash {
+			hash.start(raw, true);
+		}
+		// KWin draws into the buffer again once it's back, so both must be done reading it.
 		if let Err(e) = encoder::wait_released(&self.context, image) {
 			tracing::warn!("{e}");
 		}
-		self.submitted(submitted, picture, burst, now);
+		let sent = self.submitted(submitted, picture, burst, now);
+		self.look(raw, true, sent, buffer.captured_at);
 	}
 
 	fn buffer_removed(&mut self, key: usize) {
@@ -514,8 +726,10 @@ impl capture::Handler for Encoding {
 	}
 
 	fn command(&mut self, command: Command) -> bool {
+		// It only measures, so no picture may go sooner because of it.
+		let learns = matches!(command, Command::Learn(..));
 		let go_on = self.handle(command);
-		if go_on {
+		if go_on && !learns {
 			self.release_held();
 		}
 		go_on
@@ -523,6 +737,15 @@ impl capture::Handler for Encoding {
 }
 
 impl Encoding {
+	/// Whether this view is still the one to show. If not, it hands over to the next.
+	fn stays(&self) -> bool {
+		let stays = *self.part.borrow() == self.view.part;
+		if !stays {
+			self.next.set(Some((self.submitted_count, self.in_flight)));
+		}
+		stays
+	}
+
 	/// False ends the stream.
 	fn handle(&mut self, command: Command) -> bool {
 		let pending = self.held.is_some();
@@ -530,6 +753,18 @@ impl Encoding {
 			Command::Stop => return false,
 			Command::Sent => self.in_flight -= 1,
 			Command::Due => self.turns.timer = false,
+			Command::Pause(paused) => {
+				self.paused = paused;
+				self.owes_frame = !paused;
+				self.stale = true;
+				self.held = None; // It shows the screen from before the pause.
+				self.encoder.request_idr();
+				self.known.forget(); // The app may have lost its pictures, and losses aren't reported meanwhile.
+				// KWin sends a whole picture when its stream resumes, or the next view's stream starts.
+				return paused || self.stays();
+			},
+			_ if self.paused => return true,
+			Command::Show => return self.stays(),
 			Command::Refine(issued) => {
 				if self.in_flight == 0 && !pending && !self.owes_frame {
 					let now = Instant::now();
@@ -546,21 +781,35 @@ impl Encoding {
 				rate.report_path(rtt, queue, Instant::now());
 				self.telemetry.sync_rate(rate.snapshot());
 			},
-			Command::Idr => {
+			Command::Learn(latest, queue, held) => {
+				lock_rate(&self.adaptive).learn(latest, queue, held, Instant::now());
+				return true;
+			},
+			// This view started with a key frame, so a failed picture of the one before doesn't matter any more.
+			Command::Idr(id) if u64::from(id) <= self.view.before => {},
+			Command::Idr(id) => {
 				tracing::debug!("IDR frame requested");
 				self.encoder.request_idr();
+				self.known.back_to(u64::from(id) - 1, false);
 				self.owes_frame = true;
 			},
 			Command::Again(id) => {
-				if let Some(first) = drop_from(self.last_invalidation, u64::from(id) - 1) {
-					self.encoder.invalidate_reference_frames(first);
-					self.last_invalidation = Some((first, self.submitted_count));
+				let thrown = u64::from(id) - 1;
+				if thrown >= self.view.before
+					&& let Some(first) = drop_from(self.last_invalidation, thrown)
+				{
+					self.without(first);
 					self.owes_frame = true;
 				}
 			},
 			Command::Invalidate(first, last) => {
 				let first = u64::from(first.max(1)) - 1;
 				let last = u64::from(last.max(1)) - 1;
+				// This view started with a key frame, so earlier losses don't matter any more.
+				if last < self.view.before {
+					return true;
+				}
+				let first = first.max(self.view.before);
 				let now = Instant::now();
 				if covered_by(self.last_invalidation, first, last) {
 					lock_rate(&self.adaptive).note_invalidation(now, true);
@@ -573,14 +822,11 @@ impl Encoding {
 					rate.note_invalidation(now, false);
 				}
 				self.telemetry.invalidations.fetch_add(1, Ordering::Relaxed);
-				// When no reference from before the loss is left, the encoder makes the next frame
-				// a key frame itself.
-				self.encoder.invalidate_reference_frames(first);
-				self.last_invalidation = Some((first, self.submitted_count));
+				self.without(first);
 				self.owes_frame = true;
 			},
 		}
-		if self.owes_frame && !pending && self.submitted_count > 0 && self.in_flight < QUEUE_CAPACITY {
+		if self.owes_frame && !pending && self.in_flight < QUEUE_CAPACITY {
 			let now = Instant::now();
 			let cap = self.last_capture;
 			let (normal, rfi) = {
@@ -629,7 +875,7 @@ fn run_sender(
 	// The oversized frame thrown away last, until a frame that doesn't need it arrives.
 	let mut again = None;
 
-	let mut static_refine = StaticRefine::new(Instant::now());
+	let mut static_refine = StaticRefine::opening(Instant::now());
 	loop {
 		let deadline = static_refine.deadline(last_sent.saturating_sub(native.ack()));
 		let frame = if let Some(at) = deadline {
@@ -663,7 +909,7 @@ fn run_sender(
 				last_sent = frame_number;
 				native.telemetry.priority.send_modify(|p| p.optional = 0);
 				static_refine.await_recovery(Instant::now());
-				let _ = commands.send(Command::Idr);
+				let _ = commands.send(Command::Idr(frame_number));
 				continue;
 			},
 		};
@@ -671,12 +917,18 @@ fn run_sender(
 
 		frame_number += 1;
 		let t = &native.telemetry;
-		t.encoded.fetch_add(1, Ordering::Relaxed);
+		if t.encoded.fetch_add(1, Ordering::Relaxed) == 0 {
+			// Every thread of the stream runs by now, the encoder's own included.
+			native.runtime.spawn(crate::priority::raise());
+		}
 		t.payload.fetch_add(packet.data.len() as u64, Ordering::Relaxed);
 		if packet.key_frame {
 			t.keyframes.fetch_add(1, Ordering::Relaxed);
 		}
 		let base = if packet.key_frame { 0 } else { frame.base };
+		let recovery = frame.arm_refresh && (packet.key_frame || (!frame.local && base != frame_number - 1));
+		let capture = frame.arm_refresh.then_some((frame.captured_at, frame.allowance));
+		static_refine.encoded(frame_number, capture, recovery.then_some(base));
 		let retry = again.is_none() && !packet.key_frame && !frame.refine && oversized(packet.data.len(), frame.budget);
 		if retry {
 			tracing::debug!(target: "lumen::native", "Oversized frame: {} bytes, budget {}", packet.data.len(), frame.budget);
@@ -694,7 +946,8 @@ fn run_sender(
 			sent_ms: epoch.get_or_insert(encoded_at).elapsed().as_millis() as u32,
 		};
 		native.sent.store(frame_number, Ordering::Relaxed);
-		let result = native.transmit(picture, (frame.refine, frame.burst, !frame.arm_refresh), &adaptive);
+		let kind = (frame.refine, frame.burst, !frame.arm_refresh);
+		let result = native.transmit(picture, kind, frame.motion, &adaptive);
 		if !frame.arm_refresh {
 			t.priority
 				.send_modify(|p| p.finish_optional(!matches!(result, Ok(true))));
@@ -721,7 +974,6 @@ fn run_sender(
 		if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
 		let pr = (lock_rate(&adaptive).pace_wait(now), native.connection.rtt());
 		if frame.arm_refresh {
-			let recovery = packet.key_frame || (!frame.local && base != frame_number - 1);
 			static_refine.arm(frame.allowance, recovery, now);
 		}
 		static_refine.on_frame(
@@ -742,13 +994,18 @@ fn run_sender(
 		);
 	}
 	{
-		let (f, ratio) = lock_rate(&adaptive).fec_telemetry();
+		let ((f, ratio), (most, full), (more, asked)) = {
+			let rate = lock_rate(&adaptive);
+			(rate.fec_telemetry(), rate.link_seen, rate.movements)
+		};
 		let ovh_pm = f.parity_wire.saturating_mul(1000).checked_div(f.data_wire).unwrap_or(0);
 		tracing::info!(
 			target: "lumen::native",
 			"Native FEC summary: planned frames={} protected={} data_pkts={} parity_pkts={} data_wire={} parity_wire={} ovh_pm={} ratio={ratio:.3} headroom_waits={} (completed sends) blackouts={}",
 			f.frames, f.protected, f.data_pkts, f.parity_pkts, f.data_wire, f.parity_wire, ovh_pm, f.headroom_waits, f.blackouts
 		);
+		// Zero means never measured, or never full.
+		tracing::info!(target: "lumen::native", "Native link summary: most_carried_kbps={} last_full_kbps={} movements={more}/{asked}", most / 1000, full / 1000);
 	}
 	tracing::debug!("Video send thread stopped.");
 }
@@ -762,6 +1019,7 @@ impl Native {
 		&self,
 		mut picture: lumen_protocol::media::Picture<'_>,
 		(refine, burst, optional): (bool, bool, bool),
+		motion: Option<u64>,
 		rate: &Mutex<AdaptiveRate>,
 	) -> std::io::Result<bool> {
 		let id = picture.id;
@@ -789,6 +1047,7 @@ impl Native {
 				(picture.data_shards(mtu), picture.wire_size(mtu)),
 				|m| picture.wire_size_with_parity(mtu, m),
 				(recovery, refine || used_burst, optional),
+				motion,
 				stats,
 				now,
 			);
@@ -803,6 +1062,13 @@ impl Native {
 			} else {
 				Duration::ZERO
 			};
+			// Losing one packet of the first picture would cost a second one, and no loss is known yet.
+			// Viewers that can't use parity ignore it.
+			let parity = if picture.id > 1 {
+				parity
+			} else {
+				(picture.data_shards(mtu) / 10).max(2)
+			};
 			// The first keyframe has no earlier media to protect.
 			let pace = (picture.id > 1).then_some((if is_key { bps.max(1_000_000) } else { bps }, burst));
 			(parity, bytes, pace, delay)
@@ -811,6 +1077,14 @@ impl Native {
 		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
 		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
 		let mut handed = (0, 0);
+		let mut begun = !optional;
+		// Asked before every packet, right after the first one got its time.
+		let proceed = || {
+			if !std::mem::replace(&mut begun, true) {
+				lock_rate(rate).begin_optional(id, Instant::now());
+			}
+			proceed()
+		};
 		let result = self.runtime.block_on(async {
 			let mut input = priority.subscribe();
 			let send = async {
@@ -890,8 +1164,11 @@ impl Stats {
 
 const REFINE_START: Duration = Duration::from_millis(40);
 const REFINE_DONE_BYTES: usize = 4_096;
+/// For a session's first picture. Desktop screens take 0.2 to 0.6 MB to VMAF 95, a dense page of text 0.9.
+const OPENING_BYTES: usize = 1_000_000;
 
 /// Progressive static convergence schedule and ACK timeout tracker for native streams.
+#[derive(Clone)]
 struct StaticRefine {
 	// None keeps the original schedule for recovery or unknown damage.
 	remaining: Option<usize>,
@@ -903,8 +1180,20 @@ struct StaticRefine {
 	ack_due: Instant,
 	// Skip invalidated frames only for refinement. Retries still use the actual ACK.
 	ack_floor: u32,
+	/// The newest encoded picture, and whether it answers a loss.
+	newest: (u32, bool),
+	/// It's a change too small to earn passes, such as a caret's, and answers no loss.
+	small: bool,
+	/// Such pictures since the round began.
+	beside: Vec<u32>,
+	/// The passes of the current screen, by picture.
+	passes: Vec<u32>,
+	/// The last picture the viewer had confirmed when nothing came back in time.
+	asked: Option<u32>,
 	last_cap: Option<Instant>,
 	start: Duration,
+	/// The screen has not changed since the session began.
+	opening: bool,
 }
 
 impl StaticRefine {
@@ -918,15 +1207,47 @@ impl StaticRefine {
 			stop_at: now,
 			ack_due: now,
 			ack_floor: 0,
+			newest: (0, false),
+			small: false,
+			beside: Vec::new(),
+			passes: Vec::new(),
+			asked: None,
 			last_cap: None,
 			start: REFINE_START,
+			opening: false,
+		}
+	}
+
+	/// Sharpen a session's first picture at once and until it is sharp. Nobody could have used it yet.
+	fn opening(now: Instant) -> Self {
+		Self {
+			start: Duration::ZERO,
+			opening: true,
+			..Self::new(now)
 		}
 	}
 
 	fn arm(&mut self, allowance: Option<usize>, recovery: bool, now: Instant) {
 		let fallback = self.step > 0 && now < self.stop_at && self.remaining.is_none();
 		let left = self.remaining.unwrap_or(0);
-		self.remaining = allowance.filter(|_| !recovery && !fallback).map(|n| n.max(left));
+		let opening = self.remaining.unwrap_or(OPENING_BYTES);
+		self.remaining = allowance
+			.filter(|_| !recovery && !fallback)
+			.map(|n| n.max(left))
+			.or((self.opening && recovery && opening > 0).then_some(opening));
+	}
+
+	/// Picture `id` is encoded, but may still be thrown away. A new screen starts without passes. After a loss, the viewer
+	/// has only those up to `base`.
+	fn encoded(&mut self, id: u32, capture: Option<(Instant, Option<usize>)>, base: Option<u32>) {
+		self.newest = (id, base.is_some());
+		self.small = base.is_none() && capture.is_some_and(|(_, allowance)| allowance == Some(0));
+		let new = capture.is_some_and(|(at, allowance)| Some(at) > self.last_cap && allowance != Some(0));
+		self.passes.retain(|&pass| !new && base.is_none_or(|base| pass <= base));
+		// Such as the first picture of another view. It gets a round of its own, not the rest of the session's first one.
+		if base.is_some() && capture.zip(self.last_cap).is_some_and(|((at, _), last)| at > last) {
+			self.opening = false;
+		}
 	}
 
 	fn on_frame(
@@ -941,11 +1262,19 @@ impl StaticRefine {
 		if sent_ok && let Some(id) = recovery {
 			self.ack_floor = id.saturating_sub(1);
 		}
+		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
+		// A caret or a spinner must not restart the wait for the rest of the screen.
+		if self.small && sent_ok && self.step > 0 && now < self.stop_at && !self.opening {
+			self.last_cap = Some(cap);
+			self.beside.push(self.newest.0);
+			return;
+		}
 		// A recovery reuses the capture timestamp and must not change the measured cadence.
 		if arm
 			&& let Some(prev) = self.last_cap.replace(cap)
 			&& cap > prev
 		{
+			self.opening = false;
 			let (gap, ms) = (cap.saturating_duration_since(prev), Duration::from_millis);
 			let target = if gap <= ms(85) {
 				(gap + ms(20)).max(REFINE_START)
@@ -957,25 +1286,47 @@ impl StaticRefine {
 			} else {
 				self.start.saturating_sub(ms(4)).max(target)
 			};
+			// What repainted during the last round and goes on starts no other.
+			if self.small && sent_ok && !self.beside.is_empty() && gap <= ms(100) {
+				self.remaining = Some(0);
+			}
 		}
-		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
+		let (id, repair) = self.newest;
+		let mut late = Duration::ZERO;
+		if repair {
+			// Only the passes the viewer lacks follow, and their half second starts now.
+			(self.step, self.capture_pause) = (self.passes.len().min(100) as u8, self.paused);
+			late = now.saturating_duration_since(cap);
+		} else if arm {
+			self.step = 0;
+			self.beside.clear();
+		}
 		let wait = pace.max(Duration::from_millis(4));
 		let stop = if arm {
-			cap + Duration::from_millis(500) + self.paused.saturating_sub(self.capture_pause)
+			let round = Duration::from_millis(if self.opening { 3000 } else { 500 });
+			cap + round + self.paused.saturating_sub(self.capture_pause)
 		} else {
 			self.stop_at
 		};
+		let stop = stop + late;
 		if refine && !arm && sent_ok {
+			self.passes.push(id);
 			self.remaining = self.remaining.map(|left| left.saturating_sub(bytes));
+			// Once the opening's bytes are spent, a loss gets the usual schedule.
+			self.opening &= self.remaining != Some(0);
 		}
 		let done = REFINE_DONE_BYTES.min(budget / 4);
-		let cont = sent_ok && now < stop && (arm || (refine && self.step < 8)) && !(refine && bytes <= done);
-		if !cont || self.remaining == Some(0) {
+		let more = self.step < 8 || self.opening;
+		let cont = sent_ok && now < stop && (arm || (refine && more)) && !(refine && bytes <= done);
+		if !cont || !more || self.remaining == Some(0) {
 			self.step = 0;
+			if refine && !arm && sent_ok {
+				self.passes.resize(100, id); // The round is over, so a viewer with this picture lacks nothing.
+			}
 		} else if arm {
-			(self.step, self.due, self.stop_at) = (1, (cap + self.start).max(now + wait), stop);
+			(self.step, self.due, self.stop_at) = (self.step + 1, (cap + self.start).max(now + wait), stop);
 		} else {
-			(self.step, self.due) = (self.step + 1, now + wait);
+			(self.step, self.due) = (self.step.saturating_add(1), now + wait);
 		}
 	}
 
@@ -997,6 +1348,13 @@ impl StaticRefine {
 	fn on_timeout(&mut self, ack: u32, frame_number: u32, now: Instant) -> Option<Command> {
 		let unacked = frame_number.saturating_sub(ack);
 		if unacked > 0 && now >= self.ack_due {
+			// Packets are often only held up. A repair would then replace the passes the viewer is about to get by a softer
+			// picture, so send another pass first. If the others are lost, the viewer reports it.
+			let first = self.asked.replace(ack) != Some(ack);
+			if first && self.step > 0 && self.passes.last() == Some(&frame_number) {
+				self.ack_due = now + Duration::from_millis(120);
+				return Some(Command::Refine(now));
+			}
 			self.await_recovery(now);
 			return Some(Command::Invalidate(ack + 1, frame_number));
 		}
@@ -1004,7 +1362,10 @@ impl StaticRefine {
 			if now >= self.stop_at {
 				self.step = 0;
 			} else {
-				let inflight = frame_number.saturating_sub(ack.max(self.ack_floor));
+				let seen = ack.max(self.ack_floor);
+				// At 60 a second, more than three of these small pictures are always on their way.
+				let small = self.beside.iter().filter(|&&id| id > seen).count() as u32;
+				let inflight = frame_number.saturating_sub(seen + small);
 				let cap = if ack < self.ack_floor { 2 } else { 3 };
 				self.due = now + Duration::from_millis(if inflight > cap { 16 } else { 20 });
 				return (inflight <= cap).then_some(Command::Refine(now));
@@ -1016,7 +1377,7 @@ impl StaticRefine {
 
 #[cfg(test)]
 mod tests {
-	use super::{Command, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by};
+	use super::{Command, Motion, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by, is_large};
 	use std::time::{Duration, Instant};
 
 	#[test]
@@ -1104,6 +1465,255 @@ mod tests {
 	}
 
 	#[test]
+	fn the_first_picture_is_sharpened_at_once_and_until_sharp_but_the_second_as_usual() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let frame = |r: &mut StaticRefine, arm: bool, bytes, cap, at| {
+			let timing = (Duration::ZERO, ms(20));
+			r.on_frame(
+				(!arm, arm),
+				(bytes, 32_000),
+				true,
+				None,
+				timing,
+				(t + ms(cap), t + ms(at)),
+			)
+		};
+		let mut r = StaticRefine::opening(t);
+		r.arm(None, true, t);
+		frame(&mut r, true, 40_000, 0, 10);
+		assert_eq!(r.due, t + ms(14));
+		for i in 1..=15 {
+			frame(&mut r, false, 60_000, 0, i * 100);
+			assert!(r.step > 0, "stopped after {i}");
+		}
+		let mut spent = r.clone();
+		frame(&mut spent, false, 100_000, 0, 1600);
+		assert_eq!((spent.step, spent.remaining), (0, Some(0)));
+		// A loss after that is repaired, but starts no new round without a byte limit.
+		let mut lost = spent.clone();
+		lost.arm(None, true, t + ms(1700));
+		frame(&mut lost, true, 40_000, 0, 1700);
+		assert_eq!(lost.step, 0);
+		// A change of unknown extent gets the usual schedule, not what the first picture left over.
+		spent.arm(None, false, t + ms(1700));
+		assert_eq!(spent.remaining, None);
+		let mut sharp = r.clone();
+		frame(&mut sharp, false, REFINE_DONE_BYTES, 0, 2100);
+		assert_eq!(sharp.step, 0);
+		let mut late = r.clone();
+		frame(&mut late, false, 60_000, 0, 3000);
+		assert_eq!(late.step, 0);
+		r.arm(Some(0), false, t + ms(2110));
+		frame(&mut r, true, 2_000, 2100, 2110);
+		assert_eq!((r.due, r.stop_at), (t + ms(2140), t + ms(2600)));
+		for i in 1..=8 {
+			frame(&mut r, false, 10_000, 2100, 2110 + i * 50);
+		}
+		assert_eq!((r.step, r.remaining), (0, Some(20_000)));
+		// Another view starts with a key frame like the session, but takes nothing over from its first picture.
+		let mut views = StaticRefine::opening(t);
+		for (id, left) in [(1, Some(super::OPENING_BYTES)), (2, None)] {
+			let at = t + ms(100 * u64::from(id));
+			send(&mut views, id, Some((at, Some(20_000))), Some(0), Some(40_000), at);
+			assert_eq!((views.step, views.remaining), (1, left));
+		}
+	}
+
+	/// What `run_sender` does with a picture. `base` is the last one the viewer has, if this one answers a loss. `bytes` is
+	/// `None` if it's thrown away for its size, and 0 if its sending takes too long.
+	fn send(
+		r: &mut StaticRefine,
+		id: u32,
+		capture: Option<(Instant, Option<usize>)>,
+		base: Option<u32>,
+		bytes: Option<usize>,
+		now: Instant,
+	) {
+		r.encoded(id, capture, base);
+		let Some(bytes) = bytes else {
+			return;
+		};
+		if let Some((_, allowance)) = capture {
+			r.arm(allowance, base.is_some(), now);
+		}
+		let kind = (capture.is_none() || base.is_some(), capture.is_some());
+		let (cap, recovery) = (capture.map_or(now, |c| c.0), base.map(|_| id));
+		let timing = (Duration::ZERO, Duration::from_millis(30));
+		r.on_frame(kind, (bytes, 32_000), bytes > 0, recovery, timing, (cap, now));
+	}
+
+	#[test]
+	fn a_screen_gets_the_passes_its_viewer_lacks_and_no_others() {
+		let (t, ms, full) = (Instant::now(), Duration::from_millis, Some(20_000));
+		let (large, small, repeat) = (Some(1_000_000), Some(0), None);
+		// Window 10 and its passes up to `last` arrive, that one with these bytes. Then picture 30, a capture with this damage,
+		// is sent, isn't, or is thrown away, and picture 31 answers from `base`, or 30 does so itself.
+		for (last, bytes, damage, sent, base, passes) in [
+			(18, 20_000, small, full, 18, 0),    // A letter on a finished window.
+			(13, 1_000, small, full, 13, 0),     // The same, but it was sharp after three passes.
+			(18, 20_000, small, full, 0, 8),     // The answer is a key frame.
+			(12, 20_000, small, full, 12, 6),    // A letter after two passes.
+			(10, 20_000, small, full, 9, 8),     // The window itself never arrived.
+			(18, 20_000, large, full, 18, 8),    // Another window.
+			(18, 20_000, large, Some(0), 18, 8), // Its sending took too long.
+			(18, 20_000, large, None, 18, 8),    // It was thrown away for its size.
+		] {
+			for (repairs, itself) in [(1, false), (3, false), (1, true)] {
+				let mut r = StaticRefine::new(t);
+				send(&mut r, 10, Some((t, large)), None, full, t);
+				for id in 11..=last {
+					let bytes = if id == last { bytes } else { 20_000 };
+					send(&mut r, id, None, None, Some(bytes), t + ms(10));
+				}
+				// Nothing comes back. Another pass goes first if one is on its way, but only once.
+				let mut silent = r.clone();
+				let first = silent.on_timeout(9, last, silent.ack_due);
+				assert_eq!(matches!(first, Some(Command::Refine(_))), last == 12);
+				let second = silent.on_timeout(9, last, silent.ack_due);
+				assert!(matches!(second, Some(Command::Invalidate(10, _))));
+
+				// Input held the passes back for a while. The half second for them still starts with the answer.
+				let (cap, now) = (t + ms(1000), t + ms(10_000));
+				r.pause(ms(700));
+				if itself {
+					send(&mut r, 30, Some((cap, damage)), Some(base), full, now);
+				} else {
+					send(&mut r, 30, Some((cap, damage)), None, sent, cap);
+					for id in 31..31 + repairs {
+						send(&mut r, id, Some((cap, repeat)), Some(base), full, now);
+						// No pass is on its way, so the next repair comes at once.
+						let next = r.clone().on_timeout(9, id, r.ack_due);
+						assert!(matches!(next, Some(Command::Invalidate(10, _))));
+					}
+				}
+				assert!(passes == 0 || r.stop_at == now + ms(500));
+				let (mut id, mut count) = (40, 0);
+				while matches!(r.on_timeout(id, id, r.due), Some(Command::Refine(_))) {
+					(id, count) = (id + 1, count + 1);
+					send(&mut r, id, None, None, full, now + ms(20));
+				}
+				let case = (last, bytes, damage, sent, base, repairs, itself);
+				assert_eq!(count, passes, "{case:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_short_movement_takes_more_from_its_first_report_until_an_input_or_300_ms() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		// After a large change at 0 ms, a movement starts, with a picture every 20 ms. The viewer reports each 50 ms later.
+		// Somebody presses a key or button. When does the first picture take more, and when the last?
+		for (start, pressed, more) in [
+			(300, 290, Some((360, 600))), // The click that started it.
+			(300, 450, Some((360, 440))),
+			(250, 240, None), // Still the movement from before.
+		] {
+			let mut m = Motion::default();
+			assert!(!m.takes_more(1, 0, None, t));
+			let takes_more = |&n: &u64| {
+				let (id, at) = (2 + n as u32, start + 20 * n);
+				let press = (pressed <= at).then(|| t + ms(pressed));
+				m.takes_more(id, id.saturating_sub(3).max(1), press, t + ms(at))
+			};
+			let taken: Vec<_> = (0..30).filter(takes_more).map(|n| start + 20 * n).collect();
+			assert_eq!(taken.first().copied().zip(taken.last().copied()), more);
+		}
+		// A view of 10 x 10 tiles.
+		for (damage, large) in [
+			(None, true),
+			(Some(vec![[0, 0, 320, 64]]), true),
+			(Some(vec![[0, 0, 320, 32], [0, 100, 320, 132]]), true),
+			(Some(vec![[0, 0, 320, 63]]), false),
+			(Some(vec![]), false),
+		] {
+			assert_eq!(is_large(damage.as_deref(), 100), large, "{damage:?}");
+		}
+	}
+
+	#[test]
+	fn a_small_spot_that_keeps_repainting_delays_no_pass_and_starts_no_second_round() {
+		let (t, ms, small, large) = (Instant::now(), Duration::from_millis, Some(0), Some(400_000));
+		let (sent, unsent) = ((None, Some(2_000)), (None, Some(0)));
+		// Picture 10 is a new window, and another comes after 1.6 s. Something repaints every `gap` ms, and that may go wrong
+		// once, after two passes. Each pass takes `long` ms.
+		for (mut r, gap, damage, third, long, passes, by) in [
+			(StaticRefine::new(t), 40, small, sent, 40, 8, 400),
+			(StaticRefine::new(t), 16, small, sent, 40, 8, 400), // A spinner. Four or five of its pictures are unanswered.
+			(StaticRefine::new(t), 16, small, sent, 62, 7, 500), // The half second is over before the eighth pass.
+			(StaticRefine::new(t), 40, small, (Some(12), Some(20_000)), 40, 9, 500), // The second pass was lost.
+			(StaticRefine::new(t), 40, small, unsent, 40, 10, 600),
+			(StaticRefine::new(t), 40, large, sent, 40, 0, 0), // The whole window keeps changing.
+			(StaticRefine::new(t), 200, small, sent, 40, 20, 1100), // A blinking caret: another round until the bytes are spent.
+			(StaticRefine::opening(t), 40, small, sent, 40, 9, 500), // It ends the first picture's long round.
+		] {
+			let (mut id, mut seen, mut at, mut out) = (10, 9, Vec::new(), vec![(0, 10)]);
+			send(&mut r, id, Some((t, large)), None, Some(20_000), t);
+			for n in 1..3000 {
+				let now = t + ms(n);
+				if n % gap == 0 {
+					id += 1;
+					out.push((n, id));
+					let (base, bytes) = if n == 120 { third } else { sent };
+					let damage = if n == 1600 { large } else { damage };
+					send(&mut r, id, Some((now, damage)), base, bytes, now);
+				}
+				if let Some(answer) = out.iter().rfind(|o| o.0 + 60 == n) {
+					seen = answer.1;
+				}
+				if let Some(Command::Refine(_)) = r.on_timeout(seen, id, now) {
+					id += 1;
+					at.push(n);
+					out.push((n + long, id)); // The next one waits for its turn on the link.
+					send(&mut r, id, None, None, Some(20_000), now + ms(long));
+				}
+			}
+			let first = at.iter().filter(|&&n| n < by).count();
+			let next = at.iter().filter(|&&n| n > 1600).count();
+			assert_eq!((first, at.len() - first), (passes, next), "{gap} {damage:?} {at:?}");
+			assert_eq!(next > 0, damage == small, "{gap} {damage:?} {at:?}");
+		}
+	}
+
+	#[test]
+	fn a_round_ends_when_half_of_all_pictures_are_lost() {
+		let (t, large, full) = (Instant::now(), Some(1_000_000), Some(20_000));
+		for seed in 1..=50u64 {
+			let mut noise = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+			let mut arrives = || {
+				noise ^= noise << 13;
+				noise ^= noise >> 7;
+				noise ^= noise << 17;
+				noise & 1 == 0
+			};
+			let mut r = StaticRefine::new(t);
+			// `has` is the last picture the viewer could show. It reports at once when it can't show the one that arrives.
+			let (mut id, mut has, mut passes, mut report) = (10, 9, 0, false);
+			send(&mut r, id, Some((t, large)), None, full, t);
+			if arrives() {
+				has = id;
+			}
+			while let Some(at) = r.deadline(id - has) {
+				let base = match r.on_timeout(has, id, at) {
+					_ if std::mem::take(&mut report) => Some(has),
+					Some(Command::Invalidate(..)) => Some(has),
+					Some(_) => None,
+					None => continue,
+				};
+				id += 1;
+				send(&mut r, id, base.map(|_| (t, None)), base, full, at);
+				if arrives() {
+					if base.is_some() || has == id - 1 {
+						(has, passes) = (id, passes + u32::from(base.is_none()));
+					} else {
+						report = true;
+					}
+				}
+			}
+			assert!(passes == 8 && id < 200, "seed {seed}: {passes} passes, {id} pictures");
+		}
+	}
+
+	#[test]
 	fn overlapping_holds_preserve_all_remaining_steps_without_moving_ack_deadlines() {
 		let (t, ms) = (Instant::now(), Duration::from_millis);
 		let (mut r, mut p) = (StaticRefine::new(t), super::super::Priority::default());
@@ -1149,6 +1759,26 @@ mod tests {
 		] {
 			assert_eq!(super::drop_from(answered, 20), first, "{answered:?}");
 		}
+	}
+
+	#[test]
+	fn a_decoder_finds_the_number_of_every_picture_in_reach() {
+		// HEVC 8.3.1.
+		let found = |last: i64, next: i64| match next % 256 - last % 256 {
+			ahead if ahead <= -128 => last + ahead + 256,
+			ahead if ahead > 128 => last + ahead - 256,
+			ahead => last + ahead,
+		};
+		for last in 0..128 {
+			for next in last + 1..last + 64 {
+				assert!(super::in_reach(last as u64 + 1, next as u64));
+				assert_eq!(found(2 * last, 2 * next), 2 * next);
+			}
+			assert!(!super::in_reach(last as u64 + 1, last as u64 + 64));
+		}
+		// Recorded after seven seconds without a link: 70 pictures ahead.
+		assert_eq!(found(106, 246), -10);
+		assert!(!super::in_reach(54, 123));
 	}
 
 	#[test]
