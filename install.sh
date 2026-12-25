@@ -29,6 +29,7 @@ StartLimitIntervalSec=0
 
 [Service]
 ExecStart=%h/.local/bin/lumen
+ExecStopPost=-%h/.local/bin/lumen restore-sound
 Restart=on-failure
 RestartSec=5
 

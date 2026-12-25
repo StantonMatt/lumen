@@ -23,6 +23,7 @@ pub mod apps;
 pub mod audio;
 pub mod clipboard;
 mod congestion;
+pub use congestion::resumed;
 pub mod features;
 pub mod pair;
 pub mod part;

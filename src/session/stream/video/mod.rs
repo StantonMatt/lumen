@@ -65,6 +65,11 @@ impl VideoStreamHandle {
 		let _ = self.0.send(Command::Path(rtt, forward_queue, fec));
 	}
 
+	/// The first packet of picture `latest` waited `queue` ms. A standstill held back those up to `held`.
+	pub fn learn(&self, latest: u32, queue: u32, held: u32) {
+		let _ = self.0.send(Command::Learn(latest, queue, held));
+	}
+
 	/// Stop capturing and encoding, or start again with a new picture.
 	pub fn pause(&self, paused: bool) {
 		let _ = self.0.send(Command::Pause(paused));
@@ -122,6 +127,8 @@ pub(crate) struct NativeTelemetry {
 #[derive(Default)]
 struct Priority {
 	received: Option<Instant>,
+	/// The last input with an answer of its own.
+	pressed: Option<Instant>,
 	dispatched: Option<Instant>,
 	until: Option<Instant>,
 	quiet: Option<Instant>,
@@ -210,8 +217,13 @@ impl Drop for Dispatch<'_> {
 }
 
 impl NativeTelemetry {
-	pub fn input(&self) -> Dispatch<'_> {
-		self.priority.send_modify(|p| p.receive(Instant::now()));
+	/// `pressed` is false when somebody lets go of a key or button.
+	pub fn input(&self, pressed: bool) -> Dispatch<'_> {
+		let now = Instant::now();
+		self.priority.send_modify(|p| {
+			p.receive(now);
+			p.pressed = pressed.then_some(now).or(p.pressed);
+		});
 		Dispatch(self)
 	}
 
@@ -284,12 +296,12 @@ mod tests {
 	#[test]
 	fn dispatch_ignores_stale_buffers_and_expires_without_damage() {
 		let (t, ms) = (NativeTelemetry::default(), Duration::from_millis);
-		let pending = t.input();
+		let pending = t.input(true);
 		let before = Instant::now();
 		assert!(t.priority.borrow().blocked(before));
 		drop(pending);
 		let first = t.priority.borrow().dispatched.unwrap();
-		drop(t.input());
+		drop(t.input(true));
 		t.priority.send_modify(|p| {
 			let at = p.dispatched.unwrap();
 			p.response(first - ms(1), false, at);
@@ -324,7 +336,7 @@ mod tests {
 		let mut updates = t.priority.subscribe();
 		let at = Instant::now();
 		t.priority.send_modify(|p| assert!(p.admit(7, true, at)));
-		drop(t.input());
+		drop(t.input(true));
 		let retired = updates.wait_for(|p| p.retired == 7);
 		let p = tokio::time::timeout(Duration::from_secs(1), retired)
 			.await

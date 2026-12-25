@@ -11,12 +11,14 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
+use lumen_protocol::media::LATER;
 use pipewire as pw;
 use pw::spa;
 use spa::param::ParamType;
 use spa::param::audio::{AudioFormat, AudioInfoRaw};
-use spa::pod::{Object, Pod, Value, serialize::PodSerializer};
+use spa::pod::{Object, Pod};
 
+use super::outputs::{self, Outputs};
 use crate::native::try_send;
 use crate::session::manager::SessionShutdownReason;
 
@@ -34,17 +36,28 @@ const MAX_LOST: i64 = SAMPLE_RATE as i64 / 2;
 /// and 4 bytes of code-3 framing, plus 87 bytes of QUIC, UDP and IP overhead.
 pub(crate) const NATIVE_WIRE_BPS: usize = 100 * (3 + 2 * BITRATE / 800 + 4 + 87) * 8;
 
-/// Switches the audio stream on and off, or ends it with None.
+enum Command {
+	Active(bool),
+	Later(u16),
+	Stop,
+}
+
+/// Switches the audio stream on and off, or ends it.
 #[derive(Clone)]
-pub(crate) struct AudioStreamHandle(pw::channel::Sender<Option<bool>>);
+pub(crate) struct AudioStreamHandle(pw::channel::Sender<Command>);
 
 impl AudioStreamHandle {
 	pub fn stop(&self) {
-		let _ = self.0.send(None);
+		let _ = self.0.send(Command::Stop);
 	}
 
 	pub fn pause(&self, paused: bool) {
-		let _ = self.0.send(Some(!paused));
+		let _ = self.0.send(Command::Active(!paused));
+	}
+
+	/// Let video players here show their pictures this many ms later.
+	pub fn later(&self, ms: u16) {
+		let _ = self.0.send(Command::Later(ms));
 	}
 }
 
@@ -58,10 +71,11 @@ pub(crate) fn start(
 	let on_failure = connection.clone();
 	let on_thread_failure = connection.clone();
 	spawn(stop, move |commands| {
+		let viewer = connection.clone();
 		let mut native = Native::new(connection);
 		Encoder::new()
 			.and_then(|encoder| {
-				capture(commands, encoder, picture, move |encoder, time, data| {
+				capture(commands, viewer, encoder, picture, move |encoder, time, data| {
 					native.skip(encoder.lost(time, data));
 					let distance = encoder.copy_distance(data);
 					encoder.encode(data, |opus| native.send(opus, distance))
@@ -140,7 +154,7 @@ impl Drop for Native {
 
 fn spawn(
 	stop: ShutdownManager<SessionShutdownReason>,
-	worker: impl FnOnce(pw::channel::Receiver<Option<bool>>) -> Result<(), String> + Send + 'static,
+	worker: impl FnOnce(pw::channel::Receiver<Command>) -> Result<(), String> + Send + 'static,
 ) -> Result<AudioStreamHandle, ()> {
 	let (commands_tx, commands_rx) = pw::channel::channel();
 	let delay = stop
@@ -265,18 +279,16 @@ fn card_open() -> bool {
 }
 
 fn capture(
-	commands: pw::channel::Receiver<Option<bool>>,
+	commands: pw::channel::Receiver<Command>,
+	viewer: quinn::Connection,
 	encoder: Encoder,
 	picture: mpsc::Receiver<()>,
 	mut process: impl FnMut(&mut Encoder, i64, &[u8]) -> Result<(), String> + 'static,
 ) -> Result<(), String> {
-	pw::init();
 	let error = |e: pw::Error| format!("PipeWire: {e}");
-	let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
-	let pw_context = pw::context::ContextRc::new(&main_loop, None).map_err(error)?;
-	let core = pw_context.connect_rc(None).map_err(error)?;
+	let (main_loop, core) = outputs::connect().map_err(error)?;
 	let stream = pw::stream::StreamRc::new(
-		core,
+		core.clone(),
 		"lumen",
 		pw::properties::properties! {
 			*pw::keys::MEDIA_TYPE => "Audio",
@@ -332,17 +344,11 @@ fn capture(
 	let mut position = [0; spa::sys::SPA_AUDIO_MAX_CHANNELS as usize];
 	position[..2].copy_from_slice(&[spa::sys::SPA_AUDIO_CHANNEL_FL, spa::sys::SPA_AUDIO_CHANNEL_FR]);
 	info.set_position(position);
-	let format = PodSerializer::serialize(
-		std::io::Cursor::new(Vec::new()),
-		&Value::Object(Object {
-			type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-			id: ParamType::EnumFormat.as_raw(),
-			properties: info.into(),
-		}),
-	)
-	.expect("serializing to memory does not fail")
-	.0
-	.into_inner();
+	let format = outputs::pod(Object {
+		type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+		id: ParamType::EnumFormat.as_raw(),
+		properties: info.into(),
+	});
 	// PipeWire opens a sleeping sound card on its main thread. That takes about 150 ms, and the first
 	// picture would wait behind it. Nothing is playing then, so let the picture go first, if one comes soon.
 	if !card_open() {
@@ -357,17 +363,29 @@ fn capture(
 		)
 		.map_err(error)?;
 
-	let _commands = commands.attach(main_loop.loop_(), {
-		let (main_loop, stream) = (main_loop.clone(), stream.clone());
-		move |active| match active {
-			Some(active) => {
+	let recorder = stream.clone();
+	let (outputs, _listener) = Outputs::watch(&core, move || recorder.node_id()).map_err(error)?;
+	let commands = commands.attach(main_loop.loop_(), {
+		let (main_loop, stream, outputs) = (main_loop.clone(), stream.clone(), outputs.clone());
+		let hears = Cell::new(true);
+		move |command| match command {
+			Command::Active(active) => {
+				hears.set(active);
 				let _ = stream.set_active(active);
+				outputs.tell(0); // Until the next report.
 			},
-			None => main_loop.quit(),
+			Command::Later(ms) => {
+				let told = outputs.tell(if hears.get() { ms } else { 0 });
+				let _ = try_send(&viewer, [&[LATER][..], &told.to_be_bytes()].concat());
+			},
+			Command::Stop => main_loop.quit(),
 		}
 	});
 	main_loop.run();
+	drop(commands); // A last report must not undo this.
+	outputs.tell(0);
 	let _ = stream.disconnect();
+	outputs::settle(&main_loop, &core);
 	failure.take().map_or(Ok(()), Err)
 }
 

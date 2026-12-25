@@ -16,7 +16,8 @@ use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering, mpsc};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -58,6 +59,8 @@ pub(crate) enum Command {
 	/// Progressive static refinement repeat for native streams when spare bandwidth is available.
 	Refine(Instant),
 	Path(u32, u32, bool),
+	/// The newest picture, how many ms its first packet waited, and the last picture a standstill held back.
+	Learn(u32, u32, u32),
 	/// This frame came out oversized and was not sent. Encode the screen again without it.
 	Again(u32),
 	/// A picture held by the frame rate may go now.
@@ -159,6 +162,8 @@ struct Submitted {
 	arm_refresh: bool,
 	refine: bool,
 	burst: bool,
+	/// The wire rate for a picture of a short movement.
+	motion: Option<u64>,
 	budget: usize,
 	base: u32,
 	future: EncodeFuture,
@@ -180,6 +185,7 @@ pub(super) fn run(
 	// Creating a device takes longer than waking the sound card, so the sound needn't wait then.
 	let mut capturing = destination.capturing.take().filter(|_| crate::gpu::is_ready());
 	let telemetry = destination.telemetry.clone();
+	let decoded = destination.decoded.clone();
 	let adaptive = Arc::new(Mutex::new(rate_init));
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
 	let (commands, runtime) = (commands_tx.clone(), destination.runtime.clone());
@@ -260,6 +266,8 @@ pub(super) fn run(
 			submitted_count: before,
 			last_invalidation: None,
 			last_capture: None,
+			motion: Motion::default(),
+			decoded: decoded.clone(),
 			turns: Turns {
 				interval: Duration::from_millis(960 / u64::from(ctx.fps)),
 				next: Instant::now(),
@@ -330,9 +338,43 @@ struct Encoding {
 	last_invalidation: Option<(u64, u64)>,
 	/// Timestamp of the last real captured frame, to gate idle-resume bursts and static RFI.
 	last_capture: Option<Instant>,
+	motion: Motion,
+	/// The last picture the viewer has decoded.
+	decoded: Arc<AtomicU32>,
 	turns: Turns,
 	commands: pw::channel::Sender<Command>,
 	runtime: tokio::runtime::Handle,
+}
+
+/// A short movement that starts from a calm screen, such as a window being maximized. Its pictures may go at the pace of
+/// sharpening, because they are few.
+#[derive(Default)]
+struct Motion {
+	last: Option<Instant>,
+	/// When it started, and its first picture.
+	start: Option<(Instant, u32)>,
+	/// The wire rate for the picture being submitted.
+	bps: Option<u64>,
+}
+
+impl Motion {
+	/// Whether picture `id`, a large change, may take more. Not before the viewer has shown the movement's first picture, not
+	/// for longer than such movements last, and not once somebody waits for the answer to an input.
+	fn takes_more(&mut self, id: u32, decoded: u32, pressed: Option<Instant>, now: Instant) -> bool {
+		let last = self.last.replace(now);
+		if last.is_none_or(|t| now - t > Duration::from_millis(250)) {
+			self.start = Some((now, id));
+		}
+		self.start.is_some_and(|(at, first)| {
+			decoded >= first && now - at <= Duration::from_millis(300) && pressed.is_none_or(|t| t < at)
+		})
+	}
+}
+
+/// Whether at least a fifth of the view's tiles changed, or nobody knows how much.
+fn is_large(damage: Option<&[[u32; 4]]>, tiles: usize) -> bool {
+	let area = |&[x, y, right, bottom]: &[u32; 4]| (right - x) as usize * (bottom - y) as usize;
+	damage.is_none_or(|rects| rects.iter().map(area).sum::<usize>() * 5 >= tiles * 32 * 32)
 }
 
 /// Accumulate distinct 32-pixel tiles across small changes. Repeated caret blinks cost one tile.
@@ -379,6 +421,7 @@ impl Encoding {
 			arm_refresh,
 			refine,
 			burst,
+			motion: self.motion.bps.take(),
 			budget: self.budget(),
 			base,
 			future,
@@ -484,7 +527,7 @@ impl Encoding {
 	}
 
 	/// Whether a picture may go to the encoder now, and if so with the idle bonus or not.
-	fn turn(&mut self, captured_at: Instant, now: Instant) -> Option<bool> {
+	fn turn(&mut self, captured_at: Instant, large: bool, now: Instant) -> Option<bool> {
 		let wait = self.turns.wait(captured_at, now);
 		if !wait.is_zero() && !self.owes_frame {
 			if !std::mem::replace(&mut self.turns.timer, true) {
@@ -515,7 +558,17 @@ impl Encoding {
 				.flatten();
 			(rate.frame_encoder_bps(self.in_flight, now), burst)
 		};
-		self.set_bitrate(burst_bps.unwrap_or(bitrate), burst_bps.is_some());
+		let (id, decoded) = (self.submitted_count as u32 + 1, self.decoded.load(Ordering::Relaxed));
+		let pressed = self.telemetry.priority.borrow().pressed;
+		let more = large
+			&& self.motion.takes_more(id, decoded, pressed, now)
+			&& burst_bps.is_none()
+			&& !self.owes_frame
+			&& self.in_flight < 2;
+		let motion = more.then(|| lock_rate(&self.adaptive).motion_bps(now)).flatten();
+		self.motion.bps = motion.map(|(wire, _)| wire);
+		let video = motion.map(|(_, video)| video).or(burst_bps);
+		self.set_bitrate(video.unwrap_or(bitrate), burst_bps.is_some());
 		self.prepare(false, now);
 		Some(burst_bps.is_some())
 	}
@@ -545,8 +598,10 @@ impl Encoding {
 	/// Send the held picture if its turn has come.
 	fn release_held(&mut self) {
 		let now = Instant::now();
-		if let Some(at) = self.held.as_ref().map(|p| p.captured_at)
-			&& let Some(burst) = self.turn(at, now)
+		let tiles = self.dirty.len();
+		let held = self.held.as_ref();
+		if let Some((at, large)) = held.map(|p| (p.captured_at, is_large(p.damage.as_deref(), tiles)))
+			&& let Some(burst) = self.turn(at, large, now)
 			&& let Some(picture) = self.held.take()
 		{
 			let submitted = self.encoder.submit(Frame::image(self.copy.source()));
@@ -564,6 +619,7 @@ impl Encoding {
 			return;
 		}
 		self.set_bitrate(bps, refine);
+		self.motion.bps = None;
 		if !self.prepare(!arm_refresh, captured_at) {
 			return;
 		}
@@ -617,7 +673,8 @@ impl capture::Handler for Encoding {
 			self.telemetry.coalesced.fetch_add(1, Ordering::Relaxed);
 			picture.damage = capture::merge(old.damage, picture.damage);
 		}
-		let mut turn = self.turn(picture.captured_at, now);
+		let large = is_large(picture.damage.as_deref(), self.dirty.len());
+		let mut turn = self.turn(picture.captured_at, large, now);
 		if turn.is_none() {
 			let Err(e) = self.copy.take(buffer) else {
 				self.held = Some(picture);
@@ -626,7 +683,7 @@ impl capture::Handler for Encoding {
 			// Better early than lost.
 			tracing::warn!("Failed to keep a captured frame: {e}");
 			self.owes_frame = true;
-			turn = self.turn(picture.captured_at, now);
+			turn = self.turn(picture.captured_at, large, now);
 		}
 		let Some(burst) = turn else {
 			return;
@@ -669,8 +726,10 @@ impl capture::Handler for Encoding {
 	}
 
 	fn command(&mut self, command: Command) -> bool {
+		// It only measures, so no picture may go sooner because of it.
+		let learns = matches!(command, Command::Learn(..));
 		let go_on = self.handle(command);
-		if go_on {
+		if go_on && !learns {
 			self.release_held();
 		}
 		go_on
@@ -721,6 +780,10 @@ impl Encoding {
 				rate.peer_fec = fec;
 				rate.report_path(rtt, queue, Instant::now());
 				self.telemetry.sync_rate(rate.snapshot());
+			},
+			Command::Learn(latest, queue, held) => {
+				lock_rate(&self.adaptive).learn(latest, queue, held, Instant::now());
+				return true;
 			},
 			// This view started with a key frame, so a failed picture of the one before doesn't matter any more.
 			Command::Idr(id) if u64::from(id) <= self.view.before => {},
@@ -854,7 +917,10 @@ fn run_sender(
 
 		frame_number += 1;
 		let t = &native.telemetry;
-		t.encoded.fetch_add(1, Ordering::Relaxed);
+		if t.encoded.fetch_add(1, Ordering::Relaxed) == 0 {
+			// Every thread of the stream runs by now, the encoder's own included.
+			native.runtime.spawn(crate::priority::raise());
+		}
 		t.payload.fetch_add(packet.data.len() as u64, Ordering::Relaxed);
 		if packet.key_frame {
 			t.keyframes.fetch_add(1, Ordering::Relaxed);
@@ -880,7 +946,8 @@ fn run_sender(
 			sent_ms: epoch.get_or_insert(encoded_at).elapsed().as_millis() as u32,
 		};
 		native.sent.store(frame_number, Ordering::Relaxed);
-		let result = native.transmit(picture, (frame.refine, frame.burst, !frame.arm_refresh), &adaptive);
+		let kind = (frame.refine, frame.burst, !frame.arm_refresh);
+		let result = native.transmit(picture, kind, frame.motion, &adaptive);
 		if !frame.arm_refresh {
 			t.priority
 				.send_modify(|p| p.finish_optional(!matches!(result, Ok(true))));
@@ -927,13 +994,18 @@ fn run_sender(
 		);
 	}
 	{
-		let (f, ratio) = lock_rate(&adaptive).fec_telemetry();
+		let ((f, ratio), (most, full), (more, asked)) = {
+			let rate = lock_rate(&adaptive);
+			(rate.fec_telemetry(), rate.link_seen, rate.movements)
+		};
 		let ovh_pm = f.parity_wire.saturating_mul(1000).checked_div(f.data_wire).unwrap_or(0);
 		tracing::info!(
 			target: "lumen::native",
 			"Native FEC summary: planned frames={} protected={} data_pkts={} parity_pkts={} data_wire={} parity_wire={} ovh_pm={} ratio={ratio:.3} headroom_waits={} (completed sends) blackouts={}",
 			f.frames, f.protected, f.data_pkts, f.parity_pkts, f.data_wire, f.parity_wire, ovh_pm, f.headroom_waits, f.blackouts
 		);
+		// Zero means never measured, or never full.
+		tracing::info!(target: "lumen::native", "Native link summary: most_carried_kbps={} last_full_kbps={} movements={more}/{asked}", most / 1000, full / 1000);
 	}
 	tracing::debug!("Video send thread stopped.");
 }
@@ -947,6 +1019,7 @@ impl Native {
 		&self,
 		mut picture: lumen_protocol::media::Picture<'_>,
 		(refine, burst, optional): (bool, bool, bool),
+		motion: Option<u64>,
 		rate: &Mutex<AdaptiveRate>,
 	) -> std::io::Result<bool> {
 		let id = picture.id;
@@ -974,6 +1047,7 @@ impl Native {
 				(picture.data_shards(mtu), picture.wire_size(mtu)),
 				|m| picture.wire_size_with_parity(mtu, m),
 				(recovery, refine || used_burst, optional),
+				motion,
 				stats,
 				now,
 			);
@@ -1003,6 +1077,14 @@ impl Native {
 		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
 		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
 		let mut handed = (0, 0);
+		let mut begun = !optional;
+		// Asked before every packet, right after the first one got its time.
+		let proceed = || {
+			if !std::mem::replace(&mut begun, true) {
+				lock_rate(rate).begin_optional(id, Instant::now());
+			}
+			proceed()
+		};
 		let result = self.runtime.block_on(async {
 			let mut input = priority.subscribe();
 			let send = async {
@@ -1100,6 +1182,10 @@ struct StaticRefine {
 	ack_floor: u32,
 	/// The newest encoded picture, and whether it answers a loss.
 	newest: (u32, bool),
+	/// It's a change too small to earn passes, such as a caret's, and answers no loss.
+	small: bool,
+	/// Such pictures since the round began.
+	beside: Vec<u32>,
 	/// The passes of the current screen, by picture.
 	passes: Vec<u32>,
 	/// The last picture the viewer had confirmed when nothing came back in time.
@@ -1122,6 +1208,8 @@ impl StaticRefine {
 			ack_due: now,
 			ack_floor: 0,
 			newest: (0, false),
+			small: false,
+			beside: Vec::new(),
 			passes: Vec::new(),
 			asked: None,
 			last_cap: None,
@@ -1153,6 +1241,7 @@ impl StaticRefine {
 	/// has only those up to `base`.
 	fn encoded(&mut self, id: u32, capture: Option<(Instant, Option<usize>)>, base: Option<u32>) {
 		self.newest = (id, base.is_some());
+		self.small = base.is_none() && capture.is_some_and(|(_, allowance)| allowance == Some(0));
 		let new = capture.is_some_and(|(at, allowance)| Some(at) > self.last_cap && allowance != Some(0));
 		self.passes.retain(|&pass| !new && base.is_none_or(|base| pass <= base));
 		// Such as the first picture of another view. It gets a round of its own, not the rest of the session's first one.
@@ -1173,6 +1262,13 @@ impl StaticRefine {
 		if sent_ok && let Some(id) = recovery {
 			self.ack_floor = id.saturating_sub(1);
 		}
+		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
+		// A caret or a spinner must not restart the wait for the rest of the screen.
+		if self.small && sent_ok && self.step > 0 && now < self.stop_at && !self.opening {
+			self.last_cap = Some(cap);
+			self.beside.push(self.newest.0);
+			return;
+		}
 		// A recovery reuses the capture timestamp and must not change the measured cadence.
 		if arm
 			&& let Some(prev) = self.last_cap.replace(cap)
@@ -1190,6 +1286,10 @@ impl StaticRefine {
 			} else {
 				self.start.saturating_sub(ms(4)).max(target)
 			};
+			// What repainted during the last round and goes on starts no other.
+			if self.small && sent_ok && !self.beside.is_empty() && gap <= ms(100) {
+				self.remaining = Some(0);
+			}
 		}
 		let (id, repair) = self.newest;
 		let mut late = Duration::ZERO;
@@ -1199,8 +1299,8 @@ impl StaticRefine {
 			late = now.saturating_duration_since(cap);
 		} else if arm {
 			self.step = 0;
+			self.beside.clear();
 		}
-		self.ack_due = now + Duration::from_millis(120).max(2 * rtt);
 		let wait = pace.max(Duration::from_millis(4));
 		let stop = if arm {
 			let round = Duration::from_millis(if self.opening { 3000 } else { 500 });
@@ -1262,7 +1362,10 @@ impl StaticRefine {
 			if now >= self.stop_at {
 				self.step = 0;
 			} else {
-				let inflight = frame_number.saturating_sub(ack.max(self.ack_floor));
+				let seen = ack.max(self.ack_floor);
+				// At 60 a second, more than three of these small pictures are always on their way.
+				let small = self.beside.iter().filter(|&&id| id > seen).count() as u32;
+				let inflight = frame_number.saturating_sub(seen + small);
 				let cap = if ack < self.ack_floor { 2 } else { 3 };
 				self.due = now + Duration::from_millis(if inflight > cap { 16 } else { 20 });
 				return (inflight <= cap).then_some(Command::Refine(now));
@@ -1274,7 +1377,7 @@ impl StaticRefine {
 
 #[cfg(test)]
 mod tests {
-	use super::{Command, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by};
+	use super::{Command, Motion, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by, is_large};
 	use std::time::{Duration, Instant};
 
 	#[test]
@@ -1492,6 +1595,82 @@ mod tests {
 				let case = (last, bytes, damage, sent, base, repairs, itself);
 				assert_eq!(count, passes, "{case:?}");
 			}
+		}
+	}
+
+	#[test]
+	fn a_short_movement_takes_more_from_its_first_report_until_an_input_or_300_ms() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		// After a large change at 0 ms, a movement starts, with a picture every 20 ms. The viewer reports each 50 ms later.
+		// Somebody presses a key or button. When does the first picture take more, and when the last?
+		for (start, pressed, more) in [
+			(300, 290, Some((360, 600))), // The click that started it.
+			(300, 450, Some((360, 440))),
+			(250, 240, None), // Still the movement from before.
+		] {
+			let mut m = Motion::default();
+			assert!(!m.takes_more(1, 0, None, t));
+			let takes_more = |&n: &u64| {
+				let (id, at) = (2 + n as u32, start + 20 * n);
+				let press = (pressed <= at).then(|| t + ms(pressed));
+				m.takes_more(id, id.saturating_sub(3).max(1), press, t + ms(at))
+			};
+			let taken: Vec<_> = (0..30).filter(takes_more).map(|n| start + 20 * n).collect();
+			assert_eq!(taken.first().copied().zip(taken.last().copied()), more);
+		}
+		// A view of 10 x 10 tiles.
+		for (damage, large) in [
+			(None, true),
+			(Some(vec![[0, 0, 320, 64]]), true),
+			(Some(vec![[0, 0, 320, 32], [0, 100, 320, 132]]), true),
+			(Some(vec![[0, 0, 320, 63]]), false),
+			(Some(vec![]), false),
+		] {
+			assert_eq!(is_large(damage.as_deref(), 100), large, "{damage:?}");
+		}
+	}
+
+	#[test]
+	fn a_small_spot_that_keeps_repainting_delays_no_pass_and_starts_no_second_round() {
+		let (t, ms, small, large) = (Instant::now(), Duration::from_millis, Some(0), Some(400_000));
+		let (sent, unsent) = ((None, Some(2_000)), (None, Some(0)));
+		// Picture 10 is a new window, and another comes after 1.6 s. Something repaints every `gap` ms, and that may go wrong
+		// once, after two passes. Each pass takes `long` ms.
+		for (mut r, gap, damage, third, long, passes, by) in [
+			(StaticRefine::new(t), 40, small, sent, 40, 8, 400),
+			(StaticRefine::new(t), 16, small, sent, 40, 8, 400), // A spinner. Four or five of its pictures are unanswered.
+			(StaticRefine::new(t), 16, small, sent, 62, 7, 500), // The half second is over before the eighth pass.
+			(StaticRefine::new(t), 40, small, (Some(12), Some(20_000)), 40, 9, 500), // The second pass was lost.
+			(StaticRefine::new(t), 40, small, unsent, 40, 10, 600),
+			(StaticRefine::new(t), 40, large, sent, 40, 0, 0), // The whole window keeps changing.
+			(StaticRefine::new(t), 200, small, sent, 40, 20, 1100), // A blinking caret: another round until the bytes are spent.
+			(StaticRefine::opening(t), 40, small, sent, 40, 9, 500), // It ends the first picture's long round.
+		] {
+			let (mut id, mut seen, mut at, mut out) = (10, 9, Vec::new(), vec![(0, 10)]);
+			send(&mut r, id, Some((t, large)), None, Some(20_000), t);
+			for n in 1..3000 {
+				let now = t + ms(n);
+				if n % gap == 0 {
+					id += 1;
+					out.push((n, id));
+					let (base, bytes) = if n == 120 { third } else { sent };
+					let damage = if n == 1600 { large } else { damage };
+					send(&mut r, id, Some((now, damage)), base, bytes, now);
+				}
+				if let Some(answer) = out.iter().rfind(|o| o.0 + 60 == n) {
+					seen = answer.1;
+				}
+				if let Some(Command::Refine(_)) = r.on_timeout(seen, id, now) {
+					id += 1;
+					at.push(n);
+					out.push((n + long, id)); // The next one waits for its turn on the link.
+					send(&mut r, id, None, None, Some(20_000), now + ms(long));
+				}
+			}
+			let first = at.iter().filter(|&&n| n < by).count();
+			let next = at.iter().filter(|&&n| n > 1600).count();
+			assert_eq!((first, at.len() - first), (passes, next), "{gap} {damage:?} {at:?}");
+			assert_eq!(next > 0, damage == small, "{gap} {damage:?} {at:?}");
 		}
 	}
 

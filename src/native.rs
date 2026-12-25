@@ -437,7 +437,9 @@ async fn stream(
 	let mut records = Records::default();
 	let mut floor = (Instant::now(), i32::MAX, i32::MAX);
 	let mut last_path = (Instant::now(), 0, u32::MAX);
+	let mut standstill = (None, 0);
 	let mut quality = (Instant::now(), connection.stats().path);
+	let mut later = Instant::now();
 	let mut input = std::pin::pin!(read_input(connection, None, &copies));
 	let mut leased = false;
 	let mut renewed = Instant::now();
@@ -460,10 +462,9 @@ async fn stream(
 			None => ignored.1.is_some_and(|end| end <= Instant::now()),
 		};
 		if steps.is_none() && over && !ignored.0.is_empty() {
-			steps = lending.order(Some(std::mem::take(&mut ignored.0)));
-			if steps.is_none() {
-				refuse();
-			}
+			// Not through the clipboard yet: if the app is slow, the user's own copy can end up in the text.
+			ignored.0.clear();
+			refuse();
 		}
 		tokio::select! {
 			_ = tokio::time::sleep_until(ignored.1.unwrap_or_else(Instant::now).into()), if steps.is_none() && !ignored.0.is_empty() => {},
@@ -565,7 +566,11 @@ async fn stream(
 				}
 				let _event = (record[4] != 0).then(|| {
 					telemetry.scrolled.store(record[4] == 4, Ordering::Relaxed);
-					telemetry.input()
+					let arg = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
+					// Letting go of a key or button has no answer of its own. (3, _, 2..) is a character from the phone.
+					let kind = (record[4], arg(8), arg(10));
+					let pressed = matches!(kind, (2, _, 0x100..) | (3, 1, _) | (3, _, 2..) | (4 | 6, ..));
+					telemetry.input(pressed)
 				});
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
@@ -620,6 +625,14 @@ async fn stream(
 						last_path = (Instant::now(), rtt, queue);
 						video.report_path(rtt, queue, report.fec);
 					}
+					let resumed = lumen_protocol::resumed(connection);
+					if resumed != standstill.0 {
+						standstill = (resumed, sent.load(Ordering::Relaxed));
+					}
+					// Neither lost pictures nor those that a standstill held back show what the link carries.
+					if report.lost == 0 {
+						video.learn(report.latest, queue, standstill.1);
+					}
 					if report.lost > 0 && report.lost <= report.latest {
 						video.invalidate_reference_frames(report.lost, report.latest);
 					}
@@ -629,13 +642,19 @@ async fn stream(
 					let lost = path.lost_packets.saturating_sub(quality.1.lost_packets);
 					quality = (Instant::now(), path);
 					media::report_quality(connection, sent, lost).await;
+				} else if let [media::LATER, high, low] = packet[..]
+					&& let Some(audio) = audio_handle
+					&& later.elapsed() >= Duration::from_millis(500)
+				{
+					later = Instant::now();
+					audio.later(u16::from_be_bytes([high, low]));
 				} else if packet.len() == 13 && packet[0] == 0x90 && let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(packet[1..5].try_into().unwrap());
 					let x = u16::from_be_bytes([packet[5], packet[6]]);
 					let y = u16::from_be_bytes([packet[7], packet[8]]);
 					let required = u32::from_be_bytes(packet[9..].try_into().unwrap());
 					if pointer.motion(seq, required, x, y) {
-						let _drag = handler.dragging().then(|| telemetry.input());
+						let _drag = handler.dragging().then(|| telemetry.input(true));
 						handler.native(1, x, y, 0);
 					}
 				} else if let [media::COPY, copy @ ..] = &packet[..]
