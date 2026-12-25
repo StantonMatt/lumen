@@ -3,7 +3,7 @@
 //! A window that comes back is sharp in such a picture at once, while the video needs a quarter of a
 //! second. This is the host's half: it follows how sharp each 32-pixel tile is in the video, which
 //! pictures the viewer would keep, and which tiles of a new picture they already hold. So far nothing is
-//! sent. The log gets one line per stream with counts and times.
+//! sent. The log gets one line per view with counts and times.
 
 use std::cell::Cell;
 use std::cmp::Reverse;

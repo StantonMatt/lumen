@@ -14,8 +14,10 @@ struct AVPacket;
 
 class Decoder {
 public:
-    explicit Decoder(QSize dimensions);
+    // Opens the hardware, which can take longer than the whole connection.
+    Decoder();
     ~Decoder();
+    void start(QSize dimensions);
     Decoder(const Decoder &) = delete;
     Decoder &operator=(const Decoder &) = delete;
 
@@ -33,6 +35,7 @@ private:
     }
 
     QSize dimensions;
+    AVBufferRef *device = nullptr;
     AVCodecContext *context = nullptr;
     AVPacket *packet;
     AVFrame *surface;

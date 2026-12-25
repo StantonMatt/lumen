@@ -27,6 +27,9 @@ pub(crate) mod follow {
 
 	impl Follow {
 		pub fn record(&self, _: u8, _: u16, _: u16, _: u16) {}
+		pub async fn uncover(&self) -> bool {
+			false
+		}
 	}
 }
 

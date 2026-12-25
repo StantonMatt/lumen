@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
+
 #[path = "pipeline/adaptive.rs"]
 mod adaptive;
 #[path = "pipeline/fec.rs"]
@@ -26,7 +28,9 @@ fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
 /// Session-local counters shared by the capture, sender and logging tasks.
 #[derive(Default)]
 pub(crate) struct NativeTelemetry {
-	priority: tokio::sync::watch::Sender<Priority>,
+	priority: watch::Sender<Priority>,
+	#[cfg(target_os = "linux")]
+	pub view: watch::Sender<View>,
 	pub captured: AtomicU64,
 	pub coalesced: AtomicU64,
 	/// Buffers of KWin that never arrived, indexed by `capture::Missed`.
@@ -51,6 +55,8 @@ pub(crate) struct NativeTelemetry {
 #[derive(Default)]
 struct Priority {
 	received: Option<Instant>,
+	/// The last input with an answer of its own.
+	pressed: Option<Instant>,
 	dispatched: Option<Instant>,
 	until: Option<Instant>,
 	quiet: Option<Instant>,
@@ -139,8 +145,13 @@ impl Drop for Dispatch<'_> {
 }
 
 impl NativeTelemetry {
-	pub fn input(&self) -> Dispatch<'_> {
-		self.priority.send_modify(|p| p.receive(Instant::now()));
+	/// `pressed` is false when somebody lets go of a key or button.
+	pub fn input(&self, pressed: bool) -> Dispatch<'_> {
+		let now = Instant::now();
+		self.priority.send_modify(|p| {
+			p.receive(now);
+			p.pressed = pressed.then_some(now).or(p.pressed);
+		});
 		Dispatch(self)
 	}
 
@@ -190,6 +201,7 @@ impl Native {
 		&self,
 		mut picture: lumen_protocol::media::Picture<'_>,
 		(refine, burst, optional): (bool, bool, bool),
+		motion: Option<u64>,
 		rate: &Mutex<AdaptiveRate>,
 	) -> std::io::Result<bool> {
 		let id = picture.id;
@@ -217,6 +229,7 @@ impl Native {
 				(picture.data_shards(mtu), picture.wire_size(mtu)),
 				|m| picture.wire_size_with_parity(mtu, m),
 				(recovery, refine || used_burst, optional),
+				motion,
 				stats,
 				now,
 			);
@@ -246,6 +259,14 @@ impl Native {
 		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
 		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
 		let mut handed = (0, 0);
+		let mut begun = !optional;
+		// Asked before every packet, right after the first one got its time.
+		let proceed = || {
+			if !std::mem::replace(&mut begun, true) {
+				lock_rate(rate).begin_optional(id, Instant::now());
+			}
+			proceed()
+		};
 		let result = self.runtime.block_on(async {
 			let mut input = priority.subscribe();
 			let send = async {
@@ -283,12 +304,12 @@ mod tests {
 	#[test]
 	fn dispatch_ignores_stale_buffers_and_expires_without_damage() {
 		let (t, ms) = (NativeTelemetry::default(), Duration::from_millis);
-		let pending = t.input();
+		let pending = t.input(true);
 		let before = Instant::now();
 		assert!(t.priority.borrow().blocked(before));
 		drop(pending);
 		let first = t.priority.borrow().dispatched.unwrap();
-		drop(t.input());
+		drop(t.input(true));
 		t.priority.send_modify(|p| {
 			let at = p.dispatched.unwrap();
 			p.response(first - ms(1), false, at);
@@ -323,7 +344,7 @@ mod tests {
 		let mut updates = t.priority.subscribe();
 		let at = Instant::now();
 		t.priority.send_modify(|p| assert!(p.admit(7, true, at)));
-		drop(t.input());
+		drop(t.input(true));
 		let retired = updates.wait_for(|p| p.retired == 7);
 		let p = tokio::time::timeout(Duration::from_secs(1), retired)
 			.await

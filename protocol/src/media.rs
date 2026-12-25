@@ -37,6 +37,10 @@ const FEEDBACK_FEC: u8 = 0x93;
 /// only with the first picture. Peers without parity ignore those packets.
 pub const FEC: u8 = 1 << 3;
 pub const QUALITY: u8 = 0x92;
+/// Both ways, then 2 bytes: how many ms later the desktop's video players should show their pictures, so that the
+/// viewer sees them when it hears their sound. A picture's own way to the viewer's screen is left out already. The
+/// host answers with what its players have really been told.
+pub const LATER: u8 = 0x97;
 const MAX_FRAME: usize = 16 << 20;
 /// Maximum data shards in one FEC-protected picture (`MAX_FEC_DATA + MAX_FEC_PARITY == 256` in GF(2^8)).
 pub const MAX_FEC_DATA: usize = 240;
@@ -386,6 +390,7 @@ pub enum Event<'a> {
 	AudioUnavailable,
 	Refused,
 	Quality { rtt_ms: u16, loss_per_mille: u16 },
+	Later { ms: u16 },
 }
 
 pub struct Receiver {
@@ -460,6 +465,7 @@ impl Receiver {
 				},
 				0x81 => return Ok(Event::AudioUnavailable),
 				0x95 => return Ok(Event::Refused),
+				LATER if packet.len() == 2 => return Ok(Event::Later { ms: packet.get_u16() }),
 				QUALITY if packet.len() == 4 => {
 					return Ok(Event::Quality {
 						rtt_ms: packet.get_u16(),

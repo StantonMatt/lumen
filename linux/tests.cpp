@@ -103,8 +103,9 @@ int32_t lumen_send(void *session, uint32_t kind, int32_t a, int32_t b, int32_t c
 static int audioStarts;
 Audio::Audio(void *, std::function<void()>) { ++audioStarts; }
 Audio::~Audio() = default;
-Decoder::Decoder(QSize size) : dimensions(size) {}
+Decoder::Decoder() {}
 Decoder::~Decoder() = default;
+void Decoder::start(QSize size) { dimensions = size; }
 std::shared_ptr<AVFrame> Decoder::decode(const uint8_t *data, size_t size)
 {
     if (!size || !data[0]) return {};

@@ -93,7 +93,7 @@ impl Sender {
 			data,
 			sent_ms: self.start.elapsed().as_millis() as u32,
 		};
-		match n.transmit(picture, (false, false, false), &self.rate) {
+		match n.transmit(picture, (false, false, false), None, &self.rate) {
 			Ok(true) => {
 				t.sent.fetch_add(1, Ordering::Relaxed);
 			},

@@ -53,6 +53,9 @@ impl Streams {
 	/// The app can't pause yet, and no viewer is offered it.
 	pub fn pause(&self, _: bool) {}
 
+	/// Players here aren't told. Without an answer, the viewer holds pictures back itself.
+	pub fn later(&self, _: u16) {}
+
 	pub fn stop(self) {
 		if let Some(sink) = self.0 {
 			sink.emit(8, 0, &[]);
@@ -77,6 +80,8 @@ impl Injector {
 	pub fn refused(&self) -> bool {
 		false
 	}
+	/// Called only when the pictures change to another part of the screen.
+	pub fn release_buttons(&mut self) {}
 	/// Both are asked only while a clipboard is lent.
 	pub fn paste(&mut self) -> bool {
 		false
@@ -102,6 +107,8 @@ impl Media {
 	pub fn report_path(&self, rtt: u32, queue: u32, fec: bool) {
 		self.video.report_path(rtt, queue, fec);
 	}
+	/// Only sharpening pictures show what the link carries, and an app sends none.
+	pub fn learn(&self, _: u32, _: u32, _: u32) {}
 	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
 		self.video.loss(first, last);
 	}

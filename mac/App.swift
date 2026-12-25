@@ -795,6 +795,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 audio = output
                 output.routeChanged = { [weak self] in self?.screen.interact {} }
                 screen.timing = { [weak output, weak sender] in (sender?.audioDelay ?? 0, output?.deviceDelay ?? 0) }
+                Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak output, weak sender] timer in
+                    guard let output, let sender else { return timer.invalidate() }
+                    let delay = output.deviceDelay
+                    if delay > 0 { sender.send(13, Int32(min(delay, 1) * 1000)) }
+                }
             } catch { disable(1) }
         }
         if control && offered & 2 != 0 && !unavailable.contains(2) {

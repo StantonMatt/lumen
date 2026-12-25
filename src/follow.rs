@@ -1,11 +1,14 @@
 //! Windows on other monitors come to the streamed one and return afterwards: those the viewer activates by itself, and
 //! those it picks in "Open apps". A script inside KWin does both.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+	Arc, Mutex,
+	atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout, timeout_at};
 use zbus::{Connection, Proxy, connection::Builder, fdo::DBusProxy};
 
@@ -104,6 +107,9 @@ impl Input {
 
 const KWIN: &str = "org.kde.KWin";
 
+/// The part of the streamed monitor a phone sees: x, y, width and height on it.
+pub(crate) type Part = [i32; 4];
+
 /// An order for the script, and who waits for its answer.
 type Order = (String, oneshot::Sender<String>);
 
@@ -111,6 +117,8 @@ struct Script {
 	input: Arc<Mutex<Input>>,
 	/// Orders to come, and who waits for the one the script has.
 	orders: tokio::sync::Mutex<(mpsc::Receiver<Order>, Option<oneshot::Sender<String>>)>,
+	part: watch::Sender<Option<Part>>,
+	covered: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.lumen.Follow")]
@@ -154,6 +162,16 @@ impl Script {
 		bring && !LOG_ONLY
 	}
 
+	/// The part a phone sees has changed. Without a size it's the whole monitor.
+	fn part(&self, x: i32, y: i32, width: i32, height: i32) {
+		self.part.send_replace((width > 0).then_some([x, y, width, height]));
+	}
+
+	/// While a phone sees a part: whether the active window is one it picked.
+	fn front(&self, picked: bool) {
+		self.covered.store(!picked, Ordering::Relaxed);
+	}
+
 	/// The script brings the answer to its last order and waits for the next one. An empty order means "ask again",
 	/// because KWin gives up after 25 seconds.
 	async fn next(&self, answer: String, #[zbus(connection)] bus: &Connection) -> String {
@@ -166,7 +184,8 @@ impl Script {
 			if waiting.is_closed() {
 				continue;
 			}
-			if locked(bus).await {
+			// The phone's shape tells and starts nothing, and "part" must not get out of step.
+			if !order.starts_with("part") && locked(bus).await {
 				let _ = waiting.send("locked".into());
 				continue;
 			}
@@ -190,6 +209,9 @@ async fn locked(bus: &Connection) -> bool {
 pub(crate) struct Follow {
 	input: Arc<Mutex<Input>>,
 	orders: mpsc::Sender<Order>,
+	/// The part a phone sees, or nothing for the whole monitor.
+	pub part: watch::Sender<Option<Part>>,
+	covered: Arc<AtomicBool>,
 	task: tokio::task::JoinHandle<()>,
 }
 
@@ -197,16 +219,51 @@ impl Follow {
 	pub fn new(output: String) -> Self {
 		let input = Arc::<Mutex<Input>>::default();
 		let (orders, queue) = mpsc::channel(8);
+		let (part, covered) = (watch::Sender::default(), Arc::<AtomicBool>::default());
 		let script = Script {
 			input: input.clone(),
 			orders: (queue, None).into(),
+			part: part.clone(),
+			covered: covered.clone(),
 		};
 		let task = tokio::spawn(async move {
 			if let Err(error) = run(script, &output).await {
 				tracing::warn!("Windows on other monitors cannot come here: {error}");
 			}
 		});
-		Self { input, orders, task }
+		Self {
+			input,
+			orders,
+			part,
+			covered,
+			task,
+		}
+	}
+
+	/// The phone's shape. Zeros, or one too small for the encoder, mean the whole monitor. False means the script isn't
+	/// running.
+	pub async fn shape(&self, [width, height]: [u16; 2]) -> bool {
+		let whole = width.min(height) < 200;
+		let order = if whole {
+			"part".into()
+		} else {
+			format!("part\t{width}\t{height}")
+		};
+		let answer = self.order(order).await;
+		if whole {
+			self.part.send_if_modified(|part| part.take().is_some());
+			self.covered.store(false, Ordering::Relaxed);
+		}
+		answer.is_some()
+	}
+
+	/// If another window is active, activate the one a phone shows. True if something lay over it.
+	pub async fn uncover(&self) -> bool {
+		if !self.covered.load(Ordering::Relaxed) {
+			return false;
+		}
+		let answer = timeout(Duration::from_millis(100), self.order("front")).await;
+		matches!(answer, Ok(Some(answer)) if answer == "covered")
 	}
 
 	/// The script's answer to an order. `None` means the script isn't running.

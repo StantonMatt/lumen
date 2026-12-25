@@ -10,7 +10,7 @@ extern "C" {
 #include <libavutil/macros.h>
 }
 
-static AVBufferRef *device(AVPixelFormat format)
+static AVBufferRef *hardware(AVPixelFormat format)
 {
     AVBufferRef *ref = nullptr;
     if (format == AV_PIX_FMT_CUDA) {
@@ -29,10 +29,16 @@ static AVBufferRef *device(AVPixelFormat format)
     return ref;
 }
 
-Decoder::Decoder(QSize dimensions)
-    : dimensions(dimensions), packet(av_packet_alloc()), surface(av_frame_alloc())
+Decoder::Decoder() : packet(av_packet_alloc()), surface(av_frame_alloc())
 {
-    if (!dimensions.isEmpty() && packet && surface && !open(AV_PIX_FMT_VAAPI))
+    for (auto format : {AV_PIX_FMT_VAAPI, AV_PIX_FMT_CUDA})
+        if (!device) device = hardware(target = format);
+}
+
+void Decoder::start(QSize size)
+{
+    dimensions = size;
+    if (!dimensions.isEmpty() && packet && surface && !open(target) && target == AV_PIX_FMT_VAAPI)
         open(AV_PIX_FMT_CUDA);
 }
 
@@ -41,16 +47,20 @@ Decoder::~Decoder()
     av_frame_free(&surface);
     av_packet_free(&packet);
     avcodec_free_context(&context);
+    av_buffer_unref(&device);
 }
 
 bool Decoder::open(AVPixelFormat format)
 {
     avcodec_free_context(&context);
+    if (format != target) {
+        av_buffer_unref(&device);
+        device = hardware(target = format);
+    }
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
     if (!codec || !(context = avcodec_alloc_context3(codec)))
         return false;
-    target = format;
-    context->hw_device_ctx = device(format);
+    context->hw_device_ctx = device ? av_buffer_ref(device) : nullptr;
     context->thread_count = 1;
     context->flags |= AV_CODEC_FLAG_LOW_DELAY;
     context->err_recognition = AV_EF_BITSTREAM | AV_EF_EXPLODE;
