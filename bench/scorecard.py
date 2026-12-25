@@ -1,5 +1,6 @@
 """Compile locally measured native media trials and compare each row in PR CI."""
 import argparse
+import ast
 from collections import Counter
 import csv
 import hashlib
@@ -50,9 +51,13 @@ JOBS = [(p, w) for p in PROFILES for w in ("anim-cont", "static", "text")] + [(p
 
 
 def fingerprint(repo=Path(".")):
+    # By the checkout's own list. A longer one here must not change what the base was measured with.
+    lines = ast.parse((repo / "bench/scorecard.py").read_text()).body
+    sources = next(ast.literal_eval(line.value) for line in lines
+                   if isinstance(line, ast.Assign) and ast.unparse(line.targets[0]) == "SOURCES")
     digest = hashlib.sha256()
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others",
-                                     "--exclude-standard", "--", *SOURCES], cwd=repo).split(b"\0")
+                                     "--exclude-standard", "--", *sources], cwd=repo).split(b"\0")
     for name in sorted(filter(None, files)):
         path = repo / name.decode()
         if path.exists():
