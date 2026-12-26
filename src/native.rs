@@ -444,7 +444,7 @@ async fn stream(
 		let fps = hz.clamp(1, 60);
 		let ceiling = config.native_bitrate.clamp(500_000, 100_000_000);
 		let audio_bps = if config.audio { audio::NATIVE_WIRE_BPS } else { 0 };
-		let budget = ceiling - audio_bps;
+		let budget = ceiling.min(20_000_000) - audio_bps;
 		let context = video::VideoStreamContext {
 			width,
 			height,
@@ -452,6 +452,7 @@ async fn stream(
 			max_reference_frames: video::reference_frames(fps),
 			configured_bitrate: budget,
 			bitrate: budget * 80 / 100,
+			fast_bitrate: ceiling - audio_bps,
 		};
 		// Clipboard and cursor shapes are available only during interactive sessions.
 		let input_flags = 2 | 4 | media::INPUT_LEASE | media::INPUT_COPIES;
@@ -677,7 +678,9 @@ async fn stream(
 					// Letting go of a key or button has no answer of its own. (3, _, 2..) is a character from the phone.
 					let kind = (record[4], arg(8), arg(10));
 					let pressed = matches!(kind, (2, _, 0x100..) | (3, 1, _) | (3, _, 2..) | (4 | 6, ..));
-					telemetry.input(pressed)
+					let typed = matches!(kind, (3, _, 2..))
+						|| injector.as_ref().is_some_and(|handler| kind.0 == 3 && kind.1 == 1 && handler.types(arg(6)));
+					telemetry.input(pressed, typed)
 				});
 				if let Some(handler) = &mut injector {
 					let seq = u32::from_be_bytes(record[..4].try_into().unwrap());
@@ -762,7 +765,7 @@ async fn stream(
 					let y = u16::from_be_bytes([packet[7], packet[8]]);
 					let required = u32::from_be_bytes(packet[9..].try_into().unwrap());
 					if pointer.motion(seq, required, x, y) {
-						let _drag = handler.dragging().then(|| telemetry.input(true));
+						let _drag = handler.dragging().then(|| telemetry.input(true, false));
 						handler.native(1, x, y, 0);
 					}
 				} else if let [media::COPY, copy @ ..] = &packet[..]
@@ -929,12 +932,13 @@ fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Dur
 	tracing::info!(
 		"Native session summary: duration_s={seconds:.1} cap={cap} enc={enc} sent={sent} coal={coal} idr={idr} \
          inv={inv} timeouts={timeouts} avg_sent_kbps={avg} peak_target_kbps={peak} rtt_ms={} min_rtt_ms={} \
-         lost_pkts={} sent_pkts={} cong={} missed={missed} rescued={rescued} refused={refused} stale={stale}",
+         lost_pkts={} sent_pkts={} cong={} missed={missed} rescued={rescued} refused={refused} stale={stale} refused_rates={}",
 		path.rtt.as_millis(),
 		path.min_rtt.as_millis(),
 		path.lost_packets,
 		path.sent_packets,
-		path.congestion_events
+		path.congestion_events,
+		t.refused_rates.load(Ordering::Relaxed)
 	);
 }
 

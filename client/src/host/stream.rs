@@ -95,6 +95,10 @@ impl Injector {
 	pub fn picky_process(&self) -> u32 {
 		0
 	}
+	/// Only a desktop's pictures depend on it.
+	pub fn types(&self, _code: u16) -> bool {
+		false
+	}
 	pub fn holding(&self) -> bool {
 		self.1 & 1 != 0
 	}

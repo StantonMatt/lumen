@@ -24,7 +24,7 @@ use pipewire as pw;
 use pixelforge::{DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
 use tokio::sync::watch;
 
-use super::{ANSWER, AdaptiveRate, Native, NativeTelemetry, View, lock_rate};
+use super::{ANSWER, AdaptiveRate, Native, NativeTelemetry, Priority, View, fast::Fast, lock_rate};
 use crate::capture::{self, Buffer, Screencast};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
@@ -182,12 +182,14 @@ pub(super) fn run(
 	stop: &ShutdownManager<SessionShutdownReason>,
 ) -> Result<(), String> {
 	let max_wire = ctx.configured_bitrate.max(ctx.bitrate);
-	let rate_init = AdaptiveRate::new(max_wire, ctx.bitrate, ctx.fps, Instant::now());
+	let mut rate_init = AdaptiveRate::new(max_wire, ctx.bitrate, ctx.fps, Instant::now());
+	rate_init.fast = Fast::new(ctx.fast_bitrate as u64, Instant::now());
 	let cursor = destination.cursor.clone();
 	// Creating a device takes longer than waking the sound card, so the sound needn't wait then.
 	let mut capturing = destination.capturing.take().filter(|_| crate::gpu::is_ready());
 	let telemetry = destination.telemetry.clone();
 	let decoded = destination.decoded.clone();
+	let connection = destination.connection.clone();
 	let adaptive = Arc::new(Mutex::new(rate_init));
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
 	let (commands, runtime) = (commands_tx.clone(), destination.runtime.clone());
@@ -236,7 +238,9 @@ pub(super) fn run(
 		};
 		// The kept device can fail long after its last stream. Try once more with a new one.
 		let (context, mut encoder) = open().or_else(|_| open())?;
-		encoder.set_bitrate(lock_rate(&adaptive).encoder_bps(), false);
+		if !encoder.set_bitrate(lock_rate(&adaptive).encoder_bps(Instant::now()), false) {
+			telemetry.refused_rates.fetch_add(1, Ordering::Relaxed);
+		}
 		telemetry
 			.encoder
 			.store(u64::from(encoder.current_bitrate()), Ordering::Relaxed);
@@ -258,6 +262,7 @@ pub(super) fn run(
 			frames: frames_tx.clone(),
 			in_flight,
 			adaptive: adaptive.clone(),
+			connection: connection.clone(),
 			telemetry: telemetry.clone(),
 			stop: stop.clone(),
 			owes_frame: false,
@@ -325,6 +330,7 @@ struct Encoding {
 	/// Frames submitted but not sent yet.
 	in_flight: usize,
 	adaptive: Arc<Mutex<AdaptiveRate>>,
+	connection: quinn::Connection,
 	telemetry: Arc<NativeTelemetry>,
 	stop: ShutdownManager<SessionShutdownReason>,
 	/// Whether the client waits for a key or recovery frame that the full queue held back. The
@@ -354,6 +360,9 @@ struct Encoding {
 	runtime: tokio::runtime::Handle,
 }
 
+/// A typed letter is captured within this time.
+const LETTER: Duration = Duration::from_millis(80);
+
 /// A short movement that starts from a calm screen, such as a window being maximized. Its pictures may go at the pace of
 /// sharpening, because they are few.
 #[derive(Default)]
@@ -363,6 +372,8 @@ struct Motion {
 	start: Option<(Instant, u32)>,
 	/// The wire rate for the picture being submitted.
 	bps: Option<u64>,
+	/// Since when its pictures have changed about as much, and the largest of the last changes in pixels.
+	even: Option<(Instant, usize)>,
 }
 
 impl Motion {
@@ -377,12 +388,37 @@ impl Motion {
 			decoded >= first && now - at <= Duration::from_millis(300) && pressed.is_none_or(|t| t < at)
 		})
 	}
+
+	/// Whether its last picture was only just before `now`. Letters come further apart.
+	fn runs(&self, now: Instant) -> bool {
+		self.last.is_some_and(|t| now - t < Duration::from_millis(70))
+	}
+
+	/// Whether it has gone on for more than a second, like a film. Its pictures then get half the size on a fast link: they
+	/// are good enough, come sooner, and a letter doesn't wait for a full one. A clearly larger change right after somebody
+	/// `acted`, such as a window over a film, begins anew. For a second each half minute the pictures are full, because
+	/// small ones don't show what the link carries. Asked right after `takes_more`.
+	fn lasts(&mut self, area: usize, acted: Option<Instant>, now: Instant) -> bool {
+		let Some((start, _)) = self.start else {
+			return false;
+		};
+		let answer = acted.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500));
+		let (since, most) = self
+			.even
+			.filter(|e| e.0 >= start && !(answer && area > e.1 * 3 / 2))
+			.unwrap_or((now, area));
+		self.even = Some((since, (most - most / 16).max(area)));
+		!(now - since).as_secs().is_multiple_of(30)
+	}
 }
 
-/// Whether at least a fifth of the view's tiles changed, or nobody knows how much.
-fn is_large(damage: Option<&[[u32; 4]]>, tiles: usize) -> bool {
+/// The changed pixels, if at least a fifth of the view's tiles changed, or nobody knows how much.
+fn large(damage: Option<&[[u32; 4]]>, tiles: usize) -> Option<usize> {
 	let area = |&[x, y, right, bottom]: &[u32; 4]| (right - x) as usize * (bottom - y) as usize;
-	damage.is_none_or(|rects| rects.iter().map(area).sum::<usize>() * 5 >= tiles * 32 * 32)
+	let all = tiles * 32 * 32;
+	damage
+		.map_or(Some(all), |rects| Some(rects.iter().map(area).sum::<usize>().min(all)))
+		.filter(|area| area * 5 >= all)
 }
 
 /// Accumulate distinct 32-pixel tiles across small changes. Repeated caret blinks cost one tile.
@@ -521,7 +557,9 @@ impl Encoding {
 	}
 
 	fn set_bitrate(&mut self, bps: u32, refine: bool) {
-		self.encoder.set_bitrate(bps, refine);
+		if !self.encoder.set_bitrate(bps, refine) {
+			self.telemetry.refused_rates.fetch_add(1, Ordering::Relaxed);
+		}
 		if !refine {
 			self.telemetry
 				.encoder
@@ -531,6 +569,7 @@ impl Encoding {
 
 	fn rate_ready(&self, now: Instant) -> MutexGuard<'_, AdaptiveRate> {
 		let mut rate = lock_rate(&self.adaptive);
+		rate.passed(self.connection.rtt(), lumen_protocol::carried(&self.connection), now);
 		rate.recover(now);
 		rate
 	}
@@ -553,7 +592,7 @@ impl Encoding {
 	}
 
 	/// Whether a picture may go to the encoder now, and if so with the idle bonus or not.
-	fn turn(&mut self, captured_at: Instant, (urgent, large): (bool, bool), now: Instant) -> Option<bool> {
+	fn turn(&mut self, captured_at: Instant, (urgent, large): (bool, Option<usize>), now: Instant) -> Option<bool> {
 		let wait = self.turns.wait(captured_at, urgent, now);
 		if !wait.is_zero() && !self.owes_frame {
 			if !std::mem::replace(&mut self.turns.timer, true) {
@@ -569,7 +608,13 @@ impl Encoding {
 		let idle_gap = self.last_capture.map_or(self.view.before > 0, |t| {
 			now.saturating_duration_since(t) >= Duration::from_millis(150)
 		});
-		let (bitrate, burst_bps) = {
+		let (id, decoded) = (self.submitted_count as u32 + 1, self.decoded.load(Ordering::Relaxed));
+		let (pressed, typed, acted) = {
+			let p = self.telemetry.priority.borrow();
+			(p.pressed, p.typed, p.acted)
+		};
+		let typed = typed.is_some_and(|t| now.saturating_duration_since(t) < LETTER);
+		let (bitrate, burst_bps, usual, most) = {
 			let rate = self.rate_ready(now);
 			if self.in_flight >= QUEUE_CAPACITY
 				|| (!self.owes_frame
@@ -580,13 +625,17 @@ impl Encoding {
 			let p = self.telemetry.priority.borrow();
 			let quiet = p.quiet.max(p.bonus_after).is_some_and(|end| now < end);
 			let burst = (idle_gap && !quiet && self.in_flight == 0 && !self.owes_frame)
-				.then(|| rate.idle_burst_bps(now))
+				.then(|| rate.idle_burst_bps(large.is_none() && !typed, now))
 				.flatten();
-			(rate.frame_encoder_bps(self.in_flight, now), burst)
+			(
+				rate.frame_encoder_bps(self.in_flight, now),
+				burst,
+				rate.usual_encoder_bps(),
+				rate.most_encoder_bps(),
+			)
 		};
-		let (id, decoded) = (self.submitted_count as u32 + 1, self.decoded.load(Ordering::Relaxed));
-		let pressed = self.telemetry.priority.borrow().pressed;
-		let more = large
+		let runs = self.motion.runs(now);
+		let more = large.is_some()
 			&& self.motion.takes_more(id, decoded, pressed, now)
 			&& burst_bps.is_none()
 			&& !self.owes_frame
@@ -594,6 +643,23 @@ impl Encoding {
 		let motion = more.then(|| lock_rate(&self.adaptive).motion_bps(now)).flatten();
 		self.motion.bps = motion.map(|(wire, _)| wire);
 		let video = motion.map(|(_, video)| video).or(burst_bps);
+		// Never less than on a link that isn't fast. And no more for a small change, or while somebody waits for a letter:
+		// it comes sooner in a small picture, and some editors repaint a quarter of the screen for it. A picture that also
+		// has to repair a lost one needs its full size.
+		let bitrate = match large {
+			_ if bitrate <= usual || self.owes_frame => bitrate,
+			None => usual,
+			Some(area) => {
+				let film = (bitrate / 2).max(usual);
+				match (typed, self.motion.lasts(area, acted, now)) {
+					// The most it could get without a fast link.
+					(true, true) if runs => film.min(most),
+					(true, _) => usual,
+					(false, true) => film,
+					(false, false) => bitrate,
+				}
+			},
+		};
 		self.set_bitrate(video.unwrap_or(bitrate), burst_bps.is_some());
 		self.prepare(false, now);
 		Some(burst_bps.is_some())
@@ -626,7 +692,7 @@ impl Encoding {
 		let now = Instant::now();
 		let tiles = self.dirty.len();
 		let held = self.held.as_ref();
-		if let Some((at, kind)) = held.map(|p| (p.captured_at, (p.urgent, is_large(p.damage.as_deref(), tiles))))
+		if let Some((at, kind)) = held.map(|p| (p.captured_at, (p.urgent, large(p.damage.as_deref(), tiles))))
 			&& let Some(burst) = self.turn(at, kind, now)
 			&& let Some(picture) = self.held.take()
 		{
@@ -704,7 +770,7 @@ impl capture::Handler for Encoding {
 			self.telemetry.coalesced.fetch_add(1, Ordering::Relaxed);
 			picture.damage = capture::merge(old.damage, picture.damage);
 		}
-		let kind = (picture.urgent, is_large(picture.damage.as_deref(), self.dirty.len()));
+		let kind = (picture.urgent, large(picture.damage.as_deref(), self.dirty.len()));
 		let mut turn = self.turn(at, kind, now);
 		if turn.is_none() {
 			let Err(e) = self.copy.take(buffer) else {
@@ -799,7 +865,7 @@ impl Encoding {
 			Command::Refine(issued) => {
 				if self.in_flight == 0 && !pending && !self.owes_frame {
 					let now = Instant::now();
-					let bps = self.rate_ready(now).refine_encoder_bps(now);
+					let bps = self.rate_ready(now).refine_encoder_bps(now, true);
 					if let Some(bps) = bps {
 						self.repeat(issued, false, true, bps);
 					}
@@ -848,7 +914,9 @@ impl Encoding {
 				}
 				tracing::debug!("Reference frame invalidation requested from display order {first}");
 				{
+					// The ACKs already show whether the link has just become slow.
 					let mut rate = lock_rate(&self.adaptive);
+					rate.passed(self.connection.rtt(), lumen_protocol::carried(&self.connection), now);
 					rate.report_frame_loss(now);
 					rate.note_invalidation(now, false);
 				}
@@ -863,7 +931,7 @@ impl Encoding {
 			let (normal, rfi) = {
 				let r = self.rate_ready(now);
 				let idle = cap.filter(|&t| now.saturating_duration_since(t) >= REFINE_START);
-				(r.encoder_bps(), idle.and_then(|_| r.refine_encoder_bps(now)))
+				(r.encoder_bps(now), idle.and_then(|_| r.refine_encoder_bps(now, false)))
 			};
 			let (bps, refine) = rfi.map_or((normal, false), |b| (b, true));
 			self.repeat(cap.unwrap_or(now), true, refine, bps);
@@ -960,9 +1028,22 @@ fn run_sender(
 		let recovery = frame.arm_refresh && (packet.key_frame || (!frame.local && base != frame_number - 1));
 		let capture = frame.arm_refresh.then_some((frame.captured_at, frame.allowance));
 		static_refine.encoded(frame_number, capture, recovery.then_some(base));
-		let retry = again.is_none() && !packet.key_frame && !frame.refine && oversized(packet.data.len(), frame.budget);
+		let budget = {
+			let mut rate = lock_rate(&adaptive);
+			rate.passed(
+				native.connection.rtt(),
+				lumen_protocol::carried(&native.connection),
+				encoded_at,
+			);
+			rate.expect(frame.budget, encoded_at);
+			rate.budget_left(frame.budget, frame.submitted_at, encoded_at)
+		};
+		if !frame.arm_refresh && budget < frame.budget {
+			t.priority.send_modify(Priority::retire);
+		}
+		let retry = again.is_none() && !packet.key_frame && !frame.refine && oversized(packet.data.len(), budget);
 		if retry {
-			tracing::debug!(target: "lumen::native", "Oversized frame: {} bytes, budget {}", packet.data.len(), frame.budget);
+			tracing::debug!(target: "lumen::native", "Oversized frame: {} bytes, budget {}", packet.data.len(), budget);
 			again = Some(frame_number);
 			let _ = commands.send(Command::Again(frame_number));
 		}
@@ -1003,7 +1084,11 @@ fn run_sender(
 		static_refine.pause(t.priority.borrow().pause(now));
 		last_sent = frame_number;
 		if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
-		let pr = (lock_rate(&adaptive).pace_wait(now), native.connection.rtt());
+		let pr = {
+			let rate = lock_rate(&adaptive);
+			static_refine.quick = rate.fast.rate(now).is_some();
+			(rate.pace_wait(now), native.connection.rtt())
+		};
 		if frame.arm_refresh {
 			static_refine.arm(frame.allowance, recovery, now);
 		}
@@ -1025,9 +1110,10 @@ fn run_sender(
 		);
 	}
 	{
-		let ((f, ratio), (most, full), (more, asked)) = {
+		let ((f, ratio), (most, full), (more, asked), fast) = {
 			let rate = lock_rate(&adaptive);
-			(rate.fec_telemetry(), rate.link_seen, rate.movements)
+			let fast = rate.fast.summary(Instant::now());
+			(rate.fec_telemetry(), rate.link_seen, rate.movements, fast)
 		};
 		let ovh_pm = f.parity_wire.saturating_mul(1000).checked_div(f.data_wire).unwrap_or(0);
 		tracing::info!(
@@ -1037,6 +1123,7 @@ fn run_sender(
 		);
 		// Zero means never measured, or never full.
 		tracing::info!(target: "lumen::native", "Native link summary: most_carried_kbps={} last_full_kbps={} movements={more}/{asked}", most / 1000, full / 1000);
+		tracing::info!(target: "lumen::native", "Native fast link summary: {fast}");
 	}
 	tracing::debug!("Video send thread stopped.");
 }
@@ -1089,6 +1176,9 @@ impl Stats {
 }
 
 const REFINE_START: Duration = Duration::from_millis(40);
+/// On a fast link, after a pause. In a movement a little more than the time between two pictures, so that it's clear that
+/// it's over. A film has to wait longer: at 24 a second its pictures come 33 and 50 ms apart in turn.
+const QUICK_START: Duration = Duration::from_millis(20);
 const REFINE_DONE_BYTES: usize = 4_096;
 /// For a session's first picture. Desktop screens take 0.2 to 0.6 MB to VMAF 95, a dense page of text 0.9.
 const OPENING_BYTES: usize = 1_000_000;
@@ -1120,6 +1210,8 @@ struct StaticRefine {
 	start: Duration,
 	/// The screen has not changed since the session began.
 	opening: bool,
+	/// The link is fast.
+	quick: bool,
 }
 
 impl StaticRefine {
@@ -1141,6 +1233,7 @@ impl StaticRefine {
 			last_cap: None,
 			start: REFINE_START,
 			opening: false,
+			quick: false,
 		}
 	}
 
@@ -1202,7 +1295,13 @@ impl StaticRefine {
 		{
 			self.opening = false;
 			let (gap, ms) = (cap.saturating_duration_since(prev), Duration::from_millis);
-			let target = if gap <= ms(85) {
+			let target = if self.quick && gap <= ms(20) {
+				(gap + ms(4)).max(QUICK_START)
+			} else if self.quick && gap <= ms(85) {
+				gap + ms(12)
+			} else if self.quick {
+				QUICK_START
+			} else if gap <= ms(85) {
 				(gap + ms(20)).max(REFINE_START)
 			} else {
 				REFINE_START
@@ -1210,7 +1309,9 @@ impl StaticRefine {
 			self.start = if gap >= ms(150) || target >= self.start {
 				target
 			} else {
-				self.start.saturating_sub(ms(4)).max(target)
+				self.start
+					.saturating_sub(ms(if self.quick { 2 } else { 4 }))
+					.max(target)
 			};
 			// What repainted during the last round and goes on starts no other.
 			if self.small && sent_ok && !self.beside.is_empty() && gap <= ms(100) {
@@ -1303,7 +1404,7 @@ impl StaticRefine {
 
 #[cfg(test)]
 mod tests {
-	use super::{Command, Motion, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by, is_large};
+	use super::{Command, Motion, REFINE_DONE_BYTES, REFINE_START, StaticRefine, covered_by};
 	use std::time::{Duration, Instant};
 
 	#[test]
@@ -1542,6 +1643,63 @@ mod tests {
 	}
 
 	#[test]
+	fn only_an_even_movement_without_a_pause_lasts() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		// Pictures from a time on, one each so many ms, and the area they change.
+		let run = |from: u64, n: u64, each: u64, area: usize| (0..n).map(move |k| (from + k * each, area));
+		let film = |from, n| run(from, n, 42, 800_000);
+		let window = |at| run(at, 1, 1, 3_600_000);
+		// When somebody acted, the pictures, and whether the last one belongs to a long movement.
+		type Case<'a> = (&'a [u64], Vec<(u64, usize)>, bool);
+		let cases: [Case; 11] = [
+			// An animation, scrolling twice with a pause, a film, a film after a pause.
+			(&[0], run(0, 15, 17, 3_000_000).collect(), false),
+			(
+				&[0, 1190],
+				run(0, 50, 17, 3_000_000).chain(run(1200, 50, 17, 3_000_000)).collect(),
+				false,
+			),
+			(&[], film(0, 60).collect(), true),
+			(&[], film(0, 60).chain(run(2800, 1, 1, 800_000)).collect(), false),
+			// A window over the film, the film again, a second window, and one right after a page has loaded.
+			(&[2490], film(0, 59).chain(window(2500)).collect(), false),
+			(
+				&[2490],
+				film(0, 59).chain(window(2500)).chain(film(2542, 30)).collect(),
+				true,
+			),
+			(
+				&[2490, 4990],
+				film(0, 59)
+					.chain(window(2500))
+					.chain(film(2542, 58))
+					.chain(window(5000))
+					.collect(),
+				false,
+			),
+			(
+				&[2990],
+				window(0).chain(film(42, 70)).chain(window(3000)).collect(),
+				false,
+			),
+			// A subtitle, and merged pictures twice as large, also while somebody types.
+			(&[2490], film(0, 59).chain(run(2500, 1, 1, 1_000_000)).collect(), true),
+			(&[], film(0, 59).chain(run(2500, 1, 1, 1_600_000)).collect(), true),
+			// A second of full pictures each half minute shows what the link carries.
+			(&[], film(0, 719).collect(), false),
+		];
+		for (acted, pictures, long) in cases {
+			let (mut m, mut last) = (Motion::default(), false);
+			for &(at, area) in &pictures {
+				let acted = acted.iter().rfind(|&&a| a <= at).map(|&a| t + ms(a));
+				m.takes_more(1, 1, None, t + ms(at));
+				last = m.lasts(area, acted, t + ms(at));
+			}
+			assert_eq!(last, long, "{acted:?} {:?}", pictures.last());
+		}
+	}
+
+	#[test]
 	fn a_short_movement_takes_more_from_its_first_report_until_an_input_or_300_ms() {
 		let (t, ms) = (Instant::now(), Duration::from_millis);
 		// After a large change at 0 ms, a movement starts, with a picture every 20 ms. The viewer reports each 50 ms later.
@@ -1561,6 +1719,10 @@ mod tests {
 			let taken: Vec<_> = (0..30).filter(takes_more).map(|n| start + 20 * n).collect();
 			assert_eq!(taken.first().copied().zip(taken.last().copied()), more);
 		}
+		// A film's next picture comes sooner than a letter's.
+		let mut m = super::Motion::default();
+		m.takes_more(1, 0, None, t);
+		assert!(m.runs(t + ms(69)) && !m.runs(t + ms(70)));
 		// A view of 10 x 10 tiles.
 		for (damage, large) in [
 			(None, true),
@@ -1569,7 +1731,7 @@ mod tests {
 			(Some(vec![[0, 0, 320, 63]]), false),
 			(Some(vec![]), false),
 		] {
-			assert_eq!(is_large(damage.as_deref(), 100), large, "{damage:?}");
+			assert_eq!(super::large(damage.as_deref(), 100).is_some(), large, "{damage:?}");
 		}
 	}
 
@@ -1614,6 +1776,39 @@ mod tests {
 			let next = at.iter().filter(|&&n| n > 1600).count();
 			assert_eq!((first, at.len() - first), (passes, next), "{gap} {damage:?} {at:?}");
 			assert_eq!(next > 0, damage == small, "{gap} {damage:?} {at:?}");
+		}
+	}
+
+	#[test]
+	fn on_a_fast_link_the_first_pass_follows_sooner_but_not_within_a_movement() {
+		let t = Instant::now();
+		// When the pictures of a second come, in screen refreshes of 16.7 ms, and the wait after the last one.
+		for (each, quick, wait) in [
+			(&[1][..], false, 40),
+			(&[1], true, 21),
+			(&[2], true, 45),             // A film with 30 pictures a second,
+			(&[2, 3], true, 58),          // 24,
+			(&[2, 2, 3], true, 58),       // 25,
+			(&[1, 1, 1, 1, 2], true, 41), // and 50.
+		] {
+			let mut r = StaticRefine::new(t);
+			r.quick = quick;
+			let (mut at, mut id) = (0, 0);
+			for n in 0..60 {
+				// Captures come up to 2 ms late.
+				let now = t + Duration::from_micros(16_667 * at + [0, 1_900, 700][n % 3]);
+				// At the start it can't know yet.
+				assert!(n < 8 || r.due > now, "{each:?} {n}: {:?} late", now - r.due);
+				id += 1;
+				send(&mut r, id, Some((now, Some(1_000_000))), None, Some(100_000), now);
+				at += each[n % each.len()];
+			}
+			let found = (r.due - r.last_cap.unwrap()).as_millis() as i64;
+			assert!((found - wait).abs() <= 4, "{each:?} {quick}: {found}");
+			// A single picture after a pause.
+			let now = t + Duration::from_secs(5);
+			send(&mut r, id + 1, Some((now, Some(1_000_000))), None, Some(100_000), now);
+			assert_eq!(r.due - now, Duration::from_millis(if quick { 20 } else { 40 }));
 		}
 	}
 

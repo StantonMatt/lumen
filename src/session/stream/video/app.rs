@@ -64,8 +64,9 @@ impl Sender {
 
 	pub fn budget(&self) -> u32 {
 		let mut rate = lock_rate(&self.rate);
-		rate.recover(Instant::now());
-		let bps = rate.encoder_bps();
+		let now = Instant::now();
+		rate.recover(now);
+		let bps = rate.encoder_bps(now);
 		self.native.telemetry.encoder.store(bps.into(), Ordering::Relaxed);
 		bps | (u32::from(self.force.load(Ordering::Relaxed)) << 31)
 	}

@@ -19,7 +19,47 @@ const BURST: u64 = 48 * 1024;
 /// From here on, silence is a standstill. Even at 1 Mbps an ACK comes about every 20 ms.
 const STANDSTILL: Duration = Duration::from_millis(60);
 
+/// Packets that leave this close together count as one row, also with the pauses of 13 Mbps in between. A timer may make
+/// 3 ms out of 2.
+const CLOSE: Duration = Duration::from_millis(4);
+/// This many bytes in a row show what the link carries.
+pub const ROW: usize = 25_000;
+/// So much of a sharpening picture leaves at once, before it keeps to its pace. Of others and with short pauses it can be
+/// 8 kB more, so what a row shows is a little high, by about a tenth at 100 kB.
+const HEAD: u64 = 4_800;
+/// Up to here, the window follows only what whole intervals show.
+const FAST: u64 = 20_000_000;
+
 pub(super) struct Media;
+
+/// How the link carried a long row of packets.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Carried {
+	/// When the row began.
+	pub start: Instant,
+	/// Without its first packets: they leave at once and tell nothing.
+	pub bytes: u64,
+	/// How long these took to leave, and how long their ACKs took to come.
+	pub left: Duration,
+	pub came: Duration,
+}
+
+impl Carried {
+	/// Its rate in bits per second, if it took this long.
+	pub fn bps(&self, took: Duration) -> u64 {
+		(self.bytes as f64 * 8.0 / took.as_secs_f64().max(0.001)) as u64
+	}
+}
+
+/// The last long row, unless a standstill held back its ACKs.
+pub fn carried(connection: &Connection) -> Option<Carried> {
+	connection
+		.congestion_state()
+		.into_any()
+		.downcast::<Window>()
+		.ok()?
+		.long_row()
+}
 
 /// When the path last moved again after a standstill. Everything sent before that arrived at once.
 pub fn resumed(connection: &Connection) -> Option<Instant> {
@@ -35,6 +75,17 @@ impl ControllerFactory for Media {
 	fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
 		Box::new(Window::new(now, mtu))
 	}
+}
+
+/// The packets that left one right behind the other.
+#[derive(Clone)]
+struct Row {
+	seen: Carried,
+	/// When the first one's ACK came, and when after it the last packet left.
+	first: Instant,
+	last: Duration,
+	/// When the last ACK came, and the bytes of it that don't count yet.
+	alone: (Instant, u64),
 }
 
 #[derive(Clone)]
@@ -54,6 +105,8 @@ struct Window {
 	next_peak: u64,
 	rotate: Instant,
 	backoff: Option<Instant>,
+	row: Option<Row>,
+	carried: Option<Carried>,
 }
 
 impl Window {
@@ -74,6 +127,56 @@ impl Window {
 			next_peak: 0,
 			rotate: now,
 			backoff: None,
+			row: None,
+			carried: None,
+		}
+	}
+
+	fn long_row(&self) -> Option<Carried> {
+		self.carried.filter(|row| self.resumed.is_none_or(|at| row.start > at))
+	}
+
+	fn in_a_row(&mut self, now: Instant, sent: Instant, bytes: u64) {
+		let Some(row) = self.row.as_mut().filter(|r| sent <= r.seen.start + r.last + CLOSE) else {
+			self.row = Some(Row {
+				seen: Carried {
+					start: sent,
+					bytes: 0,
+					left: Duration::ZERO,
+					came: Duration::ZERO,
+				},
+				first: now,
+				last: Duration::ZERO,
+				alone: (now, 0),
+			});
+			return;
+		};
+		if sent < row.seen.start {
+			return;
+		}
+		row.last = row.last.max(sent - row.seen.start);
+		// Quinn answers every second packet at once, but a single one at the end up to 25 ms later. So one counts only
+		// together with the next.
+		let (at, before) = std::mem::replace(&mut row.alone, (now, bytes));
+		row.seen.bytes += before;
+		if at != now {
+			return;
+		}
+		row.seen.bytes += bytes;
+		row.alone = (now, 0);
+		row.seen.left = row.last;
+		row.seen.came = now.saturating_duration_since(row.first);
+		if row.seen.bytes >= ROW as u64 {
+			let seen = Carried {
+				bytes: row.seen.bytes - HEAD,
+				..row.seen
+			};
+			let bps = seen.bps(seen.left.max(seen.came));
+			if bps >= FAST && self.resumed.is_none_or(|at| seen.start > at) {
+				// Large pictures are too rare to show in a whole interval.
+				(self.peak, self.next_peak) = (self.peak.max(bps / 8), self.next_peak.max(bps / 8));
+			}
+			self.carried = Some(seen);
 		}
 	}
 
@@ -130,6 +233,7 @@ impl Controller for Window {
 
 	fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, _: bool, _: &RttEstimator) {
 		self.delivered(now, bytes, now.duration_since(sent));
+		self.in_a_row(now, sent, bytes);
 	}
 
 	fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
@@ -356,5 +460,40 @@ mod tests {
 		w.delivered(now, 12_000, Duration::from_millis(22));
 		w.delivered(now + Duration::from_millis(250), 1200, Duration::from_millis(22));
 		assert_eq!(w.window(), 16_800);
+	}
+
+	#[test]
+	fn a_row_shows_what_the_link_carries_and_a_pause_ends_it() {
+		let (t, us) = (Instant::now(), Duration::from_micros);
+		// Packets of 1200 bytes, seven at once and then one each `gap`. A link that needs `each` for one, 5 ms away. Two are
+		// answered together, and the last one alone, 25 ms later.
+		for (gap, each, mbps) in [
+			(100, 50, Some(101)),
+			(100, 200, Some(45)),
+			(700, 100, Some(14)),
+			(4500, 100, None),
+		] {
+			let (mut w, mut free, mut waits) = (Window::new(t, 1200), t, None);
+			for n in 0..61_u64 {
+				let sent = t + us(gap * n.saturating_sub(7));
+				free = free.max(sent) + us(each);
+				if let Some(before) = waits.replace(sent) {
+					w.in_a_row(free + us(10_000), before, 1200);
+					w.in_a_row(free + us(10_000), sent, 1200);
+					waits = None;
+				}
+			}
+			w.in_a_row(free + us(35_000), waits.unwrap(), 1200);
+			let found = w.long_row().map(|c| c.bps(c.left.max(c.came)) / 1_000_000);
+			assert_eq!(found, mbps, "{gap} {each}");
+			// It widens the window only for as long as other peaks do, and says nothing about what a standstill held back.
+			assert_eq!(w.peak > 0, mbps.is_some_and(|m| m > 20));
+			w.resumed = Some(free);
+			assert!(w.long_row().is_none());
+			for n in 0..60 {
+				w.delivered(t + us(250_000 * n), 1200, us(10_000));
+			}
+			assert_eq!(w.window(), INITIAL);
+		}
 	}
 }

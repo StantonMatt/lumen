@@ -37,6 +37,9 @@ pub struct VideoStreamContext {
 	/// Target bitrate for the video stream in bits per second.
 	pub bitrate: usize,
 
+	/// The ceiling on a link that has shown that it carries far more than usual.
+	pub fast_bitrate: usize,
+
 	/// Maximum number of reference frames for the video encoder.
 	pub max_reference_frames: u32,
 }

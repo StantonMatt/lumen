@@ -10,7 +10,8 @@ pub struct Config {
 	pub address: String,
 	/// Optional additional restriction to one exact Tailscale client address.
 	pub native_peer: Option<std::net::IpAddr>,
-	/// Total native stream rate ceiling in bits per second (default 20 Mbps).
+	/// Total native stream rate ceiling in bits per second (default 100 Mbps). Above 20 Mbps, only on a link
+	/// that has shown that it carries more.
 	pub native_bitrate: usize,
 	/// Connector name of the monitor to stream, as `kscreen-doctor -o` lists it.
 	pub output: String,
@@ -25,7 +26,7 @@ impl Default for Config {
 		Self {
 			address: "0.0.0.0".to_string(),
 			native_peer: None,
-			native_bitrate: 20_000_000,
+			native_bitrate: 100_000_000,
 			output: String::new(),
 			input: true,
 			audio: true,
