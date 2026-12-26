@@ -806,7 +806,7 @@ impl Encoding {
 			Command::Refine(issued) => {
 				if self.in_flight == 0 && !pending && !self.owes_frame {
 					let now = Instant::now();
-					let bps = self.rate_ready(now).refine_encoder_bps(now);
+					let bps = self.rate_ready(now).refine_encoder_bps(now, true);
 					if let Some(bps) = bps {
 						self.repeat(issued, false, true, bps);
 					}
@@ -870,7 +870,7 @@ impl Encoding {
 			let (normal, rfi) = {
 				let r = self.rate_ready(now);
 				let idle = cap.filter(|&t| now.saturating_duration_since(t) >= REFINE_START);
-				(r.encoder_bps(), idle.and_then(|_| r.refine_encoder_bps(now)))
+				(r.encoder_bps(), idle.and_then(|_| r.refine_encoder_bps(now, false)))
 			};
 			let (bps, refine) = rfi.map_or((normal, false), |b| (b, true));
 			self.repeat(cap.unwrap_or(now), true, refine, bps);
@@ -1010,7 +1010,11 @@ fn run_sender(
 		static_refine.pause(t.priority.borrow().pause(now));
 		last_sent = frame_number;
 		if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
-		let pr = (lock_rate(&adaptive).pace_wait(now), native.connection.rtt());
+		let pr = {
+			let rate = lock_rate(&adaptive);
+			static_refine.stretch(rate.refine_stretch(now));
+			(rate.pace_wait(now), native.connection.rtt())
+		};
 		if frame.arm_refresh {
 			static_refine.arm(frame.allowance, recovery, now);
 		}
@@ -1142,8 +1146,9 @@ impl Native {
 				r = tokio::time::timeout(Duration::from_millis(wait), send) => r?,
 			}
 		});
-		if optional {
-			lock_rate(rate).charge_optional(handed, (picture.wire_size(mtu), picture.data_shards(mtu)), now);
+		if optional && let Some((bps, _)) = pace {
+			let size = (picture.wire_size(mtu), picture.data_shards(mtu));
+			lock_rate(rate).charge_optional(handed, size, (bps, now));
 		}
 		let waits = result?;
 		if waits > 0 {
@@ -1232,6 +1237,8 @@ struct StaticRefine {
 	start: Duration,
 	/// The screen has not changed since the session began.
 	opening: bool,
+	/// How much longer than usual a round may take.
+	stretch: f64,
 }
 
 impl StaticRefine {
@@ -1253,6 +1260,7 @@ impl StaticRefine {
 			last_cap: None,
 			start: REFINE_START,
 			opening: false,
+			stretch: 1.0,
 		}
 	}
 
@@ -1341,7 +1349,11 @@ impl StaticRefine {
 		}
 		let wait = pace.max(Duration::from_millis(4));
 		let stop = if arm {
-			let round = Duration::from_millis(if self.opening { 3000 } else { 500 });
+			let round = if self.opening {
+				Duration::from_secs(3)
+			} else {
+				Duration::from_millis(500).mul_f64(self.stretch)
+			};
 			cap + round + self.paused.saturating_sub(self.capture_pause)
 		} else {
 			self.stop_at
@@ -1354,7 +1366,7 @@ impl StaticRefine {
 			self.opening &= self.remaining != Some(0);
 		}
 		let done = REFINE_DONE_BYTES.min(budget / 4);
-		let more = self.step < 8 || self.opening;
+		let more = f64::from(self.step) < 8.0 * self.stretch || self.opening;
 		let cont = sent_ok && now < stop && (arm || (refine && more)) && !(refine && bytes <= done);
 		if !cont || !more || self.remaining == Some(0) {
 			self.step = 0;
@@ -1371,6 +1383,15 @@ impl StaticRefine {
 	fn deadline(&self, unacked: u32) -> Option<Instant> {
 		let ack = (unacked > 0).then_some(self.ack_due);
 		ack.into_iter().chain((self.step > 0).then_some(self.due)).min()
+	}
+
+	/// The time of a running round follows, as a link is often found full only in the middle of it.
+	fn stretch(&mut self, stretch: f64) {
+		if self.step > 0 && !self.opening {
+			let usual = Duration::from_millis(500);
+			self.stop_at = self.stop_at + usual.mul_f64(stretch) - usual.mul_f64(self.stretch);
+		}
+		self.stretch = stretch;
 	}
 
 	fn await_recovery(&mut self, now: Instant) {
@@ -1847,6 +1868,32 @@ mod tests {
 		// Loss from before the answered one.
 		assert!(!covered_by(answered, 8, 9));
 		assert!(!covered_by(None, 1, 2));
+	}
+
+	#[test]
+	fn a_full_link_gets_more_of_its_smaller_passes() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		// How much longer a round may take at its start and later, its passes, and when it ends at the latest.
+		for (start, later, passes, last) in [
+			(1.0, 1.0, 8, 500),
+			(2.4, 2.4, 20, 1200),
+			(1.0, 2.4, 20, 1200),
+			(2.4, 1.0, 8, 500),
+		] {
+			let mut r = StaticRefine::new(t);
+			r.stretch(start);
+			let frame = |r: &mut StaticRefine, arm: bool| {
+				r.on_frame((!arm, arm), (25_000, 30_000), true, None, (ms(0), ms(30)), (t, t))
+			};
+			frame(&mut r, true);
+			r.stretch(later);
+			let mut sent = 0;
+			while r.step > 0 {
+				frame(&mut r, false);
+				sent += 1;
+			}
+			assert_eq!((sent, r.stop_at), (passes, t + ms(last)));
+		}
 	}
 
 	#[test]
