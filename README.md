@@ -230,8 +230,8 @@ start streaming from the selected desktop. Disconnecting or reopening Home
 from the Dock leaves you on the device list.
 
 Home refreshes every 5 s while it is visible. Paired desktops show **Ready**,
-**In use**, **Not responding**, **Offline**, **Needs pairing** or **Status
-unknown**. Only a paired desktop answers whether it is in use, and only after
+**In use**, **Not shared right now**, **Offline**, **Needs pairing** or
+**Status unknown**. Only a paired desktop answers whether it is in use, and only after
 both sides prove their pinned certificates. The check never starts, replaces
 or interrupts a stream. Older hosts can still connect while their status is
 unknown. Each row also shows how its latest session ended.
@@ -241,8 +241,9 @@ After approval, the Mac saves the new credentials separately in Keychain
 before asking the desktop to commit. It keeps the old record active until
 the desktop confirms. Cancelling, declining or letting the request expire
 keeps the old pairing. If the final confirmation is lost or Keychain fails
-after the desktop commits, use **Pair Again…** to restore access. If the app shows **Device unreachable**, check
-both devices’ connections first. A timeout cannot prove that access was revoked.
+after the desktop commits, use **Pair Again…** to restore access. If the app shows **Device unreachable**,
+**Not shared right now** or **Offline**, check that Lumen is running there and both
+devices are connected first. A timeout cannot prove that access was revoked.
 
 **Forget…** removes this Mac's Keychain record for that desktop. Revoke access
 separately on the host.

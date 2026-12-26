@@ -280,6 +280,11 @@ for (rtt, loss, time, band) in [(20, 0.0, 0.0, 0), (150, 0, 1, nil), (60, 0, 2, 
 }
 check([0, 1, 2, 3, 4, 11, 12].map(Status.init) == [.ready, .unknown, .silent, .busy(pairing: false), .refused,
                                                    .busy(pairing: true), .offline])
+for (failure, code, phone, expected) in [(2, 12, true, true), (2, 2, false, true), (2, 2, true, false), (2, 0, false, false),
+                                         (2, 3, false, true), (11, 0, false, true), (11, 2, false, false), (14, 0, false, true),
+                                         (14, 3, false, false), (8, 2, false, false)] as [(UInt32, UInt32, Bool, Bool)] {
+    check(outdated(failure, by: code, phone: phone) == expected)
+}
 let hosts = ["b/B1/100.64.0.2", "a/A1/100.64.0.1", "c/C1/100.64.0.3"].map { Candidate($0)! }
 var shown = merge(merge([], [hosts[0], hosts[1]]), [hosts[2], hosts[1]])
 check(shown.map(\.0.name) == ["b", "a", "c"] && shown[0].1 == 1)

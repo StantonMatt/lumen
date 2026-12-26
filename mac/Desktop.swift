@@ -281,6 +281,17 @@ enum Status: Equatable {
     }
 }
 
+/// Whether a check knows better than the last failure. Tailscale knows whether a device is offline (12) or there, but
+/// without an answer from Lumen (2). A phone keeps the hint to tap Share.
+func outdated(_ failure: UInt32?, by code: UInt32, phone: Bool) -> Bool {
+    switch (failure, code) {
+    case (2, 12), (11, 0): true
+    case (2, 2): !phone
+    case (14, _): code != 3
+    default: code == 3
+    }
+}
+
 /// Found hosts stay until they miss two refreshes. New ones go at the end.
 func merge(_ found: [(Candidate, Int)], _ snapshot: [Candidate]) -> [(Candidate, Int)] {
     let seen = Dictionary(snapshot.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })

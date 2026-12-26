@@ -1150,7 +1150,7 @@ class Main : Activity() {
         15 -> "Secure storage unavailable" to "Unlock your phone and try again."
         16 -> "Unsupported device" to "Streaming requires a hardware HEVC decoder for this desktop resolution."
         17 -> "Disconnected on the other computer" to "You can connect again."
-        else -> "Desktop unreachable" to "Check the name and that both devices are connected to Tailscale."
+        else -> "Desktop unreachable" to "Check the name, this phone’s connection, and that Lumen and Tailscale are running there."
     }
 
     private fun problem(reason: Int, host: String = "") {

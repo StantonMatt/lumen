@@ -296,7 +296,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             (row.status, row.tone, row.button, row.enabled) = ("Connecting…", .controlAccentColor, "Cancel", true)
         } else if info.refused && !failedForget.contains(key) {
             (row.mark, row.tint, row.status, row.tone) = (.dot, .systemRed, "Needs pairing", .systemRed)
-            if let reason = failures[key] { row.hint = issue(reason).1 }
+            if let hint = failures[key].map({ issue($0).1 }), !hint.isEmpty { row.hint = hint }
         } else if let reason = failures[key] {
             let (title, hint) = issue(reason)
             (row.mark, row.tint, row.status, row.tone) = (.dot, .systemRed, title, .systemRed)
@@ -314,8 +314,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if pairing { row.detail = "pairing in progress" }
                 else { row.button = "Take Over…" }
             case .silent where info.phone == true:
-                (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Not shared", .secondaryLabelColor)
-            case .silent: (row.mark, row.tint, row.status) = (.ring, .systemYellow, "Not responding")
+                (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Not shared right now", .secondaryLabelColor)
+            case .silent: (row.mark, row.tint, row.status) = (.ring, .systemYellow, "Not shared right now")
             case .offline, .refused, .unknown:
                 (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Offline", .secondaryLabelColor)
             }
@@ -468,10 +468,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .lost(1) where key.isEmpty: (tailnetOff, found) = (true, [])
             case let .status(code, candidate):
                 if let candidate { resolved[key] = candidate }
-                let error = failures[key]
-                if error == 14 && code != 3 || error == 11 && code == 0 || code == 3 && error != 14 && !failedForget.contains(key) {
-                    failures[key] = nil
-                }
+                if outdated(failures[key], by: code, phone: infos[key]?.phone == true), !failedForget.contains(key) { failures[key] = nil }
                 statuses[key] = (Status(code), Date())
                 if code == 4 { infos[key, default: Info()].refused = true; persist() }
             default: return
@@ -1047,7 +1044,7 @@ func issue(_ reason: UInt32) -> (String, String) {
     case 8: ("HEVC video decoder unavailable", "")
     case 9: ("Keychain unavailable", "Check access to your login keychain.")
     case 10: ("Metal display unavailable", "")
-    default: ("Device unreachable", "Check that both devices are on Tailscale.")
+    default: ("Device unreachable", "Check that Lumen and Tailscale are running there.")
     }
 }
 
