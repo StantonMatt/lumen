@@ -259,9 +259,25 @@ struct Watching<Picture> {
     private(set) var latest: Picture?
     private(set) var delay = 0.0
     private var ticked = 0.0, arrived = 0.0
+    /// The last picture, the time between two of them, smoothed, and when that was last too long for a film.
+    private var came = 0.0, pace = 0.5, slow = 0.0
     var activity = CACurrentMediaTime()
+    /// When the oldest picture is due.
+    var next: Double? { frames.first.map { $0.0 + delay } }
 
-    mutating func reset() { self = Watching(activity: activity) }
+    mutating func reset() { (frames, latest) = ([], nil) }
+
+    /// After a still scene the film goes on with its last delay, so that it doesn't run ahead of the sound. Not after an input.
+    mutating func begin(target: Double) { delay = activity < ticked ? min(delay, target) : 0 }
+
+    /// Whether a film plays, asked for each picture. Letters and a blinking caret come too slowly. A single gap, however
+    /// long, ends nothing.
+    mutating func plays(_ now: Double) -> Bool {
+        pace += (min(0.4, now - came) - pace) / 10
+        came = now
+        if pace > 0.08 { slow = now }
+        return now - slow >= 1
+    }
 
     static func target(now: Double, activity: Double, playout: Double, device: Double,
                        path: Double, measured: Double) -> Double? {
@@ -280,10 +296,8 @@ struct Watching<Picture> {
         frames.append((now, picture))
     }
 
-    func stalled(_ now: Double) -> Bool { now - arrived >= 1 || now - ticked >= 1 }
-
     mutating func due(at now: Double, target: Double) -> (Double, Picture)? {
-        let step = min(1.0 / 60, max(0, now - ticked)) * 0.02
+        let step = min(0.05, max(0, now - ticked)) * 0.02
         ticked = now
         if now - arrived < 0.1 { delay += min(step, max(-step, target - delay)) }
         guard let i = frames.lastIndex(where: { $0.0 <= now - delay }) else { return nil }
@@ -304,8 +318,9 @@ final class Screen: NSView {
     var pending: (() -> VideoFrame?)?
     var restore: ((VideoFrame) -> Void)?
     private var history = Watching<VideoFrame>()
-    private var clock: CADisplayLink?
-    private var rendering: CAMetalDrawable?
+    /// While a film plays: when the next picture has waited long enough for the sound. A display link would be simpler, but
+    /// ticks unevenly for a layer that doesn't wait for the refresh, and one that does shows an answer 20 ms later.
+    private var timer: DispatchSourceTimer?
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical, .normal], queue: .main)
     private var constrained = false, published = -1.0
     // The last picture drawn, and when.
@@ -315,10 +330,9 @@ final class Screen: NSView {
 
     @discardableResult
     func resetWatching() -> VideoFrame? {
-        guard let clock else { return nil }
-        clock.invalidate()
-        self.clock = nil
-        rendering = nil
+        guard let timer else { return nil }
+        timer.cancel()
+        self.timer = nil
         let latest = history.latest
         history.reset()
         if let next = pending?(), next.receivedAt > (latest?.receivedAt ?? 0) { return next }
@@ -339,7 +353,7 @@ final class Screen: NSView {
     /// A second without a new picture puts the layer to sleep, and macOS shows the next one 15 ms later or more. So the
     /// last one is shown again and again until a minute after the last input. Then an answer never has to wait for that.
     private func stayAwake() {
-        guard clock == nil, pending?() == nil, window?.occlusionState.contains(.visible) == true,
+        guard timer == nil, pending?() == nil, window?.occlusionState.contains(.visible) == true,
               let last, let (command, drawable) = draw(last) else { return }
         command.present(drawable)
         command.commit()
@@ -356,27 +370,34 @@ final class Screen: NSView {
     }
 
     func display(_ frame: VideoFrame) -> Bool {
-        let now = CACurrentMediaTime()
-        if clock == nil {
-            guard let goal = target(frame, now), goal > 0 else { return drawFrame(frame) }
-            clock = displayLink(target: self, selector: #selector(tick))
-            clock?.add(to: .main, forMode: .common)
-        } else if history.stalled(now) {
+        let now = CACurrentMediaTime(), plays = history.plays(now)
+        if timer == nil {
+            guard plays, let goal = target(frame, now), goal > 0 else { return drawFrame(frame) }
+            history.begin(target: goal)
+            timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+            timer?.setEventHandler { [weak self] in self?.tick() }
+            timer?.resume()
+        } else if !plays {
             resetWatching()
             return drawFrame(frame)
         }
         history.append(frame, at: now)
+        if history.count == 1 { wait() }
         return true
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
-        guard clock === link, let newest = history.latest else { return }
+    private func wait() {
+        guard let next = history.next else { return }
+        timer?.schedule(deadline: .now() + max(0, next - CACurrentMediaTime()), leeway: .nanoseconds(0))
+    }
+
+    private func tick() {
+        guard timer != nil, let newest = history.latest else { return }
         let now = CACurrentMediaTime()
-        // A zero goal keeps the display link running while timing is unavailable.
-        guard let goal = target(newest, now), !history.stalled(now) else { return interact {} }
-        guard rendering == nil else { return }
-        if let (held, frame) = history.due(at: now, target: goal),
-           !drawFrame(frame, held: held, watching: link) { interact {} }
+        // A zero goal goes on while timing is unavailable.
+        guard let goal = target(newest, now) else { return interact {} }
+        if let (held, frame) = history.due(at: now, target: goal), !drawFrame(frame, held: held) { return interact {} }
+        wait()
     }
 
     func setCursor(_ data: Data) {
@@ -484,12 +505,14 @@ final class Screen: NSView {
               painter?.paint(frame.buffer, on: drawable.texture, command) == true else { return nil }
         (last, drawn) = (frame, CACurrentMediaTime())
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.rest) { [weak self, drawn] in
-            if let self, self.drawn == drawn, drawn - history.activity < 60 { stayAwake() }
+            guard let self, self.drawn == drawn else { return }
+            if let newest = resetWatching() { restore?(newest) } // The film stands still or is over.
+            if self.drawn == drawn, drawn - history.activity < 60 { stayAwake() }
         }
         return (command, drawable)
     }
 
-    func drawFrame(_ frame: VideoFrame, held: Double = 0, watching: CADisplayLink? = nil) -> Bool {
+    func drawFrame(_ frame: VideoFrame, held: Double = 0) -> Bool {
         if frame.receivedAt == published { return true }
         let size = CGSize(width: CVPixelBufferGetWidth(frame.buffer), height: CVPixelBufferGetHeight(frame.buffer))
         if video.drawableSize != size {
@@ -500,33 +523,11 @@ final class Screen: NSView {
         let rested = CACurrentMediaTime() - drawn > Self.rest
         guard let (command, drawable) = draw(frame) else { return false }
         frame.stats.withLock { $0.submitted += 1 }
-        let presented: MTLDrawablePresentedHandler = { [stats = frame.stats, receivedAt = frame.receivedAt] drawable in
+        published = frame.receivedAt
+        drawable.addPresentedHandler { [stats = frame.stats, receivedAt = frame.receivedAt] drawable in
             stats.withLock { $0.presented(drawable.presentedTime, receivedAt: receivedAt, held: held, rested: rested) }
         }
-        if let watching {
-            // Wait for the GPU off the input path. Only the current display link can publish a held picture.
-            rendering = drawable
-            command.addCompletedHandler { [weak self] command in
-                DispatchQueue.main.async {
-                    guard let self, self.clock === watching else {
-                        frame.stats.withLock { $0.skipped += 1 }
-                        return
-                    }
-                    guard command.status == .completed, let drawable = self.rendering else {
-                        frame.stats.withLock { $0.skipped += 1 }
-                        return self.interact {}
-                    }
-                    self.rendering = nil
-                    self.published = frame.receivedAt
-                    drawable.addPresentedHandler(presented)
-                    drawable.present()
-                }
-            }
-        } else {
-            published = frame.receivedAt
-            drawable.addPresentedHandler(presented)
-            command.present(drawable)
-        }
+        command.present(drawable)
         command.commit()
         return true
     }
