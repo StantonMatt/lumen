@@ -68,6 +68,8 @@ pub(super) struct Fast {
 	/// Until then it doesn't ask again after the last one.
 	wait_until: Instant,
 	over: Option<Instant>,
+	/// The round trip of the last link that has carried twice `FAST`.
+	proven: Option<Duration>,
 	/// For the session log: when it last became fast, how long it was before that, the most a link has carried, and the ends
 	/// by reason.
 	began: Instant,
@@ -109,6 +111,7 @@ impl Fast {
 			fell: (None, AGAIN),
 			wait_until: now,
 			over: None,
+			proven: None,
 			began: now,
 			fast: Duration::ZERO,
 			most: 0,
@@ -235,6 +238,13 @@ impl Fast {
 		let bps = both.bps(both.left.max(both.came)).min(asked);
 		if bps >= HINT.max(self.carried * 23 / 20) {
 			self.most = self.most.max(bps);
+			if bps >= 2 * FAST {
+				// The minutes for a wrong rate before that don't count for it, but only this once.
+				if !self.is_proven() {
+					self.fell.1 = AGAIN;
+				}
+				self.proven = Some(self.way);
+			}
 			if self.carried < FAST && bps >= FAST {
 				self.began = now;
 				tracing::debug!(target: "lumen::native", "Fast link: {} kbps", bps / 1000);
@@ -305,6 +315,12 @@ impl Fast {
 		}
 	}
 
+	/// Whether this is still the link that has carried twice `FAST`. The shortest round trip since it got faster tells, as a
+	/// queue or a short jam doesn't change it.
+	fn is_proven(&self) -> bool {
+		self.proven.is_some_and(|way| self.way <= way.saturating_add(MOVED))
+	}
+
 	fn falls(&mut self, why: End, now: Instant) -> bool {
 		if self.carried < HINT {
 			return false;
@@ -324,8 +340,10 @@ impl Fast {
 			return false;
 		}
 		// A link that was fast for a while may be asked again soon, unless it often ends. One that never was gets more time.
-		// After two questions in vain it's minutes, as the letters behind them come late.
-		let short = !was || now.saturating_duration_since(self.began) < WRONG;
+		// After two questions in vain it's minutes, as the letters behind them come late. But no burst of a slow link looks
+		// like twice `FAST`: a rate on one that has carried that much was only disturbed, however soon it ended.
+		let real = was && self.is_proven();
+		let short = !real && (!was || now.saturating_duration_since(self.began) < WRONG);
 		let (least, most, more) = if short && !matches!(why, End::Route) {
 			(LONGER, 4 * LONGEST, 12)
 		} else {
@@ -748,6 +766,34 @@ mod tests {
 			}
 			assert_eq!(rate.fast.carried / 1_000_000, left, "{came:?}");
 		}
+	}
+
+	#[test]
+	fn a_link_that_has_carried_much_is_asked_again_soon() {
+		// A real Wi-Fi: found, over after 0.3 s, found again, over after 0.9 s, and then nothing for 2 minutes.
+		let (ms, mut now) = (Duration::from_millis, Instant::now());
+		let mut fast = Fast::new(100_000_000, now);
+		let mut ends = |way, held, bps| {
+			fast.moves(ms(way), now);
+			(fast.carried, fast.began, fast.asked) = (24_000_000, now, Some((now, bps)));
+			for n in 1..=2 {
+				fast.learn(row(now + ms(20 * n), 128, 5), now + ms(20 * n + 15));
+			}
+			assert_eq!(fast.carried, bps);
+			now += ms(held);
+			assert!(fast.falls(End::Queue, now));
+			let wait = fast.wait_until - now;
+			now += wait;
+			wait.as_secs()
+		};
+		assert_eq!(ends(10, 330, 24_000_000), 10);
+		assert_eq!(ends(10, 910, 77_507_000), 2);
+		assert_eq!([0; 2].map(|_| ends(10, 700, 24_000_000)), [4, 8]);
+		// A much longer way is another link, whether or not it was noticed when it changed.
+		assert_eq!([0; 2].map(|_| ends(60, 700, 24_000_000)), [16, 192]);
+		// Back on the first one: the minutes are only forgotten when a link proves itself for the first time.
+		assert_eq!(ends(10, 700, 77_507_000), 60);
+		assert_eq!(ends(60, 700, 77_507_000), 2);
 	}
 
 	#[test]
