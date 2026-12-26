@@ -371,7 +371,7 @@ impl AdaptiveRate {
 		if optional && self.trying.is_some() {
 			return Some(self.max_wire_bps);
 		}
-		// A starting guess, until sharpening has shown more or has filled the link.
+		// The usual pace. What the link has shown can only make it slower.
 		let guess = match (q, self.fec_ratio <= 1.01, self.min_rtt_ms <= 8) {
 			(0..=6, true, true) => 350,
 			(0..=6, true, false) => 240,
@@ -389,10 +389,10 @@ impl AdaptiveRate {
 			_ => lead,
 		};
 		let bps = match self.known(now) {
-			Some(c) if c.full.is_some() => c.bps * percent,
-			// In steps, because after a short stall a slow link can look faster than it did, and the guess may be
-			// far above what it carries.
-			Some(c) => guess.clamp(c.bps * (lead + 10), c.bps * 150),
+			// Never faster than the guess, whatever the link has shown: when it suddenly drops, the queue would cause a cut.
+			Some(c) if c.full.is_some() => guess.min(c.bps * percent),
+			// In steps, because after a short stall a slow link can look faster than it did.
+			Some(c) => guess.min(c.bps * 150),
 			None => guess,
 		};
 		Some((bps / 100).max(self.min_wire()).min(self.max_wire_bps))
@@ -1283,6 +1283,7 @@ mod tests {
 		let (mut r, mut l) = link();
 		let parts = [6000.0, 2000.0, 6000.0, 2000.0].map(|kbps| {
 			r.asked.0 = l.at() + ASK; // No tries here.
+			r.target_wire_bps = 5_500_000; // Nor cuts: far below it, passes are too small to fill the link.
 			l.rounds(&mut r, 3, kbps)
 		});
 		assert!(parts[1].0 > 100.0, "nobody could know yet: {parts:?}");
@@ -1395,7 +1396,8 @@ mod tests {
 			(6, true, 1000, false, 6_900, 4_800),
 			(6, false, 1000, true, 9_000, 9_000),
 			(10, false, 1000, true, 13_200, 13_200),
-			(16, false, 1000, true, 20_000, 14_400),
+			(16, false, 1000, true, 13_200, 13_200), // Never faster than the usual pace.
+			(16, true, 1000, true, 13_200, 13_200),
 		] {
 			let (bps, at) = (carried * mbps, t + Duration::from_millis(ms));
 			let full = full.then_some(bps);
@@ -1447,7 +1449,7 @@ mod tests {
 		for (carried, queue, age, more) in [
 			((7_900, false), 0, 0, Some(11_850)),
 			((7_900, false), 12, 0, Some(9_900)),
-			((7_900, false), 19, 0, Some(9_875)),
+			((7_900, false), 19, 0, Some(6_875)),
 			((7_900, false), 20, 0, None),
 			((4_500, false), 0, 0, None),
 			((8_000, true), 0, 0, Some(7_600)), // Less for 100 ms after one asked for more.
