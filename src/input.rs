@@ -101,12 +101,12 @@ fn shortcut(held: &[u32], code: u16, shifted: u16, terminal: impl FnOnce() -> bo
 	chord
 }
 
-/// Whether an input record can make a program use the clipboard. Any click may hit "Paste" in a menu.
-fn may_use_clipboard(held: &[u32], kind: u8, a: u16, b: u16, c: u16) -> bool {
+/// Whether an input record pastes.
+fn pastes(held: &[u32], kind: u8, a: u16, b: u16, c: u16) -> bool {
 	let held = |keys: [u32; 2]| keys.iter().any(|key| held.contains(key));
 	match (kind, a, b, c) {
-		(2, _, _, 0x101..) | (6, 45..=47, ..) => true, // X, C, V
-		(3, 45..=47, 1, 0) => held([KEY_LEFTCTRL, KEY_RIGHTCTRL]),
+		(6, 47, ..) => true, // V
+		(3, 47, 1, 0) => held([KEY_LEFTCTRL, KEY_RIGHTCTRL]),
 		(3, 110, 1, 0) => held([KEY_LEFTSHIFT, KEY_RIGHTSHIFT]),
 		_ => false,
 	}
@@ -128,8 +128,8 @@ pub(crate) struct Injector {
 	focus: Option<(EventQueue<focus::Focus>, focus::Focus)>,
 	/// The active app ignored a character since the last look.
 	refused: bool,
-	/// The window that got the last character, if its app ignores some.
-	picky: Option<ObjectId>,
+	/// The window that got the last character, and its process, if its app ignores some.
+	picky: Option<(ObjectId, u32)>,
 }
 
 impl Injector {
@@ -176,14 +176,27 @@ impl Injector {
 		std::mem::take(&mut self.refused)
 	}
 
-	/// Paste what the app ignored. False if another window is active by now.
-	pub fn paste(&mut self) -> bool {
-		let active = self.focus.as_mut().and_then(|(queue, state)| state.active(queue));
-		let same = active == self.picky;
-		if same {
+	/// Paste what the app ignored, and say whether its window was still active right afterwards. None if it wasn't before.
+	pub fn paste(&mut self) -> Option<bool> {
+		(self.active() == self.picky).then(|| {
 			self.native(6, 47, 0, 0);
-		}
-		same
+			self.active() == self.picky
+		})
+	}
+
+	/// The active window and its process.
+	fn active(&mut self) -> Option<(ObjectId, u32)> {
+		self.focus.as_mut().and_then(|(queue, state)| state.active(queue))
+	}
+
+	/// The process of the active window, or 0.
+	pub fn active_process(&mut self) -> u32 {
+		self.active().map_or(0, |(_, pid)| pid)
+	}
+
+	/// The process of the window that got the last character, or 0.
+	pub fn picky_process(&self) -> u32 {
+		self.picky.as_ref().map_or(0, |(_, pid)| *pid)
 	}
 
 	pub fn dragging(&self) -> bool {
@@ -194,8 +207,8 @@ impl Injector {
 		!self.keys.is_empty() || !self.buttons.is_empty()
 	}
 
-	pub fn may_use_clipboard(&self, kind: u8, a: u16, b: u16, c: u16) -> bool {
-		may_use_clipboard(&self.keys, kind, a, b, c)
+	pub fn pastes(&self, kind: u8, a: u16, b: u16, c: u16) -> bool {
+		pastes(&self.keys, kind, a, b, c)
 	}
 
 	/// Inject a native input record. A click carries its own position in case a motion datagram was lost.
@@ -426,24 +439,19 @@ mod tests {
 	}
 
 	#[test]
-	fn only_clicks_and_clipboard_shortcuts_may_use_it() {
+	fn only_the_shortcuts_paste() {
 		for (held, (kind, a, b, c), uses) in [
-			(None, (2, 9, 9, 0x101), true),
-			(None, (2, 9, 9, 1), false),
+			(None, (2, 9, 9, 0x101), false),
 			(None, (6, 47, 0, 0), true),
-			(None, (6, 44, 0, 0), false),
+			(None, (6, 46, 0, 0), false),
 			(Some(97), (3, 47, 1, 0), true),
-			(Some(29), (3, 46, 1, 0), true),
+			(Some(29), (3, 46, 1, 0), false),
 			(Some(97), (3, 47, 0, 0), false),
 			(None, (3, 47, 1, 0), false),
 			(Some(42), (3, 110, 1, 0), true),
 			(Some(97), (3, 110, 1, 0), false),
 		] {
-			assert_eq!(
-				may_use_clipboard(held.as_slice(), kind, a, b, c),
-				uses,
-				"{held:?} {kind} {a}"
-			);
+			assert_eq!(pastes(held.as_slice(), kind, a, b, c), uses, "{held:?} {kind} {a}");
 		}
 	}
 

@@ -322,8 +322,9 @@ impl Lending {
 		self.0.as_ref().is_some_and(|lender| !lender.is_closed())
 	}
 
-	/// Ask for a text to be pasted, or with None for the user's copy back. If the lender fails, the steps end early.
-	fn order(&mut self, text: Option<String>) -> Option<mpsc::Receiver<Step>> {
+	/// Ask for a text to be pasted into this process, or with None for the user's copy back, because they paste it there.
+	/// If the lender fails, the steps end early.
+	fn order(&mut self, text: Option<String>, pid: u32) -> Option<mpsc::Receiver<Step>> {
 		if !self.out() {
 			let (orders, lender) = mpsc::channel(1);
 			tokio::spawn(async move {
@@ -334,7 +335,7 @@ impl Lending {
 			self.0 = Some(orders);
 		}
 		let (step, steps) = mpsc::channel(2);
-		self.0.as_ref()?.try_send((text, step)).ok().map(|()| steps)
+		self.0.as_ref()?.try_send((text, pid, step)).ok().map(|()| steps)
 	}
 }
 
@@ -462,9 +463,11 @@ async fn stream(
 			None => ignored.1.is_some_and(|end| end <= Instant::now()),
 		};
 		if steps.is_none() && over && !ignored.0.is_empty() {
-			// Not through the clipboard yet: if the app is slow, the user's own copy can end up in the text.
-			ignored.0.clear();
-			refuse();
+			let pid = injector.as_ref().map_or(0, Injector::picky_process);
+			steps = lending.order(Some(std::mem::take(&mut ignored.0)), pid);
+			if steps.is_none() {
+				refuse();
+			}
 		}
 		tokio::select! {
 			_ = tokio::time::sleep_until(ignored.1.unwrap_or_else(Instant::now).into()), if steps.is_none() && !ignored.0.is_empty() => {},
@@ -474,9 +477,9 @@ async fn stream(
 					if let Some(windows) = windows {
 						windows.uncover().await;
 					}
-					let _ = pressed.send(injector.as_mut().is_some_and(Injector::paste));
+					let _ = pressed.send(injector.as_mut().and_then(Injector::paste));
 				},
-				// The character is still on the clipboard, and a paste would repeat it. Drop what waits.
+				// The character is still needed, and the paste that waits would repeat it or take its place. Drop that.
 				Some(Step::Done(false)) if given_back => {
 					(steps, given_back, renewed) = (None, false, Instant::now());
 					due.pop_front();
@@ -540,14 +543,18 @@ async fn stream(
 					continue;
 				}
 				let field = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
-				// Before the viewer can paste or copy, the user's copy must be back.
+				// Before the user pastes, their copy must be back.
 				if !std::mem::take(&mut given_back)
 					&& lending.out()
-					&& let Some(handler) = &injector
-					&& handler.may_use_clipboard(record[4], field(6), field(8), field(10))
+					&& let Some(handler) = &mut injector
+					&& handler.pastes(record[4], field(6), field(8), field(10))
 				{
 					given_back = true;
-					steps = lending.order(None);
+					// As before every key, the window a phone shows comes to the front.
+					if let Some(windows) = windows {
+						windows.uncover().await;
+					}
+					steps = lending.order(None, handler.active_process());
 					due.push_front(record);
 					continue;
 				}
@@ -577,6 +584,10 @@ async fn stream(
 					let arg = |i: usize| u16::from_be_bytes([record[i], record[i + 1]]);
 					if let Some(windows) = windows {
 						windows.record(record[4], arg(6), arg(8), arg(10));
+					}
+					// Everything a program answers at once. Most act on a button only when it's released.
+					if matches!((record[4], arg(8), arg(10)), (2 | 4 | 6, ..) | (3, 1, _) | (3, _, 2..)) {
+						telemetry.acted();
 					}
 					// Something may lie over the window a phone shows. Then a tap or scroll only brings that window back,
 					// and keys go there.
@@ -1027,18 +1038,18 @@ mod tests {
 	async fn the_next_session_reaches_the_lender_of_the_one_before() {
 		let (orders, mut lender) = mpsc::channel(1);
 		let mut lending = Lending(Some(orders));
-		drop(lending.order(Some("ñ".into())).unwrap()); // The session ends before its answer.
-		let mut steps = lending.order(None);
+		drop(lending.order(Some("ñ".into()), 7).unwrap()); // The session ends before its answer.
+		let mut steps = lending.order(None, 8);
 		assert!(steps.is_none()); // One order can wait at a time.
-		let (text, answer) = lender.recv().await.unwrap();
-		assert_eq!(text.as_deref(), Some("ñ"));
+		let (text, pid, answer) = lender.recv().await.unwrap();
+		assert_eq!((text.as_deref(), pid), (Some("ñ"), 7));
 		assert!(answer.send(Step::Done(false)).await.is_err());
-		steps = lending.order(None);
-		let (text, answer) = lender.recv().await.unwrap();
-		assert!(text.is_none() && answer.send(Step::Done(true)).await.is_ok());
+		steps = lending.order(None, 8);
+		let (text, pid, answer) = lender.recv().await.unwrap();
+		assert!(text.is_none() && pid == 8 && answer.send(Step::Done(true)).await.is_ok());
 		assert!(matches!(steps.unwrap().recv().await, Some(Step::Done(true))));
 		// It fails with an order in hand. The session must not wait for it.
-		let mut steps = lending.order(Some("á".into())).unwrap();
+		let mut steps = lending.order(Some("á".into()), 7).unwrap();
 		drop(lender);
 		assert!(steps.recv().await.is_none() && !lending.out());
 	}

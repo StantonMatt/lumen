@@ -6,7 +6,8 @@ hardware comparison on a trusted machine for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-See [the current card](#connecting-windows-and-real-time-priority),
+See [the current card](#answers-first-and-typed-characters),
+[the card for connecting and windows](#connecting-windows-and-real-time-priority),
 [the card for every redraw](#every-redraw-in-sessions-with-input),
 [the pairing notifications card](#pairing-notifications-and-rate-counters),
 [the device grants comparison](#device-grants-and-android-core) and
@@ -363,9 +364,86 @@ to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
 
+## Answers first and typed characters
+
+The [December 26 card](media.json) compares source `af4d16ba` with
+`b1a5d742`, the candidate of the card before. All required checks passed
+without exceptions. Audio remains the only qualification, and the synthetic
+audio results match the base.
+
+This is the second card of this update. The first one also held a third
+change, faster sharpening on slow links, and failed: on text at 3% loss,
+18 of 660 pages were not sharp after 500 ms, against 1 of 660 in the base.
+It was stopped there. The change was taken out, and this card measured the
+rest from the start, with the same limits.
+
+The 18 workloads took 69 pairs, at least two each. Slow scrolling and motion
+at 3% loss had at least eight, fixed before the first run. No run was
+repeated and none dropped a picture from its queue. The table shows medians
+from base to candidate, including scheduled outages.
+
+| Workload | Pairs | Pictures/s | Frozen (%) | p50 latency (ms) | p95 latency (ms) | VMAF |
+|---|---:|---:|---:|---:|---:|---:|
+| LAN motion | 2 | 59.67 → 59.98 | 0.47 → 0 | 20.75 → 20.48 | 22.59 → 22.06 | 63.83 → 63.94 |
+| WAN25 motion | 2 | 59.98 → 59.98 | 0 → 0 | 39.11 → 38.91 | 41.93 → 41.78 | 63.82 → 63.75 |
+| 0.2% loss, motion | 4 | 58.76 → 58.93 | 1.37 → 1.53 | 34.94 → 34.72 | 62.39 → 61.26 | 51.15 → 51.70 |
+| 1.2% loss, motion | 9 | 58.32 → 57.97 | 2.17 → 2.16 | 33.52 → 34.53 | 61.77 → 63.73 | 50.94 → 51.80 |
+| 3% loss, motion | 8 | 56.84 → 57.12 | 2.52 → 2.33 | 33.47 → 33.38 | 62.05 → 62.06 | 50.01 → 50.40 |
+| Steady scrolling | 2 | 59.98 → 59.99 | 0 → 0 | 26.78 → 26.97 | 28.65 → 28.91 | 95.46 → 95.47 |
+| Starlink scrolling | 2 | 59.52 → 59.54 | 0.95 → 0.92 | 27.51 → 27.49 | 30.14 → 30.21 | 95.48 → 95.46 |
+| Slow scrolling | 8 | 59.53 → 59.50 | 0.93 → 0.95 | 27.78 → 27.86 | 35.73 → 33.42 | 88.11 → 88.72 |
+
+This update sends the answer to a key, a click or the wheel ahead of an
+animation, and brings characters such as "ñ" to programs that ignore them.
+Nobody types, clicks or turns a wheel in these workloads, so here the card
+looks for damage. All rows pass, but on lossy links several lean the wrong
+way, text most of all:
+
+- **Text at 1.2% loss** settled later in eight of ten pairs, by 17 ms. The
+  rule counts 27. In eight of ten it was less sharp at 500 ms, by 0.06 VMAF.
+  The rule counts 0.5.
+- **Text at 3% loss** was less sharp in all four pairs, by 0.21 VMAF, and so
+  was its worst page, by 0.52. The rule counts 0.5 and 1.45. In three of four
+  it settled later, by 11 ms. The rule counts 32.
+- **Motion at 1.2% loss** had a later p95 in six of nine pairs, by 2.7 ms at
+  the median of all nine. The rule counts 2.3, but the nine pairs together
+  pass. In six of nine it showed fewer pictures, by 0.33 a second, and was
+  frozen for longer, by 0.18 points. The rule counts 0.76 and 0.55. Jitter
+  rose in six of nine too, by 0.6 ms at p95 and 0.7 at p99. The rule counts
+  2 and 5.
+- **Motion at 0.2% loss** was frozen for longer in three of four pairs, by
+  0.11 points. The rule counts 0.35.
+
+All of these are medians of the paired differences. 19% of the differences
+within each side exceed the noise table's 80th percentile. Unchanged code
+gives 20% on a normal night.
+
+**Slow scrolling** differed by +1.10 VMAF at the median of eight pairs, with
+single pairs from -4.6 to +6.1. That is no proven gain. Its p99 latency was
+later in five of eight pairs, by 4.8 ms. The rule counts 17. Both sides are
+below the 90.89 from before the December 24 card. A separate test took up
+that question: it compared the picture code of the December 25 release with
+the version before the December 24 release, `b9debdb`, at eight rhythms of a
+changing slow link from 3 to 10 seconds, one pair each. The newer one was
+0.68 VMAF sharper on average, with a 95% range from -0.44 to +1.80, and its
+pictures came 13 ms sooner at the median. The rule set beforehand, at most
+0.5 worse on average, is met. A gain in sharpness isn't proven there either.
+
+The base has the same sources as the candidate of the December 25 card,
+built again, yet its median p50 was 3 to 7 ms earlier. Compare latencies only
+within one card.
+
+The card can't see what this update is for. Answers beside an animation and
+typed characters were measured in separate sessions.
+
+Text and FEC remain unqualified. Frozen time misses its open target in all
+runs at 0.2% loss on both sides, in eight of nine runs a side at 1.2%, and in
+one of eight a side at 3%. At 1.2% loss each side missed the 500 ms text
+deadline on one page in one of ten runs.
+
 ## Connecting, windows and real-time priority
 
-The [December 25 card](media.json) compares source `b1a5d742` with
+The December 25 card compared source `b1a5d742` with
 `7c2d49e0`, the candidate of the card before. All required checks passed
 without exceptions. Audio remains the only qualification, and the synthetic
 audio results match the base.
