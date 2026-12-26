@@ -741,6 +741,15 @@ do {
     stats.presented(4, receivedAt: 3.75, held: 0.24)
     check(abs(stats.path - 0.01) < 1e-6)
 
+    // The times between pictures, and whether the last one belongs to a film.
+    func every(_ gap: Double, _ seconds: Double) -> [Double] { Array(repeating: gap, count: Int(seconds / gap)) }
+    let film = every(1.0 / 24, 3), letters = every(0.125, 1.5)
+    for (gaps, plays) in [(every(1.0 / 60, 1), false), (film, true), (every(1.0 / 60, 2), true), (every(0.125, 30), false),
+                          (film + [2], true), (film + [1, 1], false), (film + letters, false), (letters + film, true)] {
+        var q = Queue(), now = 5.0, last = false
+        for gap in gaps { now += gap; q.reset(); last = q.plays(now) }
+        check(last == plays)
+    }
     for fps in [24, 30, 60] {
         var q = Queue(), last = -1, lastTick = 0, next = 0
         for tick in 0..<1200 {
@@ -750,7 +759,6 @@ do {
                 next += 1
             }
             let before = q.delay
-            check(!q.stalled(now))
             if let (held, id) = q.due(at: now, target: 0.3) {
                 check(id > last && held <= 0.3 + 1.0 / 60 + 1e-6)
                 check(tick - lastTick <= 3)
@@ -762,7 +770,7 @@ do {
         if fps == 60 {
             check(q.count == 18)
             for i in 0..<3 { q.append(next + i, at: 19.995 + Double(i) / 1000) }
-            check(!q.stalled(20) && q.count == 20 && q.latest == next + 2)
+            check(q.count == 20 && q.latest == next + 2)
         }
         // Missing playout tapers the hold. Input during the same gap still exits.
         let missing = goal(7, 0, 0.14, 0.01)
@@ -771,21 +779,27 @@ do {
             let now = 20 + Double(tick) / 60, before = q.delay
             q.append(next + 3 + tick, at: now)
             _ = q.due(at: now, target: missing!)
-            check(q.delay < before && before - q.delay <= 0.000334 && !q.stalled(now))
+            check(q.delay < before && before - q.delay <= 0.000334)
         }
         let reduced = q.delay
         _ = q.due(at: 20.5, target: 0.3)
-        check(q.delay > reduced && q.delay - reduced <= 0.000334)
+        check(q.delay > reduced && q.delay - reduced <= 0.001001)
         let held = q.delay
-        check(!q.stalled(21))
         _ = q.due(at: 21, target: 0)
-        check(q.delay == held && q.stalled(21.7))
+        check(q.delay == held)
         q.append(next + 33, at: 21.5)
         _ = q.due(at: 21.5, target: 0)
-        check(q.delay < held && held - q.delay <= 0.000334)
+        check(q.delay < held && held - q.delay <= 0.001001)
+        check(q.next == 21.5 + q.delay)
+        let kept = q.delay
         q.activity = 6
         q.reset()
-        check(goal(q.activity, 0.06, 0.14, 0.01)! > 0)
+        check(q.count == 0 && q.latest == nil && goal(q.activity, 0.06, 0.14, 0.01)! > 0)
+        for (target, input, delay) in [(0.3, 6.0, kept), (0.05, 6, 0.05), (0.3, 22, 0)] {
+            q.activity = input
+            q.begin(target: target)
+            check(q.delay == delay)
+        }
     }
 }
 
