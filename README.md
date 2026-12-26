@@ -136,8 +136,11 @@ The native host streams the selected monitor at its current resolution and
 up to 60 Hz. The video budget starts at up to 5.5 Mbps, rises during
 demanding motion and backs off when packets queue. After congestion clears,
 even an idle desktop can return to its starting budget before the next frame.
-The combined audio and video target defaults to a ceiling of 20 Mbps. To override it,
-set `native_bitrate` in bits per second. After motion stops, the host refines
+The combined audio and video target rises to 20 Mbps at most. Once sharpening
+has shown that a link carries more than that, large changes get up to four fifths
+of what it carries, until a queue or a loss ends that. Small ones and typed
+letters stay small so they arrive sooner. The ceiling is 100 Mbps. To
+override it, set `native_bitrate` in bits per second. After motion stops, the host refines
 large changes and waits for the viewer to acknowledge the last frame.
 
 With audio on, video keeps the shared send queue short and leaves room for

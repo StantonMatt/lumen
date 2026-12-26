@@ -42,6 +42,9 @@ pub struct VideoStreamContext {
 	/// Target bitrate for the video stream in bits per second.
 	pub bitrate: usize,
 
+	/// The ceiling on a link that has shown that it carries far more than usual.
+	pub fast_bitrate: usize,
+
 	/// Maximum number of reference frames for the video encoder.
 	pub max_reference_frames: u32,
 }
@@ -112,6 +115,8 @@ pub(crate) struct NativeTelemetry {
 	pub keyframes: AtomicU64,
 	pub invalidations: AtomicU64,
 	pub timeouts: AtomicU64,
+	/// Rates the encoder refused.
+	pub refused_rates: AtomicU64,
 	pub payload: AtomicU64,
 	pub target: AtomicU64,
 	pub peak_target: AtomicU64,
@@ -129,6 +134,8 @@ struct Priority {
 	received: Option<Instant>,
 	/// The last input with an answer of its own.
 	pressed: Option<Instant>,
+	/// The last key that writes something.
+	typed: Option<Instant>,
 	/// When the viewer last typed, clicked or turned the wheel. Moving the pointer doesn't count.
 	acted: Option<Instant>,
 	dispatched: Option<Instant>,
@@ -156,6 +163,13 @@ impl Priority {
 				self.retired = self.optional;
 				self.bonus_after = Some(now + Self::BONUS_DELAY);
 			}
+		}
+	}
+
+	/// The link has just become too slow for the optional picture on its way.
+	fn retire(&mut self) {
+		if !self.committed {
+			self.retired = self.optional;
 		}
 	}
 
@@ -222,12 +236,14 @@ impl Drop for Dispatch<'_> {
 }
 
 impl NativeTelemetry {
-	/// `pressed` is false when somebody lets go of a key or button.
-	pub fn input(&self, pressed: bool) -> Dispatch<'_> {
+	/// `pressed` is false when somebody lets go of a key or button, `typed` is true only
+	/// for a key that writes something, not for one that scrolls or a shortcut.
+	pub fn input(&self, pressed: bool, typed: bool) -> Dispatch<'_> {
 		let now = Instant::now();
 		self.priority.send_modify(|p| {
 			p.receive(now);
 			p.pressed = pressed.then_some(now).or(p.pressed);
+			p.typed = typed.then_some(now).or(p.typed);
 		});
 		Dispatch(self)
 	}
@@ -305,12 +321,12 @@ mod tests {
 	#[test]
 	fn dispatch_ignores_stale_buffers_and_expires_without_damage() {
 		let (t, ms) = (NativeTelemetry::default(), Duration::from_millis);
-		let pending = t.input(true);
+		let pending = t.input(true, false);
 		let before = Instant::now();
 		assert!(t.priority.borrow().blocked(before));
 		drop(pending);
 		let first = t.priority.borrow().dispatched.unwrap();
-		drop(t.input(true));
+		drop(t.input(true, false));
 		t.priority.send_modify(|p| {
 			let at = p.dispatched.unwrap();
 			p.response(first - ms(1), false, at);
@@ -345,7 +361,7 @@ mod tests {
 		let mut updates = t.priority.subscribe();
 		let at = Instant::now();
 		t.priority.send_modify(|p| assert!(p.admit(7, true, at)));
-		drop(t.input(true));
+		drop(t.input(true, false));
 		let retired = updates.wait_for(|p| p.retired == 7);
 		let p = tokio::time::timeout(Duration::from_secs(1), retired)
 			.await
