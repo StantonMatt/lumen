@@ -234,8 +234,9 @@ impl AdaptiveRate {
 	}
 
 	/// The wire rate for the pictures of a short movement, and the encoder's for it: the one sharpening uses now. But on a
-	/// link found full only what it carried, and else at most half as much again. None if that is hardly more than the usual
-	/// rate of a healthy link, while 20 ms of queue wait, or without any sharpening lately.
+	/// link found full only what it carried, else at most half as much again, and on a slow link never above its slowest
+	/// rate. None if that is hardly more than the usual rate of a healthy link, while 20 ms of queue wait, or without any
+	/// sharpening lately.
 	pub fn motion_bps(&mut self, now: Instant) -> Option<(u64, u32)> {
 		self.movements.1 += 1;
 		let known = self.known(now)?;
@@ -244,7 +245,10 @@ impl AdaptiveRate {
 		} else {
 			known.bps * 3 / 2
 		};
-		let wire = self.refine_wire_bps(now, 20, false)?.min(most);
+		let wire = self
+			.refine_wire_bps(now, 20, false)?
+			.min(most)
+			.min(self.slowest(now).unwrap_or(u64::MAX));
 		let more = wire >= self.target_wire_bps.max(self.initial_wire_bps) / 4 * 5;
 		self.movements.0 += u32::from(more);
 		more.then(|| (wire, self.clamp_video((wire as f64 / self.native_wire_floor()) as u64)))
@@ -1255,7 +1259,10 @@ mod tests {
 			let more = more.map(|kbps| (kbps * 1000, kbps as u32 * 800));
 			assert_eq!(motion(&mut r, carried, queue, age), more, "{carried:?} {queue} {age}");
 		}
-		assert_eq!(r.movements, (5, 10));
+		// However much a link carries now, not if it was slow within the last minute.
+		r.slowest = Some((3_000_000, t));
+		assert_eq!(motion(&mut r, (20_000, false), 0, 59), None);
+		assert_eq!(r.movements, (5, 11));
 		// These pictures are no sign that the usual rate should rise.
 		let (active, size) = (r.window_active, (15, 17_700));
 		let (.., (bps, _)) = r.plan_native_frame(size, |_| 17_700, (false, false, false), Some(9_000_000), [0; 3], t);
