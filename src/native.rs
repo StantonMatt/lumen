@@ -585,6 +585,10 @@ async fn stream(
 					if let Some(windows) = windows {
 						windows.record(record[4], arg(6), arg(8), arg(10));
 					}
+					// Everything a program answers at once. Most act on a button only when it's released.
+					if matches!((record[4], arg(8), arg(10)), (2 | 4 | 6, ..) | (3, 1, _) | (3, _, 2..)) {
+						telemetry.acted();
+					}
 					// Something may lie over the window a phone shows. Then a tap or scroll only brings that window back,
 					// and keys go there.
 					let touch = record[4] == 4 || record[4] == 2 && arg(10) & 0x100 != 0;

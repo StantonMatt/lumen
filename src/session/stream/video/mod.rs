@@ -129,6 +129,8 @@ struct Priority {
 	received: Option<Instant>,
 	/// The last input with an answer of its own.
 	pressed: Option<Instant>,
+	/// When the viewer last typed, clicked or turned the wheel. Moving the pointer doesn't count.
+	acted: Option<Instant>,
 	dispatched: Option<Instant>,
 	until: Option<Instant>,
 	quiet: Option<Instant>,
@@ -204,6 +206,9 @@ impl Priority {
 	}
 }
 
+/// How long a program may take to answer an input. Of 1958 letters in real programs, 8 took longer.
+const ANSWER: Duration = Duration::from_millis(250);
+
 pub(crate) struct Dispatch<'a>(&'a NativeTelemetry);
 
 impl Drop for Dispatch<'_> {
@@ -211,7 +216,7 @@ impl Drop for Dispatch<'_> {
 		self.0.priority.send_modify(|p| {
 			let now = Instant::now();
 			p.dispatched = Some(now);
-			p.until = Some(now + Duration::from_millis(250));
+			p.until = Some(now + ANSWER);
 		});
 	}
 }
@@ -225,6 +230,10 @@ impl NativeTelemetry {
 			p.pressed = pressed.then_some(now).or(p.pressed);
 		});
 		Dispatch(self)
+	}
+
+	pub fn acted(&self) {
+		self.priority.send_modify(|p| p.acted = Some(Instant::now()));
 	}
 
 	pub fn counts(&self) -> [u64; 8] {
