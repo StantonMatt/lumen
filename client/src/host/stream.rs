@@ -82,12 +82,18 @@ impl Injector {
 	}
 	/// Called only when the pictures change to another part of the screen.
 	pub fn release_buttons(&mut self) {}
-	/// Both are asked only while a clipboard is lent.
-	pub fn paste(&mut self) -> bool {
+	/// These four are asked only when a clipboard is lent.
+	pub fn paste(&mut self) -> Option<bool> {
+		None
+	}
+	pub fn pastes(&self, _: u8, _: u16, _: u16, _: u16) -> bool {
 		false
 	}
-	pub fn may_use_clipboard(&self, _: u8, _: u16, _: u16, _: u16) -> bool {
-		false
+	pub fn active_process(&self) -> u32 {
+		0
+	}
+	pub fn picky_process(&self) -> u32 {
+		0
 	}
 	pub fn holding(&self) -> bool {
 		self.1 & 1 != 0

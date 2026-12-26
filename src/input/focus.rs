@@ -52,21 +52,23 @@ impl Focus {
 		self.windows.values().any(|status| status.active && status.terminal)
 	}
 
-	pub(super) fn active(&mut self, queue: &mut EventQueue<Self>) -> Option<ObjectId> {
+	/// The active window and its process.
+	pub(super) fn active(&mut self, queue: &mut EventQueue<Self>) -> Option<(ObjectId, u32)> {
 		self.terminal(queue); // Brings the windows up to date.
 		let mut windows = self.windows.iter();
-		windows.find(|(_, status)| status.active).map(|(id, _)| id.clone())
+		windows
+			.find(|(_, status)| status.active)
+			.map(|(id, status)| (id.clone(), status.pid))
 	}
 
 	/// The active window if it belongs to Chrome, Chromium or an Electron app. They ship this file beside their program.
-	pub(super) fn chromium(&mut self, queue: &mut EventQueue<Self>) -> Option<ObjectId> {
-		let window = self.active(queue)?;
-		let pid = self.windows[&window].pid;
+	pub(super) fn chromium(&mut self, queue: &mut EventQueue<Self>) -> Option<(ObjectId, u32)> {
+		let (window, pid) = self.active(queue)?;
 		let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
 		let beside = exe.with_file_name("chrome_100_percent.pak");
 		// A Flatpak app has its own file system.
 		let found = std::path::Path::new(&format!("/proc/{pid}/root{}", beside.display())).exists();
-		found.then_some(window)
+		found.then_some((window, pid))
 	}
 }
 
