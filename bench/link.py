@@ -135,6 +135,10 @@ def network(stack, profile="steady", replay_loss=None):
     if profile == "wan200":
         root("tc", "-n", client, "qdisc", "add", "dev", "tailscale0", "root", "handle", "1:",
              "tbf", "rate", "200mbit", "burst", "4096", "limit", "131072")
+    # The first step's rate holds from the first packet on, or a host would measure an unlimited link during warmup.
+    mbps = next(replay_events(1) if replay else events(profile, 1))[1]
+    root("tc", "-n", host, "qdisc", "add", "dev", "tailscale0", "root", "handle", "1:",
+         "tbf", "rate", f"{mbps}mbit", "burst", "4096", "limit", "131072")
     return host, router, client
 
 
@@ -142,8 +146,12 @@ def playback(net, profile, start, seconds, replay_loss=None):
     host, router, _ = net
     trace = []
     rate = None
-    time.sleep(max(0, start - 0.05 - time.monotonic()))
-    before = json.loads(root("tc", "-n", router, "-s", "-j", "qdisc", "show", "dev", "toclient"))[0]
+
+    def counters():
+        return [json.loads(root("tc", "-n", ns, "-s", "-j", "qdisc", "show", "dev", dev))[0]
+                for ns, dev in [(host, "tailscale0"), (router, "toclient")]]
+    time.sleep(max(0, start - 0.1 - time.monotonic()))
+    before = counters()
     schedule = replay_events(seconds, replay_loss) if profile == "replay" else (
         (offset, mbps, slot_spec(profile, slot), None, loss)
         for offset, mbps, slot, loss in events(profile, seconds))
@@ -151,7 +159,7 @@ def playback(net, profile, start, seconds, replay_loss=None):
     for step, (offset, mbps, fwd, rev, loss) in enumerate(schedule):
         time.sleep(max(0, start + offset - time.monotonic()))
         if rate != mbps:
-            root("tc", "-n", host, "qdisc", "change" if rate else "add", "dev", "tailscale0",
+            root("tc", "-n", host, "qdisc", "change", "dev", "tailscale0",
                  "root", "handle", "1:", "tbf", "rate", f"{mbps}mbit", "burst", "4096", "limit", "131072")
             rate = mbps
         if rev != reverse:
@@ -164,9 +172,9 @@ def playback(net, profile, start, seconds, replay_loss=None):
         trace.append(dict(target_s=offset, applied_s=time.monotonic() - start,
                           mbps=mbps, loss_pct=loss, **slots))
     time.sleep(max(0, start + seconds - time.monotonic()))
-    queues = [json.loads(root("tc", "-n", ns, "-s", "-j", "qdisc", "show", "dev", dev))[0]
-              for ns, dev in [(host, "tailscale0"), (router, "toclient")]]
-    return dict(events=trace, tbf=queues[0], netem=queues[1], warmup_drops=before["drops"])
+    queues = counters()
+    return dict(events=trace, tbf=queues[0], netem=queues[1], warmup_drops=before[1]["drops"],
+                warmup_bytes=before[0]["bytes"])
 
 
 def page():
@@ -403,7 +411,7 @@ def main():
         summary, decodes = metrics(out, start, args.seconds, scroll=True)
         summary.update(transport="native",
                        profile=args.profile, kbps=args.kbps, seconds=args.seconds, start_ns=start,
-                       sent_mbps=trace["tbf"]["bytes"] * 8 / args.seconds / 1e6,
+                       sent_mbps=(trace["tbf"]["bytes"] - trace["warmup_bytes"]) * 8 / args.seconds / 1e6,
                        queue_drops=trace["tbf"]["drops"], loss_drops=trace["netem"]["drops"] - trace["warmup_drops"],
                        quality=quality(work, image, decodes, out))
         (out / "trace.json").write_text(json.dumps(trace, indent=2))

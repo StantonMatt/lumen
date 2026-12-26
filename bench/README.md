@@ -55,8 +55,8 @@ install -Dm755 out/tools/vmaf ~/.local/share/lumen-tools/vmaf-3.0.0
 ```
 
 From the lumen root, build the native receiver and run profiles sequentially
-(each measures 60 seconds after three seconds of warmup before the bandwidth
-limit applies):
+(each measures 60 seconds after three seconds of warmup, with the bandwidth
+limited from the first packet):
 
 ```sh
 cargo build --release -p lumen

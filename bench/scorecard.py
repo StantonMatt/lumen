@@ -36,7 +36,8 @@ SOURCES = ("src", "protocol/src", "protocol/examples/native.rs", "client/src", "
 # Rows from an older method are not kept. Cards without a number are method 1.
 METHODS = {1: "timed on a Mac, which adds about 5 ms and skips about 0.5 pictures a second",
            2: "timed at the Linux decoder",
-           3: "timed at the Linux decoder, in sessions with input like real ones"}
+           3: "timed at the Linux decoder, in sessions with input like real ones",
+           4: "timed at the Linux decoder, in sessions with input like real ones, on a link limited from the first packet"}
 METHOD = max(METHODS)
 AUDIO_SECONDS = 120
 SCROLL_LIMITS = {"steady": {"p99_ms": 50}, "starlink": {"p95_ms": 46, "p99_ms": 55, "freeze_pct": 1.05},

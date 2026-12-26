@@ -256,6 +256,10 @@ software fallback on any sampled frame and record one hash per binary.
   forward loss. Each 15-second cycle steps through 20, 8 and 14 Mbps and
   includes an 80 ms forward outage. Random loss is a sensitivity test.
   The session totals alone cannot distinguish bursts from independent losses.
+- **Every link** has its first rate from the first packet on. Up to method 3 it
+  was unlimited during the three seconds of warmup. No row slows down from
+  more than 20 Mbps any more, so a change to the rate control needs a separate
+  test of a fast link that suddenly gets slow.
 - **Motion** continuously minimizes and restores a synthetic editor over
   44 source frames. **Static** holds each new view for 900 ms. Both run for
   60 seconds after warmup at automatic rate. VMAF uses decoded luma samples
