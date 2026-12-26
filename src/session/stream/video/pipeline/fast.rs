@@ -14,6 +14,10 @@ const FIRST: u64 = 30_000_000;
 /// No question takes longer than this at its own pace, until twice `FAST` is proven. A link of 12 to 14 Mbps then has a
 /// queue of about 20 ms after the first one, and one that has just dropped not much more after the second.
 const SHORT: Duration = Duration::from_millis(16);
+/// On a fast link, so many bytes of ours may be on their way when the next question goes out before the last one is answered.
+/// Several in a row would overfill a router's buffer. An answer takes a round trip and `BACK`, then it doesn't count any more.
+const UNANSWERED: f64 = 120_000.0;
+const BACK: Duration = Duration::from_millis(20);
 /// Forward queue in ms at which it's over, and one that is more than ordinary delay noise, also on Wi-Fi.
 const QUEUE: u32 = 25;
 const RISING: u32 = 12;
@@ -131,6 +135,10 @@ impl Fast {
 
 	/// The pace of a sharpening picture that asks whether the link carries more: first a little, then twice as much.
 	pub fn ask(&self, now: Instant) -> Option<u64> {
+		let open = |(t, _)| self.at < t && now.saturating_duration_since(t) < self.way.saturating_add(BACK);
+		if self.carried >= FAST && self.asked.is_some_and(open) && self.loaded(now) > UNANSWERED {
+			return None;
+		}
 		let more = if self.carried < FAST { FIRST } else { self.carried * 2 }.min(self.ceiling);
 		(self.carried >= HINT && now >= self.next && more >= FAST && more >= self.carried * 5 / 4).then_some(more)
 	}
@@ -740,6 +748,24 @@ mod tests {
 			}
 			assert_eq!(rate.fast.carried / 1_000_000, left, "{came:?}");
 		}
+	}
+
+	#[test]
+	fn a_fast_link_gets_no_further_question_while_much_is_unanswered() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let ask = |carried, bytes, answered, later| {
+			let mut fast = Fast::new(100_000_000, t);
+			(fast.carried, fast.way) = (carried, ms(40));
+			fast.asked(t);
+			fast.sent(bytes, t);
+			fast.at = if answered { t } else { t - ms(1) };
+			fast.ask(t + ms(later)).is_some()
+		};
+		assert!(!ask(FAST, 150_000, false, 17));
+		// Little on its way, an answer, and one that never comes.
+		assert!(ask(FAST, 100_000, false, 17) && ask(FAST, 150_000, true, 17) && ask(FAST, 900_000, false, 60));
+		// The first proof takes two questions right after each other.
+		assert!(ask(HINT, 150_000, false, 17));
 	}
 
 	#[test]
