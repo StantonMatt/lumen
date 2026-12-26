@@ -67,6 +67,12 @@ pub(super) struct AdaptiveRate {
 	// Recovery deadline and the loss report’s queue sample. A duplicate cannot extend the deadline.
 	loss_path: Option<(Instant, Instant)>,
 	carried: Option<Carried>,
+	/// The most that the last burst on a full link carried, and when that was measured.
+	filled: Option<(u64, Instant)>,
+	/// The slowest rate that filled the link within the last minute, and when. Only if it's a slow link.
+	slowest: Option<(u64, Instant)>,
+	/// Bytes the next sharpening picture may have.
+	room: u64,
 	/// The last second's.
 	sharpening: Vec<Sharpening>,
 	/// When a sharpening picture could last ask a full link for more.
@@ -118,6 +124,9 @@ impl AdaptiveRate {
 			burst_cooldown: now,
 			loss_path: None,
 			carried: None,
+			filled: None,
+			slowest: None,
+			room: u64::MAX,
 			sharpening: Vec::new(),
 			tried: now,
 			sent: 0,
@@ -142,6 +151,10 @@ impl AdaptiveRate {
 	/// How much longer sharpening may take on a slow link. Its passes are smaller there, and the usual
 	/// number of them would leave the picture soft.
 	pub fn refine_stretch(&self, now: Instant) -> f64 {
+		// With few of them on their way at a time, they may go on until the picture is sharp, but at most 4 s.
+		if self.slowest(now).is_some() {
+			return 8.0;
+		}
 		let usual =
 			(self.target_wire_bps * if self.fec_ratio <= 1.01 { 240 } else { 180 } / 100).min(self.max_wire_bps);
 		self.known(now).map_or(1.0, |c| {
@@ -180,7 +193,7 @@ impl AdaptiveRate {
 		let Some(new) = self.sharpening.iter().find(|p| p.id == id) else {
 			return;
 		};
-		let arrived = new.start + Duration::from_millis(u64::from(queue) + 1);
+		let (arrived, begun) = (new.start + Duration::from_millis(u64::from(queue) + 1), new.burst);
 		let (before, filled) = (self.known(now), queue >= FULL);
 		// Anything shorter than 40 kB, or than 30 ms of a slower link, mostly shows its delay noise.
 		let least = before.map_or(40_000, |c| (c.bps * 30 / 8_000).clamp(2_000, 40_000));
@@ -197,6 +210,21 @@ impl AdaptiveRate {
 		if filled || before.is_none_or(|c| bps >= c.bps * 9 / 10) {
 			let last = before.and_then(|c| c.full).filter(|full| bps < full * 11 / 10);
 			let full = if filled { Some(bps) } else { last };
+			// Noise or a stop can make a link look slow. But hardly ever by a quarter of the usual rate, and again in a burst that
+			// began after the first measurement. Once a link is slow, each one counts.
+			if filled {
+				let recent = |&(_, at): &(u64, Instant)| now.saturating_duration_since(at) < Duration::from_secs(60);
+				let earlier = self.filled.filter(recent);
+				let (most, at) = earlier.map_or((bps, now), |(most, at)| (most.max(bps), at));
+				let again = begun > at;
+				self.filled = Some((if again { bps } else { most }, now));
+				let slow = again && most < self.initial_wire_bps * 3 / 4;
+				if self.slowest(now).map_or(slow, |low| bps <= low) {
+					self.slowest = Some((bps.max(self.min_wire()), now));
+				}
+			} else if full.is_none() {
+				self.filled = None;
+			}
 			// A little less confirms the number.
 			let bps = before.filter(|_| !filled).map_or(bps, |c| bps.max(c.bps));
 			self.carried = Some(Carried { bps, at: now, full });
@@ -220,6 +248,30 @@ impl AdaptiveRate {
 		let more = wire >= self.target_wire_bps.max(self.initial_wire_bps) / 4 * 5;
 		self.movements.0 += u32::from(more);
 		more.then(|| (wire, self.clamp_video((wire as f64 / self.native_wire_floor()) as u64)))
+	}
+
+	fn slowest(&self, now: Instant) -> Option<u64> {
+		let (low, at) = self.slowest?;
+		(now.saturating_duration_since(at) < Duration::from_secs(60)).then_some(low)
+	}
+
+	/// The slowest rate for a change right after sharpening. A letter often follows it at once.
+	fn careful(&self, now: Instant) -> Option<u64> {
+		let sharpened = |p: &Sharpening| now < p.start + Duration::from_millis(300);
+		self.slowest(now)
+			.filter(|_| self.sharpening.last().is_some_and(sharpened))
+	}
+
+	/// Whether a sharpening picture may go out, if the viewer has those up to `confirmed`. A letter waits for all that is
+	/// on its way, and a link that was slow can be slow again at any time. So no more goes out than its slowest rate
+	/// carries in a round trip and 60 ms. Less than a quarter of that isn't worth a picture.
+	pub fn has_room(&mut self, confirmed: u32, now: Instant) -> bool {
+		let low = self.slowest(now);
+		let most = low.map_or(u64::MAX, |bps| bps * u64::from(self.min_rtt_ms.min(500) + 60) / 8_000);
+		let first = self.sharpening.iter().find(|p| p.id > confirmed);
+		let left = most.saturating_sub(first.map_or(0, |p| self.sent - p.ahead));
+		self.room = left.max(most / 4);
+		left >= most / 4
 	}
 
 	fn native_wire_floor(&self) -> f64 {
@@ -281,7 +333,9 @@ impl AdaptiveRate {
 	pub fn refine_encoder_bps(&self, now: Instant, optional: bool) -> Option<u32> {
 		let enc = (self.refine_wire_bps(now, 28, optional)? as f64 * 3.0 / self.native_wire_floor()) as u64;
 		let max_v = u64::from(self.max_video_bps);
-		Some(enc.clamp(u64::from(self.encoder_bps()), max_v.max(32_000_000.min(max_v * 2))) as u32)
+		let enc = enc.clamp(u64::from(self.encoder_bps()), max_v.max(32_000_000.min(max_v * 2)));
+		let room = self.room as f64 * 8.0 / self.frame_interval.as_secs_f64() / self.native_wire_floor();
+		Some(if optional { enc.min(room as u64) } else { enc } as u32)
 	}
 
 	pub fn pace_wait(&self, now: Instant) -> Duration {
@@ -290,7 +344,7 @@ impl AdaptiveRate {
 
 	/// Bounded first-frame idle-resume burst (<=4x normal frame and <=18 ms extra pacing).
 	pub fn idle_burst_bps(&self, now: Instant) -> Option<u32> {
-		if now < self.burst_cooldown {
+		if now < self.burst_cooldown || self.careful(now).is_some() {
 			return None;
 		}
 		let data = (8_400.0 + self.refine_wire_bps(now, 18, false)? as f64 * 0.018 / 8.0) / self.native_wire_floor();
@@ -373,6 +427,9 @@ impl AdaptiveRate {
 		}
 		if let Some(p) = self.sharpening.last_mut() {
 			p.end = self.pace_until;
+			if count < shards {
+				p.id = 0; // An input cut it short, so the viewer will never confirm it.
+			}
 		}
 		let cost = Duration::from_secs_f64(bytes as f64 * 8.0 / bps as f64);
 		self.wire_at = (self.wire_at.max(now) + cost).min(now + self.frame_interval * 2);
@@ -443,7 +500,10 @@ impl AdaptiveRate {
 
 	/// Per-frame encoder target; lowers quality transiently under pressure instead of coalescing.
 	pub fn frame_encoder_bps(&self, in_flight: usize, now: Instant) -> u32 {
-		let base = u64::from(self.encoder_bps());
+		let mut base = u64::from(self.encoder_bps());
+		if let Some(low) = self.careful(now) {
+			base = base.min(base * low / self.target_wire_bps);
+		}
 		let debt = self.pace_until.saturating_duration_since(now);
 		let pct = if now < self.drain_until {
 			60
@@ -985,15 +1045,26 @@ mod tests {
 		let (t, ms) = (Instant::now(), Duration::from_millis);
 		let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
 		// Each picture finds so much queue, and the kB before it took so long. The rate rises in small steps. A little less
-		// only confirms it, much less or a short stretch says nothing.
-		for (id, kb, queue, took, full, kbps, counts) in [
-			(1, 50, 30, 50, true, 7_800, true),
-			(3, 50, 0, 47, true, 8_300, true),
-			(5, 50, 0, 44, false, 8_800, true),
-			(7, 50, 0, 47, false, 8_800, true),
-			(9, 50, 0, 60, false, 8_800, false),
-			(11, 20, 30, 30, false, 8_800, false),
-			(13, 35, 30, 40, true, 6_800, true),
+		// only confirms it, much less or a short stretch says nothing. A slow link has to fill twice in a row, then each
+		// time counts.
+		for (id, kb, queue, took, full, kbps, counts, slowest) in [
+			(1, 50, 30, 50, true, 7_800, true, None),
+			(3, 50, 0, 47, true, 8_300, true, None),
+			(5, 50, 0, 44, false, 8_800, true, None),
+			(7, 50, 0, 47, false, 8_800, true, None),
+			(9, 50, 0, 60, false, 8_800, false, None),
+			(11, 20, 30, 30, false, 8_800, false, None),
+			(13, 35, 30, 80, true, 3_400, true, None),
+			(15, 35, 0, 85, true, 3_400, true, None),
+			(17, 35, 0, 55, false, 5_000, true, None),
+			(19, 35, 30, 80, true, 3_400, true, None),
+			(21, 35, 30, 60, true, 4_500, true, None),
+			(23, 35, 30, 60, true, 4_500, true, None),
+			(25, 35, 30, 80, true, 3_400, true, None),
+			(27, 35, 30, 75, true, 3_600, true, Some(3_600)),
+			(29, 35, 30, 68, true, 4_000, true, Some(3_600)),
+			(31, 50, 30, 50, true, 7_800, true, Some(3_600)),
+			(33, 35, 30, 85, true, 3_200, true, Some(3_200)),
 		] {
 			let at = t + ms(500 * u64::from(id));
 			let bps = r.refine_wire_bps(at, 28, true).unwrap();
@@ -1007,7 +1078,103 @@ mod tests {
 			let known = r.known(then).unwrap();
 			let result = (known.full.is_some(), known.bps / 100_000 * 100, known.at == then);
 			assert_eq!(result, (full, kbps, counts), "{id}");
+			assert_eq!(r.slowest(then).map(|bps| bps / 100_000 * 100), slowest, "{id}");
 		}
+	}
+
+	#[test]
+	fn a_single_stop_does_not_make_a_link_slow() {
+		let (t, never) = (Instant::now(), i32::MAX as u32);
+		let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+		let mut id = 0;
+		// A burst counts with the most it carried. A stop can spoil two measurements of it, and even the next burst, if that
+		// began before the first was measured. After a minute it's forgotten. When a burst begins in ms, how long its later
+		// passes waited, and the slowest rate in 100 kbps. Whatever a viewer claims, passes keep a size.
+		for (begin, waits, slowest) in [
+			(0, &[40, 200][..], None),
+			(1000, &[70, 130], None),
+			(1380, &[70], None),
+			(62_000, &[70], None),
+			(64_000, &[70], Some(26)),
+			(65_000, &[never], Some(5)),
+		] {
+			let mut at = t + Duration::from_millis(begin);
+			for &queue in [0].iter().chain(waits) {
+				let bps = r.refine_wire_bps(at, 100, true).unwrap();
+				id += 1;
+				r.begin_optional(id, at);
+				r.charge_optional((45_000, 38), (45_000, 38), (bps, at));
+				r.learn(id, queue, 0, at + Duration::from_millis(200));
+				at = r.pace_until;
+			}
+			assert!(r.known(at).unwrap().full.unwrap() < 4_100_000);
+			assert_eq!(r.slowest(at).map(|bps| bps / 100_000), slowest, "burst at {begin} ms");
+		}
+	}
+
+	#[test]
+	fn a_letter_never_finds_much_sharpening_on_a_link_that_was_slow() {
+		let (t, mut now) = (Instant::now(), 0.0);
+		let at = |ms: f64| t + Duration::from_secs_f64(ms / 1000.0);
+		let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+		let (mut free, mut reports) = (0f64, Vec::new()); // When the link has carried everything, in ms, and what comes back.
+		let (mut confirmed, mut id, mut waits, mut kb, mut least) = (0, 0, [0f64; 4], [0f64; 4], usize::MAX);
+		// 6 Mbps, then 2, then the same again, 3 s each. A round trip takes 40 ms.
+		while now < 12_000.0 {
+			let (part, link) = (now as usize / 3000, [6000.0, 2000.0][now as usize / 3000 % 2]);
+			reports.retain(|&(back, id, queue)| {
+				if back <= now {
+					r.report_path(40, queue, at(back));
+					r.learn(id, queue, 0, at(back));
+					confirmed = id;
+				}
+				back > now
+			});
+			let bps = r
+				.has_room(confirmed, at(now))
+				.then(|| r.refine_encoder_bps(at(now), true));
+			let Some(bytes) = bps.flatten().map(|bps| bps as usize / 480 * 85 / 100) else {
+				now += 4.0;
+				continue;
+			};
+			id += 1;
+			r.begin_optional(id, at(now));
+			let (_, _, (pace, _)) =
+				r.plan_native_frame((9, bytes), |_| bytes, (false, true, true), None, [0; 3], at(now));
+			r.charge_optional((bytes, 9), (bytes, 9), (pace, at(now)));
+			let (kbit, start) = (bytes as f64 * 8.0 / 1000.0, now);
+			let queue = (free - now).max(0.0);
+			now += (kbit * 1e6 / pace as f64).max(4.0);
+			free = (free.max(start) + kbit * 1000.0 / link).max(now);
+			reports.push((free + 45.0, id, queue as u32));
+			waits[part] = waits[part].max(free - now);
+			kb[part] += kbit / 8.0;
+			least = least.min(bytes);
+		}
+		assert!(waits[1] > 100.0, "nobody could know yet: {waits:?}");
+		assert!(waits[2].max(waits[3]) < 50.0, "{waits:?}");
+		assert!(
+			kb[3] > 3.0 * 250.0 * 0.8 && least > 4_000,
+			"the slow link stays busy: {kb:?}, {least}"
+		);
+		assert_eq!(r.refine_stretch(at(now)), 8.0);
+		// The first pictures of a change get no more either, but later ones do. After a minute nothing is left of it.
+		let (soon, later) = (at(now), at(now + 400.0));
+		assert!(r.frame_encoder_bps(0, soon) < 1_800_000 && r.frame_encoder_bps(0, later) > 2_000_000);
+		// Nor does the first picture after a pause get a bonus.
+		assert!(r.idle_burst_bps(soon).is_none() && r.idle_burst_bps(later).is_some());
+		// A repair isn't held back.
+		assert!(!r.has_room(0, later) && r.refine_encoder_bps(later, true) < r.refine_encoder_bps(later, false));
+		// The viewer never confirms a pass that an input cut short, even if nothing on the screen changes.
+		let (room, bps) = (r.has_room(id, later), 2_000_000);
+		r.begin_optional(id + 1, later);
+		r.charge_optional((20_000, 17), (24_000, 20), (bps, later));
+		assert!(room && r.has_room(id, later + Duration::from_millis(1)));
+		r.begin_optional(id + 2, later);
+		r.charge_optional((24_000, 20), (24_000, 20), (bps, later));
+		assert!(!r.has_room(id, later) && r.has_room(id + 2, later));
+		assert!(r.has_room(0, soon + Duration::from_secs(60)) && r.room > 1 << 40);
+		assert!(r.refine_stretch(soon + Duration::from_secs(60)) <= 3.0);
 	}
 
 	#[test]

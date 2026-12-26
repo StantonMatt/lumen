@@ -922,6 +922,9 @@ fn run_sender(
 				Err(mpsc::RecvTimeoutError::Timeout) => {
 					let now = Instant::now();
 					static_refine.pause(native.telemetry.priority.borrow().pause(now));
+					if now >= static_refine.due && !lock_rate(&adaptive).has_room(native.ack(), now) {
+						static_refine.due = now + Duration::from_millis(4);
+					}
 					if let Some(command) = static_refine.on_timeout(native.ack(), last_sent, now) {
 						let _ = commands.send(command);
 					}
@@ -1879,6 +1882,7 @@ mod tests {
 			(2.4, 2.4, 20, 1200),
 			(1.0, 2.4, 20, 1200),
 			(2.4, 1.0, 8, 500),
+			(1.0, 8.0, 64, 4000),
 		] {
 			let mut r = StaticRefine::new(t);
 			r.stretch(start);
