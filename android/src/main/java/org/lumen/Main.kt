@@ -767,14 +767,15 @@ class Main : Activity() {
         banner = Triple(device, reason, taken)
         if (device != null && reason != 0) {
             val busy = reason == 3
+            val ended = reason == 17 // Somebody ended it there. Nothing went wrong.
             val (title, message) = issue(reason)
             content.put(box().apply {
-                background = shape(if (busy) warning else tone(0xffebeb, 0x412325), 18)
+                background = shape(if (ended) neutral else if (busy) warning else tone(0xffebeb, 0x412325), 18)
                 pad(16, 14)
-                val tint = if (busy) amber else red
+                val tint = if (ended) fg else if (busy) amber else red
                 val heading = if (taken) "Taken over by another device" else if (busy) "${device.name} is in use" else title
                 put(text(heading, 17, tint, true).apply {
-                    setCompoundDrawablesWithIntrinsicBounds(icon(this@Main,triangle,tint,22),null,null,null)
+                    if (!ended) setCompoundDrawablesWithIntrinsicBounds(icon(this@Main,triangle,tint,22),null,null,null)
                     compoundDrawablePadding = 9.dp
                 })
                 if (!taken) put(text(if (takeover != null) "Wait for the other stream to end, or disconnect it to use this phone." else message, 15), 6)
