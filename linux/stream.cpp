@@ -41,8 +41,7 @@ Stream::Stream(Home &home) : home(home)
     bar->setAutoFillBackground(true);
     auto controls = new QHBoxLayout(bar);
     controls->setContentsMargins(5, 0, 12, 0);
-    auto launcher = new QToolButton;
-    launcher->setText("Lumen");
+    launcher = new QToolButton;
     launcher->setFocusPolicy(Qt::NoFocus);
     launcher->setAutoRaise(true);
     launcher->setPopupMode(QToolButton::InstantPopup);
@@ -142,6 +141,7 @@ void Stream::begin(Pairing pairing, bool takeover)
         resize(settings.value(key("size"), phone ? QSize(430, 900) : QSize(1280, 750)).toSize());
     }
     setWindowTitle(device.token.section('/', 0, 0));
+    showName();
     attempt(takeover);
 }
 
@@ -167,6 +167,7 @@ void Stream::stop()
     band = nextBand = -1;
     status->hide();
     watching->hide();
+    showName();
     toast->hide();
 }
 
@@ -258,7 +259,6 @@ void Stream::recover()
 void Stream::overlay()
 {
     screen->dim(true);
-    title->setFixedWidth(qMin(740, width() - 44));
     title->setText("Reconnecting to " + windowTitle() + "…");
     detail->setText(QString("Attempt %1   ·   %2 s").arg(attempts).arg(elapsed.elapsed() / 1000));
     shade->show();
@@ -293,6 +293,7 @@ void Stream::resume()
     dropped = {};
     const bool control = !phone || offered & 16;
     watching->setVisible(!control);
+    showName();
     input = std::make_unique<Input>([this, control](int kind, int a, int b, int c) {
         if (control) link->send(kind, a, b, c);
     }, phone);
@@ -410,6 +411,15 @@ void Stream::quality(uint32_t value)
     status->setText(QString("<font color='%1'>●</font>  %2 ms").arg(colors[level]).arg(ms));
     status->setToolTip(QString("Round trip %1 ms · Loss %2% · %3 fps").arg(ms).arg(loss / 10.0, 0, 'f', 1).arg(fps));
     status->show();
+    showName();
+}
+
+// In the room that the other parts of the bar leave.
+void Stream::showName()
+{
+    int room = width() - 50; // Margins, the button's own and the space between.
+    for (auto w : {watching, status}) if (!w->isHidden()) room -= w->sizeHint().width() + 8;
+    launcher->setText(launcher->fontMetrics().elidedText(windowTitle(), Qt::ElideMiddle, room));
 }
 
 void Stream::toggle()
@@ -423,9 +433,11 @@ void Stream::toggle()
 void Stream::resizeEvent(QResizeEvent *)
 {
     bar->setGeometry(0, 0, width(), 30);
+    showName();
     int top = isFullScreen() ? 0 : 30, bottom = keys->isHidden() ? 0 : 38;
     keys->setGeometry(0, height() - bottom, width(), bottom);
     screen->setGeometry(0, top, width(), height() - top - bottom);
+    title->setFixedWidth(qMin(740, width() - 44));
     shade->setGeometry(screen->geometry());
     toast->move((width() - toast->width()) / 2, 50);
     full->setText(isFullScreen() ? "Exit Full Screen\tCtrl+Alt+Shift+F" : "Enter Full Screen\tCtrl+Alt+Shift+F");

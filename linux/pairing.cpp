@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QHostAddress>
 #include <QLabel>
+#include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QVBoxLayout>
@@ -54,6 +55,29 @@ int32_t Request::receiveEvent(void *context, uint32_t kind, uint32_t seq, const 
         fn(kind, seq, data);
     }, Qt::QueuedConnection);
     return 0;
+}
+
+// This desktop, a lock and the other device.
+static QPixmap link(Kind other)
+{
+    QPixmap image(360, 64);
+    image.setDevicePixelRatio(2);
+    image.fill(Qt::transparent);
+    QPainter p(&image);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.drawPixmap(0, 0, monitor(Kind::Desktop));
+    p.drawPixmap(138, 0, monitor(other));
+    const QColor grey("#8a949c");
+    p.setPen(Qt::NoPen);
+    p.setBrush(grey);
+    for (int x : {59, 66, 73, 107, 114, 121}) p.drawEllipse(QPointF(x, 15), 1.2, 1.2);
+    p.drawRoundedRect(QRectF(84, 13, 12, 9), 2, 2);
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(grey, 1.8));
+    p.drawArc(QRectF(86.5, 7, 7, 9), 0, 180 * 16);
+    p.drawLine(QPointF(86.5, 11.5), QPointF(86.5, 13));
+    p.drawLine(QPointF(93.5, 11.5), QPointF(93.5, 13));
+    return image;
 }
 
 Approval::Approval(QWidget *parent, Vault &store, const QString &target)
@@ -109,7 +133,7 @@ void Approval::start()
             return;
         }
     }
-    page("Connecting to " + name + "…");
+    page("Pair with " + name, "Connecting…");
     request = std::make_unique<Request>(Pairing{token, {}}, false,
         [this](int kind, int code, QByteArray bytes) { receive(kind, code, bytes); }, &vault);
 }
@@ -138,7 +162,8 @@ void Approval::receive(int kind, int code, QByteArray payload)
         choice.stop();
         proof.clear();
         committing = true;
-        page("Pairing…");
+        comparing = false;
+        page("Pair with " + name, "Saving…");
     } else if (kind == 2 || kind == 7) {
         stop();
         if (kind == 2) {
@@ -148,10 +173,12 @@ void Approval::receive(int kind, int code, QByteArray payload)
             code = 9;
         }
         reload = code == 9;
-        page(name, issue(code), "Retry", hint(code), true);
+        page("Pair with " + name, issue(code), "Retry", hint(code), true);
     }
 }
 
+// Every step in the same frame: devices, title, sentence, then the digits or what the device may do, then two buttons.
+// Only the words change. A step that offers nothing to confirm yet shows the button that will come, still grey.
 void Approval::page(QString title, QString detail, QString action, QString scope, bool warning)
 {
     while (auto item = layout()->takeAt(0)) {
@@ -159,53 +186,57 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         item->widget()->deleteLater();
         delete item;
     }
-    auto label = [&](QString text, int size, bool red = false) {
-        auto l = new QLabel(text);
+    // All of it, whatever the name: broken anywhere, and smaller until it fits.
+    QString wrapped = name;
+    for (auto i = name.size() - 18; i > 0; i -= 18) wrapped.insert(i, QChar(0x200b));
+    auto label = [&](QString text, int size, int height, bool red = false) {
+        auto l = new QLabel(text.replace(name, wrapped));
         l->setTextFormat(Qt::PlainText);
         l->setAlignment(Qt::AlignCenter);
         l->setWordWrap(true);
+        l->setFixedHeight(height);
         if (size < 16 && !red && !comparing) l->setForegroundRole(QPalette::PlaceholderText);
-        l->setStyleSheet(QString("font-size:%1px;%2%3").arg(size)
-             .arg(size == 16 ? "font-weight:600;" : "", red ? "color:#c53b42;" : ""));
+        const auto style = QString("font-size:%1px;%2%3").arg("%1", size < 16 ? "" : "font-weight:600;", red ? "color:#c53b42;" : "");
         layout()->addWidget(l);
+        l->ensurePolished();
+        do l->setStyleSheet(style.arg(size));
+        while (l->heightForWidth(width() - 32) > height && --size > 9);
         return l;
     };
-    label({}, 13)->setPixmap(monitor(QSettings().value(deviceId(token) + "/phone").toBool()));
-    QString wrapped = name;
-    for (auto i = name.size() - 18; i > 0; i -= 18) wrapped.insert(i, QChar(0x200b));
-    label(title.replace(name, wrapped), 16);
-    if (!detail.isEmpty())
-        label(detail, comparing ? 30 : 13, warning && proof.isEmpty());
-    if (!scope.isEmpty())
-        label(scope, 13, warning && !proof.isEmpty());
-    if (!committing) {
-        auto buttons = new QWidget;
-        auto row = new QHBoxLayout(buttons);
-        row->setContentsMargins(0, 5, 0, 0);
-        row->addStretch();
-        auto cancel = button("Cancel");
-        connect(cancel, &QPushButton::clicked, this, &Approval::reject);
-        row->addWidget(cancel);
-        if (!action.isEmpty()) {
-            auto act = button(action);
-            if (comparing) {
-                connect(act, &QPushButton::clicked, request.get(), [this, detail] {
-                    if (!comparing) return;
-                    request->compared = true;
-                    page("Pair with " + name, detail, {}, "Waiting for approval on " + name + "…");
-                });
-            } else {
-                connect(act, &QPushButton::clicked, this, proof.isEmpty() ? &Approval::start : &Approval::approve);
-            }
-            row->addWidget(act);
-        }
-        row->addStretch();
-        layout()->addWidget(buttons);
+    label({}, 13, 44)->setPixmap(link(kind(deviceId(token))));
+    label(title, 16, 46);
+    label(comparing ? scope : detail, 13, 40, warning && proof.isEmpty());
+    label(comparing ? detail : scope, comparing ? 36 : 13, 52, warning && !proof.isEmpty());
+    auto buttons = new QWidget;
+    auto row = new QHBoxLayout(buttons);
+    row->setContentsMargins(0, 8, 0, 0);
+    auto cancel = button("Cancel");
+    cancel->setEnabled(!committing);
+    connect(cancel, &QPushButton::clicked, this, &Approval::reject);
+    auto act = button(!action.isEmpty() ? action : title.startsWith("Pair") ? "Codes match" : "Approve from This Device");
+    act->setEnabled(!action.isEmpty());
+    if (comparing) {
+        // The main button by its colour only. Return must not confirm.
+        if (!action.isEmpty()) act->setStyleSheet("QPushButton{background:#1976b8;border-color:#21699b;color:white} QPushButton:hover{background:#135d94}");
+        connect(act, &QPushButton::clicked, request.get(), [this, detail] {
+            if (!comparing) return;
+            request->compared = true;
+            page("Pair with " + name, detail, {}, "Waiting for approval on " + name + "…");
+        });
+    } else {
+        connect(act, &QPushButton::clicked, this, proof.isEmpty() ? &Approval::start : &Approval::approve);
     }
+    row->addStretch();
+    for (auto b : {cancel, act}) {
+        b->setFixedWidth(190);
+        row->addWidget(b);
+    }
+    row->addStretch();
+    layout()->addWidget(buttons);
     // Hidden pages have no height until Qt delivers the next show event.
     for (int i = 0; i < layout()->count(); ++i) layout()->itemAt(i)->widget()->show();
     layout()->invalidate();
-    setFixedHeight(qMax(192, layout()->totalHeightForWidth(width())));
+    setFixedHeight(layout()->totalHeightForWidth(width()));
 }
 
 // Read only literal key paths for this exact device. Never execute SSH config directives.

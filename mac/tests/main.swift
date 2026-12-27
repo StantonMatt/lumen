@@ -261,7 +261,7 @@ for (date, text) in [(day(17, 17, 50), "17:50"), (day(16, 9, 14), "Yesterday 09:
 check([38, 2520, 7500, 7200].map(span) == ["38 s", "42 min", "2 h 5 min", "2 h"])
 let ended = Date() - 60
 for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops: 1), " · 42 min · 1 drop recovered"),
-                          (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min · reconnect failed"),
+                          (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min"),
                           (Outcome(kind: .stopped, at: ended, duration: 38), " · after 38 s · stopped by you"),
                           (Outcome(kind: .ended, at: ended, reason: "pairing removed or changed"), "")] {
     check(outcome.detail().hasSuffix(suffix) && outcome.detail().hasPrefix(outcome.kind == .ended ? " · pairing" : " · "))
@@ -280,9 +280,10 @@ for (rtt, loss, time, band) in [(20, 0.0, 0.0, 0), (150, 0, 1, nil), (60, 0, 2, 
 }
 check([0, 1, 2, 3, 4, 11, 12].map(Status.init) == [.ready, .unknown, .silent, .busy(pairing: false), .refused,
                                                    .busy(pairing: true), .offline])
-for (failure, code, phone, expected) in [(2, 12, true, true), (2, 2, false, true), (2, 2, true, false), (2, 0, false, false),
+for (failure, code, phone, expected) in [(2, 12, true, true), (2, 2, false, true), (2, 2, true, false), (2, 0, false, true),
                                          (2, 3, false, true), (11, 0, false, true), (11, 2, false, false), (14, 0, false, true),
-                                         (14, 3, false, false), (8, 2, false, false)] as [(UInt32, UInt32, Bool, Bool)] {
+                                         (14, 3, false, false), (8, 2, false, false), (2, 0, true, true), (2, 11, false, true),
+                                         (8, 0, false, false)] as [(UInt32, UInt32, Bool, Bool)] {
     check(outdated(failure, by: code, phone: phone) == expected)
 }
 let hosts = ["b/B1/100.64.0.2", "a/A1/100.64.0.1", "c/C1/100.64.0.3"].map { Candidate($0)! }

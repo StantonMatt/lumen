@@ -376,26 +376,9 @@ private final class PairingSheet: NSWindow {
             view.addSubview(field)
             y = field.frame.maxY + 4
         }
-        let bridge = NSImageView(image: NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)!)
-        bridge.contentTintColor = .secondaryLabelColor
-        bridge.frame = NSRect(x: 166, y: y + 20, width: 16, height: 16)
-        view.addSubview(bridge)
-        for offset in [-1, 1] {
-            for dot in [14, 20, 26] {
-                let point = NSView(frame: NSRect(x: CGFloat(173 + offset * dot), y: y + 27, width: 2, height: 2))
-                point.wantsLayer = true
-                point.layer?.cornerRadius = 1
-                point.layer?.backgroundColor = NSColor.secondaryLabelColor.cgColor
-                view.addSubview(point)
-            }
-        }
-        let viewer = NSImageView(image: mark(requester))
-        let laptop = NSImageView(image: mark(.laptop))
-        for (icon, x) in [(viewer, 84), (laptop, 210)] {
-            icon.frame = NSRect(x: CGFloat(x), y: y + 8, width: 54, height: 41)
-            icon.imageScaling = .scaleProportionallyUpOrDown
-            view.addSubview(icon)
-        }
+        let link = link(requester, .laptop)
+        link.frame.origin = NSPoint(x: 84, y: y + 8)
+        view.addSubview(link)
         spinner.frame = NSRect(x: 116, y: y + 7, width: 16, height: 16)
         spinner.style = .spinning
         spinner.controlSize = .small

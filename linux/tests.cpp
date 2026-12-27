@@ -414,6 +414,7 @@ int main(int argc, char **argv)
         pending->send(1, 0, "012345");
         settle();
         auto dialog = QApplication::activeModalWidget();
+        QTest::keyClick(dialog, Qt::Key_Return); // Looks like the main button, but only a click confirms.
         CHECK(dialog && pending->send(16) == 0);
         if (match) dialog->findChildren<QPushButton *>().last()->click();
         settle();
@@ -496,6 +497,16 @@ int main(int argc, char **argv)
     settle();
     CHECK(requests == before && streams == 3 && used == "confirmed");
     home.finished();
+    settle();
+    for (auto [answer, text] : {std::pair(2, "Device unreachable"), {0, "Ready"}, {11, "In use"}}) {
+        status = answer;
+        key(Qt::Key_Return);
+        home.finished(2); // It couldn't be reached. An answer after that counts more.
+        settle();
+        CHECK(list->currentItem()->data(Qt::AccessibleTextRole).toString().contains(text));
+    }
+    status = 0;
+    home.open();
     settle();
     sessionTest(home);
     phoneTest(home);

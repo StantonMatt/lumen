@@ -62,6 +62,7 @@ private:
     void quality(uint32_t value);
     void disable(int feature);
     QString warning() const;
+    void showName();
     void cursor(const QByteArray &data);
     QString key(const char *name) const { return (phone ? "phone-" : "") + QString(name); }
     void fit();
@@ -70,6 +71,7 @@ private:
     Screen *screen;
     QWidget *bar, *shade, *keys;
     QMenu *menu;
+    QToolButton *launcher;
     QAction *full;
     QLabel *status, *watching, *title, *detail, *toast;
     QTimer retry, grace, deadline, tick, watchdog, hideMenu, hideToast;

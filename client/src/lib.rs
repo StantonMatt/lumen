@@ -39,7 +39,7 @@ use lumen_protocol::connect;
 #[cfg(not(target_os = "android"))]
 use lumen_protocol::tailnet::{Device, Network};
 #[cfg(not(target_os = "android"))]
-use lumen_protocol::{availability, open, status};
+use lumen_protocol::{availability, look, open, status};
 #[cfg(any(target_os = "android", test))]
 mod android;
 mod audio;
@@ -338,16 +338,21 @@ fn launch(
 					return enroll(device, host, &sink).await.map(|_| None);
 				};
 				if check {
-					let answer = timeout(Duration::from_secs(3), status(device.local, &peer.0, host, &peer.1));
+					let answer = timeout(
+						Duration::from_secs(3),
+						look(device.local, &peer.0, host, &peer.1, false),
+					);
 					let result = answer.await.map_err(|_| LOST)?.map_err(|e| match e.kind() {
 						// Status 1 means unknown on Home. An older host still supports Connect.
 						ErrorKind::Unsupported => 1,
 						_ => connect_error(e),
 					});
 					if !address.contains('/')
-						&& (device.matches(&address, true) || matches!(result, Ok(()) | Err(BUSY | PAIRING)))
+						&& (device.matches(&address, true) || matches!(result, Ok(_) | Err(BUSY | PAIRING)))
 					{
 						resolved = Some(device.token());
+					} else if matches!(result, Ok((_, true))) {
+						resolved = Some("laptop".into());
 					}
 					return result.map(|_| None);
 				}

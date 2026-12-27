@@ -6,6 +6,7 @@
 #include <QDialog>
 #include <QListWidget>
 #include <QProcess>
+#include <QScrollBar>
 #include <QSettings>
 #include <QTimer>
 
@@ -16,7 +17,9 @@ extern "C" {
 QString hint(int code);
 QString deviceId(const QString &token);
 QString issue(int code);
-QPixmap monitor(bool phone);
+enum class Kind { Desktop, Laptop, Phone };
+Kind kind(const QString &id);
+QPixmap monitor(Kind kind);
 QPushButton *button(const QString &text, bool primary = false);
 
 class Request : public QObject {
@@ -72,6 +75,7 @@ public:
     QDialog *question(QString title, QString message, QString cancel, QString action);
 protected:
     void closeEvent(QCloseEvent *) override;
+    void resizeEvent(QResizeEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
 private:
     struct Status { int code; QDeadlineTimer expiry; };
@@ -96,6 +100,7 @@ private:
     QSet<QString> absent, failedForget;
     QTimer timer;
     QListWidget *list;
+    QScrollBar *scroller;
     QWidget *banner = nullptr;
     Approval *approval = nullptr;
     QString selected, target, lost;

@@ -24,12 +24,7 @@ struct Row {
     var enabled = true
     var paired: Bool
     var primary = false
-    var phone = false
-}
-
-struct Banner {
-    let symbol: String, tint: NSColor, title: String, detail: String?, button: String, action: Selector
-    var dismiss: Selector?
+    var icon = DeviceIcon.desktop
 }
 
 class Flipped: NSView {
@@ -139,39 +134,46 @@ final class Home: Flipped {
         if let id = order.first(where: { names[$0]?.lowercased().hasPrefix(typed.0) == true }) { app?.select(id) }
     }
 
-    /// Returns the content height, so the window can fit up to its limit.
-    func show(banner: Banner?, paired: [Row], found: [Row], selected: String?, width: CGFloat, empty: NSView? = nil) -> CGFloat {
+    func show(paired: [Row], found: [Row], selected: String?, offline: Bool = false, empty: NSView? = nil) {
         subviews = [scroll]
         list.subviews = []
         order = (paired + found).map(\.id)
         names = Dictionary((paired + found).map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        var y: CGFloat = 2
-        if let banner {
-            let view = self.banner(banner, width: width - 32)
-            view.frame.origin = NSPoint(x: 16, y: 8)
-            addSubview(view)
-            y = view.frame.maxY + 6
-        }
-        scroll.frame = NSRect(x: 0, y: y, width: width, height: max(0, bounds.height - y))
+        scroll.frame = bounds
         scroll.autoresizingMask = [.width, .height]
-        list.frame.size.width = scroll.contentSize.width
+        let width = scroll.contentSize.width
+        list.frame.size.width = width
         var bottom: CGFloat = 0
         let sections = [("This Mac", [app!.hosting.row]), ("Paired", paired), ("Found on Tailscale", found)]
         for (title, rows) in sections where !rows.isEmpty {
             let header = text([(title, .systemFont(ofSize: 11.5, weight: .semibold), .secondaryLabelColor)])
-            header.frame = NSRect(x: 22, y: bottom + (bottom == 0 ? 4 : 14), width: 300, height: 16)
+            header.frame = NSRect(x: 22, y: bottom + (bottom == 0 ? 6 : 14), width: 200, height: 16)
             list.addSubview(header)
-            let box = box(rows, selected: selected, width: list.frame.width - 32)
+            if offline && title == "Paired" { list.addSubview(notice(right: width - 22, y: header.frame.minY)) }
+            let box = box(rows, selected: selected, width: width - 32)
             box.frame.origin = NSPoint(x: 16, y: header.frame.maxY + 6)
             list.addSubview(box)
             bottom = box.frame.maxY
         }
-        list.frame.size.height = bottom + (empty == nil ? 18 : 146)
-        if let empty {
-            empty.frame.origin.y += bottom
+        list.frame.size.height = bottom + 18
+        if let empty { // In the middle of what is left.
+            let room = max(empty.frame.height + 32, scroll.contentSize.height - bottom)
+            empty.frame.origin = NSPoint(x: ((width - empty.frame.width) / 2).rounded(), y: (bottom + (room - empty.frame.height) / 2).rounded())
+            list.frame.size.height = bottom + room
             list.addSubview(empty)
         }
-        return y + list.frame.height
+    }
+
+    /// Beside the heading, on a line that is there anyway.
+    private func notice(right: CGFloat, y: CGFloat) -> NSView {
+        let label = text([("Tailscale is off", .systemFont(ofSize: 11.5, weight: .semibold), .inUse)])
+        let open = NSButton(title: "Open Tailscale", target: app, action: #selector(App.openTailscale))
+        (open.isBordered, open.font, open.contentTintColor, open.keyEquivalent) = (false, .systemFont(ofSize: 11.5, weight: .semibold), .linkColor, "\r")
+        let line = NSStackView(views: [label, open])
+        line.spacing = 10
+        let size = line.fittingSize
+        line.frame = NSRect(x: right - size.width, y: y + (16 - size.height) / 2, width: size.width, height: size.height)
+        return line
     }
 
     func center(_ title: String, detail: String, spin: Bool, button: String? = nil, action: Selector? = nil) {
@@ -193,51 +195,17 @@ final class Home: Flipped {
             stack.setCustomSpacing(14, after: stack.arrangedSubviews.last!)
             stack.addArrangedSubview(retry)
         }
-        let size = stack.fittingSize
-        stack.frame = NSRect(x: (bounds.width - size.width) / 2, y: (146 - size.height) / 2,
-                             width: size.width, height: size.height)
-        stack.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
-        _ = show(banner: nil, paired: [], found: [], selected: nil, width: bounds.width, empty: stack)
+        stack.frame.size = stack.fittingSize
+        show(paired: [], found: [], selected: nil, empty: stack)
     }
 
     private func button(_ title: String, _ action: Selector?, id: String? = nil) -> NSButton {
         let button = NSButton(title: title, target: app, action: action)
         button.controlSize = .large
         button.identifier = id.map { NSUserInterfaceItemIdentifier($0) }
-        let width = max(84, button.fittingSize.width)
+        let width = max(104, button.fittingSize.width) // Wide enough for all of a row's names, so that it never moves.
         button.frame.size = NSSize(width: width, height: button.fittingSize.height)
         return button
-    }
-
-    private func banner(_ banner: Banner, width: CGFloat) -> NSView {
-        let view = Flipped(frame: NSRect(x: 0, y: 0, width: width, height: banner.detail == nil ? 48 : 56))
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 11
-        view.layer?.borderWidth = 1
-        view.layer?.backgroundColor = banner.tint.withAlphaComponent(0.1).cgColor
-        view.layer?.borderColor = banner.tint.withAlphaComponent(0.35).cgColor
-        let icon = symbol(banner.symbol, banner.tint, size: 17)
-        icon.frame = NSRect(x: 14, y: view.frame.height / 2 - 12, width: 24, height: 24)
-        var parts = [(banner.title, NSFont.systemFont(ofSize: 13.5, weight: .semibold), NSColor.labelColor)]
-        if let detail = banner.detail { parts.append(("\n" + detail, .systemFont(ofSize: 12), .secondaryLabelColor)) }
-        let label = text(parts)
-        label.maximumNumberOfLines = 2
-        let action = button(banner.button, banner.action)
-        action.keyEquivalent = "\r"
-        let right = width - (banner.dismiss == nil ? 14 : 44)
-        action.frame.origin = NSPoint(x: right - action.frame.width, y: (view.frame.height - action.frame.height) / 2)
-        let height = label.fittingSize.height
-        label.frame = NSRect(x: 48, y: (view.frame.height - height) / 2, width: action.frame.minX - 56, height: height)
-        view.subviews = [icon, label, action]
-        if let dismiss = banner.dismiss {
-            let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss")!,
-                                 target: app, action: dismiss)
-            close.isBordered = false
-            close.contentTintColor = .secondaryLabelColor
-            close.frame = NSRect(x: width - 38, y: view.frame.height / 2 - 12, width: 24, height: 24)
-            view.addSubview(close)
-        }
-        return view
     }
 
     private func box(_ rows: [Row], selected: String?, width: CGFloat) -> NSView {
@@ -247,8 +215,10 @@ final class Home: Flipped {
         box.layer?.cornerRadius = 11
         box.layer?.borderWidth = 1
         box.layer?.masksToBounds = true
-        box.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        box.layer?.borderColor = NSColor.separatorColor.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            box.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            box.layer?.borderColor = NSColor.separatorColor.cgColor
+        }
         var y: CGFloat = 0
         for (index, row) in rows.enumerated() {
             let view = self.row(row, width: width)
@@ -306,7 +276,7 @@ final class Home: Flipped {
                            (row.detail.isEmpty ? "" : " · " + row.detail, .systemFont(ofSize: 12), row.tone == .inUse ? .inUse : .secondaryLabelColor)]))
         if let hint = row.hint { lines.append(text([(hint, .systemFont(ofSize: 12), .secondaryLabelColor)])) }
         var icon: NSView?
-        if let last = row.last {
+        if let last = row.last, row.hint == nil { // One of the two. What to do now matters more.
             let (name, tint): (String, NSColor) = switch last.kind {
             case .you: ("checkmark.circle", .secondaryLabelColor)
             case .failed: ("exclamationmark.triangle.fill", .systemRed)
@@ -319,12 +289,13 @@ final class Home: Flipped {
                                (last.detail(), .systemFont(ofSize: 12), .secondaryLabelColor)]))
         }
         let heights = lines.map { $0 === lines[0] ? 18.0 : 16.0 }
-        let height = max(58, heights.reduce(18, +) + CGFloat(lines.count - 1) * 1.5)
+        // Room for all three lines from the start, so that nothing below moves when one comes or goes.
+        let height: CGFloat = row.paired && !local ? 71 : 58
         view.frame.size = NSSize(width: width, height: height)
         view.autoresizingMask = .width
-        let icons = NSImageView(image: mark(local ? .laptop : row.phone ? .phone : .desktop))
+        let icons = NSImageView(image: mark(local ? .laptop : row.icon))
         icons.frame = NSRect(x: 12, y: (height - 27) / 2, width: 36, height: 27)
-        var y = (height - heights.reduce(0, +) - CGFloat(lines.count - 1) * 1.5) / 2
+        var y: CGFloat = row.paired && !local ? 9 : 11
         let textWidth = action.frame.minX - 70
         for (index, (line, h)) in zip(lines, heights).enumerated() {
             let indent: CGFloat = index == 0 || index == 2 && row.hint != nil ? 0 : 16

@@ -15,7 +15,7 @@
 // followed by /phone, separated by newlines, empty if none. seq 1: phones may still
 // follow, and another snapshot comes), 11 stage approved credentials (binary),
 // 12 status from lumen_check (seq 0 free or a reason below, optional resolved
-// name/id/ip token for legacy records), 13 path quality
+// name/id/ip token for legacy records, or "laptop" from a free computer that is one), 13 path quality
 // when sampled (seq = round trip ms << 16 | desktop-to-Mac loss per mille).
 // 15 takeover offer (32 opaque bytes). Never log or persist it.
 // 16 host approved comparison. Return 1 for Codes match on this handle,

@@ -5,7 +5,6 @@
 #include <QMenu>
 #include <QPainter>
 #include <QPushButton>
-#include <QScrollBar>
 #include <QStyle>
 #include <QVBoxLayout>
 
@@ -43,8 +42,15 @@ QString hint(int code)
     }
 }
 
-QPixmap monitor(bool phone)
+Kind kind(const QString &id)
 {
+    QSettings settings;
+    return settings.value(id + "/phone").toBool() ? Kind::Phone : settings.value(id + "/laptop").toBool() ? Kind::Laptop : Kind::Desktop;
+}
+
+QPixmap monitor(Kind kind)
+{
+    const bool phone = kind == Kind::Phone, laptop = kind == Kind::Laptop;
     QPixmap icon(84, 64);
     icon.setDevicePixelRatio(2);
     icon.fill(Qt::transparent);
@@ -56,10 +62,17 @@ QPixmap monitor(bool phone)
     blue.setColorAt(1, QColor("#61d6cf"));
     p.setPen(Qt::NoPen);
     p.setBrush(blue);
-    p.drawRoundedRect(phone ? QRect(12, 0, 18, 32) : QRect(1, 0, 40, 26), 4, 4);
+    p.drawRoundedRect(phone ? QRect(12, 0, 18, 32) : laptop ? QRect(5, 2, 32, 23) : QRect(1, 0, 40, 26), 4, 4);
     p.setPen(QPen(Qt::white, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     if (phone) {
         p.drawLine(19, 28, 23, 28);
+        return icon;
+    }
+    if (laptop) {
+        p.drawPolyline(QPolygon{{10, 19}, {17, 10}, {22, 16}, {27, 12}, {33, 19}});
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#697881"));
+        p.drawPolygon(QPolygonF{{0.5, 27}, {41.5, 27}, {38, 30.5}, {4, 30.5}});
         return icon;
     }
     p.drawPolyline(QPolygon{{6, 21}, {16, 9}, {21, 16}, {29, 11}, {36, 21}});
@@ -104,19 +117,23 @@ private:
     QString full;
     void resizeEvent(QResizeEvent *) override
     {
-        setText(fontMetrics().elidedText(full, Qt::ElideMiddle, contentsRect().width()));
+        setText(fontMetrics().elidedText(full, Qt::ElideRight, contentsRect().width()));
     }
 };
 
 Home::Home()
 {
     setWindowTitle("Lumen");
+    // Only the user changes its height. What comes and goes has its place in the list.
+    setFixedWidth(600);
+    setMinimumHeight(240);
+    resize(600, settings.value("height", 420).toInt());
     setStyleSheet(R"(
         QPushButton { font-size:13px; padding:0 10px; border:1px solid palette(mid); border-radius:4px; background:palette(button) }
         QPushButton:hover { border-color:#3189c6 }
         QPushButton:default { background:#1976b8; border-color:#21699b; color:white }
         QPushButton:default:hover { background:#135d94 }
-        QPushButton:disabled { background:palette(window); border-color:palette(midlight); color:palette(mid) }
+        QPushButton:disabled { background:palette(window); border-color:palette(midlight); color:palette(placeholder-text) }
         QPushButton:flat { border:none; background:transparent; padding:0 }
         QListWidget { background:transparent; border:none; outline:none }
         QListWidget::item:selected { background:transparent }
@@ -127,6 +144,17 @@ Home::Home()
     list->setSelectionMode(QAbstractItemView::SingleSelection);
     list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // The list's own bar would push the rows aside. This one stands in the margin.
+    list->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroller = new QScrollBar(this);
+    scroller->hide();
+    connect(list->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this](int low, int high) {
+        scroller->setPageStep(list->verticalScrollBar()->pageStep());
+        scroller->setRange(low, high);
+        scroller->setVisible(high > low);
+    });
+    connect(list->verticalScrollBar(), &QScrollBar::valueChanged, scroller, &QScrollBar::setValue);
+    connect(scroller, &QScrollBar::valueChanged, list->verticalScrollBar(), &QScrollBar::setValue);
     list->setFocusPolicy(Qt::NoFocus);
     list->setContextMenuPolicy(Qt::CustomContextMenu);
     layout->addWidget(list);
@@ -200,8 +228,11 @@ void Home::inspect(const Pairing &device)
             else if (code == 1) { offline = true; found.clear(); }
         } else {
             statuses[id] = {kind == 12 ? code : 1, QDeadlineTimer(15000)};
+            // Remembered, so that its picture doesn't change while it's in use or away.
+            if (kind == 12 && !code && data != "laptop") settings.remove(id + "/laptop");
+            else if (kind == 12 && !code) settings.setValue(id + "/laptop", true);
             const auto error = errors.value(id);
-            if ((error == 14 && code != 3) || (error == 11 && !code) || (code == 3 && error != 14 && !failedForget.contains(id)))
+            if ((error == 14 && code != 3) || (error == 11 && !code) || (error == 2 && (!code || code == 11)) || (code == 3 && error != 14 && !failedForget.contains(id)))
                 errors.remove(id);
             if (code == 4)
                 settings.setValue(id + "/refused", true);
@@ -253,7 +284,7 @@ void Home::select()
             row->style()->polish(row);
             row->update();
         }
-        row->findChild<QPushButton *>()->setDefault(current && !offline && lost.isEmpty());
+        row->findChild<QPushButton *>()->setDefault(current && !offline);
     }
 }
 
@@ -301,7 +332,6 @@ void Home::render()
             connect(retry, &QPushButton::clicked, this, &Home::open);
         }
         layout()->addWidget(banner);
-        setFixedSize(600, locked ? 140 : 115);
         return;
     }
     auto tinted = [this](QColor color, int percent) {
@@ -310,41 +340,14 @@ void Home::render()
         return QColor(mix(base.red(), color.red()), mix(base.green(), color.green()),
                       mix(base.blue(), color.blue())).name();
     };
-    int height = 20;
     const bool dark = palette().base().color().lightness() < 128;
     const QString amber = dark ? "#ffd173" : "#724300";
-    if (offline || (!lost.isEmpty() && paired.contains(lost) && target.isEmpty())) {
-        banner = new QWidget;
-        banner->setObjectName("banner");
-        const QColor tint(offline ? "#eda01c" : "#dc4751");
-        banner->setStyleSheet(QString("#banner{background:%1; border:1px solid %2; border-radius:6px}")
-                              .arg(tinted(tint, 15), tinted(tint, 48)));
-        auto row = new QHBoxLayout(banner);
-        auto alert = label("!", 13, true);
-        alert->setAlignment(Qt::AlignCenter);
-        alert->setFixedSize(18, 18);
-        alert->setStyleSheet(QString("background:%1;color:white;border-radius:9px").arg(tint.name()));
-        row->addWidget(alert);
-        row->addWidget(label(offline ? "Tailscale is off" : "Connection lost   ·   " + paired[lost].token.section('/', 0, 0), 14, true), 1);
-        auto retry = button(offline ? "Retry" : "Reconnect", !offline);
-        row->addWidget(retry);
-        connect(retry, &QPushButton::clicked, this, [this] { if (offline) open(); else connectTo(lost); });
-        if (!offline) {
-            auto dismiss = new QPushButton("×");
-            dismiss->setFlat(true);
-            row->addWidget(dismiss);
-            connect(dismiss, &QPushButton::clicked, this, [this] { lost.clear(); render(); });
-        }
-        static_cast<QVBoxLayout *>(layout())->insertWidget(0, banner);
-        height += 55;
-    }
     auto add = [&](QWidget *widget, int h, QString id = {}) {
         auto item = new QListWidgetItem(list);
         item->setSizeHint(QSize(0, h));
         item->setData(Qt::UserRole, id);
         if (id.isEmpty()) item->setFlags(Qt::NoItemFlags);
         list->setItemWidget(item, widget);
-        height += h;
         return item;
     };
     if (!devices.contains(selected)) {
@@ -360,8 +363,22 @@ void Home::render()
         auto id = devices[i];
         const bool saved = paired.contains(id);
         if (i == 0 || i == paired.size()) {
-            auto header = label(saved ? "Paired" : "Found on Tailscale", 12, true);
-            header->setContentsMargins(6, 0, 0, 0);
+            auto header = new QWidget;
+            auto line = new QHBoxLayout(header);
+            line->setContentsMargins(6, 0, 6, 0);
+            line->setSpacing(10);
+            line->addWidget(label(saved ? "Paired" : "Found on Tailscale", 12, true), 1);
+            if (offline && !i) { // On a line that is there anyway.
+                auto off = label("Tailscale is off", 12, true);
+                off->setForegroundRole(QPalette::WindowText);
+                off->setStyleSheet("color:" + amber);
+                line->addWidget(off);
+                auto retry = new QPushButton("Retry");
+                retry->setFlat(true);
+                retry->setStyleSheet("font-size:12px;font-weight:600;color:palette(link)");
+                connect(retry, &QPushButton::clicked, this, &Home::open);
+                line->addWidget(retry);
+            }
             add(header, i ? 35 : 27);
         }
         auto name = (saved ? paired[id].token : available[id]).section('/', 0, 0);
@@ -376,7 +393,7 @@ void Home::render()
         const bool phone = settings.value(id + "/phone").toBool();
         bool refused = !failedForget.contains(id) && settings.value(id + "/refused").toBool();
         auto text = saved ? QString("Checking…") : QString("Online   ·   not paired");
-        auto action = saved ? QString("Connect") : QString("Pair…");
+        auto action = !saved ? QString("Pair…") : lost == id ? QString("Reconnect") : QString("Connect");
         bool enabled = (!offline || failedForget.contains(id)) && target.isEmpty();
         QString color = saved ? "#929ca4" : "#169457";
         if (target == id && approval && approval->pending()) {
@@ -423,7 +440,7 @@ void Home::render()
         line->setContentsMargins(12, 4, 8, 4);
         line->setSpacing(12);
         auto icon = new QLabel;
-        icon->setPixmap(monitor(phone));
+        icon->setPixmap(monitor(kind(id)));
         line->addWidget(icon);
         auto info = new QVBoxLayout;
         info->setSpacing(2);
@@ -449,8 +466,10 @@ void Home::render()
         }
         state->addWidget(status, 1);
         info->addLayout(state);
+        // One of the two, and room for it from the start, so that nothing below moves when it comes or goes.
         if (!help.isEmpty()) info->addWidget(label(help, 12));
-        if (!history.isEmpty()) {
+        else if (saved && history.isEmpty()) info->addWidget(label(" ", 12));
+        else if (saved) {
             auto record = new QHBoxLayout;
             record->setSpacing(0);
             auto detail = history;
@@ -466,20 +485,21 @@ void Home::render()
                 detail.remove(0, title->text().size());
                 // Keep the reason in the tooltip without truncating the outcome.
                 if (detail.contains("reconnect failed"))
-                    detail = detail.section("   ·   ", 0, 3);
+                    detail = detail.section("   ·   ", 0, 2);
             }
-            auto last = new SessionDetail(detail);
+            auto last = new SessionDetail(detail.replace("   ·   ", " · "));
             last->setToolTip(history);
             record->addWidget(last, 1);
             info->addLayout(record);
         }
         line->addLayout(info, 1);
         auto act = button(action);
+        act->setMinimumWidth(104); // Wide enough for all its names, so that it never moves.
         act->setFocusPolicy(Qt::NoFocus);
         act->setEnabled(enabled);
         line->addWidget(act);
         connect(act, &QPushButton::clicked, this, [this, id] { selected = id; activate(id); });
-        auto item = add(row, (history.isEmpty() ? 62 : 79) + (help.isEmpty() ? 0 : 18), id);
+        auto item = add(row, saved ? 79 : 62, id);
         if (saved) {
             auto more = new QPushButton("•••");
             more->setFlat(true);
@@ -495,9 +515,9 @@ void Home::render()
         item->setData(Qt::AccessibleTextRole, name + ", " + text);
         if (id == selected) choice = item;
     }
-    setFixedSize(600, qMin(height, 700));
     list->setCurrentItem(choice);
     select();
+    list->doItemsLayout(); // Else the bar and the place in the list still belong to the old rows.
     list->verticalScrollBar()->setValue(scroll);
 }
 
@@ -648,6 +668,11 @@ void Home::finished(int reason)
     open();
 }
 
+void Home::resizeEvent(QResizeEvent *)
+{
+    scroller->setGeometry(width() - 14, 0, 14, height());
+}
+
 void Home::closeEvent(QCloseEvent *event)
 {
     if (approval) {
@@ -656,6 +681,7 @@ void Home::closeEvent(QCloseEvent *event)
     }
     if (!target.isEmpty()) cancel();
     halt();
+    settings.setValue("height", height());
     QWidget::closeEvent(event);
 }
 
@@ -665,7 +691,6 @@ void Home::keyPressEvent(QKeyEvent *event)
     switch (event->key()) {
     case Qt::Key_Return: case Qt::Key_Enter:
         if (locked || offline) return open();
-        if (!lost.isEmpty() && target.isEmpty()) return connectTo(lost);
         return activate(selected);
     case Qt::Key_Menu: case Qt::Key_F10:
         if (list->currentItem() && (event->key() == Qt::Key_Menu || event->modifiers() == Qt::ShiftModifier))

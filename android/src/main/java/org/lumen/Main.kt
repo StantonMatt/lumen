@@ -18,6 +18,7 @@ import android.net.Network
 import android.os.*
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.util.Size
 import android.view.*
 import android.view.Gravity.*
@@ -206,7 +207,7 @@ class Main : Activity() {
         page()
         storage.execute {
             val list = runCatching {
-                if (forget != null) { vault.forget(forget); laptops.edit().remove(forget).apply() }
+                if (forget != null) { vault.forget(forget); laptops.edit().remove(forget).remove("$forget apps").apply() }
                 vault.all()
             }.getOrNull()
             val allowed = runCatching { Allowed(this).all() }.getOrDefault(emptyMap())
@@ -347,7 +348,10 @@ class Main : Activity() {
                 13 -> post { stream?.header(host, seq ushr 16) }
                 17 -> post { silent(seq == 1) }
                 18 -> post { say("This app doesn’t accept that character") }
-                19 -> post { if (seq and 1 != 0) offer(seq) }
+                19 -> post {
+                    laptops.edit().putBoolean("${device?.id} apps", seq and 1 != 0).apply()
+                    if (seq and 1 != 0) offer(seq)
+                }
                 20 -> post { apps?.receive(seq, bytes) }
                 21 -> ByteBuffer.wrap(bytes).asCharBuffer().run { place(get().code, get().code, get().code, get().code) }.let { post { stream?.show(it) } }
             }
@@ -545,6 +549,8 @@ class Main : Activity() {
                 stream = it
                 root.addView(it, 0)
             }
+            // Its place is there from the start if this computer had it last time. Otherwise the other tools would move.
+            if (laptops.getBoolean("${device?.id} apps", false)) screen.offer(null)
             screen.header(host, null)
             screen.mark.setImageResource(icon(device))
             screen.size(w, h)
@@ -733,17 +739,17 @@ class Main : Activity() {
         if (devices.isNotEmpty()) content.put(button("Cancel", neutral) { home() }, 10) else content.phone()
     }
 
-    // A laptop says so when it answers a check. Remembered, so the list doesn't change under the finger.
+    // A laptop says so when it answers a check, and "apps" whether it lists its windows. Remembered, so nothing changes under the finger.
     private val laptops by lazy { getSharedPreferences("laptops", MODE_PRIVATE) }
     private val once by lazy { getSharedPreferences("once", MODE_PRIVATE) }
     private fun icon(d: Device?) = if (laptops.getBoolean(d?.id, false)) R.drawable.laptop else R.drawable.desktop
 
-    private fun identity(title: String, status: String, color: Int? = null, d: Device? = null, image: Int = icon(d)) = box(true).apply {
+    private fun identity(title: String, status: String, color: Int? = null, d: Device? = null, image: Int = icon(d), whole: Boolean = false) = box(true).apply {
         setPadding(15.dp, 17.dp, 6.dp, 17.dp)
         put(ImageView(this@Main).apply { setImageResource(image) }, width = WRAP_CONTENT)
         put(box().apply {
             pad(11, 0)
-            put(text(title, 17, fg, true))
+            put(text(title, 17, fg, true).apply { if (!whole) { isSingleLine = true; ellipsize = TextUtils.TruncateAt.MIDDLE } })
             put(text(status, 14, sub).apply {
                 tag = "status"
                 if (color != null) {
@@ -848,16 +854,16 @@ class Main : Activity() {
         put(text("This phone", 14, sub, true).apply { pad(6, 0) }, 20)
         put(box().apply {
             background = shape(panel, 19).apply { setStroke(1.dp, border) }
-            val title = share?.viewer?.let { "$it is connected" } ?: "Share this phone"
-            val status = if (share != null) "Sharing your screen" else Share.trouble ?: "Off"
+            val title = share?.viewer ?: "Share this phone"
+            val status = if (share?.viewer != null) "Connected now" else if (share != null) "Sharing your screen" else Share.trouble ?: "Off"
             val color = if (share != null) tone(0x078559, 0x56dbac) else if (Share.trouble != null) red else sub
-            put(identity(title, status, color, image = R.drawable.phone).apply {
+            put(identity(title, status, color, image = R.drawable.phone, whole = share?.viewer == null).apply {
                 put(when {
                     share != null -> button("Stop", danger) { share.end() }
                     Share.trouble == Share.UNREADABLE -> button("Reset…", neutral) { reset() }
                     else -> button("Share") {}.apply { setOnClickListener { isEnabled = false; alpha = .45f; offer() } }
                 }, width = WRAP_CONTENT)
-                if (viewers.isNotEmpty()) put(more("this phone", ::access), width = WRAP_CONTENT)
+                put(if (viewers.isNotEmpty()) more("this phone", ::access) else Space(this@Main).apply { minimumWidth = 9.dp }, width = WRAP_CONTENT)
             })
         }, 12)
         compare(share?.request)
@@ -956,7 +962,7 @@ class Main : Activity() {
             }, width = WRAP_CONTENT)
             put(if (tips) text(title,22,0xfff3f6fc.toInt(),true).apply {
                 typeface = Typeface.DEFAULT_BOLD; includeFontPadding = false; minHeight = 28.dp; gravity = CENTER_VERTICAL
-            } else text(title, 23, fg, true))
+            } else text(title, 23, fg, true), if (warningIcon) 14 else 0)
             build()
         }
         dialog = Dialog(this).apply {
@@ -992,10 +998,10 @@ class Main : Activity() {
 
     private fun pair(host: String, d: Device?) {
         sheet(if (d == null) "Pair this phone?" else "Pair this phone again?") {
-            put(identity(host, "Found via VPN").apply { background = shape(neutral) }, 14)
+            put(identity(host, "Found via VPN", whole = true).apply { background = shape(neutral) }, 14)
             put(text("This phone can view and control the desktop, hear audio and share clipboard text.", color = sub), 14)
             put(text(buildSpannedString {
-                bold { append("Your Mac stays paired.") }; append(" Only one device can stream at a time.")
+                bold { append("Other devices stay paired.") }; append(" Only one device can stream at a time.")
             }, color = sub), 12)
             put(button("Request pairing") { start(1, host, d) }, 22)
             put(button("Cancel", neutral) { home() }, 12)
@@ -1029,12 +1035,18 @@ class Main : Activity() {
             put(box(true).apply {
                 put(button("Cancel", neutral, ::cancel), width = WRAP_CONTENT)
                 put(Space(this@Main), width = 10.dp)
-                put(button("Codes match") {
-                    if (call === pending && !match.valid) {
-                        match.decide(true)
-                        if (match.valid) prompt.text = "Waiting for approval on your desktop…"
+                put(button("Codes match") {}.apply {
+                    filterTouchesWhenObscured = true
+                    setOnClickListener {
+                        if (call === pending && !match.valid) {
+                            match.decide(true)
+                            if (match.valid) {
+                                prompt.minHeight = prompt.height // The digits stay where they are.
+                                prompt.text = "Waiting for approval on your desktop…"; isEnabled = false; alpha = .45f
+                            }
+                        }
                     }
-                }.apply { filterTouchesWhenObscured = true }, width = 0, weight = 1f)
+                }, width = 0, weight = 1f)
             }, 16)
         }
     }

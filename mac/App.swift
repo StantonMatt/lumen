@@ -39,7 +39,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var failures = [String: UInt32]()
     private(set) var selected: String?
     private var target: String?
-    private var lost: (String, Outcome)?
+    private var lost: String?
     private var approval: Date?
     private var tailnetOff = false, loadFailed = false, sheetOpen = false
     private(set) var session: Session?
@@ -73,8 +73,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.vault = vault
         self.defaults = defaults
         self.pasteboard = pasteboard
-        small = window(NSRect(x: 0, y: 0, width: 580, height: 300), [.titled, .closable, .miniaturizable])
-        sheet = window(NSRect(x: 0, y: 0, width: 410, height: 202), [.titled, .closable])
+        small = window(NSRect(x: 0, y: 0, width: 580, height: 480), [.titled, .closable, .miniaturizable, .resizable])
+        sheet = window(NSRect(x: 0, y: 0, width: 380, height: 264), [.titled, .closable])
         stream = window(NSRect(x: 0, y: 0, width: 1280, height: 720), [.titled, .closable, .miniaturizable, .resizable])
     }
 
@@ -169,10 +169,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func applicationDidChangeScreenParameters(_ notification: Notification) { placeBehind() }
     func windowDidMove(_ notification: Notification) { placeBehind() }
-    func windowDidResize(_ notification: Notification) { apps?.close(); placeBehind() } // The list has lost its place.
+    func windowDidResize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === small { return render() }
+        apps?.close() // The list has lost its place.
+        placeBehind()
+        corner.isHidden = stream.frame.width < 340 // The name of the device needs the room.
+    }
     func windowWillEnterFullScreen(_ notification: Notification) { placeBehind(entering: true) }
     func windowDidEnterFullScreen(_ notification: Notification) {
         if !phone { defaults.set(true, forKey: "FullScreen") }
+        if screen.input != nil { toast(stream.title + (unavailable.isEmpty ? "" : " · " + warning)) } // The title bar is gone.
         placeBehind()
     }
     func windowDidExitFullScreen(_ notification: Notification) {
@@ -223,7 +229,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func render() {
         if loadFailed {
-            resize(262)
             home.center("Keychain unavailable", detail: "Check access to your login keychain.", spin: false,
                         button: "Retry", action: #selector(showHome))
             return
@@ -231,7 +236,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let desktops = paired
         let others = found.map(\.0).filter { candidate in !desktops.contains { matches($0, candidate) } }
         if desktops.isEmpty && others.isEmpty {
-            resize(262)
             if tailnetOff {
                 home.center("Tailscale is off", detail: "", spin: false, button: "Open Tailscale", action: #selector(openTailscale))
             } else {
@@ -240,34 +244,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         selected = follow(selected, from: home.order, to: desktops.map(\.key) + others.map { String($0.id) })
-        let banner = self.banner
         var rows = (desktops.map(row), others.map(row))
-        for index in rows.0.indices { rows.0[index].primary = rows.0[index].id == selected && banner == nil }
-        for index in rows.1.indices { rows.1[index].primary = rows.1[index].id == selected && banner == nil }
-        small.effectiveAppearance.performAsCurrentDrawingAppearance {
-            resize(home.show(banner: banner, paired: rows.0, found: rows.1, selected: selected, width: 580))
-        }
+        for index in rows.0.indices { rows.0[index].primary = rows.0[index].id == selected && !tailnetOff }
+        for index in rows.1.indices { rows.1[index].primary = rows.1[index].id == selected && !tailnetOff }
+        home.show(paired: rows.0, found: rows.1, selected: selected, offline: tailnetOff)
         if small.attachedSheet == nil { small.makeFirstResponder(home) }
-    }
-
-    private func resize(_ content: CGFloat) {
-        let old = small.frame
-        var frame = small.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 580, height: min(700, max(262, content))))
-        frame.origin = NSPoint(x: old.minX, y: old.maxY - frame.height)
-        if frame.size != old.size { small.setFrame(frame, display: true) }
-    }
-
-    private var banner: Banner? {
-        if tailnetOff {
-            return Banner(symbol: "network.slash", tint: .systemOrange, title: "Tailscale is off", detail: nil,
-                          button: "Open Tailscale", action: #selector(openTailscale))
-        }
-        guard link == nil, let (key, outcome) = lost, !failedForget.contains(key), infos[key]?.refused != true,
-              let desktop = paired.first(where: { $0.key == key }) else { return nil }
-        return Banner(symbol: "exclamationmark.triangle.fill", tint: .systemRed,
-                      title: "Connection lost · \(desktop.address)",
-                      detail: "\(clock(outcome.at, now: Date())) · reconnect failed" + (outcome.reason.map { " · " + $0 } ?? ""),
-                      button: "Reconnect", action: #selector(reconnect), dismiss: #selector(dismiss))
     }
 
     private func waiting(_ row: inout Row) {
@@ -286,10 +267,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func row(_ desktop: Desktop) -> Row {
         let key = desktop.key, info = infos[key] ?? Info()
         var row = Row(id: key, name: desktop.address, mark: .spin, status: "Checking…", tone: .secondaryLabelColor,
-                      last: info.last, button: info.refused ? "Pair Again…" : "Connect", paired: true)
+                      last: info.last, button: info.refused ? "Pair Again…" : lost == key ? "Reconnect" : "Connect", paired: true)
         let check = statuses[key]
         row.enabled = link == nil && (!tailnetOff || failedForget.contains(key))
-        row.phone = info.phone == true
+        row.icon = info.phone == true ? .phone : info.laptop == true ? .laptop : .desktop
         if target == key, case .pair = link?.request {
             waiting(&row)
         } else if target == key, link != nil {
@@ -326,7 +307,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func row(_ candidate: Candidate) -> Row {
         var row = Row(id: String(candidate.id), name: candidate.name, status: "Online", detail: "not paired",
                       button: "Pair…", enabled: link == nil && !tailnetOff, paired: false)
-        row.phone = candidate.phone
+        if candidate.phone { row.icon = .phone }
         if target == row.id, case .pair = link?.request { waiting(&row) }
         return row
     }
@@ -408,7 +389,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.failedForget.remove(id)
                 self.resolved[id] = nil
                 (self.infos[id], self.statuses[id], self.failures[id]) = (nil, nil, nil)
-                if self.lost?.0 == id { self.lost = nil }
+                if self.lost == id { self.lost = nil }
                 self.persist()
             }
             self.showHome()
@@ -420,15 +401,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let app = ["io.tailscale.ipn.macsys", "io.tailscale.ipn.macos"].lazy
             .compactMap(space.urlForApplication(withBundleIdentifier:)).first else { return }
         space.openApplication(at: app, configuration: .init())
-    }
-
-    @objc func reconnect() {
-        if let key = lost?.0, let desktop = paired.first(where: { $0.key == key }) { connect(desktop) }
-    }
-
-    @objc func dismiss() {
-        lost = nil
-        render()
     }
 
     // Refresh statuses every 5 s while Home is visible and nothing else is running.
@@ -466,8 +438,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     persist()
                 }
             case .lost(1) where key.isEmpty: (tailnetOff, found) = (true, [])
-            case let .status(code, candidate):
+            case let .status(code, candidate, laptop):
                 if let candidate { resolved[key] = candidate }
+                // Remembered, so that its picture doesn't change while it's in use or away.
+                else if code == 0, (infos[key]?.laptop ?? false) != laptop { infos[key, default: Info()].laptop = laptop; persist() }
                 if outdated(failures[key], by: code, phone: infos[key]?.phone == true), !failedForget.contains(key) { failures[key] = nil }
                 statuses[key] = (Status(code), Date())
                 if code == 4 { infos[key, default: Info()].refused = true; persist() }
@@ -546,7 +520,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func start(_ request: Link.Request, takeover: Bool = false) {
         guard link == nil else { return }
-        if case let .pair(candidate) = request { pending("Connecting to \(candidate.name)…") }
+        if case let .pair(candidate) = request { page(candidate, "Pair with \(candidate.name)", "Connecting…", busy: true) }
         link = Link(request, vault: vault, takeover: takeover) { [weak self] sender, event in
             guard let self, self.link === sender else { return }
             self.receive(event, sender)
@@ -563,14 +537,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func codesMatch(_ button: NSButton) {
         guard button.window === sheet, let link, case .pair = link.request else { return }
         link.compared.store(true, ordering: .releasing)
-        button.title = "Waiting…"
-        button.isEnabled = false
+        (button.title, button.isEnabled, button.bezelColor) = ("Waiting…", false, nil) // White on pale blue can't be read.
     }
 
     @objc func approve(_ button: NSButton) {
         guard button.window === sheet, let link, case let .pair(candidate) = link.request,
               let proof, ssh == nil else { return }
-        pending("Approving on \(candidate.name)…", detail: "Using this Mac’s existing SSH access.")
+        page(candidate, "Approving on \(candidate.name)…", "Using this Mac’s existing SSH access.", busy: true, "Approve from This Mac")
         let process = Process(), input = Pipe(), errors = Pipe()
         let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
@@ -625,18 +598,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             countdown = after(1, repeats: true) { self.render() }
             render()
             if binding.count == 6 {
-                clear()
-                let code = String(decoding: binding, as: UTF8.self)
-                label("Pair with \(candidate.name)", y: 158)
-                label("\(code.prefix(3))  \(code.suffix(3))", y: 88, size: 32)
-                label("Confirm only if all six digits match on \(candidate.name).", y: 65, size: 12, color: .secondaryLabelColor)
-                buttons("Codes match", #selector(codesMatch(_:)), candidate: candidate)
-                return
+                return page(candidate, "Pair with \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",
+                            digits: String(decoding: binding, as: UTF8.self), "Codes match", #selector(codesMatch(_:)))
             }
-            pending("Approve on \(candidate.name)", detail: "Click Allow for control, audio and clipboard access.",
-                    cancel: binding.isEmpty)
+            page(candidate, "Approve on \(candidate.name)", "Click Allow for control, audio and clipboard access.", busy: true,
+                 binding.isEmpty ? nil : "Approve from This Mac")
             if !binding.isEmpty {
-                buttons("Approve from This Mac", nil, candidate: candidate)
                 watchdog = after(3) {
                     self.proof = binding
                     self.remoteChoice(candidate, replacing: replacing)
@@ -645,7 +612,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .committing:
             watchdog?.invalidate()
             proof = nil
-            pending("Pairing…", cancel: false)
+            if case let .pair(candidate) = sender.request { page(candidate, "Pair with \(candidate.name)", "Saving…", busy: true, cancel: false) }
         case .paired(let credentials):
             guard case let .pair(candidate) = sender.request else { failure(5); return }
             let desktop = candidate.paired(credentials)
@@ -968,7 +935,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let outcome = Outcome(kind: kind, at: at, duration: at.timeIntervalSince(started), drops: session.drops,
                                   reason: reason.map(ending))
             infos[session.desktop.key, default: Info()].last = outcome
-            if kind == .failed { lost = (session.desktop.key, outcome) }
+            if kind == .failed { lost = session.desktop.key }
             persist()
         }
         (session, asleep) = (nil, false)
@@ -1009,12 +976,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch attempt {
         case let .pair(candidate):
             render()
-            clear()
             let (title, hint) = issue(reason)
-            label(candidate.name, y: 145)
-            label(title, y: 107, size: 13, color: .systemRed)
-            label(reason == 5 ? "No pairing was saved." : hint, y: 82, size: 12, color: .secondaryLabelColor)
-            buttons("Retry", #selector(retryPair(_:)), candidate: candidate, key: true)
+            page(candidate, "Pair with \(candidate.name)", reason == 5 ? "No pairing was saved." : hint, problem: title,
+                 "Retry", #selector(retryPair(_:)), key: true)
         case let .connect(desktop):
             failures[desktop.key] = [0, 3, 13].contains(reason) ? nil : reason
             if reason == 4 {
@@ -1035,7 +999,7 @@ func issue(_ reason: UInt32) -> (String, String) {
     case 3: ("In use by another device", "")
     case 13: ("Taken over by another device", "")
     case 14: ("In use", "")
-    case 11: ("Pairing in progress", "Finish or cancel pairing in Lumen on the other device, then try again.")
+    case 11: ("Pairing in progress", "Finish or cancel pairing on the other device.")
     case 4: ("Device identity changed", "Pair again only if you expected this change.")
     case 5: ("Pairing declined", "")
     case 6: ("Pairing expired", "Make sure the other device is unlocked, then retry.")

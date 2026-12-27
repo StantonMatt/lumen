@@ -143,6 +143,8 @@ private final class BundleIcon: NSImageView, NSDraggingSource {
                    backing: .buffered, defer: false)
         title = "Lumen"
         titlebarAppearsTransparent = true
+        // They can never be used here and would lie over the steps in the wide form.
+        for unused in [NSWindow.ButtonType.miniaturizeButton, .zoomButton] { standardWindowButton(unused)?.isHidden = true }
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isRestorable = false

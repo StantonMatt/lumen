@@ -127,11 +127,16 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         setOnClickListener { input(); release(); action(); idle() }
         tools.addView(this, LinearLayout.LayoutParams(-1,-1,1f))
     }
-    /** The desktop can list its windows. Older ones can't, and then there is no such tool. */
-    fun offer(open: () -> Unit) {
-        if (tools.childCount > 4) return
+    private var apps: (() -> Unit)? = null
+    /** The desktop can list its windows. Older ones can't, and then there is no such tool. Null: it may, but hasn't said so yet. */
+    fun offer(open: (() -> Unit)?) {
+        apps = open
+        if (tools.childCount == 4) addApps()
+        tools.getChildAt(2).apply { isEnabled = open != null; alpha = if (isEnabled) 1f else .45f }
+    }
+    private fun addApps() {
         val path = "M4 3.5H15.3Q17.5 3.5 17.5 5.7V13.8Q17.5 16 15.3 16H4.2Q2 16 2 13.8V5.7Q2 3.5 4.2 3.5M2 7.5H17.5M6.5 19Q6.5 20.5 8.2 20.5H19.8Q22 20.5 22 18V9.8Q22 8.1 20.5 8.1"
-        tool("Open apps",path) { windowInsetsController?.hide(ime); open() }.apply {
+        tool("Open apps",path) { windowInsetsController?.hide(ime); apps?.invoke() }.apply {
             tools.removeView(this); tools.addView(this,2)
             setTextColor(0xff9ac4ff.toInt()); typeface = Typeface.create(Typeface.DEFAULT,600,false)
             val tile = GradientDrawable().apply { setColor(0xff1e3d63.toInt()); cornerRadius = dp(13).toFloat() }

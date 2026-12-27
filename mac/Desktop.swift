@@ -230,7 +230,7 @@ struct Outcome: Codable, Equatable {
         let time = clock(at, now: now), length = duration.map(span) ?? "?"
         switch kind {
         case .you: return " · \(time) · \(length)" + (drops > 0 ? " · \(drops) drop\(drops == 1 ? "" : "s") recovered" : "")
-        case .failed: return " · \(time) · after \(length) · reconnect failed"
+        case .failed: return " · \(time) · after \(length)"
         case .stopped: return " · \(time) · after \(length) · stopped by you"
         case .ended: return " · \(reason ?? "") · \(time)" + (duration.map { " · " + span($0) } ?? "")
         case .inUse: return " · \(time) · \(length)"
@@ -244,7 +244,7 @@ struct Info: Codable {
     var display: String?
     var refused = false
     var last: Outcome?
-    var phone: Bool?
+    var phone: Bool?, laptop: Bool?
 }
 
 func span(_ seconds: TimeInterval) -> String {
@@ -282,10 +282,10 @@ enum Status: Equatable {
 }
 
 /// Whether a check knows better than the last failure. Tailscale knows whether a device is offline (12) or there, but
-/// without an answer from Lumen (2). A phone keeps the hint to tap Share.
+/// without an answer from Lumen (2). A phone keeps the hint to tap Share. An answer of any kind means it can be reached.
 func outdated(_ failure: UInt32?, by code: UInt32, phone: Bool) -> Bool {
     switch (failure, code) {
-    case (2, 12), (11, 0): true
+    case (2, 12), (2, 0), (2, 11), (11, 0): true
     case (2, 2): !phone
     case (14, _): code != 3
     default: code == 3
