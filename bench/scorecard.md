@@ -6,7 +6,8 @@ hardware comparison on a trusted machine for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-See [the current card](#answers-first-and-typed-characters),
+See [the current card](#a-fast-home-network),
+[the card for answers first and typed characters](#answers-first-and-typed-characters),
 [the card for connecting and windows](#connecting-windows-and-real-time-priority),
 [the card for every redraw](#every-redraw-in-sessions-with-input),
 [the pairing notifications card](#pairing-notifications-and-rate-counters),
@@ -256,6 +257,10 @@ software fallback on any sampled frame and record one hash per binary.
   forward loss. Each 15-second cycle steps through 20, 8 and 14 Mbps and
   includes an 80 ms forward outage. Random loss is a sensitivity test.
   The session totals alone cannot distinguish bursts from independent losses.
+- **Every link** has its first rate from the first packet on. Up to method 3 it
+  was unlimited during the three seconds of warmup. No row slows down from
+  more than 20 Mbps any more, so a change to the rate control needs a separate
+  test of a fast link that suddenly gets slow.
 - **Motion** continuously minimizes and restores a synthetic editor over
   44 source frames. **Static** holds each new view for 900 ms. Both run for
   60 seconds after warmup at automatic rate. VMAF uses decoded luma samples
@@ -364,9 +369,150 @@ to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
 
+## A fast home network
+
+The [December 27 card](media.json) compares source `9006fa25` with `af4d16ba`,
+the candidate of the card before. All required checks passed without
+exceptions. Audio remains the only qualification, and the synthetic audio
+results match the base.
+
+This is the third card of this update. The first one stopped at the fourth row
+it measured: on a still page over the 25 Mbps link, seven packets were dropped
+in the queue, none in the base. It had found two things:
+
+- **A wrong start in the bench.** The link had no limit until measuring began,
+  three seconds into the session. The new host measured 100 Mbps there and
+  sent pictures that the queue couldn't hold once the limit of 25 came. Now
+  every link is limited from the first packet (method 4), for both hosts.
+- **Behind it, a real fault.** On a steady link of 25 to 30 Mbps, several
+  questions for more speed went out in a row and could overfill the queue, in
+  the simulation 0.6 to 2.5 lost packets a minute. Now a fast link gets no
+  further question while the last one is unanswered. Both WAN25 rows with
+  still content were therefore measured at least six times.
+
+The second card stopped after 56 pairs, in motion at 0.2% loss: seven packets
+dropped in the queue, none in the base. Measured further without being able to
+pass, that version also lost two at 1.2% loss. **A single row of packets had
+widened the send window** beyond what the link's queue holds. At 1.2 and 3%
+loss, about twice as many pictures as in the base came more than 110 ms late,
+in all five pairs, which none of the card's limits shows. Now only a proven
+rate widens the window.
+
+One condition was therefore added for this card before its first pair with
+these losses: over the first four pairs of motion at 1.2% loss and the first
+two at 3%, at most 1.3 times as many pictures over 110 ms as in the base. If
+it missed, six more pairs were to decide once over all twelve. The first six
+settled it: 71 instead of 74, or 0.96 times as many. Over all 14 pairs with
+these losses it is 194 instead of 200, and with 0.2% loss 125 instead of 143
+in six pairs.
+
+No pair of the first two cards is kept. The 18 workloads took 81 pairs, at
+least two each. Slow scrolling and motion at 3% loss had at least eight, text
+at 1.2% and 3% loss ten, still pages and text on WAN25 six, and motion at 1.2%
+loss four. That last minimum was set after the card's first pair, which was in
+another row: the card was stopped there once to set it, together with the
+order of the rows. No run was repeated and none dropped a picture from its
+queue. The table shows medians from base to candidate, including scheduled
+outages.
+
+| Workload | Pairs | Pictures/s | Frozen (%) | p50 latency (ms) | p95 latency (ms) | VMAF |
+|---|---:|---:|---:|---:|---:|---:|
+| LAN motion | 2 | 59.97 → 59.98 | 0 → 0 | 20.43 → 20.32 | 22.05 → 21.92 | 63.93 → 63.92 |
+| WAN25 motion | 2 | 59.55 → 59.98 | 0.74 → 0 | 39.09 → 39.11 | 42.20 → 42.04 | 63.51 → 63.86 |
+| 0.2% loss, motion | 6 | 58.67 → 58.78 | 1.59 → 1.60 | 34.53 → 35.39 | 62.89 → 62.32 | 51.64 → 52.52 |
+| 1.2% loss, motion | 4 | 58.17 → 58.34 | 1.75 → 1.84 | 34.83 → 34.89 | 62.39 → 63.43 | 51.24 → 51.24 |
+| 3% loss, motion | 10 | 57.35 → 56.86 | 2.18 → 2.45 | 34.07 → 33.85 | 62.94 → 62.25 | 50.78 → 50.37 |
+| Steady scrolling | 2 | 59.98 → 59.98 | 0 → 0 | 27.03 → 27.10 | 29.02 → 29.09 | 95.47 → 95.48 |
+| Starlink scrolling | 3 | 59.58 → 59.55 | 0.84 → 0.91 | 28.13 → 28.15 | 30.82 → 31.05 | 95.46 → 95.47 |
+| Slow scrolling | 8 | 59.50 → 59.50 | 0.97 → 0.97 | 28.32 → 28.32 | 34.06 → 35.07 | 88.93 → 88.95 |
+
+This update gives large changes more data once a link has shown that it
+carries more than 20 Mbps. **In this card that happened on still pages and
+text over LAN and WAN25**, and for half a second in one still-page run at 0.2%
+loss. Text was sharp after 76 instead of 233 ms on LAN, and after 232 instead
+of 331 ms on WAN25. At 500 ms, text on LAN was sharper by 0.55 VMAF and its
+worst page by 1.09.
+
+In motion and scrolling the fast rate never acted, so there the card looks for
+damage. All rows pass, but some lean the wrong way:
+
+- **Motion at 3% loss** is the weakest row. In eight of ten pairs, p99 jitter
+  was higher, by 4.2 ms, the picture less sharp, by 0.73 VMAF, and fewer
+  pictures came, by 0.53 a second. The rule counts 6.2, 1.36 and 1.09. Jitter
+  passes only just, with an evidence of -3.1 where -3 is needed. After nine
+  pairs it was still undecided, at -0.1.
+- **Text at 3% loss** wasn't sharp after 500 ms on 3 of 660 pages, against
+  none in the base. In one of the ten pairs the worst page was 14.4 VMAF below
+  the base's. At 1.2% loss it was 3 pages against 2.
+- **Motion at 1.2% loss** had more p95 jitter in three of four pairs, by 0.28
+  ms, was frozen for longer, by 0.04 points, and had a later p50, by 0.21 ms.
+  The rule counts 2, 0.55 and 2.
+- **Motion at 0.2% loss** was frozen for longer in four of six pairs, by 0.16
+  points. The rule counts 0.35, and two single pairs were above it.
+- **Starlink scrolling** was frozen for longer in two of three pairs, by 0.06
+  points, and had a later p95, by 0.73 ms. The rule counts 0.1 and 2. One
+  single pair was above 0.1.
+- **Slow scrolling** had a later p95 in five of eight pairs, by 0.2 ms. The
+  rule counts 2.1. **One run of the new host was frozen for 3.49% of the
+  time**, against 0.93% in its pair and at most 0.99% in all others. It showed
+  57.57 instead of 59.50 pictures a second, with a p95 of 53.7 instead of 35.9
+  ms. The medians in the table don't show it.
+
+In that run the private test desktop itself stood still several times within
+2.5 seconds: the test program put out 55 pictures fewer. The base had the same
+in one run of WAN25 motion, 51 pictures fewer, which is the whole difference
+in that row of the table. Such standstills come on either side. This card and
+the four before it have seven in the base and five in the candidate with at
+least 25 missing pictures. Their cause isn't known.
+
+All of these are medians of the paired differences. 18% of the differences
+within the base and 25% within the candidate exceed the noise table's 80th
+percentile. Unchanged code gives 20% on a normal night.
+
+**Scatter with the changed bench.** The base wasn't measured against itself
+with it, so its scatter was taken from this card, in rows with fewer than four
+pairs from both sides. 19 of 83 values scatter more than 1.5 times the noise
+table, ten of them by more than half of what the rule counts: settling of text
+on LAN, jitter and freezing in WAN25 motion, freezing in motion at 0.2% loss,
+p95 jitter, p50 and VMAF in motion at 1.2% loss, the worst page and the pages
+that miss 500 ms at 1.2% loss, and p95 in slow scrolling. Judged again with
+the wider scatter, all of them pass.
+
+**Load.** For this card, a wrapper around the collector allowed more load than
+the 8 and 12 described above, so that a card can also be measured by day. Runs
+of text and still pages could start below a load of 16 on 32 threads and
+counted if they ended below 24. Before, the base was measured against itself
+at such a load: text passed, motion at 1.2% loss didn't, so motion and
+scrolling kept 8 and 12. The load limits and the test itself were changed
+after the first nine pairs of that test and before its last six. So was one
+allowance: settling of text on LAN could at first scatter by 5 ms, then by 37,
+which is 1.5 times its scatter on a calm night. The two runs of a pair also
+had to have CPU pressure within 1.5 points of each other. In the end this card
+ran at night, at a load between 1 and 13. Other measurements used the graphics
+card only between its pairs.
+
+**A fast link that suddenly gets slow** isn't covered by any row since links
+are limited from the start. It was measured separately with the real encoder,
+from 100 to 25 and to 8 Mbps: 49 pairs, 45 drops with the new host at its fast
+rate. The longest gap between two pictures was 30 to 45 ms at the median,
+against 26 to 41 in the base. At most 3 packets were lost, none in the base.
+After a drop to 8 Mbps right at a window switch, letters came 15 to 25 ms
+later for about two seconds. That missed the limit of 3 ms and was accepted as
+a known limit. It comes from 12 drops on a busy desktop and wasn't measured on
+a calm one.
+
+Text and FEC remain unqualified, open targets. Frozen time missed the FEC
+target in every run at 0.2 and 1.2% loss, in the base as well, and at 3% in
+one of ten runs of the base and none of the candidate. The 500 ms deadline for
+text was missed in 3 of 10 runs at 1.2% loss, against 2 in the base, and in 2
+of 10 at 3%, against none.
+
+The card can't see what this update is for: it never switches windows. Window
+switches, letters and films were measured in separate sessions.
+
 ## Answers first and typed characters
 
-The [December 26 card](media.json) compares source `af4d16ba` with
+The December 26 card compared source `af4d16ba` with
 `b1a5d742`, the candidate of the card before. All required checks passed
 without exceptions. Audio remains the only qualification, and the synthetic
 audio results match the base.

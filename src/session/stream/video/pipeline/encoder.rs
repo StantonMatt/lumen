@@ -15,17 +15,49 @@ use crate::session::stream::video::VideoStreamContext;
 
 pub(super) struct StreamEncoder {
 	encoder: Encoder,
-	max_bitrate: u32,
-	refine_bitrate: u32,
+	rates: Rates,
 	current_bitrate: u32,
+}
+
+/// The highest rates in bits per second: for ordinary pictures, for sharpening, and for both on a fast link.
+#[derive(Clone, Copy)]
+struct Rates {
+	normal: u32,
+	refine: u32,
+	fast: u32,
+}
+
+impl Rates {
+	fn new(normal: usize, fast: usize) -> Self {
+		let normal = (normal as u64).clamp(1, u32::MAX as u64) as u32;
+		Self {
+			normal,
+			// Allow spaced static refinement repeats on native streams up to 2x ceiling (max 32 Mbps).
+			refine: normal.max(32_000_000.min(normal.saturating_mul(2))),
+			// Headers take a share of the link's rate.
+			fast: (fast as u64 * 9 / 10).min(u32::MAX as u64) as u32,
+		}
+	}
+
+	/// The encoder refuses more than it was made with. It gets its real rate before the first picture.
+	fn made_with(&self) -> u32 {
+		self.refine.max(self.fast)
+	}
+
+	/// The rate to set for `wanted`, if it differs enough from the `current` one.
+	fn next(&self, current: u32, wanted: u32, refine: bool) -> Option<u32> {
+		let ceiling = if refine { self.refine } else { self.normal };
+		let rate = wanted.clamp(1, ceiling.max(self.fast));
+		let min_step = (current / 20).max(50_000);
+		let close = (current <= ceiling || rate > ceiling) && rate != ceiling && rate.abs_diff(current) < min_step;
+		(rate != current && !close).then_some(rate)
+	}
 }
 
 impl StreamEncoder {
 	/// An encoder for the client's stream, with the settings for low latency.
 	pub fn new(context: &VideoContext, ctx: &VideoStreamContext) -> Result<Self, String> {
-		let max_bitrate = (ctx.bitrate as u64).clamp(1, u32::MAX as u64) as u32;
-		// Allow spaced static refinement repeats on native streams up to 2x ceiling (max 32 Mbps).
-		let refine_bitrate = max_bitrate.max(32_000_000.min(max_bitrate.saturating_mul(2)));
+		let rates = Rates::new(ctx.bitrate, ctx.fast_bitrate);
 		let config = EncodeConfig::h265(ctx.width, ctx.height)
 			// On NVIDIA, LowLatency substantially overshoots the target at low bitrates.
 			.with_encoder_tuning_mode(EncoderTuningMode::UltraLowLatency)
@@ -38,7 +70,7 @@ impl StreamEncoder {
 			})
 			// Keep the rate-control buffer to one frame interval.
 			.with_rate_control(RateControl::Cbr {
-				bitrate: refine_bitrate,
+				bitrate: rates.made_with(),
 			})
 			.with_frame_rate(ctx.fps, 1)
 			.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
@@ -51,30 +83,26 @@ impl StreamEncoder {
 		Encoder::new(context.clone(), config)
 			.map(|encoder| Self {
 				encoder,
-				max_bitrate,
-				refine_bitrate,
-				current_bitrate: refine_bitrate,
+				rates,
+				current_bitrate: rates.made_with(),
 			})
 			.map_err(|e| format!("Failed to create the HEVC encoder: {e}"))
 	}
 
-	/// Update CBR bitrate in-session without forcing an IDR, clamped to normal or refine ceiling.
-	pub fn set_bitrate(&mut self, bitrate: u32, refine: bool) {
-		let ceiling = if refine { self.refine_bitrate } else { self.max_bitrate };
-		let br = bitrate.clamp(1, ceiling);
-		let min_step = (self.current_bitrate / 20).max(50_000);
-		if br == self.current_bitrate
-			|| (self.current_bitrate <= ceiling && br != ceiling && br.abs_diff(self.current_bitrate) < min_step)
-		{
-			return;
-		}
+	/// Update CBR bitrate in-session without forcing an IDR, clamped to normal or refine ceiling, or on a fast link to its
+	/// own. False if the encoder refuses it.
+	pub fn set_bitrate(&mut self, bitrate: u32, refine: bool) -> bool {
+		let Some(br) = self.rates.next(self.current_bitrate, bitrate, refine) else {
+			return true;
+		};
 		if let Err(e) = self.encoder.set_rate_control(RateControl::Cbr { bitrate: br }) {
 			tracing::warn!("Failed to update encoder bitrate to {br}: {e}");
-		} else {
-			let (from, to) = (self.current_bitrate / 1000, br / 1000);
-			tracing::debug!("Updated encoder CBR target: {from} -> {to} kbps");
-			self.current_bitrate = br;
+			return false;
 		}
+		let (from, to) = (self.current_bitrate / 1000, br / 1000);
+		tracing::debug!("Updated encoder CBR target: {from} -> {to} kbps");
+		self.current_bitrate = br;
+		true
 	}
 
 	pub fn current_bitrate(&self) -> u32 {
@@ -164,4 +192,59 @@ pub(super) fn wait_released(context: &VideoContext, image: &DmaBufImage) -> Resu
 	// SAFETY: the semaphores are the encoder's, which outlives this call.
 	unsafe { context.device().wait_semaphores(&info, 1_000_000_000) }
 		.map_err(|e| format!("Waiting for the encoder to read a frame failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Rates;
+
+	#[test]
+	fn the_encoder_is_made_for_every_rate_it_can_get() {
+		let asked = [
+			0,
+			1,
+			2_200_000,
+			4_400_000,
+			15_900_000,
+			16_000_000,
+			31_900_000,
+			32_000_000,
+			60_000_000,
+			80_000_000,
+			u32::MAX,
+		];
+		// The configured ceiling of the link: ordinary pictures get four fifths of it, but at most 16 Mbps.
+		for ceiling in [500_000, 4_000_000, 20_000_000, 40_000_000, 100_000_000] {
+			let rates = Rates::new(ceiling.min(20_000_000) * 4 / 5, ceiling);
+			let mut current = rates.made_with();
+			for (n, wanted) in asked
+				.iter()
+				.flat_map(|a| asked.iter().map(move |b| [*a, *b]))
+				.flatten()
+				.enumerate()
+			{
+				current = rates.next(current, wanted, n % 3 == 0).unwrap_or(current);
+				assert!(current <= rates.made_with(), "{ceiling}: {wanted}");
+			}
+			// A fast link's pictures really get their rate: four fifths of the link, less a fifth for headers.
+			let most = (ceiling * 4 / 5) as u32;
+			assert_eq!(rates.next(1, most, false), Some(most), "{ceiling}");
+		}
+	}
+
+	#[test]
+	fn without_a_fast_link_the_rates_stay_as_they_were() {
+		let (then, now) = (Rates::new(16_000_000, 0), Rates::new(16_000_000, 100_000_000));
+		// Whatever the usual rate control asks for.
+		let asked = [
+			352_000, 2_200_000, 4_300_000, 4_400_000, 10_560_000, 15_900_000, 16_000_000,
+		];
+		for refine in [false, true] {
+			for current in asked.into_iter().chain([32_000_000]) {
+				for wanted in asked.into_iter().chain(refine.then_some(32_000_000)) {
+					assert_eq!(then.next(current, wanted, refine), now.next(current, wanted, refine));
+				}
+			}
+		}
+	}
 }

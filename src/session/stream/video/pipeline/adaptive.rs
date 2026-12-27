@@ -2,7 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use super::fec::{AdaptiveFec, FecTelemetry};
+use super::{
+	fast::Fast,
+	fec::{AdaptiveFec, FecTelemetry},
+};
 
 const MEASURE_WINDOW: Duration = Duration::from_millis(250);
 /// Forward queue in ms that shows a full link. Ordinary delay noise stays below it.
@@ -75,6 +78,9 @@ pub(super) struct AdaptiveRate {
 	pub link_seen: (u64, u64),
 	/// Also for the log: the pictures of short movements that got more, and all that asked for it.
 	pub movements: (u32, u32),
+	pub fast: Fast,
+	/// The next picture gets more than the usual rate, so it says nothing about what the usual one needs.
+	apart: bool,
 }
 
 impl AdaptiveRate {
@@ -120,7 +126,27 @@ impl AdaptiveRate {
 			sent: 0,
 			link_seen: (0, 0),
 			movements: (0, 0),
+			fast: Fast::new(0, now),
+			apart: false,
 		}
+	}
+
+	/// A fast link got a queue or lost a picture. Go on like a new session does.
+	fn slow_down(&mut self, now: Instant) {
+		self.target_wire_bps = self.initial_wire_bps;
+		(self.last_cut, self.high_delay, self.ceiling, self.clean_probes) = (None, None, None, 0);
+		self.carried = None;
+		self.sharpening.clear();
+		(self.pace_until, self.wire_at) = (now, now);
+		self.drain_until = now + Duration::from_millis(u64::from(self.queue_delay_ms.saturating_mul(3) / 4).min(80));
+		(self.active_wire_bps, self.delivery_wire_bps, self.filling_target) = (0, 0, false);
+		self.start_window(now);
+	}
+
+	fn start_window(&mut self, now: Instant) {
+		(self.window_start, self.window_active, self.window_wire_bytes) = (now, (0, 0, 0), 0);
+		self.window_refined = false;
+		self.window_qdelay = (self.queue_delay_ms, self.queue_delay_ms);
 	}
 
 	fn min_wire(&self) -> u64 {
@@ -128,7 +154,16 @@ impl AdaptiveRate {
 	}
 
 	pub fn snapshot(&self) -> (u64, u64, u32) {
-		(self.target_wire_bps, self.delivery_wire_bps, self.queue_delay_ms)
+		(
+			self.target(self.last_path_at),
+			self.delivery_wire_bps,
+			self.queue_delay_ms,
+		)
+	}
+
+	/// Never less on a fast link than without it, as `encoder_bps`.
+	fn target(&self, now: Instant) -> u64 {
+		self.fast.rate(now).unwrap_or(0).max(self.target_wire_bps)
 	}
 
 	fn known(&self, now: Instant) -> Option<Carried> {
@@ -151,6 +186,28 @@ impl AdaptiveRate {
 			end: now,
 			ahead: self.sent,
 		});
+	}
+
+	/// The round trip now, and how the last long row of packets passed the link.
+	pub fn passed(&mut self, rtt: Duration, row: Option<lumen_protocol::Carried>, now: Instant) {
+		if self.fast.moves(rtt, now) {
+			self.slow_down(now);
+		}
+		if let Some(row) = row
+			&& self.known(now).is_none_or(|c| c.full.is_none())
+			&& self.fast.learn(row, now)
+		{
+			self.slow_down(now);
+		}
+	}
+
+	/// The bytes a picture may still have that got `budget` at `submitted`. Less if the link has been too slow since.
+	pub fn budget_left(&self, budget: usize, submitted: Instant, now: Instant) -> usize {
+		if self.fast.over_since(submitted) {
+			budget.min((f64::from(self.encoder_bps(now)) * self.frame_interval.as_secs_f64() / 8.0) as usize)
+		} else {
+			budget
+		}
 	}
 
 	/// The first packet of picture `id` waited `queue` ms. It can't arrive before everything sent
@@ -177,6 +234,9 @@ impl AdaptiveRate {
 			return;
 		};
 		if filled || before.is_none_or(|c| bps >= c.bps * 9 / 10) {
+			if filled {
+				self.fast.full(bps, now);
+			}
 			let last = before.and_then(|c| c.full).filter(|full| bps < full * 11 / 10);
 			let full = if filled { Some(bps) } else { last };
 			// A little less confirms the number.
@@ -191,6 +251,9 @@ impl AdaptiveRate {
 	/// link found full only what it carried, and else at most half as much again. None if that is hardly more than the usual
 	/// rate of a healthy link, while 20 ms of queue wait, or without any sharpening lately.
 	pub fn motion_bps(&mut self, now: Instant) -> Option<(u64, u32)> {
+		if self.fast.rate(now).is_some() {
+			return None; // Every picture gets more.
+		}
 		self.movements.1 += 1;
 		let known = self.known(now)?;
 		let most = if known.full.is_some() {
@@ -198,7 +261,7 @@ impl AdaptiveRate {
 		} else {
 			known.bps * 3 / 2
 		};
-		let wire = self.refine_wire_bps(now, 20)?.min(most);
+		let wire = self.refine_wire_bps(now, 20, false)?.min(most);
 		let more = wire >= self.target_wire_bps.max(self.initial_wire_bps) / 4 * 5;
 		self.movements.0 += u32::from(more);
 		more.then(|| (wire, self.clamp_video((wire as f64 / self.native_wire_floor()) as u64)))
@@ -208,7 +271,28 @@ impl AdaptiveRate {
 		((self.max_wire_bps as f64 / f64::from(self.max_video_bps)).clamp(1.18, 1.28) * self.fec_ratio).min(2.2)
 	}
 
-	pub fn encoder_bps(&self) -> u32 {
+	/// Never less on a fast link than without it.
+	pub fn encoder_bps(&self, now: Instant) -> u32 {
+		let fast = self
+			.fast
+			.rate(now)
+			.map_or(0, |bps| (bps as f64 / self.native_wire_floor()) as u32);
+		fast.max(self.usual_encoder_bps())
+	}
+
+	/// The next picture has `budget`.
+	pub fn expect(&mut self, budget: usize, now: Instant) {
+		let usual = f64::from(self.usual_encoder_bps()) * self.frame_interval.as_secs_f64() / 8.0;
+		self.apart = self.fast.rate(now).is_some() && budget as f64 > usual * 1.25;
+	}
+
+	/// The most the usual rate control ever gives a picture.
+	pub fn most_encoder_bps(&self) -> u32 {
+		self.max_video_bps
+	}
+
+	/// What the usual rate control gives a picture.
+	pub fn usual_encoder_bps(&self) -> u32 {
 		if self.target_wire_bps >= self.max_wire_bps && self.fec_ratio <= 1.01 {
 			return self.max_video_bps;
 		}
@@ -218,7 +302,7 @@ impl AdaptiveRate {
 	}
 
 	/// Spare-capacity wire rate for static refinement/burst, decaying stale queue once quiet.
-	fn refine_wire_bps(&self, now: Instant, max_q: u32) -> Option<u64> {
+	fn refine_wire_bps(&self, now: Instant, max_q: u32, optional: bool) -> Option<u64> {
 		let last = self.last_path_at.max(self.pace_until);
 		let mut q = self
 			.fresh_qdelay(now)
@@ -232,6 +316,14 @@ impl AdaptiveRate {
 		if now < self.drain_until || q >= max_q {
 			return None;
 		}
+		// Not on a link that loses a hundredth of its packets: it isn't calm enough for a question.
+		let ask = self
+			.fast
+			.ask(now)
+			.filter(|_| optional && q < 12 && self.fec.estimate().0 < 0.01);
+		if let Some(bps) = ask.or_else(|| self.fast.rate(now)) {
+			return Some(bps);
+		}
 		let mult = match (q, self.fec_ratio <= 1.01, self.min_rtt_ms <= 8) {
 			(0..=6, true, true) => 350,
 			(0..=6, true, false) => 240,
@@ -241,31 +333,42 @@ impl AdaptiveRate {
 		Some((self.target_wire_bps.saturating_mul(mult) / 100).min(self.max_wire_bps))
 	}
 
-	pub fn refine_encoder_bps(&self, now: Instant) -> Option<u32> {
-		let enc = (self.refine_wire_bps(now, 28)? as f64 * 3.0 / self.native_wire_floor()) as u64;
+	pub fn refine_encoder_bps(&self, now: Instant, optional: bool) -> Option<u32> {
+		let wire = self.refine_wire_bps(now, 28, optional)? as f64;
 		let max_v = u64::from(self.max_video_bps);
-		Some(enc.clamp(u64::from(self.encoder_bps()), max_v.max(32_000_000.min(max_v * 2))) as u32)
+		// On a fast link, no more than leaves within a picture's time.
+		let one = (wire / self.native_wire_floor()) as u64;
+		let enc = (wire * 3.0 / self.native_wire_floor()) as u64;
+		let enc = enc.clamp(
+			u64::from(self.encoder_bps(now)),
+			max_v.max(32_000_000.min(max_v * 2)).max(one),
+		);
+		let room = self.fast.room(wire as u64, now) as f64 * 8.0;
+		let room = room / self.frame_interval.as_secs_f64() / self.native_wire_floor();
+		Some(if optional { enc.min(room as u64) } else { enc } as u32)
 	}
 
 	pub fn pace_wait(&self, now: Instant) -> Duration {
 		self.pace_until.saturating_duration_since(now)
 	}
 
-	/// Bounded first-frame idle-resume burst (<=4x normal frame and <=18 ms extra pacing).
-	pub fn idle_burst_bps(&self, now: Instant) -> Option<u32> {
-		if now < self.burst_cooldown {
+	/// Bounded first-frame idle-resume burst (<=4x normal frame and <=18 ms extra pacing). On a fast link only a `small`
+	/// change needs it, the others get more anyway.
+	pub fn idle_burst_bps(&self, small: bool, now: Instant) -> Option<u32> {
+		if now < self.burst_cooldown || self.fast.rate(now).is_some() && !small {
 			return None;
 		}
-		let data = (8_400.0 + self.refine_wire_bps(now, 18)? as f64 * 0.018 / 8.0) / self.native_wire_floor();
+		let data = (8_400.0 + self.refine_wire_bps(now, 18, false)? as f64 * 0.018 / 8.0) / self.native_wire_floor();
 		let bps = (data * 8.0 / self.frame_interval.as_secs_f64()) as u64;
-		let (normal, max_v) = (u64::from(self.encoder_bps()), u64::from(self.max_video_bps));
+		let (normal, max_v) = (u64::from(self.usual_encoder_bps()), u64::from(self.max_video_bps));
 		let cap = (normal * 4).min(max_v.max(32_000_000.min(max_v * 2)));
 		(bps > normal * 5 / 4).then_some(bps.min(cap) as u32)
 	}
 
 	/// Consume cooldown only when the frame actually needed the burst (skip small edits).
 	pub fn consume_idle_burst(&mut self, bytes: usize, now: Instant) -> bool {
-		let used = bytes * 2 > (f64::from(self.encoder_bps()) * self.frame_interval.as_secs_f64() / 8.0) as usize * 3;
+		let used =
+			bytes * 2 > (f64::from(self.usual_encoder_bps()) * self.frame_interval.as_secs_f64() / 8.0) as usize * 3;
 		if used {
 			self.burst_cooldown = now + Duration::from_millis(400);
 		}
@@ -293,9 +396,9 @@ impl AdaptiveRate {
 		let cap_bps = if let Some(bps) = motion {
 			bps
 		} else if refine {
-			self.refine_wire_bps(now, 28).unwrap_or(self.target_wire_bps)
+			self.refine_wire_bps(now, 28, optional).unwrap_or(self.target(now))
 		} else {
-			self.target_wire_bps
+			self.target(now)
 		};
 		let cost = |b: usize| Duration::from_secs_f64((b as f64 * 8.0) / cap_bps as f64);
 		let (debt, limit) = (self.wire_at.saturating_duration_since(now), self.frame_interval * 2);
@@ -309,24 +412,35 @@ impl AdaptiveRate {
 				.unwrap_or((0, data_wire))
 		};
 		if optional {
+			if bytes >= lumen_protocol::ROW && self.fast.ask(now) == Some(cap_bps) {
+				self.fast.asked(now);
+			}
 			return (parity, bytes, (cap_bps, self.drain_until.max(now)));
 		}
 		self.wire_at = (self.wire_at.max(now) + cost(bytes)).min(now + limit);
 		self.fec_ratio = self.fec.record_frame(data_wire, bytes, data_shards, parity);
-		let extra = motion.or_else(|| refine.then(|| self.refine_wire_bps(now, 28).unwrap_or(self.target_wire_bps)));
+		let extra =
+			motion.or_else(|| refine.then(|| self.refine_wire_bps(now, 28, optional).unwrap_or(self.target(now))));
 		let plan = self.on_frame_packetized_fec(bytes, data_wire, (recovery, extra), now);
 		(parity, bytes, plan)
 	}
 
 	// Optional pictures can be interrupted. Only charge shards actually handed to QUIC.
-	pub fn charge_optional(&mut self, (bytes, count): (usize, usize), (data, shards): (usize, usize), now: Instant) {
+	pub fn charge_optional(
+		&mut self,
+		(bytes, count): (usize, usize),
+		(data, shards): (usize, usize),
+		(bps, now): (u64, Instant),
+	) {
 		if count == 0 {
 			return;
 		}
 		let data = data.min(bytes);
 		let parity = count.saturating_sub(shards);
 		self.fec_ratio = self.fec.record_frame(data, bytes, count - parity, parity);
-		let extra = self.refine_wire_bps(now, 28).unwrap_or(self.target_wire_bps);
+		// A question left at its own pace, and the next one may already have another.
+		let usual = || self.refine_wire_bps(now, 28, false).unwrap_or(self.target_wire_bps);
+		let extra = if bps > self.max_wire_bps { bps } else { usual() };
 		let (bps, _) = self.on_frame_packetized_fec(bytes, data, (false, Some(extra)), now);
 		if let Some(p) = self.sharpening.last_mut() {
 			p.end = self.pace_until;
@@ -362,7 +476,7 @@ impl AdaptiveRate {
 	}
 
 	fn clamp_video(&self, bps: u64) -> u32 {
-		let cap = u64::from(self.max_video_bps);
+		let cap = u64::from(self.max_video_bps).max(self.fast.rate(self.last_path_at).unwrap_or(0));
 		bps.clamp((self.min_wire() * 2 / 3).clamp(250_000.min(cap), cap), cap) as u32
 	}
 
@@ -382,7 +496,7 @@ impl AdaptiveRate {
 		let (goal, elapsed) = (self.initial_wire_bps, now.duration_since(cut_at));
 		if self.target_wire_bps >= goal
 			|| elapsed <= Duration::from_millis(500)
-			|| (self.active(now) && self.active_wire_bps >= u64::from(self.encoder_bps()) / 2)
+			|| (self.active(now) && self.active_wire_bps >= u64::from(self.usual_encoder_bps()) / 2)
 			|| self.fresh_qdelay(now) >= 25
 		{
 			return;
@@ -400,7 +514,7 @@ impl AdaptiveRate {
 
 	/// Per-frame encoder target; lowers quality transiently under pressure instead of coalescing.
 	pub fn frame_encoder_bps(&self, in_flight: usize, now: Instant) -> u32 {
-		let base = u64::from(self.encoder_bps());
+		let base = u64::from(self.encoder_bps(now));
 		let debt = self.pace_until.saturating_duration_since(now);
 		let pct = if now < self.drain_until {
 			60
@@ -443,7 +557,14 @@ impl AdaptiveRate {
 		let prev = self.queue_delay_ms;
 		let q = forward_queue;
 		self.queue_delay_ms = q;
+		let fast = self.fast.rate(now).is_some();
 		self.window_qdelay.1 = self.window_qdelay.1.min(q);
+		if self.fast.waits(q, now) {
+			self.slow_down(now);
+		} else if fast {
+			self.high_delay = None;
+			return;
+		}
 		let (floor, hold_ms, grow_q, grow_ms) = if self.filling_target {
 			(25, 200, 30, 15)
 		} else {
@@ -470,6 +591,16 @@ impl AdaptiveRate {
 	}
 
 	pub fn report_frame_loss(&mut self, now: Instant) {
+		let fast = self.fast.rate(now).is_some();
+		if self.fast.loses(self.fresh_qdelay(now), now) {
+			// Not a sign of a slower link: a small film keeps what the usual control has reached for it.
+			let reached = self.target_wire_bps.max(self.initial_wire_bps);
+			self.slow_down(now);
+			self.target_wire_bps = reached;
+			return;
+		} else if fast {
+			return;
+		}
 		if !self.active(now) {
 			return;
 		}
@@ -498,7 +629,7 @@ impl AdaptiveRate {
 			(true, 0) => measured,
 			(true, prev) => (prev + measured) / 2,
 		};
-		let encoder = u64::from(self.encoder_bps());
+		let encoder = u64::from(self.usual_encoder_bps());
 		let since_cut = self.last_cut.map(|(t, _)| now.duration_since(t));
 		if measured > encoder / 3
 			&& !self.window_refined
@@ -597,11 +728,16 @@ impl AdaptiveRate {
 		(recovery, extra): (bool, Option<u64>),
 		now: Instant,
 	) -> (u64, Instant) {
-		self.window_wire_bytes += wire_bytes as u64;
 		self.sent += wire_bytes as u64;
+		self.fast.sent(wire_bytes, now);
+		// On a fast link the usual control goes on for the pictures that get its rate, as if there were no others.
+		let apart = std::mem::take(&mut self.apart) && extra.is_none();
+		if !apart {
+			self.window_wire_bytes += wire_bytes as u64;
+		}
 		self.window_refined |= extra.is_some();
-		if !recovery && extra.is_none() {
-			let budget = (f64::from(self.encoder_bps()) * self.frame_interval.as_secs_f64() / 8.0) as u64;
+		if !recovery && extra.is_none() && !apart {
+			let budget = (f64::from(self.usual_encoder_bps()) * self.frame_interval.as_secs_f64() / 8.0) as u64;
 			let (bytes, frames, clipped) = &mut self.window_active;
 			*bytes += data_wire_bytes as u64;
 			*frames += 1;
@@ -610,9 +746,7 @@ impl AdaptiveRate {
 		let elapsed = now.duration_since(self.window_start);
 		if elapsed >= MEASURE_WINDOW {
 			self.measure(elapsed, now);
-			(self.window_start, self.window_active, self.window_wire_bytes) = (now, (0, 0, 0), 0);
-			self.window_refined = false;
-			self.window_qdelay = (self.queue_delay_ms, self.queue_delay_ms);
+			self.start_window(now);
 		}
 		let draining = self
 			.last_cut
@@ -626,7 +760,10 @@ impl AdaptiveRate {
 			115
 		};
 		let bps = extra
-			.unwrap_or_else(|| (self.target_wire_bps.saturating_mul(pct) / 100).min(self.max_wire_bps))
+			.unwrap_or_else(|| {
+				let usual = (self.target_wire_bps.saturating_mul(pct) / 100).min(self.max_wire_bps);
+				self.fast.rate(now).unwrap_or(0).max(usual)
+			})
 			.max(self.min_wire());
 		let earliest = self.drain_until.max(now);
 		let send_time = Duration::from_secs_f64((wire_bytes as f64 * 8.0) / bps as f64);
@@ -662,7 +799,7 @@ impl AdaptiveRate {
 		if q >= 25 {
 			self.drain_until = self.drain_until.max(now + Duration::from_millis(u64::from(drain_ms)));
 		}
-		let (w, e) = (self.target_wire_bps / 1000, self.encoder_bps() / 1000);
+		let (w, e) = (self.target_wire_bps / 1000, self.encoder_bps(now) / 1000);
 		tracing::debug!(target: "lumen::native", "Adaptive cut ({reason}): {w} kbps (enc {e}, qdelay {q} ms, anchor {}, fill={})", anchor / 1000, self.filling_target);
 	}
 }
@@ -670,6 +807,21 @@ impl AdaptiveRate {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_link_that_loses_a_hundredth_gets_no_question() {
+		let t = Instant::now();
+		for (lost, asks) in [(0, true), (5, true), (10, false), (30, false)] {
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			let usual = r.refine_wire_bps(t, 28, true);
+			r.fast = Fast::new(100_000_000, t);
+			r.fast.carried = 11_000_000;
+			r.fec.observe_path([0; 3], t);
+			r.fec.observe_path([1000, lost, lost], t);
+			assert_eq!(r.refine_wire_bps(t, 28, true) != usual, asks, "{lost}");
+			assert_eq!(r.refine_wire_bps(t, 28, false), usual);
+		}
+	}
 
 	#[test]
 	fn early_cut_requires_a_rising_queue() {
@@ -681,7 +833,7 @@ mod tests {
 		}
 		for (ms, dt) in [(160, 400), (130, 460), (105, 520), (36, 560), (80, 600), (92, 660)] {
 			s.report_path(36, ms - 36, t0 + Duration::from_millis(dt));
-			assert_eq!(s.encoder_bps() < 4_000_000, dt == 660);
+			assert_eq!(s.encoder_bps(Instant::now()) < 4_000_000, dt == 660);
 		}
 	}
 
@@ -701,7 +853,7 @@ mod tests {
 			t += Duration::from_millis(16);
 			s.on_frame_packetized(7_000, false, t);
 		}
-		assert_eq!((s.snapshot().0, s.encoder_bps()), (5_500_000, 4_400_000));
+		assert_eq!((s.snapshot().0, s.encoder_bps(Instant::now())), (5_500_000, 4_400_000));
 		// Isolated losses + ~15-24 ms jitter + app-limited delivery never anchor or collapse target.
 		for _ in 0..3 {
 			for _ in 0..20 {
@@ -727,7 +879,11 @@ mod tests {
 			t += Duration::from_millis(350);
 			for _ in 0..18 {
 				t += Duration::from_millis(16);
-				s.on_frame_packetized((s.encoder_bps() as usize / 8 / 60 * 115 / 100).max(11_000), false, t);
+				s.on_frame_packetized(
+					(s.encoder_bps(Instant::now()) as usize / 8 / 60 * 115 / 100).max(11_000),
+					false,
+					t,
+				);
 			}
 		}
 		assert!(s.snapshot().0 > 14_000_000, "target={}", s.snapshot().0);
@@ -737,7 +893,7 @@ mod tests {
 		for _ in 0..60 {
 			t += s.frame_interval;
 			s.report_path(38, 0, t);
-			assert_eq!(s.frame_encoder_bps(0, t), s.encoder_bps());
+			assert_eq!(s.frame_encoder_bps(0, t), s.encoder_bps(Instant::now()));
 			s.on_frame_packetized(s.snapshot().0 as usize / 8 / 60, false, t);
 		}
 		// Persistent standing queue trims gently while filling and keeps probing cautious near the ceiling.
@@ -750,7 +906,7 @@ mod tests {
 		assert!(s.snapshot().0 < before_trim && s.snapshot().0 > before_trim / 2);
 		// Oversized burst lowers per-frame quality instead of coalescing at in_flight=1.
 		s.on_frame_packetized(80_000, false, t + Duration::from_millis(1));
-		assert!(s.frame_encoder_bps(1, t + Duration::from_millis(2)) < s.encoder_bps());
+		assert!(s.frame_encoder_bps(1, t + Duration::from_millis(2)) < s.encoder_bps(Instant::now()));
 		assert!(!s.paced_backlog(1, t + Duration::from_millis(2)));
 		// Sustained congestion cuts and enables backlog gating down to the 500 kbps floor.
 		s.report_path(38, 45, t + Duration::from_millis(300));
@@ -783,7 +939,7 @@ mod tests {
 	fn fec_overhead_is_budgeted_in_encoder_and_pacing_without_spoofing_demand() {
 		let t = Instant::now();
 		let mut rate = AdaptiveRate::new(5_500_000, 4_400_000, 60, t);
-		let clean = rate.encoder_bps();
+		let clean = rate.encoder_bps(Instant::now());
 		for r in [&mut rate, &mut AdaptiveRate::new(20_000_000, 16_000_000, 60, t)] {
 			for i in 0..=90u64 {
 				r.peer_fec = i >= 45;
@@ -796,7 +952,7 @@ mod tests {
 			}
 			assert_eq!(r.snapshot().0, 5_500_000);
 		}
-		let enc = rate.encoder_bps();
+		let enc = rate.encoder_bps(Instant::now());
 		assert!(clean == 4_400_000 && enc < clean && f64::from(enc) * 1.25 <= 5_600_000.0);
 	}
 
@@ -804,38 +960,41 @@ mod tests {
 	fn static_refine_and_idle_burst_stay_bounded_and_recover_from_stale_queue() {
 		let mut t = Instant::now();
 		let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
-		let base_enc = r.encoder_bps();
+		let base_enc = r.encoder_bps(Instant::now());
 		r.report_path(2, 0, t);
-		assert!(r.refine_wire_bps(t, 28).unwrap() >= 15_000_000 && r.refine_encoder_bps(t).unwrap() >= 24_000_000);
-		assert!(r.idle_burst_bps(t).unwrap() >= base_enc * 3);
-		assert!(!r.consume_idle_burst(3_000, t) && r.idle_burst_bps(t).is_some());
-		assert!(r.consume_idle_burst(32_000, t) && r.idle_burst_bps(t + Duration::from_millis(100)).is_none());
-		assert!(r.idle_burst_bps(t + Duration::from_millis(450)).is_some());
+		assert!(
+			r.refine_wire_bps(t, 28, true).unwrap() >= 15_000_000
+				&& r.refine_encoder_bps(t, true).unwrap() >= 24_000_000
+		);
+		assert!(r.idle_burst_bps(false, t).unwrap() >= base_enc * 3);
+		assert!(!r.consume_idle_burst(3_000, t) && r.idle_burst_bps(false, t).is_some());
+		assert!(r.consume_idle_burst(32_000, t) && r.idle_burst_bps(false, t + Duration::from_millis(100)).is_none());
+		assert!(r.idle_burst_bps(false, t + Duration::from_millis(450)).is_some());
 		for _ in 0..8 {
 			t += Duration::from_millis(40);
 			r.plan_native_frame((40, 48_000), |_| 48_000, (false, true, false), None, [0, 0, 0], t);
 		}
-		assert_eq!((r.encoder_bps(), r.snapshot().0), (base_enc, 5_500_000));
+		assert_eq!((r.encoder_bps(Instant::now()), r.snapshot().0), (base_enc, 5_500_000));
 		// Transient slot jitter after a refine burst must not falsely cut target, and decays once quiet.
 		r.report_path(40, 32, t);
 		r.report_path(40, 42, t + Duration::from_millis(20));
 		assert_eq!(r.snapshot().0, 5_500_000);
-		assert!(r.refine_encoder_bps(t + Duration::from_millis(20)).is_none());
-		assert!(r.refine_encoder_bps(t + Duration::from_millis(40)).is_some());
+		assert!(r.refine_encoder_bps(t + Duration::from_millis(20), true).is_none());
+		assert!(r.refine_encoder_bps(t + Duration::from_millis(40), true).is_some());
 		// Single post-loss spike (and covered repeat) uses 125% tier until clean path; sustained queue is not masked.
 		let (ms, t2) = (Duration::from_millis, t + Duration::from_millis(100));
 		r.report_path(40, 5, t + ms(60));
 		r.report_path(40, 38, t2);
 		r.note_invalidation(t2, false);
-		assert_eq!(r.refine_wire_bps(t2, 28), Some(5_500_000 * 125 / 100));
+		assert_eq!(r.refine_wire_bps(t2, 28, true), Some(5_500_000 * 125 / 100));
 		r.report_path(40, 36, t2 + ms(20));
 		r.note_invalidation(t2 + ms(20), true);
-		assert!(r.refine_encoder_bps(t2 + ms(20)).is_some());
+		assert!(r.refine_encoder_bps(t2 + ms(20), true).is_some());
 		r.report_path(40, 36, t2 + ms(40));
-		assert!(r.refine_encoder_bps(t2 + ms(40)).is_none());
+		assert!(r.refine_encoder_bps(t2 + ms(40), true).is_none());
 		r.report_path(40, 42, t2 + ms(80));
 		r.note_invalidation(t2 + ms(80), false);
-		assert!(r.refine_encoder_bps(t2 + ms(80)).is_none());
+		assert!(r.refine_encoder_bps(t2 + ms(80), true).is_none());
 	}
 
 	#[test]
@@ -872,12 +1031,12 @@ mod tests {
 						}
 						at > now
 					});
-					if r.refine_wire_bps(t + ms(now), FULL + 1).is_some() {
+					if r.refine_wire_bps(t + ms(now), FULL + 1, true).is_some() {
 						break t + ms(now);
 					}
 				};
 				r.begin_optional(id, start);
-				r.charge_optional((25_000, 21), (25_000, 21), start);
+				r.charge_optional((25_000, 21), (25_000, 21), (0, start));
 				// The noise of the live link, up to 20 ms.
 				let queue = (link_free - now).max(0.0) + f64::from(id * 7 % 20);
 				reports.push((now + queue + 45.0, id, queue as u32));
@@ -905,7 +1064,7 @@ mod tests {
 			for (id, lost, held) in [(101, true, 0), (111, false, 112)] {
 				for id in [id, id + 1] {
 					r.begin_optional(id, end);
-					r.charge_optional((100_000, 84), (100_000, 84), end);
+					r.charge_optional((100_000, 84), (100_000, 84), (0, end));
 				}
 				if lost {
 					r.note_invalidation(end, false);
@@ -938,7 +1097,7 @@ mod tests {
 		] {
 			let at = t + ms(500 * u64::from(id));
 			r.begin_optional(id, at);
-			r.charge_optional((kb * 1000, kb), (kb * 1000, kb), at);
+			r.charge_optional((kb * 1000, kb), (kb * 1000, kb), (0, at));
 			r.begin_optional(id + 1, at + ms(took - u64::from(queue)));
 			let then = at + ms(took + 45);
 			r.learn(id + 1, queue, 0, then);
@@ -990,10 +1149,10 @@ mod tests {
 		let t = Instant::now();
 		let mut r = AdaptiveRate::new(10_000_000, 5_500_000, 60, t);
 		r.plan_native_frame((6, 6000), |_| 6000, (false, true, true), None, [0; 3], t);
-		r.charge_optional((0, 0), (6000, 6), t);
+		r.charge_optional((0, 0), (6000, 6), (0, t));
 		assert_eq!(r.pace_wait(t), Duration::ZERO);
-		r.charge_optional((1000, 1), (6000, 6), t);
-		r.charge_optional((7000, 7), (6000, 6), t);
+		r.charge_optional((1000, 1), (6000, 6), (0, t));
+		r.charge_optional((7000, 7), (6000, 6), (0, t));
 		let (stats, _) = r.fec_telemetry();
 		assert_eq!(
 			(stats.data_wire, stats.parity_wire, r.window_wire_bytes),
@@ -1011,7 +1170,7 @@ mod tests {
 			let now = t + ms(dt);
 			r.report_path(40, 32, now);
 			r.note_invalidation(now, dt != 0);
-			assert_eq!(r.refine_encoder_bps(now).is_some(), dt < 120, "elapsed {dt} ms");
+			assert_eq!(r.refine_encoder_bps(now, true).is_some(), dt < 120, "elapsed {dt} ms");
 		}
 	}
 
@@ -1045,6 +1204,28 @@ mod tests {
 			}
 			assert!(total > bytes * (2 * hz) as usize && total * 4 <= 515_000);
 			assert!(send(&mut r, 3 * hz, true).0 >= 2);
+		}
+	}
+
+	#[test]
+	fn a_fast_link_never_gets_less_than_a_slow_one() {
+		let start = Instant::now();
+		for (carried, later) in [20, 24, 40, 100].into_iter().flat_map(|c| [(c, 0), (c, 61)]) {
+			let now = start + Duration::from_secs(later);
+			// A long movement has raised the usual target to its most.
+			let [usual, fast] = [0, carried].map(|carried| {
+				let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, start);
+				(r.target_wire_bps, r.fast) = (20_000_000, Fast::new(100_000_000, start));
+				r.fast.carried = carried * 1_000_000;
+				assert_eq!(r.fast.rate(now).is_some_and(|bps| bps >= 8_000_000), carried > 0);
+				let (.., (pace, _)) =
+					r.plan_native_frame((28, 33_000), |_| 35_000, (false, false, false), None, [0; 3], now);
+				(r.encoder_bps(now), pace, r.target(now))
+			});
+			assert!(
+				fast.0 >= usual.0 && fast.1 >= usual.1 && fast.2 >= usual.2,
+				"{carried} {later}: {fast:?} {usual:?}"
+			);
 		}
 	}
 }

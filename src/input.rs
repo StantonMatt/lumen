@@ -101,6 +101,14 @@ fn shortcut(held: &[u32], code: u16, shifted: u16, terminal: impl FnOnce() -> bo
 	chord
 }
 
+/// Escape, Ctrl, Alt, Meta, the lock and F keys, and those between the letters and the keypad write nothing. The right Alt
+/// (100) is no shortcut: many layouts have it as AltGr.
+fn types(held: &[u32], code: u16) -> bool {
+	let shortcut = held.iter().any(|k| matches!(k, 29 | 56 | 97 | 125 | 126));
+	!shortcut
+		&& matches!(code, 2..=28 | 30..=41 | 43..=53 | 55 | 57 | 71..=83 | 86 | 89 | 96 | 98 | 110 | 111 | 117 | 121 | 124)
+}
+
 /// Whether an input record pastes.
 fn pastes(held: &[u32], kind: u8, a: u16, b: u16, c: u16) -> bool {
 	let held = |keys: [u32; 2]| keys.iter().any(|key| held.contains(key));
@@ -312,6 +320,11 @@ impl Injector {
 			.axis(horizontal.into(), if horizontal { value } else { -value });
 	}
 
+	/// Whether this key would write something now: no shortcut, and none that only moves the page or the cursor.
+	pub fn types(&self, code: u16) -> bool {
+		types(&self.keys, code)
+	}
+
 	/// Press or release a key once: repeated presses are dropped.
 	fn key(&mut self, code: u32, pressed: bool) {
 		if pressed == self.keys.contains(&code) {
@@ -408,6 +421,24 @@ mod tests {
 		}
 		for code in [0, 84, 99, 112, 113, 116, 142, 0x110, 0x130, u16::MAX] {
 			assert!(!native_key(code));
+		}
+	}
+
+	#[test]
+	fn a_letter_types_and_a_shortcut_or_an_arrow_doesnt() {
+		// A letter, Enter, Space, Backspace and a keypad digit, also with Shift or AltGr.
+		for code in [30, 28, 57, 14, 79] {
+			assert!(
+				[None, Some(KEY_LEFTSHIFT), Some(100)]
+					.iter()
+					.all(|held| types(held.as_slice(), code)),
+				"{code}"
+			);
+			assert!(![29, 56, 125].iter().any(|&held| types(&[held], code)), "{code}");
+		}
+		// Escape, Ctrl, Alt, Caps Lock, F5, an arrow, Page Down and Meta.
+		for code in [1, 29, 56, 58, 63, 103, 109, 125] {
+			assert!(!types(&[], code), "{code}");
 		}
 	}
 
