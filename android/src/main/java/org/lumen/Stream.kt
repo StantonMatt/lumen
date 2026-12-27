@@ -597,6 +597,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     }
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
         if (focused && !insets.isVisible(ime)) own = true
+        if ((insets.isVisible(ime) && typing) != keys) requestLayout() // In the upper half of a split screen the keyboard changes no size.
         return super.onApplyWindowInsets(insets)
     }
     override fun onWindowVisibilityChanged(visibility: Int) {
