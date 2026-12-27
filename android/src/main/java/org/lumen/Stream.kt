@@ -74,7 +74,9 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val ny get() = (65535f * (ry - covered.top) / (covered.height() - 1)).roundToInt()
     private val frame = Rect()
     val signY get() = (frame.top+dp(12)).toFloat()
-    val noticeY get() = if (land) 0f else if (part) (pad.bottom-dp(60)).toFloat() else (frame.bottom+dp(if (keys) 3 else 12)).toFloat()
+    /** Little picture is left above the keys. */
+    val tight get() = keys && pad.height() < dp(72)
+    val noticeY get() = if (land || low) frame.top.toFloat() else if (part) (pad.bottom-dp(60)).toFloat() else (frame.bottom+dp(if (keys) 3 else 12)).toFloat()
     private var scale = 1f
     private var zoom = 1f
     private var savedZoom = 1f
@@ -109,7 +111,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         quality.text = milliseconds?.let { " $it ms" } ?: ""
     }
     val tools = LinearLayout(context).apply { setBackgroundColor(0) } // A first background later on would ask for another layout.
-    private val row = LinearLayout(context).apply { setBackgroundColor(0xff161e28.toInt()) }
+    val row = LinearLayout(context).apply { setBackgroundColor(0xff161e28.toInt()) }
     private val mods = mutableSetOf<Int>()
     private val ime = WindowInsets.Type.ime()
     private val hide = Runnable {
@@ -258,6 +260,9 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         movie.holder.setFixedSize(w,h); requestLayout()
     }
     fun live() { if (!closed) { active = true; shown = true; connected(); keepScreenOn = true; idle(); teach(); invalidate(); point() } }
+    private var dimmed = false
+    /** Whether the picture is old, because nothing arrives. */
+    fun dim(on: Boolean) { if (dimmed != on) { dimmed = on; invalidate() } }
     fun connected() { state.visibility = if (active) VISIBLE else INVISIBLE }
     /** Keep the last picture without control while the connection comes back. */
     fun hold() { release(); active = false; settled = true; state.visibility = INVISIBLE; teach(); point() }
@@ -295,14 +300,16 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             }
             tools.visibility = VISIBLE; idle()
         }
-        side = if (!land || tools.visibility == GONE) 0 else if (keys) dp(64)
-            else ((width - height * w / h) / 2).coerceIn(dp(74),dp(97))
-        val bar = if (land) 0 else dp(if (keys) 68 else BAR)
-        val head = if (land) 0 else dp(HEAD)
-        val extra = if (keys) dp(48) else 0
+        rail = if (!land) 0 else if (keys) dp(64) else ((width - height * w / h) / 2).coerceIn(dp(74),dp(97))
+        val side = if (tools.visibility == GONE) 0 else rail
+        // Half a screen with a keyboard: the tools go, so that some of the picture stays.
+        low = keys && !land && height < dp(HEAD+68+48+96)
+        val bar = if (land || low) 0 else dp(if (keys) 68 else BAR)
+        val head = if (land) 0 else dp(if (low) 24 else HEAD)
+        val extra = if (!keys) 0 else dp(if (low) 36 else 48)
         val area = max(1,height - extra - bar - head)
         row.place(0,height-extra,width,extra)
-        mark.place(dp(18),dp(17),dp(40),if (land) 0 else dp(30)); state.place(dp(69),dp(37),dp(120),if (land) 0 else dp(19))
+        mark.place(dp(18),dp(17),dp(40),if (land || low) 0 else dp(30)); state.place(dp(69),dp(37),dp(120),if (land || low) 0 else dp(19))
         quality.place(width-dp(90),0,dp(74),head)
         tools.orientation = if (land) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         val count = if (land && keys) 4 else tools.childCount
@@ -323,25 +330,29 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         viewport(center && !restoring)
         teach()
     }
-    private var side = 0
+    private var rail = 0 // The width of the tools on the right, also while they are away. The picture would change its size otherwise.
+    private var low = false
     private fun viewport(center: Boolean = false) {
-        val wide = pad.width() + if (part) side else 0 // The tools lie over a picked window. It would jump when they go.
+        val wide = max(1,width - if (part) 0 else rail) // The tools lie over a picked window.
         val fits = wide/view.width()
-        scale = (if (part && keys) fits else min(fits,pad.height()/view.height())) * zoom
+        scale = (if (part && keys || low) fits else min(fits,pad.height()/view.height())) * zoom
         // Never empty, whatever part a desktop sends. The next zoom starts from here and divides by it.
         val fw = min(wide,max(1,(view.width()*scale).roundToInt()))
-        val fh = max(1,min((view.height()*scale).roundToInt(),if (land || part || zoom == 1f) pad.height() else (pad.height() * .84f).toInt()))
+        val fh = max(1,min((view.height()*scale).roundToInt(),if (land || part || low || zoom == 1f) pad.height() else (pad.height() * .84f).toInt()))
         val top = if (land) pad.centerY()-fh/2 else pad.top
         val cutout = rootWindowInsets?.getInsets(WindowInsets.Type.displayCutout()) ?: Insets.NONE
         val left = ((width-fw+cutout.right-cutout.left)/2).coerceIn(0,wide-fw)
         frame.set(left,top,left+fw,top+fh)
         // On its side the name runs up the free margin, and stays on the edge of a zoomed picture.
-        host.rotation = if (land) -90f else 0f
+        val above = land && top >= dp(28) // On a tablet there is room for it over the picture.
+        host.rotation = if (land && !above) -90f else 0f
         host.gravity = if (land) Gravity.CENTER else Gravity.CENTER_VERTICAL
-        host.fixed(if (land) 12f else 20f)
+        host.fixed(if (above) 16f else if (land) 12f else if (low) 14f else 20f)
         host.visibility = if (land && part) INVISIBLE else VISIBLE // It would lie over the window's text.
         tools.setBackgroundColor(if (part) 0xe60a0f15.toInt() else 0)
-        if (land) host.place(max(left/2,dp(10))-pad.height()/2,pad.centerY()-dp(9),pad.height(),dp(18))
+        if (above) host.place(left,(top-dp(24))/2,fw,dp(24))
+        else if (land) host.place(max(left/2,dp(10))-pad.height()/2,pad.centerY()-dp(9),pad.height(),dp(18))
+        else if (low) host.place(dp(18),0,max(0,width-dp(120)),dp(24))
         else host.place(dp(69),dp(10),max(0,width-dp(165)),dp(28))
         if (center) { ox = frame.centerX()-rx*scale; oy = frame.centerY()-ry*scale }
         inside()
@@ -453,6 +464,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             dots(width,pad.bottom-frame.bottom,unitPx) { x, y -> canvas.drawCircle(x,frame.bottom+y,unitPx,paint) }
         }
         super.dispatchDraw(canvas)
+        if (dimmed) { paint.color = 0x910c1014.toInt(); paint.style = Paint.Style.FILL; canvas.drawRect(frame,paint) }
         if (!active) return
         val drag = stroke == Stroke.DRAG
         if (drag && !land && !part) {
@@ -591,7 +603,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         super.onWindowVisibilityChanged(visibility)
         if (visibility != VISIBLE) own = true // The other window closes with the app.
     }
-    private val pointerVisible get() = zoom == 1f && !(part && keys) ||
+    private val pointerVisible get() = zoom == 1f && !(part && keys || low) ||
         frame.contains(floor(ox+rx*scale).toInt(),floor(oy+ry*scale).toInt())
     private fun bringPointer(): Boolean {
         if (pointerVisible) return false
@@ -635,7 +647,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             }
             px = a; py = b; time = e.eventTime
             pulseAt = null
-            pan = zoom > 1 && frame.contains(a.toInt(),b.toInt())
+            pan = zoom > 1 && !low && frame.contains(a.toInt(),b.toInt()) // The low picture has no strip beside it, so two fingers scroll there.
             if (stroke == Stroke.TAP && !nearby) postDelayed(buzz,400)
         }
         if (action == ACTION_UP || action == ACTION_CANCEL) {

@@ -417,9 +417,16 @@ void Stream::quality(uint32_t value)
 // In the room that the other parts of the bar leave.
 void Stream::showName()
 {
-    int room = width() - 50; // Margins, the button's own and the space between.
-    for (auto w : {watching, status}) if (!w->isHidden()) room -= w->sizeHint().width() + 8;
-    launcher->setText(launcher->fontMetrics().elidedText(windowTitle(), Qt::ElideMiddle, room));
+    const auto room = [this] {
+        int left = width() - 50; // Margins, the button's own and the space between.
+        for (auto w : {watching, status}) if (!w->isHidden()) left -= w->sizeHint().width() + 8;
+        return left;
+    };
+    // The menu hangs on the name, so something of it always stays. The latency goes first, until the next one comes.
+    const auto metrics = launcher->fontMetrics();
+    const int least = metrics.averageCharWidth() * 7;
+    if (room() < least) status->setText(status->text().section(QChar::Nbsp, 0, 0));
+    launcher->setText(metrics.elidedText(windowTitle(), Qt::ElideMiddle, qMax(least, room())));
 }
 
 void Stream::toggle()

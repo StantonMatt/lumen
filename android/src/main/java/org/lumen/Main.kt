@@ -103,14 +103,16 @@ class Main : Activity() {
     private val leaveFor = Runnable { clear() }
     // The page over the picture until there is one. "Connecting…" only if that takes a while.
     private var cover: View? = null
+    private lateinit var notes: LinearLayout // At the bottom of the page.
     private val connecting = Runnable { call?.run { progress(op, host) } }
     private val show = Runnable {
+        stream?.dim(true)
         if (sign != null) return@Runnable
         signAt = SystemClock.elapsedRealtime()
         sign = pill("Reconnecting to ${call?.host}…") { signY }
         stream?.state?.visibility = View.INVISIBLE
     }
-    private val hide = Runnable { root.removeView(sign); sign = null; stream?.connected() }
+    private val hide = Runnable { root.removeView(sign); sign = null; stream?.dim(false); stream?.connected() }
     private val expire = Runnable { call?.failed(cause) }
 
     override fun onCreate(state: Bundle?) {
@@ -240,7 +242,7 @@ class Main : Activity() {
         if (states.put(d.id, result) == result || !listed || dialog != null) return
         // A check clears the reasons a check can give. Other problems stay until the user acts.
         val (about, reason, taken) = banner
-        if (about == d && reason in listOf(1, 2, 3, 11, 12)) list() else list(about, reason, taken = taken)
+        if (about == d && (result == 4 || reason in listOf(1, 2, 3, 11, 12))) list() else list(about, reason, taken = taken)
     }
 
     private fun start(op: Int, host: String, d: Device? = null, checking: Boolean = false) {
@@ -451,6 +453,7 @@ class Main : Activity() {
                 main.postDelayed(show, 300)
                 main.postDelayed(expire, 10_000)
             }
+            reserve(stream!!)
             val next = Call(3, host, device, silent = false, checking = false)
             call = next
             close(keep = first)
@@ -533,12 +536,15 @@ class Main : Activity() {
         private fun silent(on: Boolean) {
             if (lostAt != 0L || stream?.shown != true) return
             main.removeCallbacks(hide)
-            if (on) show.run() else main.postDelayed(hide, 600)
+            if (on) show.run() else { stream?.dim(false); main.postDelayed(hide, 600) } // The picture is back. Only the sign stays a little.
         }
 
         fun send(kind: Int, a: Int, b: Int, c: Int) {
             if (handle != 0L) Native.send(handle, kind, a, b, c)
         }
+
+        /** "Open apps" has its place, but works only once this connection offers it. Without the place the other tools would move. */
+        private fun reserve(screen: Stream) { if (laptops.getBoolean("${device?.id} apps", false)) screen.offer(null) }
 
         private fun admitted(size: Int) {
             this.size = size
@@ -549,8 +555,7 @@ class Main : Activity() {
                 stream = it
                 root.addView(it, 0)
             }
-            // Its place is there from the start if this computer had it last time. Otherwise the other tools would move.
-            if (laptops.getBoolean("${device?.id} apps", false)) screen.offer(null)
+            reserve(screen)
             screen.header(host, null)
             screen.mark.setImageResource(icon(device))
             screen.size(w, h)
@@ -585,7 +590,7 @@ class Main : Activity() {
     private fun pill(message: CharSequence, y: Stream.() -> Float) = text(message, 14, Color.WHITE).apply {
         background = shape(0xe6202b3a.toInt())
         pad(14, 10)
-        addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> translationY = stream?.y() ?: 0f }
+        addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> translationY = stream?.run { minOf(y(), (row.top - this@apply.height).toFloat()).coerceAtLeast(0f) } ?: 0f } // Never over the keys.
         root.addView(this, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, TOP or CENTER_HORIZONTAL))
     }
 
@@ -599,8 +604,9 @@ class Main : Activity() {
 
     /** Only a tap puts the text on the phone, and the notice shows none of it. */
     private fun copied(clips: Clips, text: String) {
-        say(buildSpannedString { append("Copied on the desktop    "); color(blue) { append("Copy to phone") } }, 6000) { clips.take(text) }
-        notice!!.pad(16, 14)
+        val tight = stream!!.tight // One short line then.
+        say(buildSpannedString { append(if (tight) "Copied    " else "Copied on the desktop    "); color(blue) { append("Copy to phone") } }, 6000) { clips.take(text) }
+        notice!!.pad(16, if (tight) 8 else 14)
     }
 
     private val landscape get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -665,9 +671,28 @@ class Main : Activity() {
     override fun onConfigurationChanged(config: Configuration) {
         super.onConfigurationChanged(config)
         bars()
+        for (sheet in listOfNotNull(dialog, question?.second)) sheet.fit()
         if (guide?.isShowing == true && question == null) gestures()
         if (call != null || dialog != null) return
         if (editing) entry() else if (listed) banner.let { (d, reason, taken) -> list(d, reason, taken = taken) }
+    }
+
+    /** The [content] scrolls, and the [foot] stays in sight below it. Where less than [least] would be left of the content, the foot scrolls along. */
+    private inner class Column(private val content: LinearLayout, val foot: LinearLayout?, private val least: () -> Int) : LinearLayout(this@Main) {
+        val scroll = ScrollView(context).apply { addView(content) }
+        init {
+            orientation = VERTICAL
+            addView(scroll, LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
+            foot?.let(::addView)
+        }
+        override fun onMeasure(w: Int, h: Int) {
+            super.onMeasure(w, h)
+            if (foot?.parent !== this || scroll.measuredHeight >= least()) return
+            removeView(foot)
+            foot.setPadding(0, 0, 0, 0)
+            content.addView(foot)
+            super.onMeasure(w, h)
+        }
     }
 
     private fun page(): LinearLayout {
@@ -686,7 +711,15 @@ class Main : Activity() {
             put(text("Lumen", 33, fg, true).apply { letterSpacing = -.04f; pad(13, 0) })
         }
         content.put(brand)
-        cover = ScrollView(this).apply { setBackgroundColor(color); addView(content) }
+        notes = box()
+        cover = object : FrameLayout(this) {
+            // In the middle of a tablet. A button across the whole width looks lost there.
+            override fun onMeasure(w: Int, h: Int) {
+                val side = maxOf(0, (MeasureSpec.getSize(w) - 640.dp) / 2)
+                setPadding(side, 0, side, 0)
+                super.onMeasure(w, h)
+            }
+        }.apply { setBackgroundColor(color); addView(Column(content, notes) { 160.dp }) }
         root.addView(cover)
         return content
     }
@@ -752,6 +785,7 @@ class Main : Activity() {
             put(text(title, 17, fg, true).apply { if (!whole) { isSingleLine = true; ellipsize = TextUtils.TruncateAt.MIDDLE } })
             put(text(status, 14, sub).apply {
                 tag = "status"
+                if (!whole) { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END } // Every row has the same height.
                 if (color != null) {
                     setCompoundDrawablesWithIntrinsicBounds(shape(color,4).apply { setSize(8.dp,8.dp) },null,null,null)
                     compoundDrawablePadding = 7.dp
@@ -765,29 +799,28 @@ class Main : Activity() {
         val content = page()
         listed = takeover == null
         banner = Triple(device, reason, taken)
-        if (device != null && reason != 0) {
-            val busy = reason == 3
+        // Below the list, so that nothing in it moves. The computer's row says what it is, this only what to do.
+        fun note(color: Int, build: LinearLayout.() -> Unit) {
+            notes.setPadding(16.dp, 0, 16.dp, 16.dp)
+            notes.put(box().apply { background = shape(color, 18); pad(16, 14); build() }, 8)
+        }
+        val alarm = tone(0xffebeb, 0x412325)
+        // Also if only a check has found it. It can mean that somebody else answers in this computer's name.
+        val blocked = devices.filter { !it.pending && (if (it == device) reason else states[it.id]) == 4 }
+        if (blocked.isNotEmpty()) note(alarm) { put(text(blocked.joinToString { it.name } + ": " + issue(4).second, 15)) }
+        if (device != null && reason != 0 && reason != 4) {
             val ended = reason == 17 // Somebody ended it there. Nothing went wrong.
             val (title, message) = issue(reason)
-            content.put(box().apply {
-                background = shape(if (ended) neutral else if (busy) warning else tone(0xffebeb, 0x412325), 18)
-                pad(16, 14)
-                val tint = if (ended) fg else if (busy) amber else red
-                val heading = if (taken) "Taken over by another device" else if (busy) "${device.name} is in use" else title
-                put(text(heading, 17, tint, true).apply {
-                    if (!ended) setCompoundDrawablesWithIntrinsicBounds(icon(this@Main,triangle,tint,22),null,null,null)
-                    compoundDrawablePadding = 9.dp
-                })
-                if (!taken) put(text(if (takeover != null) "Wait for the other stream to end, or disconnect it to use this phone." else message, 15), 6)
-                val actions = box(true).apply { gravity = END }
-                if (takeover != null) {
-                    actions.put(button("Wait", neutral) { home() }, width = WRAP_CONTENT)
-                    actions.put(button("Take over…", 0) { confirm(takeover) }.apply { setTextColor(amber) }, width = WRAP_CONTENT)
-                } else if (reason != 4) {
-                    actions.put(button("Check again", 0) { home() }, width = WRAP_CONTENT)
-                }
-                put(actions, 6)
-            }, 16)
+            note(if (ended) neutral else if (reason == 3) warning else alarm) {
+                if (reason == 1) put(text(title, 17, red, true))
+                put(text(if (takeover != null) "Wait for the other stream to end, or disconnect it to use this phone."
+                    else if (taken) "Taken over by another device." else if (ended) "$title. $message" else message, 15))
+                if (takeover != null) put(box(true).apply {
+                    gravity = END
+                    put(button("Wait", neutral) { home() }, width = WRAP_CONTENT)
+                    put(button("Take over…", 0) { confirm(takeover) }.apply { setTextColor(amber) }, width = WRAP_CONTENT)
+                }, 6)
+            }
         }
         content.put(text("Paired", 14, sub, true).apply { pad(6, 0) }, 20)
         val rows = box().apply { background = shape(panel, 19).apply { setStroke(1.dp,border) } }
@@ -796,9 +829,12 @@ class Main : Activity() {
             val status = when (state) {
                 null -> if (device == null) "Checking…" else "Status unknown"
                 0 -> "Ready"
-                2 -> "Not responding"
+                1 -> "Status unknown"
+                2 -> "No answer"
                 3 -> "In use"
-                4 -> "Blocked · identity changed or access revoked"
+                4 -> "Blocked"
+                12 -> "Offline"
+                17 -> "Ended"
                 13 -> "Pairing unconfirmed"
                 else -> issue(state).first
             }
@@ -806,12 +842,12 @@ class Main : Activity() {
                 0 -> tone(0x078559, 0x56dbac)
                 3 -> amber
                 4, 13 -> red
-                else -> sub
+                else -> if (d == device && state !in listOf(1, 17)) red else sub
             }
             if (d != devices.first()) rows.addView(View(this).apply { setBackgroundColor(border) },
                 LinearLayout.LayoutParams(MATCH_PARENT, 1.dp).apply { leftMargin = 66.dp })
             rows.put(identity(d.name, status, color, d).apply row@{
-                if ((state != null || device != null) && !d.pending && state != 4 && d != device) {
+                if ((state != null || device != null) && !d.pending && state != 4 && (d != device || takeover == null)) {
                     val check = state == null || state in listOf(1, 3, 11, 12)
                     put(button(if (check) "Check" else "Connect") {}.apply { setOnClickListener {
                         // The row answers at once. The page for it comes only if this takes a while.
@@ -855,10 +891,10 @@ class Main : Activity() {
         put(text("This phone", 14, sub, true).apply { pad(6, 0) }, 20)
         put(box().apply {
             background = shape(panel, 19).apply { setStroke(1.dp, border) }
-            val title = share?.viewer ?: "Share this phone"
-            val status = if (share?.viewer != null) "Connected now" else if (share != null) "Sharing your screen" else Share.trouble ?: "Off"
+            val title = share?.viewer ?: "Sharing" // One line in every state, so that the card keeps its height.
+            val status = if (share?.viewer != null) "Connected" else if (share != null) "On" else Share.trouble ?: "Off"
             val color = if (share != null) tone(0x078559, 0x56dbac) else if (Share.trouble != null) red else sub
-            put(identity(title, status, color, image = R.drawable.phone, whole = share?.viewer == null).apply {
+            put(identity(title, status, color, image = R.drawable.phone, whole = share == null && Share.trouble != null).apply {
                 put(when {
                     share != null -> button("Stop", danger) { share.end() }
                     Share.trouble == Share.UNREADABLE -> button("Reset…", neutral) { reset() }
@@ -947,7 +983,26 @@ class Main : Activity() {
                       build: LinearLayout.() -> Unit) {
         dialog?.dismiss()
         val wide = tips && landscape
-        val body = box().apply {
+        val content = box()
+        if (warningIcon) content.put(ImageView(this).apply {
+            setImageDrawable(icon(this@Main,triangle,amber,30))
+            background = shape(warning,18); pad(12,12)
+        }, width = WRAP_CONTENT)
+        content.put(if (tips) text(title,22,0xfff3f6fc.toInt(),true).apply {
+            typeface = Typeface.DEFAULT_BOLD; includeFontPadding = false; minHeight = 28.dp; gravity = CENTER_VERTICAL
+        } else text(title, 23, fg, true), if (warningIcon) 14 else 0)
+        content.build()
+        // Two buttons side by side stay in sight when the rest has to scroll, as in half a screen. But never without the title
+        // and what follows it: nobody may answer before they could see the digits.
+        val answers = (content.getChildAt(content.childCount - 1) as? LinearLayout)?.takeIf { it.orientation == LinearLayout.HORIZONTAL }
+        content.removeView(answers)
+        val body = Column(content, answers) {
+            List(2, content::getChildAt).sumOf { it.measuredHeight + (it.layoutParams as LinearLayout.LayoutParams).topMargin }
+        }.apply {
+            scroll.apply { // Its bar stands in the margin.
+                setPadding(0, 0, 14.dp, 0); scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
+                (layoutParams as LinearLayout.LayoutParams).rightMargin = -14.dp
+            }
             background = shape(if (tips) 0xff1a212d.toInt() else panel).apply { cornerRadii = FloatArray(8) { if (it < 4) 28.dp.toFloat() else 0f } }
             setOnApplyWindowInsetsListener { view, insets ->
                 val nav = insets.getInsets(WindowInsets.Type.navigationBars())
@@ -957,18 +1012,10 @@ class Main : Activity() {
                 else view.setPadding(23.dp + nav.left,24.dp,23.dp + nav.right,20.dp + nav.bottom)
                 insets
             }
-            if (warningIcon) put(ImageView(this@Main).apply {
-                setImageDrawable(icon(this@Main,triangle,amber,30))
-                background = shape(warning,18); pad(12,12)
-            }, width = WRAP_CONTENT)
-            put(if (tips) text(title,22,0xfff3f6fc.toInt(),true).apply {
-                typeface = Typeface.DEFAULT_BOLD; includeFontPadding = false; minHeight = 28.dp; gravity = CENTER_VERTICAL
-            } else text(title, 23, fg, true), if (warningIcon) 14 else 0)
-            build()
         }
         dialog = Dialog(this).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
-            setContentView(ScrollView(this@Main).apply { addView(body); local() })
+            setContentView(body.apply { local() })
             setOnCancelListener { cancel() }
             window!!.apply {
                 setBackgroundDrawableResource(android.R.color.transparent)
@@ -978,9 +1025,10 @@ class Main : Activity() {
                 setDimAmount(.46f)
             }
             show()
-            window!!.setLayout(if (wide) minOf(689.dp,resources.displayMetrics.widthPixels) else MATCH_PARENT, WRAP_CONTENT)
+            fit()
         }
     }
+    private fun Dialog.fit() = window!!.setLayout(minOf(689.dp, resources.displayMetrics.widthPixels), WRAP_CONTENT)
 
     private fun menu(device: Device) {
         clear()
