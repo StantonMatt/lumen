@@ -89,8 +89,9 @@ fn covered_by(answered: Option<(u64, u64)>, first: u64, last: u64) -> bool {
 
 /// NVIDIA's CBR sometimes starts a sudden change at its finest quantizer and spends 20 times the
 /// budget. In the lab those frames took 82 KB or more, normal switches at 5.5 Mbps at most 52 KB.
-fn oversized(bytes: usize, budget: usize) -> bool {
-	bytes > 60_000.max(3 * budget)
+/// One made for a fast link that has just become slow (`late`) is too large sooner.
+fn oversized(bytes: usize, budget: usize, late: bool) -> bool {
+	bytes > (3 * budget).max(if late { 0 } else { 60_000 })
 }
 
 /// The first display order to drop when the frame `thrown` isn't sent: an older loss it answered
@@ -991,6 +992,17 @@ fn run_sender(
 				Ok(frame) => frame,
 				Err(mpsc::RecvTimeoutError::Timeout) => {
 					let now = Instant::now();
+					if now >= static_refine.due {
+						let mut rate = lock_rate(&adaptive);
+						rate.passed(
+							native.connection.rtt(),
+							lumen_protocol::carried(&native.connection),
+							now,
+						);
+						if rate.fast.unsure(now) {
+							static_refine.due = now + Duration::from_millis(4);
+						}
+					}
 					static_refine.pause(native.telemetry.priority.borrow().pause(now));
 					if let Some(command) = static_refine.on_timeout(native.ack(), last_sent, now) {
 						let _ = commands.send(command);
@@ -1050,10 +1062,11 @@ fn run_sender(
 			rate.expect(frame.budget, encoded_at);
 			rate.budget_left(frame.budget, frame.submitted_at, encoded_at)
 		};
-		if !frame.arm_refresh && budget < frame.budget {
+		let late = budget < frame.budget;
+		if !frame.arm_refresh && late {
 			t.priority.send_modify(Priority::retire);
 		}
-		let retry = again.is_none() && !packet.key_frame && !frame.refine && oversized(packet.data.len(), budget);
+		let retry = again.is_none() && !packet.key_frame && !frame.refine && oversized(packet.data.len(), budget, late);
 		if retry {
 			tracing::debug!(target: "lumen::native", "Oversized frame: {} bytes, budget {}", packet.data.len(), budget);
 			again = Some(frame_number);
@@ -1994,14 +2007,17 @@ mod tests {
 	#[test]
 	fn oversized_separates_the_fault_from_hard_pages_and_high_budgets() {
 		// Faults at 3 and 5.5 Mbps, a new page at 3 Mbps, an idle bonus, motion at 20 Mbps.
-		for (bytes, budget, bad) in [
-			(162_000, 5_000, true),
-			(82_000, 9_167, true),
-			(31_000, 5_000, false),
-			(39_000, 30_480, false),
-			(90_000, 33_333, false),
+		for (bytes, budget, late, bad) in [
+			(162_000, 5_000, false, true),
+			(82_000, 9_167, false, true),
+			(31_000, 5_000, false, false),
+			(39_000, 30_480, false, false),
+			(90_000, 33_333, false, false),
+			// One made for a fast link that isn't any more, and a small one.
+			(31_000, 4_583, true, true),
+			(12_000, 4_583, true, false),
 		] {
-			assert_eq!(super::oversized(bytes, budget), bad, "{bytes} of {budget}");
+			assert_eq!(super::oversized(bytes, budget, late), bad, "{bytes} of {budget}");
 		}
 	}
 
