@@ -4,7 +4,10 @@
 //! The viewer keeps BBR for input and clipboard traffic.
 use std::{
 	any::Any,
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
 	time::{Duration, Instant},
 };
 
@@ -25,10 +28,9 @@ const CLOSE: Duration = Duration::from_millis(4);
 /// This many bytes in a row show what the link carries.
 pub const ROW: usize = 25_000;
 /// So much of a sharpening picture leaves at once, before it keeps to its pace. Of others and with short pauses it can be
-/// 8 kB more, so what a row shows is a little high, by about a tenth at 100 kB.
+/// 8 kB more, so what a row shows is a little high, by about a tenth at 100 kB. If the link lets packets and ACKs go in
+/// bundles, a short row shows only how fast it left. That can be twice what the link carries, so one alone proves nothing.
 const HEAD: u64 = 4_800;
-/// Up to here, the window follows only what whole intervals show.
-const FAST: u64 = 20_000_000;
 
 pub(super) struct Media;
 
@@ -51,24 +53,26 @@ impl Carried {
 	}
 }
 
+fn window(connection: &Connection) -> Option<Box<Window>> {
+	connection.congestion_state().into_any().downcast().ok()
+}
+
 /// The last long row, unless a standstill held back its ACKs.
 pub fn carried(connection: &Connection) -> Option<Carried> {
-	connection
-		.congestion_state()
-		.into_any()
-		.downcast::<Window>()
-		.ok()?
-		.long_row()
+	window(connection)?.long_row()
+}
+
+/// The link has proven that it carries `bps`, or nothing any more with 0. The window makes room for that. Large pictures are
+/// too rare to show it in a whole interval.
+pub fn proven(connection: &Connection, bps: u64) {
+	if let Some(w) = window(connection) {
+		w.proven.store(bps / 8, Ordering::Relaxed);
+	}
 }
 
 /// When the path last moved again after a standstill. Everything sent before that arrived at once.
 pub fn resumed(connection: &Connection) -> Option<Instant> {
-	connection
-		.congestion_state()
-		.into_any()
-		.downcast::<Window>()
-		.ok()?
-		.resumed
+	window(connection)?.resumed
 }
 
 impl ControllerFactory for Media {
@@ -103,6 +107,8 @@ struct Window {
 	next_rtt: Duration,
 	peak: u64,
 	next_peak: u64,
+	/// In bytes per second, as the peaks. Shared with the copies that Quinn hands out.
+	proven: Arc<AtomicU64>,
 	rotate: Instant,
 	backoff: Option<Instant>,
 	row: Option<Row>,
@@ -125,6 +131,7 @@ impl Window {
 			next_rtt: Duration::MAX,
 			peak: 0,
 			next_peak: 0,
+			proven: Arc::default(),
 			rotate: now,
 			backoff: None,
 			row: None,
@@ -167,16 +174,10 @@ impl Window {
 		row.seen.left = row.last;
 		row.seen.came = now.saturating_duration_since(row.first);
 		if row.seen.bytes >= ROW as u64 {
-			let seen = Carried {
+			self.carried = Some(Carried {
 				bytes: row.seen.bytes - HEAD,
 				..row.seen
-			};
-			let bps = seen.bps(seen.left.max(seen.came));
-			if bps >= FAST && self.resumed.is_none_or(|at| seen.start > at) {
-				// Large pictures are too rare to show in a whole interval.
-				(self.peak, self.next_peak) = (self.peak.max(bps / 8), self.next_peak.max(bps / 8));
-			}
-			self.carried = Some(seen);
+			});
 		}
 	}
 
@@ -208,7 +209,8 @@ impl Window {
 		let rate = (self.acked as f64 / elapsed.as_secs_f64()) as u64;
 		self.peak = self.peak.max(rate);
 		self.next_peak = self.next_peak.max(rate);
-		let goal = (BURST + (1.5 * self.peak as f64 * self.min_rtt.as_secs_f64()) as u64).max(INITIAL);
+		let peak = self.peak.max(self.proven.load(Ordering::Relaxed));
+		let goal = (BURST + (1.5 * peak as f64 * self.min_rtt.as_secs_f64()) as u64).max(INITIAL);
 		// A single burst can be a handover. Two intervals above 10% suggest sustained overload.
 		let heavy = self.lost > self.acked / 9 && self.lost >= 4 * u64::from(self.mtu);
 		if heavy && self.heavy_loss {
@@ -241,6 +243,7 @@ impl Controller for Window {
 			*self = Self {
 				cwnd: 4 * u64::from(self.mtu),
 				resumed: self.resumed,
+				proven: self.proven.clone(),
 				..Self::new(now, self.mtu)
 			};
 		} else if lost == 0 {
@@ -486,14 +489,19 @@ mod tests {
 			w.in_a_row(free + us(35_000), waits.unwrap(), 1200);
 			let found = w.long_row().map(|c| c.bps(c.left.max(c.came)) / 1_000_000);
 			assert_eq!(found, mbps, "{gap} {each}");
-			// It widens the window only for as long as other peaks do, and says nothing about what a standstill held back.
-			assert_eq!(w.peak > 0, mbps.is_some_and(|m| m > 20));
+			// It says nothing about what a standstill held back, and only a proven rate widens the window, for as long as it lasts.
 			w.resumed = Some(free);
 			assert!(w.long_row().is_none());
-			for n in 0..60 {
-				w.delivered(t + us(250_000 * n), 1200, us(10_000));
+			let shared = w.proven.clone();
+			w.on_congestion_event(t, t, true, 1200);
+			for (n, proven) in [(0, 0), (40, 12_500_000), (80, 0)] {
+				shared.store(proven, Ordering::Relaxed);
+				for n in n..n + 40 {
+					w.delivered(t + us(250_000 * n), 12_000, us(10_000));
+				}
+				let goal = BURST + (1.5 * proven as f64 * 0.01) as u64;
+				assert_eq!(w.window(), goal.max(INITIAL));
 			}
-			assert_eq!(w.window(), INITIAL);
 		}
 	}
 }

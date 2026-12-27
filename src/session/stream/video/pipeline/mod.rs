@@ -1035,6 +1035,9 @@ fn run_sender(
 				lumen_protocol::carried(&native.connection),
 				encoded_at,
 			);
+			// The fast rate is four fifths of what the link has carried.
+			let proven = rate.fast.rate(encoded_at).unwrap_or(0) * 5 / 4;
+			lumen_protocol::proven(&native.connection, proven);
 			rate.expect(frame.budget, encoded_at);
 			rate.budget_left(frame.budget, frame.submitted_at, encoded_at)
 		};

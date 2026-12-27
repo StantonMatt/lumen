@@ -23,7 +23,7 @@ pub mod apps;
 pub mod audio;
 pub mod clipboard;
 mod congestion;
-pub use congestion::{Carried, ROW, carried, resumed};
+pub use congestion::{Carried, ROW, carried, proven, resumed};
 pub mod features;
 pub mod pair;
 pub mod part;
