@@ -39,17 +39,34 @@ private func outline(_ text: String) -> NSBezierPath {
     return path
 }
 
+private func fit(_ face: Int32, in area: NSRect) -> (scale: CGFloat, x: CGFloat, y: CGFloat) {
+    let scale = max(area.width / 320, area.height / 200), half = area.width / scale / 2
+    return (scale, area.midX - min(max(CGFloat(lumen_face_sun(face)), half), 320 - half) * scale, area.midY - max(85, area.height / scale / 2) * scale)
+}
+
+/// Where the sun stands in that area, its colour, and how large one part of the 320 by 200 is.
+func faceSun(_ face: Int32, in area: NSRect) -> (place: NSRect, color: NSColor, scale: CGFloat) {
+    let (scale, x, y) = fit(face, in: area), layer = lumen_face_layer(face, 0), round = outline(String(cString: layer.path)).bounds
+    return (NSRect(x: x + round.minX * scale, y: y + round.minY * scale, width: round.width * scale, height: round.height * scale),
+            .rgb(lumen_face_colour(face, layer.colour)), scale)
+}
+
+/// The sun can move between the sky and the rest.
+enum FacePart { case all, sky, front }
+
 /// Fills the area in a flipped view, cutting off what is too much but not the sun.
-func drawFace(_ face: Int32, in area: NSRect) {
-    let scale = max(area.width / 320, area.height / 200), half = area.width / scale / 2, middle = NSAffineTransform()
-    middle.translateX(by: area.midX - min(max(CGFloat(lumen_face_sun(face)), half), 320 - half) * scale,
-                      yBy: area.midY - max(85, area.height / scale / 2) * scale)
+func drawFace(_ face: Int32, in area: NSRect, _ part: FacePart = .all) {
+    let (scale, x, y) = fit(face, in: area), middle = NSAffineTransform()
+    middle.translateX(by: x, yBy: y)
     middle.scale(by: scale)
     middle.concat()
     let color = { NSColor.rgb(lumen_face_colour(face, $0)) }
-    NSGradient(starting: color(0), ending: color(1))!.draw(from: .zero, to: NSPoint(x: 0, y: 144),
-                                                         options: [.drawsBeforeStartingLocation, .drawsAfterEndingLocation])
-    for i in Int32(0)... {
+    if part != .front {
+        NSGradient(starting: color(0), ending: color(1))!.draw(from: .zero, to: NSPoint(x: 0, y: 144),
+                                                             options: [.drawsBeforeStartingLocation, .drawsAfterEndingLocation])
+    }
+    if part == .sky { return }
+    for i in Int32(part == .front ? 1 : 0)... {
         let layer = lumen_face_layer(face, i)
         guard let path = layer.path else { return }
         color(layer.colour).withAlphaComponent(CGFloat(layer.alpha) / 100).setFill()

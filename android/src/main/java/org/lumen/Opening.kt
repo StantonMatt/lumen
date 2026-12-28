@@ -27,7 +27,7 @@ internal class Opening(context: Context, id: String, private var from: RectF?, p
     private val land = land(id)
     private val unit = resources.displayMetrics.density
     private val front = RenderNode("Front").apply { setUseCompositingLayer(true, null) } // Drawn once. After that it only moves.
-    private val begun = SystemClock.uptimeMillis()
+    private var begun = SystemClock.uptimeMillis()
     private var sharp = 0f
     private var to = RectF()
     private val now = RectF()
@@ -90,7 +90,15 @@ internal class Opening(context: Context, id: String, private var from: RectF?, p
     }
 
     private var drawn = false
-    private fun begin() { if (drawn) run?.run { if (!isStarted) start() } }
+    private fun begin() {
+        val run = run ?: return
+        if (!drawn || run.isStarted) return
+        run.start()
+        begun = SystemClock.uptimeMillis()
+        rise()
+    }
+    /** The sun, once the time for it has come. */
+    private fun rise() = postInvalidateDelayed(601)
 
     private fun step(value: Float) {
         t = value
@@ -134,13 +142,14 @@ internal class Opening(context: Context, id: String, private var from: RectF?, p
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        postInvalidateDelayed(601) // For the sun. Earlier Android would forget it.
+        rise() // Earlier Android would forget it.
         doOnPreDraw { viewTreeObserver.registerFrameCommitCallback { post { drawn = true; begin() } } }
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         run?.cancel()
+        run = null // Nor may it begin now.
         front.discardDisplayList()
     }
 

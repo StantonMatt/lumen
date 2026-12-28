@@ -82,6 +82,19 @@ extension App {
         corner.frame.size = NSSize(width: 120, height: 28)
         accessory.view = corner
         stream.addTitlebarAccessoryViewController(accessory)
+        let left = NSTitlebarAccessoryViewController()
+        left.layoutAttribute = .leading
+        portrait.imageScaling = .scaleProportionallyDown
+        portrait.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        portrait.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        heading.font = .titleBarFont(ofSize: 0)
+        heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let line = NSStackView(views: [portrait, heading])
+        (line.spacing, line.edgeInsets) = (7, NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8))
+        line.frame.size = NSSize(width: 60, height: 28)
+        left.view = line
+        stream.titleVisibility = .hidden // The heading has the picture beside it.
+        stream.addTitlebarAccessoryViewController(left)
         (appsButton.bezelStyle, appsButton.bezelColor, appsButton.tintProminence) = (.accessoryBarAction, .linkColor, .none)
         (appsButton.target, appsItem.target) = (self, self)
         offer(apps: false)
@@ -112,6 +125,18 @@ extension App {
         corner.views.forEach(corner.removeView)
         corner.setViews(apps ? [quality, appsButton] : [quality], in: apps ? .trailing : .leading)
         corner.frame.size.width = apps ? 120 + appsButton.fittingSize.width : 120
+        fitHeading()
+    }
+
+    /// The name gets what the window's buttons and the right side leave, and is shortened. In the narrowest window only the
+    /// picture stays.
+    func fitHeading() {
+        guard let line = heading.superview else { return }
+        let picture: CGFloat = 42, need = min(picture + 7 + heading.intrinsicContentSize.width, 260)
+        let buttons = stream.standardWindowButton(.zoomButton)?.frame.maxX ?? 70
+        let room = stream.frame.width - buttons - (corner.isHidden ? 0 : corner.frame.width) - 12
+        heading.isHidden = room < min(need, picture + 47)
+        line.frame.size.width = max(0, min(heading.isHidden ? picture : need, room))
     }
 
     /// A phone has its own window: its place, its shape and three buttons below the picture. Desktops keep theirs.
@@ -232,7 +257,7 @@ extension App {
     }
 
     /// A dimmed, greyed overlay with Disconnect, or a passing notice at the top of the stream.
-    func banner(_ text: String, detail: NSTextField? = nil, symbol: String? = nil, dim: Bool) -> NSView {
+    func banner(_ text: String, detail: NSTextField? = nil, picture: NSImage? = nil, dim: Bool) -> NSView {
         let backdrop = dim ? NSView(frame: screen.bounds) : Notice(frame: screen.bounds)
         backdrop.autoresizingMask = [.width, .height]
         backdrop.wantsLayer = true
@@ -253,17 +278,7 @@ extension App {
         bar.layer?.cornerRadius = 12
         bar.spacing = 12
         bar.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
-        if dim {
-            let spinner = NSProgressIndicator()
-            spinner.controlSize = .small
-            spinner.style = .spinning
-            spinner.startAnimation(nil)
-            bar.addArrangedSubview(spinner)
-        } else if let symbol {
-            let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)!)
-            icon.contentTintColor = .white
-            bar.addArrangedSubview(icon)
-        }
+        if let picture { bar.addArrangedSubview(NSImageView(image: picture)) }
         let title = NSTextField(labelWithString: text)
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

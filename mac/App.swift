@@ -63,7 +63,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var audio: Audio?, clipboard: Clipboard?
     private var offered: UInt8 = 0
     private var phone = false
-    private var picture = NSSize.zero
+    private var shape = NSSize.zero
+    let portrait = NSImageView(), heading = NSTextField(labelWithString: "") // The computer, in the title bar of its picture.
     var navigation = [NSButton]()
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
@@ -180,7 +181,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if (notification.object as? NSWindow) === small { return render() }
         apps?.close() // The list has lost its place.
         placeBehind()
-        corner.isHidden = stream.frame.width < 340 // The name of the device needs the room.
+        corner.isHidden = stream.frame.width < 380 // The name of the device needs the room.
+        fitHeading()
     }
     func windowWillEnterFullScreen(_ notification: Notification) { placeBehind(entering: true) }
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -271,6 +273,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return status == .busy(pairing: false) && Date().timeIntervalSince(date) <= 15
     }
 
+    private func icon(_ key: String) -> DeviceIcon { infos[key]?.phone == true ? .phone : infos[key]?.laptop == true ? .laptop : .desktop }
+    private func picture(_ key: String, _ look: Look = .lit) -> NSImage { mark(icon(key), look, face: faces[key] ?? -1) }
+
     private func row(_ desktop: Desktop) -> Row {
         let key = desktop.key, info = infos[key] ?? Info()
         var row = Row(id: key, name: desktop.address, look: .unknown, status: "Checking…", tone: .secondaryLabelColor,
@@ -278,7 +283,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let check = statuses[key]
         row.enabled = link == nil && (!tailnetOff || failedForget.contains(key))
         row.face = faces[key] ?? -1
-        row.icon = info.phone == true ? .phone : info.laptop == true ? .laptop : .desktop
+        row.icon = icon(key)
         if target == key, case .pair = link?.request {
             waiting(&row)
         } else if target == key, link != nil {
@@ -658,8 +663,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return
             }
             if screen.input == nil { resume(sender) }
-            if phone, picture != image.size {
-                picture = image.size
+            if phone, shape != image.size {
+                shape = image.size
                 fit()
             }
             sender.send(8, Int32(bitPattern: seq))
@@ -709,10 +714,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             streaming = true
             MainActor.assumeIsolated { hosting.closing(small) }
             small.orderOut(nil)
+            home.list.subviews = [] // With the sun, which would go on moving. The next showing builds it anew.
             stopProbes()
             stream.title = session.desktop.address
+            portrait.image = picture(session.desktop.key)
             phone = infos[session.desktop.key]?.phone == true
-            picture = .zero
+            shape = .zero
             dress(phone: phone)
             closeItem.title = "Disconnect"
             stream.makeKeyAndOrderFront(nil)
@@ -744,6 +751,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let control = !phone || offered & 16 != 0
         stream.subtitle = control ? "" : "View only"
+        heading.stringValue = stream.title + (control ? "" : " · View only")
+        heading.lineBreakMode = control ? .byTruncatingMiddle : .byTruncatingTail // The name stays whole.
+        fitHeading()
         navigation.forEach { $0.isEnabled = control }
         screen.input = Input(suppressing: resuming ? NSEvent.modifierFlags : [], phone: phone) { [weak self, weak sender] kind, a, b, c in
             guard let self, let sender, control else { return }
@@ -780,13 +790,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // The window takes the shape of the phone's picture and turns with it. Its long side stays as it was.
     private func fit() {
-        guard picture.width > 0, let room = stream.screen?.visibleFrame.size, !stream.styleMask.contains(.fullScreen) else { return }
+        guard shape.width > 0, let room = stream.screen?.visibleFrame.size, !stream.styleMask.contains(.fullScreen) else { return }
         stream.layoutIfNeeded()
         let extra = stream.frame.height - screen.frame.height
-        let scale = min(max(screen.frame.width, screen.frame.height) / max(picture.width, picture.height),
-                        room.width / picture.width, (room.height - extra) / picture.height)
+        let scale = min(max(screen.frame.width, screen.frame.height) / max(shape.width, shape.height),
+                        room.width / shape.width, (room.height - extra) / shape.height)
         var frame = stream.frame
-        frame.size = NSSize(width: (picture.width * scale).rounded(), height: (picture.height * scale).rounded() + extra)
+        frame.size = NSSize(width: (shape.width * scale).rounded(), height: (shape.height * scale).rounded() + extra)
         frame.origin.y = stream.frame.maxY - frame.height
         stream.setFrame(stream.constrainFrameRect(frame, to: stream.screen), display: true)
     }
@@ -819,7 +829,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func toast(_ text: String) {
         notice?.removeFromSuperview()
-        let view = banner(text, symbol: text.hasPrefix("Reconnected") ? "arrow.clockwise" : nil, dim: false)
+        let view = banner(text, picture: text.hasPrefix("Reconnected") ? session.map { picture($0.desktop.key) } : nil, dim: false)
         notice = view
         _ = after(3) { view.removeFromSuperview() }
     }
@@ -877,7 +887,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             deadline = after(10) { self.failure(self.interruption) }
             grace = after(0.3) {
                 let detail = NSTextField(labelWithString: "")
-                self.overlay = self.banner("Reconnecting to \(self.session?.desktop.address ?? "")…", detail: detail, dim: true)
+                self.overlay = self.banner("Reconnecting to \(self.session?.desktop.address ?? "")…", detail: detail, picture: self.session.map { self.picture($0.desktop.key, .lost) }, dim: true)
                 self.attempt = detail
                 self.session?.shown = true
                 self.tick()

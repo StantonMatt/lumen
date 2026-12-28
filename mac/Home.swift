@@ -85,7 +85,6 @@ private final class Scene: Flipped {
     init(_ row: Row, _ last: Glow, dark: Bool) {
         (self.row, self.dark) = (row, dark)
         let light: Float = switch row.look {
-        case _ where row.face < 0: 0
         case .off, .lost: 0
         // Until there is an answer it stays as it was.
         case .unknown: row.status == "Checking…" ? max(last.to, 0.4) : 0.4
@@ -98,33 +97,66 @@ private final class Scene: Flipped {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func build() {
+    /// [since]: when the computer began to connect, if it does.
+    func build(since: Double?) {
         effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor }
-        let size = bounds.size, face = row.face, used = row.look == .used, dark = dark, key = "\(face) \(size) \(used) \(dark)"
-        let picture = Self.pictures[key] ?? NSImage(size: size, flipped: true) { area in
-            NSGraphicsContext.saveGraphicsState()
-            drawFace(face, in: area)
-            NSGraphicsContext.restoreGraphicsState()
-            if used { NSColor(srgbRed: 0.043, green: 0.07, blue: 0.133, alpha: 0.62).setFill() } else { NSColor.black.withAlphaComponent(dark ? 0.16 : 0).setFill() }
-            area.fill(using: .sourceOver)
-            return true
-        }
-        Self.pictures[key] = picture
-        let land = NSImageView(image: picture)
-        land.frame = bounds
-        land.wantsLayer = true
-        land.alphaValue = CGFloat(glow.to)
-        addSubview(land)
-        if glow.now != glow.to, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            (fade.fromValue, fade.duration, fade.beginTime) = (glow.from, 0.2, glow.since)
-            land.layer?.add(fade, forKey: nil)
-        }
+        if row.face >= 0 { landscape(since) }
         guard row.face < 0 || [.off, .lost, .used].contains(row.look) else { return }
         let device = NSImageView(image: mark(row.icon, row.look, face: row.face))
         device.imageScaling = .scaleProportionallyUpOrDown
         device.frame = NSRect(x: bounds.midX - 44, y: bounds.midY - 33, width: 88, height: 66)
         addSubview(device)
+    }
+
+    private func landscape(_ since: Double?) {
+        let land = Flipped(frame: bounds), still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        land.wantsLayer = true
+        if let since, !still {
+            land.subviews = [picture(.sky), sun(since + 0.6), picture(.front)]
+        } else { land.addSubview(picture(.all)) }
+        let shade = NSView(frame: bounds)
+        shade.wantsLayer = true
+        shade.layer?.backgroundColor = row.look == .used ? NSColor(srgbRed: 0.043, green: 0.07, blue: 0.133, alpha: 0.62).cgColor
+            : NSColor.black.withAlphaComponent(dark ? 0.16 : 0).cgColor
+        land.addSubview(shade)
+        land.alphaValue = CGFloat(glow.to)
+        addSubview(land)
+        if glow.now != glow.to, !still {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            (fade.fromValue, fade.duration, fade.beginTime) = (glow.from, 0.2, glow.since)
+            land.layer?.add(fade, forKey: nil)
+        }
+    }
+
+    private func picture(_ part: FacePart) -> NSView {
+        let face = row.face, key = "\(face) \(bounds.size) \(part)"
+        let image = Self.pictures[key] ?? NSImage(size: bounds.size, flipped: true) { drawFace(face, in: $0, part); return true }
+        Self.pictures[key] = image
+        let view = NSImageView(image: image)
+        view.frame = bounds
+        return view
+    }
+
+    /// While a computer connects its sun rises a little, glows and sinks again. A quick connection stays still.
+    /// Core Animation moves it without this app.
+    private func sun(_ begin: Double) -> NSView {
+        let view = Flipped(frame: bounds), (place, color, scale) = faceSun(row.face, in: bounds)
+        view.wantsLayer = true
+        let glow = CAGradientLayer(), disc = CALayer()
+        glow.type = .radial
+        glow.colors = [color.withAlphaComponent(0.75).cgColor, color.withAlphaComponent(0).cgColor]
+        (glow.startPoint, glow.endPoint) = (CGPoint(x: 0.5, y: 0.5), CGPoint(x: 1, y: 1))
+        glow.frame = place.insetBy(dx: -0.65 * place.width, dy: -0.65 * place.height)
+        glow.opacity = 0
+        (disc.frame, disc.cornerRadius, disc.backgroundColor) = (place, place.width / 2, color.cgColor)
+        for (layer, key, to) in [(glow, "opacity", 1), (glow, "transform.translation.y", -9 * scale), (disc, "transform.translation.y", -9 * scale)] as [(CALayer, String, CGFloat)] {
+            let up = CABasicAnimation(keyPath: key)
+            (up.fromValue, up.toValue, up.duration, up.autoreverses, up.repeatCount) = (0, to, 1.8, true, .infinity)
+            (up.beginTime, up.timingFunction) = (begin, CAMediaTimingFunction(name: .easeInEaseOut))
+            layer.add(up, forKey: key)
+        }
+        view.layer?.sublayers = [glow, disc]
+        return view
     }
 }
 
@@ -137,6 +169,7 @@ final class Home: Flipped {
     private var names = [String: String]()
     private var typed = ("", Date.distantPast)
     private var glow = [String: Scene.Glow]()
+    private var waiting: (String, Double)? // Which computer connects, and since when.
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -186,6 +219,8 @@ final class Home: Flipped {
     func show(paired: [Row], found: [Row], selected: String?, offline: Bool = false, empty: NSView? = nil) {
         subviews = [scroll]
         list.subviews = []
+        let next = paired.first { $0.look == .waiting }?.id
+        if next != waiting?.0 { waiting = next.map { ($0, CACurrentMediaTime()) } }
         order = (paired + found).map(\.id)
         names = Dictionary((paired + found).map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
         scroll.frame = bounds
@@ -327,7 +362,7 @@ final class Home: Flipped {
         let scene = Scene(row, glow[row.id] ?? .init(), dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
         glow[row.id] = scene.glow
         scene.frame = NSRect(x: 0, y: 0, width: width, height: top)
-        scene.build()
+        scene.build(since: row.look == .waiting ? waiting?.1 : nil)
         view.addSubview(scene)
         let action = action(row, in: view)
         if alone {
