@@ -11,6 +11,7 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -83,6 +84,8 @@ class Main : Activity() {
     }
 
     private val main = Handler(Looper.getMainLooper())
+    // For what a session has to say. Android holds back other messages while a redraw is pending, and during a movement that is always.
+    private val soon = Handler.createAsync(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private val storage = Executors.newSingleThreadExecutor()
     private val vault by lazy { Vault(applicationContext) }
@@ -121,6 +124,7 @@ class Main : Activity() {
     private val leaveFor = Runnable { clear() }
     // The page over the picture until there is one. "Connecting…" only if that takes a while.
     private var cover: View? = null
+    private var opening: Opening? = null // Lies over the session's page as long.
     private val connecting = Runnable { call?.run { progress(op, host) } }
     private val show = Runnable {
         stream?.dim(true)
@@ -209,6 +213,8 @@ class Main : Activity() {
         frozen = null
         stream?.close()
         root.removeView(stream) // Under a list that stays, it would end up above the next one.
+        root.removeView(opening)
+        opening = null
         stream = null
         notice = null
         call = null
@@ -226,7 +232,7 @@ class Main : Activity() {
         page()
         storage.execute {
             val list = runCatching {
-                if (forget != null) { vault.forget(forget); laptops.edit().remove(forget).remove("$forget apps").apply() }
+                if (forget != null) { vault.forget(forget); laptops.edit().remove(forget).remove("$forget apps").remove("$forget size").apply() }
                 vault.all()
             }.getOrNull()
             val allowed = runCatching { Allowed(this).all() }.getOrDefault(emptyMap())
@@ -268,8 +274,9 @@ class Main : Activity() {
         clear()
         val c = Call(op, host, d, silent = false)
         call = c
-        if (op == 3) main.postDelayed(connecting, 500) else progress(op, host)
+        if (op == 2) main.postDelayed(connecting, 500) else if (op != 3) progress(op, host)
         c.begin(before)
+        if (op == 3) c.open()
     }
 
     private inner class Call(var op: Int, val host: String, val device: Device?, val silent: Boolean) : Callbacks {
@@ -299,7 +306,7 @@ class Main : Activity() {
         @Volatile private var finalizing = false
         @Volatile private var closed = false
 
-        fun post(block: () -> Unit) = main.post { if (current) block() }
+        fun post(block: () -> Unit) = soon.post { if (current) block() }
 
         fun begin(before: List<Call> = emptyList()) {
             io.execute {
@@ -309,7 +316,7 @@ class Main : Activity() {
                     val r = route ?: Route(applicationContext, host) { post { if (!finalizing) failed(1) } }.also { route = it }
                     if (closed) return@execute
                     val key = if (op in 2..4) vault.credentials(device!!.id) else byteArrayOf()
-                    main.post {
+                    soon.post {
                         try {
                             if (!current) return@post
                             if (!r.valid()) return@post failed(1)
@@ -433,24 +440,25 @@ class Main : Activity() {
             } else {
                 op = 3
                 begin()
+                open()
             }
         }
 
         fun confirm() {
             if (call !== this || op != 2 || offer.size != 32) return
             op = 4
-            progress(op, host)
             begin()
+            open()
         }
 
         fun failed(reason: Int) {
             if (silent) return checked(this, reason)
             // Someone else is connected. Only now ask whether this phone may take over.
-            if (op == 3 && reason == 3 && stream == null) { retire(); op = 2; return begin() }
+            if (op == 3 && reason == 3 && stream?.shown != true && size == 0) { retire(); op = 2; return begin() }
             if (away) { trouble = reason; Keep.stop(); return }
             if (reason in 1..2 && stream?.shown == true && (lostAt == 0L || SystemClock.elapsedRealtime() - lostAt < 10_000))
                 return recover(reason)
-            val taken = stream?.shown == true && reason == 3
+            val taken = reason == 3 && (stream?.shown == true || size != 0)
             // An older desktop that is in use can't offer a takeover.
             val result = if (staging && reason != 9) 13 else if (op == 2 && reason == 10) 3 else reason
             clear()
@@ -482,12 +490,12 @@ class Main : Activity() {
         private fun live() {
             if (video == null) return
             stream!!.live()
-            if (cover != null) {
-                main.removeCallbacks(connecting)
+            if (opening != null) {
+                root.removeView(opening)
                 root.removeView(cover)
+                opening = null
                 cover = null
-                root.setBackgroundColor(0xff0a0f15.toInt())
-                bars()
+                root.setBackgroundColor(Opening.AROUND)
             }
             val notify = Manifest.permission.POST_NOTIFICATIONS // For the notification while away.
             if (pausable && checkSelfPermission(notify) != PERMISSION_GRANTED && !once.contains(notify)) {
@@ -565,19 +573,40 @@ class Main : Activity() {
         /** "Open apps" has its place, but works only once this connection offers it. Without the place the other tools would move. */
         private fun reserve(screen: Stream) { if (laptops.getBoolean("${device?.id} apps", false)) screen.offer(null) }
 
+        /** The session's page, right after the tap. It is ready before the computer answers, and until then the landscape covers it. */
+        fun open() {
+            if (stream != null) return
+            main.removeCallbacks(connecting)
+            dialog?.dismiss()
+            dialog = null
+            val id = device!!.id
+            val dim = night
+            val color = ground
+            val (from, corners) = picture(id) ?: (null to FloatArray(8))
+            val screen = Stream(this@Main, { k, x, y, z -> call?.send(k, x, y, z) }, { call?.video?.input() }, ::disconnect,
+                { call?.run { post { lostSurface() } } }, ::gestures) { call?.clips?.paste(it) == true }
+            stream = screen
+            reserve(screen)
+            screen.header(host, null)
+            screen.mark.setImageDrawable(face(device, night = true))
+            // As large as last time, so that the landscape goes to the right place.
+            laptops.getInt("$id size", 2560 shl 16 or 1440).let { screen.size(it ushr 16, it and 65535) }
+            root.addView(screen, 0)
+            bars()
+            opening = Opening(this@Main, id, from, corners, cover, dim, color, root::setBackgroundColor, button("Cancel", neutral) { home() }).also {
+                root.addView(it)
+                screen.await(it::place)
+            }
+        }
+
         private fun admitted(size: Int) {
             this.size = size
             val w = size ushr 16; val h = size and 65535
             if (w < 2 || h < 2) return failed(7)
-            val screen = stream ?: Stream(this@Main, { k, x, y, z -> call?.send(k, x, y, z) }, { call?.video?.input() }, ::disconnect,
-                { call?.run { post { lostSurface() } } }, ::gestures) { call?.clips?.paste(it) == true }.also {
-                stream = it
-                root.addView(it, 0)
-            }
-            reserve(screen)
-            screen.header(host, null)
-            screen.mark.setImageDrawable(face(device, night = true))
-            screen.size(w, h)
+            laptops.edit().putInt("${device!!.id} size", size).apply()
+            reserve(stream!!)
+            stream!!.header(host, null)
+            stream!!.size(w, h)
             play()
             if (offered and 1 != 0 && !Native.audio(handle)) warn(1)
         }
@@ -629,8 +658,9 @@ class Main : Activity() {
     }
 
     private val landscape get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    private val night get() = stream?.shown == true || resources.configuration.isNightModeActive
+    private val night get() = stream != null || resources.configuration.isNightModeActive
     private fun tone(light: Int, dark: Int) = (if (night) dark else light) or Color.BLACK
+    private val ground get() = tone(0xf2f5f9, 0x0d121a)
     private val fg get() = tone(0x111c2b, 0xf2f6fc)
     private val sub get() = tone(0x596574, 0xb0bccb)
     private val blue get() = Tone.LINK.of(night)
@@ -679,7 +709,7 @@ class Main : Activity() {
         }
 
     private fun bars() {
-        val video = stream?.shown == true
+        val video = stream != null
         window.insetsController?.apply {
             val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             setSystemBarsAppearance(if (night || video) 0 else mask, mask)
@@ -720,10 +750,13 @@ class Main : Activity() {
         listed = false
         dialog?.dismiss()
         dialog = null
-        bars()
         main.removeCallbacks(connecting)
-        if (stream == null) root.removeAllViews() else root.removeView(cover)
-        val color = tone(0xf2f5f9, 0x0d121a)
+        stream?.close()
+        stream = null
+        opening = null
+        root.removeAllViews()
+        bars()
+        val color = ground
         root.setBackgroundColor(color)
         val content = box().apply { gravity = TOP; pad(if (editing) 24 else 16, 24) }
         val brand = box(true).apply {
@@ -886,6 +919,7 @@ class Main : Activity() {
             }
             item.foreground = RippleDrawable(ColorStateList.valueOf(fg and 0xffffff or 0x24000000), null, Color.WHITE.toDrawable())
             val stuck = d.pending || state == 4 // It can't be opened like this.
+            item.tag = d.id
             item.contentDescription = "${d.name}, $status"
             ViewCompat.replaceAccessibilityAction(item, ACTION_CLICK, if (stuck) "Options" else "Connect", null)
             item.setOnClickListener {
@@ -895,13 +929,28 @@ class Main : Activity() {
                 item.findViewWithTag<TextView>("status").apply { text = "Connecting…"; setTextColor(fg) }
                 item.contentDescription = "${d.name}, Connecting…"
                 item.findViewWithTag<ImageView>("face")?.setImageDrawable(face(d, Look.WAITING))
-                start(3, d.name, d)
+                start(if (state == 3 && d != device) 2 else 3, d.name, d) // In use, says a check: ask first. The page of a session would only come and go.
             }
             rows.put(item, if (height > 0 && d != devices.first()) 12 else 0)
         }
         content.put(rows, 12)
         if (reason == 4) content.put(button("Back to devices", 0) { home() }, 12, WRAP_CONTENT)
         else content.put(button("＋  Pair another", 0) { clear(); name = ""; entry() }, 12, WRAP_CONTENT)
+    }
+
+    /** Where the landscape of a computer is on the page, and how round. */
+    private fun picture(id: String): Pair<RectF, FloatArray>? {
+        val item = cover?.findViewWithTag<View>(id) ?: return null
+        val icon = item.findViewWithTag<ImageView>("face")
+        val v = icon ?: (item as ViewGroup).getChildAt(0)
+        val at = IntArray(2).also(v::getLocationInWindow)
+        val zero = IntArray(2).also(root::getLocationInWindow)
+        val area = RectF(0f, 0f, v.width.toFloat(), v.height.toFloat())
+        val unit = v.width / 48f
+        (icon?.drawable as? Face)?.glass?.run { area.set(left * unit, top * unit, right * unit, bottom * unit) }
+        area.offset((at[0] - zero[0]).toFloat(), (at[1] - zero[1]).toFloat())
+        v.visibility = View.INVISIBLE // It moves away from there.
+        return area to FloatArray(8) { if (icon != null) 4.5f * unit else if (it < 4) 19.dp.toFloat() else 0f }
     }
 
     private fun more(name: String, open: () -> Unit) = button("⋮", 0, open).apply {
@@ -1228,7 +1277,6 @@ class Main : Activity() {
             1 -> "Requesting pairing…"
             5 -> "Looking for $host…"
             11 -> "Finishing pairing…"
-            4 -> "Requesting access…"
             else -> "Connecting…"
         }
         page().apply {

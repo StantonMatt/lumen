@@ -104,6 +104,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         setCompoundDrawablesWithIntrinsicBounds(android.graphics.drawable.GradientDrawable().apply {
             setColor(currentTextColor); cornerRadius = dp(4).toFloat(); setSize(dp(8),dp(8)) },null,null,null)
     }
+    private val waits = label("Connecting…").apply { gravity = Gravity.CENTER_VERTICAL; visibility = INVISIBLE; fixed(13f) }
     private val quality = label("").apply { fixed(14f); setCompoundDrawablesWithIntrinsicBounds(icon(context,"M4 19v-2M9 19v-6M14 19V9M19 19V5",currentTextColor,16),null,null,null) }
     fun header(name: String, milliseconds: Int?) {
         host.text = name
@@ -118,7 +119,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         if (land && focused && !keys && !tools.hasFocus() && !context.getSystemService(AccessibilityManager::class.java)!!.isTouchExplorationEnabled)
             tools.visibility = GONE
     }
-    private fun idle() { removeCallbacks(hide); if (!closed && land) postDelayed(hide, 3500) }
+    private fun idle() { removeCallbacks(hide); if (!closed && land && spot == null) postDelayed(hide, 3500) }
     private fun tool(name: String, path: String, action: () -> Unit) = label(name, 13f).apply {
         includeFontPadding = false
         contentDescription = name
@@ -225,7 +226,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     init {
         isFocusableInTouchMode = true; isMotionEventSplittingEnabled = false
         setBackgroundColor(0xff0a0f15.toInt())
-        addView(movie); hint?.let(::addView); addView(host); addView(mark); addView(state); addView(quality); addView(tools); addView(row)
+        addView(movie); hint?.let(::addView); addView(host); addView(mark); addView(state); addView(waits); addView(quality); addView(tools); addView(row)
         tool("Gestures","M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0M9 9a3 3 0 1 1 4 3q-1 .4-1 2m0 3v.1") { windowInsetsController?.hide(ime); help() }
         tool("Disconnect","M12 2v10m-6-6a9 9 0 1 0 12 0",disconnect)
         // Ten keys, each as wide as a letter key on the phone's own keyboard. The labels don't grow with the font size.
@@ -253,13 +254,16 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             override fun surfaceDestroyed(holder: SurfaceHolder) { if (!closed) { hold(); lostSurface() }; pointer?.release(); pointer = null; redraws = 0 }
         })
     }
+    /** Says where the picture will be, until there is one. */
+    private var spot: ((Rect) -> Unit)? = null
+    fun await(spot: (Rect) -> Unit) { this.spot = spot; waits.visibility = VISIBLE; tools.visibility = INVISIBLE }
     fun size(w: Int, h: Int) {
-        if (shown && w == this.w && h == this.h) return
+        if (width > 0 && w == this.w && h == this.h) return
         this.w = w; this.h = h; rx = w / 2f; ry = h / 2f
         covered = Rect(0,0,w,h); wanted = covered; goal = covered; view.set(covered)
         movie.holder.setFixedSize(w,h); requestLayout()
     }
-    fun live() { if (!closed) { active = true; shown = true; connected(); keepScreenOn = true; idle(); teach(); invalidate(); point() } }
+    fun live() { if (!closed) { spot = null; waits.visibility = INVISIBLE; tools.visibility = VISIBLE; active = true; shown = true; connected(); keepScreenOn = true; idle(); teach(); invalidate(); point() } }
     private var dimmed = false
     /** Whether the picture is old, because nothing arrives. */
     fun dim(on: Boolean) { if (dimmed != on) { dimmed = on; invalidate() } }
@@ -298,7 +302,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                     setColor(0xff22436a.toInt()); cornerRadius = dp(14).toFloat()
                 }
             }
-            tools.visibility = VISIBLE; idle()
+            tools.visibility = if (spot == null) VISIBLE else INVISIBLE; idle()
         }
         rail = if (!land) 0 else if (keys) dp(64) else ((width - height * w / h) / 2).coerceIn(dp(74),dp(97))
         val side = if (tools.visibility == GONE) 0 else rail
@@ -309,7 +313,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         val extra = if (!keys) 0 else dp(if (low) 36 else 48)
         val area = max(1,height - extra - bar - head)
         row.place(0,height-extra,width,extra)
-        mark.place(dp(18),dp(17),dp(40),if (land || low) 0 else dp(30)); state.place(dp(69),dp(37),dp(120),if (land || low) 0 else dp(19))
+        mark.place(dp(18),dp(17),dp(40),if (land || low) 0 else dp(30)); for (v in listOf(state,waits)) v.place(dp(69),dp(37),dp(120),if (land || low) 0 else dp(19))
         quality.place(width-dp(90),0,dp(74),head)
         tools.orientation = if (land) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         val count = if (land && keys) 4 else tools.childCount
@@ -365,6 +369,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             magnify.setCompoundDrawablesWithIntrinsicBounds(null,icon(context,if (title == "Fit") fit else plus,magnify.currentTextColor),null,null)
             teach()
         }
+        spot?.invoke(frame)
         point(true)
         invalidate()
     }
@@ -464,7 +469,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             dots(width,pad.bottom-frame.bottom,unitPx) { x, y -> canvas.drawCircle(x,frame.bottom+y,unitPx,paint) }
         }
         super.dispatchDraw(canvas)
-        if (dimmed) { paint.color = 0x910c1014.toInt(); paint.style = Paint.Style.FILL; canvas.drawRect(frame,paint) }
+        // The empty surface would be a black hole beside the background.
+        if (dimmed || spot != null) { paint.color = if (dimmed) 0x910c1014.toInt() else Opening.AROUND; paint.style = Paint.Style.FILL; canvas.drawRect(frame,paint) }
         if (!active) return
         val drag = stroke == Stroke.DRAG
         if (drag && !land && !part) {

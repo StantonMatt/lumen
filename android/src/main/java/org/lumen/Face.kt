@@ -26,9 +26,10 @@ internal enum class Tone(private val light: Int, private val dark: Int) {
 }
 
 /** One of the 24 landscapes in client/faces.h, 320 by 200. */
-private class Land(face: Int) {
+internal class Land(face: Int) {
     private val layers: List<Pair<Path, Int>>
     private val sun: Float
+    private var halo: Shader? = null
     private val sky = Paint()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     init {
@@ -43,19 +44,37 @@ private class Land(face: Int) {
         }
     }
     /** Fills the area, cutting off what is too much but not the sun. */
-    fun draw(canvas: Canvas, area: RectF) = canvas.withSave {
-        val scale = max(area.width() / 320, area.height() / 200)
+    fun draw(canvas: Canvas, area: RectF) = canvas.withSave { fit(this, area); paint(this) }
+    fun scale(area: RectF) = max(area.width() / 320, area.height() / 200)
+    fun fit(canvas: Canvas, area: RectF) {
+        val scale = scale(area)
         val half = area.width() / scale / 2
-        translate(area.centerX() - max(half, min(sun, 320 - half)) * scale, area.centerY() - max(85f, area.height() / scale / 2) * scale)
-        scale(scale, scale)
-        drawRect(0f, 0f, 320f, 200f, sky)
-        for ((path, color) in layers) drawPath(path, paint.also { it.color = color })
+        canvas.translate(area.centerX() - max(half, min(sun, 320 - half)) * scale, area.centerY() - max(85f, area.height() / scale / 2) * scale)
+        canvas.scale(scale, scale)
+    }
+    fun paint(canvas: Canvas) { sky(canvas); sun(canvas); front(canvas) }
+    fun sky(canvas: Canvas) = canvas.drawRect(0f, 0f, 320f, 200f, sky)
+    fun front(canvas: Canvas) { for ((path, color) in layers.drop(1)) canvas.drawPath(path, paint.also { it.color = color }) }
+    /** Between the sky and the rest. It can stand higher ([up], 0 to 1) and glow. */
+    fun sun(canvas: Canvas, up: Float = 0f, glow: Float = 0f) = canvas.withSave {
+        val (path, color) = layers[0]
+        translate(0f, -9 * up)
+        if (glow > 0) {
+            val round = RectF().also { path.computeBounds(it, true) }
+            val halo = halo ?: RadialGradient(round.centerX(), round.centerY(), round.width() * 1.15f, color and 0xffffff or (0xbf shl 24), color and 0xffffff, Shader.TileMode.CLAMP).also { halo = it }
+            paint.color = Color.BLACK
+            paint.alpha = (255 * glow).toInt()
+            paint.shader = halo
+            drawCircle(round.centerX(), round.centerY(), round.width() * 1.15f, paint)
+            paint.shader = null
+        }
+        drawPath(path, paint.also { it.color = color })
     }
 }
 
 private const val SHADE = 0x9e0b1222.toInt()
 private val lands = HashMap<Int, Land>()
-private fun land(id: String) = Face.of(id).let { lands.getOrPut(it) { Land(it) } }
+internal fun land(id: String) = Face.of(id).let { lands.getOrPut(it) { Land(it) } }
 
 /** A device. The frame says whose it is: this one's ([here]) or another one's. [id]: the paired computer, which gives it its landscape. */
 internal class Face(context: Context, private val kind: Kind, private val look: Look, id: String?, here: Boolean, night: Boolean) : Drawable() {
@@ -71,7 +90,8 @@ internal class Face(context: Context, private val kind: Kind, private val look: 
         Look.LOST -> Tone.STOP
         else -> if (here) Tone.HERE else Tone.THERE
     }.of(night)
-    private val glass = when (kind) {
+    /** The screen in it, in parts of 48 by 36. */
+    val glass = when (kind) {
         Kind.DESKTOP -> RectF(4f, 3f, 44f, 27.5f)
         Kind.LAPTOP -> RectF(8.5f, 4f, 39.5f, 26f)
         Kind.PHONE -> RectF(15f, 2f, 33f, 34f)
@@ -124,13 +144,14 @@ internal class Scene(context: Context, kind: Kind, look: Look, id: String, askin
                 if (look == Look.USED) canvas.drawColor(SHADE) else if (night) canvas.drawColor(0x29000000)
             }
         }.apply {
+            setLayerType(LAYER_TYPE_HARDWARE, null) // Kept as a finished picture. A finger on the card would draw it anew each time.
             alpha = glow[id] ?: PALE
             val next = when {
                 asking -> max(alpha, PALE) // Until there is an answer it stays as it was.
                 look == Look.OFF || look == Look.LOST -> 0f
                 else -> if (look == Look.UNKNOWN) PALE else 1f
             }
-            if (alpha != next) animate().alpha(next).setDuration(200).withLayer().setUpdateListener { if (isAttachedToWindow) glow[id] = alpha }
+            if (alpha != next) animate().alpha(next).setDuration(200).setUpdateListener { if (isAttachedToWindow) glow[id] = alpha }
         })
         val unit = resources.displayMetrics.density
         if (look == Look.OFF || look == Look.LOST || look == Look.USED) addView(ImageView(context).apply {
