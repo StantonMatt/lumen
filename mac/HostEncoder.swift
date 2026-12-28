@@ -20,10 +20,12 @@ func sendStereo(_ buffers: UnsafeMutableAudioBufferListPointer, frames n: Int,
 final class HostEncoder {
     let session: VTCompressionSession
     private var bitrate: Int
-    static let longSide = 1920
-
-    static func size(_ width: Int, _ height: Int) -> (Int, Int) {
-        let scale = min(1, Double(longSide) / Double(max(width, height)))
+    /// `shown` is the viewer's own size, as from `lumen_video_size`. It counts only at the start, when the window may
+    /// still grow, so never less than 1920. More than 2226 takes too long to encode.
+    static func size(_ width: Int, _ height: Int, shown: UInt32 = 0) -> (Int, Int) {
+        let long = Double(max(width, height))
+        let wish = long * min(Double(shown >> 16) / Double(width), Double(shown & 0xffff) / Double(height))
+        let scale = min(1, min(2226, max(1920, wish)) / long)
         func even(_ n: Int) -> Int { 2 * max(1, Int((Double(n) * scale / 2).rounded())) }
         return (even(width), even(height))
     }

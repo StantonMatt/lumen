@@ -1,5 +1,8 @@
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+	Arc, Mutex,
+	atomic::{AtomicU32, Ordering},
+};
 
 use super::{Config, Sink, io};
 use crate::session::{
@@ -15,6 +18,7 @@ pub struct Media {
 	video: video::Sender,
 	audio: Mutex<audio::Sender>,
 	stop: Stop,
+	wish: AtomicU32,
 }
 
 #[derive(Default)]
@@ -34,6 +38,7 @@ impl Streams {
 			video: video::Sender::new(dest),
 			audio: Mutex::new(audio),
 			stop: stop.clone(),
+			wish: AtomicU32::new(0),
 		});
 		self.0 = Some(config.sink.clone());
 		// The app takes one reference. An old callback can address only its original session.
@@ -117,6 +122,9 @@ impl Media {
 	pub fn report_path(&self, rtt: u32, queue: u32, fec: bool) {
 		self.video.report_path(rtt, queue, fec);
 	}
+	pub fn wish(&self, size: u32) {
+		self.wish.store(size, Ordering::Relaxed);
+	}
 	/// Only sharpening pictures show what the link carries, and an app sends none.
 	pub fn learn(&self, _: u32, _: u32, _: u32) {}
 	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
@@ -155,6 +163,14 @@ pub unsafe extern "C" fn lumen_video_budget(media: &Media) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_video_pictures(media: &Media, per_second: u32) {
 	media.video.pictures(per_second);
+}
+
+/// How large the viewer shows the pictures: width << 16 | height in its screen's pixels, unchecked. 0 until it says so.
+/// # Safety
+/// The app must hold the session reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_size(media: &Media) -> u32 {
+	media.wish.load(Ordering::Relaxed)
 }
 
 #[repr(C)]
@@ -236,10 +252,9 @@ mod tests {
 	use super::super::shape;
 	use super::*;
 	use crate::{DISPLAY, HOST_DISCONNECTED, close_reason, connect_error, native, session::manager::Desktop};
-	use lumen_protocol::{Listener, connect, media, pair::generate_identity};
+	use lumen_protocol::{Listener, connect, features, media, pair::generate_identity};
 	use std::cell::{Cell, RefCell};
 	use std::ffi::c_void;
-	use std::sync::atomic::Ordering;
 	use std::time::Duration;
 	use tokio::time::{sleep, timeout};
 
@@ -328,11 +343,32 @@ mod tests {
 				app.input.borrow_mut().clear();
 				let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
 				let flags = media::Receiver::start(&conn).await.unwrap().3;
-				// No clipboard, cursor shapes, pause or question about further features.
-				assert_eq!(flags, 1 | media::FEC | media::INPUT_LEASE | media::INPUT_COPIES);
+				// No clipboard, cursor shapes or pause.
+				let keys = media::INPUT_LEASE | media::INPUT_COPIES;
+				assert_eq!(flags, 1 | media::FEC | keys | features::ASK);
+
+				// The viewer says how large it shows the pictures. One from before that must get them as announced.
+				let app_side = opened().await;
+				let shown = || unsafe { lumen_video_size(&*(app_side as *const Media)) };
+				assert_eq!(shown(), 0);
+				let (mut question, mut offer) = conn.open_bi().await.unwrap();
+				let size = [200, 1, 9, features::SIZE, 4, 8, 17, 5, 55];
+				let kinds: &[u8] = if menu {
+					&size
+				} else {
+					&[features::APPS, 0, features::PART, 0]
+				};
+				question
+					.write_all(&[&[features::QUESTION], kinds].concat())
+					.await
+					.unwrap();
+				question.finish().unwrap();
+				assert_eq!(offer.read_to_end(9).await.unwrap(), [features::SIZE, 1, 1]);
+				while menu && shown() == 0 {
+					sleep(Duration::from_millis(1)).await;
+				}
 
 				// The first picture has repair data.
-				let app_side = opened().await;
 				// Two on their way at most, and one key picture answers for both. If the encoder leaves it out, the next is one.
 				assert_eq!([1, 2, 3].map(|n| ask(app_side, n)), [(1, true), (1, false), (0, false)]);
 				assert!(left_out(app_side));
@@ -369,6 +405,7 @@ mod tests {
 				assert_eq!(input[..2], [&press, &character].map(|r| (3, r[6..].to_vec())));
 				assert!(input[2..].iter().all(|i| *i == (5, vec![0; 6])), "{input:?}");
 
+				assert_eq!(shown(), if menu { 2065 << 16 | 1335 } else { 0 });
 				unsafe { lumen_media_end(&*(app_side as *const Media), menu) };
 				assert_eq!(ask(app_side, 1).0, -1);
 				unsafe { lumen_media_release(app_side as *const Media) };
@@ -380,7 +417,7 @@ mod tests {
 			config.shape.store(shape(480, 640, false), Ordering::Relaxed);
 			let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
 			let (_, width, height, flags) = media::Receiver::start(&conn).await.unwrap();
-			assert_eq!((width, height, flags), (480, 640, 1 | media::FEC));
+			assert_eq!((width, height, flags), (480, 640, 1 | media::FEC | features::ASK));
 			let app_side = opened().await;
 			picture(app_side).await;
 			let mut keys = conn.open_uni().await.unwrap();

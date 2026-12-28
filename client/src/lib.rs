@@ -151,6 +151,8 @@ pub struct Session {
 	#[cfg(not(target_os = "android"))]
 	confirm: Mutex<Option<tokio::sync::oneshot::Sender<[u8; 32]>>>,
 	commands: Arc<OnceLock<Controls>>,
+	/// How large the app draws the whole monitor: width << 16 | height, zero if it never said.
+	size: Arc<AtomicU32>,
 	cancel: watch::Sender<bool>,
 	worker: thread::JoinHandle<()>,
 	audio: Arc<Output>,
@@ -303,6 +305,8 @@ fn launch(
 ) -> *mut Session {
 	let commands = Arc::new(OnceLock::new());
 	let outbox = commands.clone();
+	let size = Arc::new(AtomicU32::new(0));
+	let shown = size.clone();
 	let (packets, queued) = sync_channel(64);
 	let audio = Arc::new(Output::new(queued));
 	let output = audio.clone();
@@ -403,7 +407,7 @@ fn launch(
 			let attempt = async {
 				let Some(conn) = setup.await? else { return Ok(()) };
 				let conn = active.insert(conn);
-				let reason = match stream(conn, &outbox, &sink, &output, packets).await {
+				let reason = match stream(conn, &outbox, &shown, &sink, &output, packets).await {
 					Err(e) if e.kind() == ErrorKind::InvalidData => DISPLAY,
 					_ => LOST,
 				};
@@ -441,6 +445,7 @@ fn launch(
 			#[cfg(not(target_os = "android"))]
 			confirm: Mutex::new(confirm),
 			commands,
+			size,
 			cancel,
 			worker,
 			audio,
@@ -474,6 +479,10 @@ pub unsafe extern "C" fn lumen_send(
 	}
 	if *session.cancel.borrow() || (length != 0 && (kind != 7 || length > MAX_TEXT || data.is_null())) {
 		return -1;
+	}
+	if let (14, 200..=65535, 200..=65535, 0) = (kind, a, b, c) {
+		session.size.store((a as u32) << 16 | b as u32, Ordering::Relaxed);
+		return 0;
 	}
 	let Some(tx) = session.commands.get() else { return -1 };
 	let sent = match (kind, a, b, c) {
@@ -941,6 +950,7 @@ async fn point(
 async fn stream(
 	conn: &Connection,
 	commands: &OnceLock<Controls>,
+	size: &AtomicU32,
 	sink: &Sink,
 	output: &Output,
 	packets: SyncSender<Arrival>,
@@ -1114,14 +1124,14 @@ async fn stream(
 		result = play(receiver, feedback, pauses, flags, sink, output, packets) => result,
 		() = wake => unreachable!(),
 		() = quality => unreachable!(),
-		() = extras(conn, flags, taps, shapes, [width, height], sink) => unreachable!(),
+		() = extras(conn, (flags, size), taps, shapes, [width, height], sink) => unreachable!(),
 	}
 }
 
 /// Event 19 says what the desktop offers. An older one offers nothing, and lumen_send then refuses kinds 11 and 12.
 async fn extras(
 	conn: &Connection,
-	flags: u8,
+	(flags, size): (u8, &AtomicU32),
 	taps: mpsc::UnboundedReceiver<(u8, u16)>,
 	shapes: watch::Receiver<part::Shape>,
 	monitor: [u16; 2],
@@ -1129,7 +1139,11 @@ async fn extras(
 ) {
 	let features = match flags & features::ASK {
 		0 => Default::default(),
-		_ => features::ask(conn).await.unwrap_or_default(),
+		_ => {
+			let size = size.load(Ordering::Relaxed);
+			let size = (size != 0).then_some([(size >> 16) as u16, size as u16]);
+			features::ask(conn, size).await.unwrap_or_default()
+		},
 	};
 	let offered = |kind| {
 		features
@@ -1412,6 +1426,8 @@ mod tests {
 	use super::*;
 	use pair::generate_identity;
 
+	static NO_SIZE: AtomicU32 = AtomicU32::new(0);
+
 	#[tokio::test]
 	async fn comparison_waits_for_both_and_observes_withdrawal() {
 		#[derive(Default)]
@@ -1517,6 +1533,7 @@ mod tests {
 		let mut handle = Session {
 			confirm: Mutex::new(Some(tx)),
 			commands: Arc::default(),
+			size: Default::default(),
 			cancel: watch::channel(false).0,
 			worker: thread::spawn(|| ()),
 			audio: Arc::new(Output::new(sync_channel(1).1)),
@@ -1551,6 +1568,7 @@ mod tests {
 			#[cfg(not(target_os = "android"))]
 			confirm: Mutex::new(None),
 			commands: Arc::new(OnceLock::from(commands)),
+			size: Default::default(),
 			cancel,
 			worker: thread::spawn(|| ()),
 			audio: Arc::new(Output::new(sync_channel(1).1)),
@@ -1587,7 +1605,7 @@ mod tests {
 			}
 		};
 		select! {
-			_ = stream(&conn, &commands, &sink, &output, packets) => panic!("the session ended"),
+			_ = stream(&conn, &commands, &NO_SIZE, &sink, &output, packets) => panic!("the session ended"),
 			_ = timeout(Duration::from_secs(5), answer) => assert_eq!(output.waited.load(Ordering::Relaxed), 270),
 		}
 	}
@@ -1662,6 +1680,10 @@ mod tests {
 		});
 		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
 		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
+		assert_eq!(
+			[(2065, 1335), (0, 0), (65536, 1335)].map(|(w, h)| send(14, w, h, 0)),
+			[0, -1, -1]
+		);
 		assert_eq!(copy(&[0xff]), -1);
 		if NATIVE_CLIPBOARD {
 			assert_eq!(copy(b"ok"), -1);
@@ -1863,7 +1885,7 @@ mod tests {
 				(longest.max(sign.elapsed()), copies)
 			};
 			let (longest, copies) = select! {
-				_ = stream(&conn, &commands, &sink, &output, packets) => panic!("the session ended"),
+				_ = stream(&conn, &commands, &NO_SIZE, &sink, &output, packets) => panic!("the session ended"),
 				result = hold => result,
 			};
 			// The desktop lets go after 300 ms without a sign of life.
@@ -1933,7 +1955,8 @@ mod tests {
 			let (output, mut input) = session.accept_bi().await.unwrap();
 			assert_eq!(input.read_u8().await.unwrap(), features::QUESTION);
 			let offer = [features::APPS, 1, 7, features::PART, 1, 1];
-			features::answer(output, input, &offer).await.unwrap();
+			let question = features::answer(output, input, &offer).await.unwrap();
+			assert_eq!(features::size(&question), Some([2065, 1335]));
 			let (mut output, mut input) = session.accept_bi().await.unwrap();
 			assert_eq!(input.read_u8().await.unwrap(), apps::STREAM);
 			apps::write(&mut output, 99, b"from a newer desktop").await.unwrap();
@@ -2009,8 +2032,9 @@ mod tests {
 				requests.send((1, 7)).unwrap();
 				conn.closed().await;
 			};
+			let size = AtomicU32::new(2065 << 16 | 1335);
 			select! {
-				() = extras(&conn, features::ASK, queue, shapes, [2560, 1440], &sink) => unreachable!(),
+				() = extras(&conn, (features::ASK, &size), queue, shapes, [2560, 1440], &sink) => unreachable!(),
 				() = taps => conn.close(0u32.into(), b""),
 			}
 		};

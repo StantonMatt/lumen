@@ -18,7 +18,7 @@ use crate::grants::{Denials, Grant, Pin, Update, accept};
 use crate::session::manager::{Activity, Desktop};
 
 mod stream;
-pub(crate) use stream::{Injector, Streams};
+pub(crate) use stream::{Injector, Media, Streams};
 
 /// Windows come to a viewer only in KWin.
 pub(crate) mod follow {

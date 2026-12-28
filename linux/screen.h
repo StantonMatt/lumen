@@ -16,6 +16,8 @@ public:
     void clear();
     void dim(bool value);
     QRect videoRect() const;
+    QSize area() const { return (QSizeF(size()) * devicePixelRatioF()).toSize(); } // In the screen's own pixels.
+    static QRect fit(QSize area, QSize picture);
 
     std::function<void()> failed;
     std::function<void()> painted;
@@ -25,6 +27,7 @@ private:
     void paintGL() override;
     void paintEvent(QPaintEvent *event) override;
     void cleanup();
+    QRect pixels() const;
 
     std::shared_ptr<AVFrame> frame;
     QSurfaceFormat requested;

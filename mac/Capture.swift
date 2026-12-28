@@ -9,7 +9,8 @@ import os
 final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
     private let media: HostMedia
     private let display: CGDirectDisplayID
-    private let size: (width: Int, height: Int)
+    private let panel: CGDisplayMode?
+    private var size: (width: Int, height: Int) // Fixed once capture starts.
     private let halved: Bool, perSecond: Int
     private let video = DispatchQueue(label: "org.lumen.capture", qos: .userInteractive)
     private let sender = DispatchQueue(label: "org.lumen.send", qos: .userInteractive)
@@ -28,7 +29,8 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         display = run.display
         size = run.size
         // Of 120 Hz, take every second. macOS reports 0 for some screens.
-        let hz = CGDisplayCopyDisplayMode(display)?.refreshRate ?? 0
+        panel = CGDisplayCopyDisplayMode(display)
+        let hz = panel?.refreshRate ?? 0
         halved = hz > 100
         perSecond = hz > 0 ? Int((halved ? hz / 2 : hz).rounded()) : 60
     }
@@ -43,6 +45,8 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard active, let screen = content.displays.first(where: { $0.displayID == display }) else { return end() }
             let config = SCStreamConfiguration()
+            // The viewer's answer has usually arrived by now. Nothing waits for it.
+            if let panel { size = HostEncoder.size(panel.pixelWidth, panel.pixelHeight, shown: lumen_video_size(media.pointer)) }
             (config.width, config.height) = size
             // With 1/60 s, macOS leaves out every refresh of a 60 Hz screen that comes a little early.
             config.minimumFrameInterval = halved ? CMTime(value: 9, timescale: 600) : .zero

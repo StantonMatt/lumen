@@ -63,6 +63,8 @@ void *lumen_offer(const char *address, const uint8_t *credentials, size_t length
 // the desktop's units), or 0,0 for all of it. Windows stay in the corner after 0,0 until the session ends.
 // 13 how long the sound output itself takes (a = 0 to 1000 ms), again whenever it may have changed. Any thread.
 // Until it's known, nothing is kept in hand for pauses of the connection.
+// 14 how large the app draws the whole monitor (a = width, b = height, in real pixels, at least 200 each). Any thread,
+// right after lumen_start. A host that can sends pictures of that size. Then they may be larger than event 3 says.
 // Empty data for other kinds.
 // Serialize kinds 1-7 on one thread.
 // If kind 7 fails, skip its paste shortcut. Only accepted copies count.
@@ -99,6 +101,8 @@ void lumen_host_stop(void *host);
 bool lumen_video_refresh(const void *media, bool check_ack);
 // How many pictures a second the screen gives at most. 60 if never called.
 void lumen_video_pictures(const void *media, uint32_t per_second);
+// Width << 16 | height the viewer shows the pictures at, unchecked. 0 until it says so.
+uint32_t lumen_video_size(const void *media);
 typedef struct {
     uint32_t bits_per_second;
     bool key;

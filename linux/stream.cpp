@@ -5,6 +5,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
+#include <QScreen>
 #include <QVBoxLayout>
 #include <QtEndian>
 #include <linux/input-event-codes.h>
@@ -138,7 +139,7 @@ void Stream::begin(Pairing pairing, bool takeover)
     if (was || phone) {
         setWindowState(Qt::WindowNoState); // First, because resize() takes full screen only off the widget, not off its window.
         setMinimumSize(phone ? QSize(260, 300) : QSize(480, 300));
-        resize(settings.value(key("size"), phone ? QSize(430, 900) : QSize(1280, 750)).toSize());
+        resize(normalSize());
     }
     setWindowTitle(device.token.section('/', 0, 0));
     showName();
@@ -148,7 +149,9 @@ void Stream::begin(Pairing pairing, bool takeover)
 void Stream::attempt(bool takeover)
 {
     ++attempts;
-    link = std::make_unique<Link>(device, takeover, [this](auto kind, auto seq, auto data, auto image) {
+    // A window opens only with its first picture, so its last size has to do.
+    const auto shown = phone ? QSize() : isVisible() ? screen->area() : sameScreen() ? settings.value("shown").toSize() : QSize();
+    link = std::make_unique<Link>(device, takeover, shown, [this](auto kind, auto seq, auto data, auto image) {
         receive(kind, seq, data, image);
     });
     if (shade->isVisible()) overlay();
@@ -169,6 +172,18 @@ void Stream::stop()
     watching->hide();
     showName();
     toast->hide();
+}
+
+static QString nameOf(const QScreen *s)
+{
+    return QString("%1 %2x%3 %4").arg(s->name()).arg(s->size().width()).arg(s->size().height()).arg(s->devicePixelRatio());
+}
+
+// The screen that the last window was on is still there.
+bool Stream::sameScreen() const
+{
+    const auto name = settings.value("screen").toString(); // Otherwise the size means nothing.
+    return std::ranges::any_of(qApp->screens(), [&](auto s) { return nameOf(s) == name; });
 }
 
 static QString duration(qint64 seconds)
@@ -202,6 +217,11 @@ void Stream::finish(int reason, bool quit)
         if (reason != 4 && reason != 3 && reason != 13) reason = 0;
         if (!isFullScreen() && !isMaximized()) settings.setValue(key("size"), size());
         settings.setValue(key("full"), isFullScreen());
+        if (!phone) {
+            settings.setValue("max", isMaximized() ? size() : QSize());
+            settings.setValue("shown", screen->area());
+            settings.setValue("screen", nameOf(QWidget::screen()));
+        }
     }
     stop();
     for (auto timer : {&grace, &deadline, &tick, &hideMenu, &hideToast}) timer->stop();
@@ -338,7 +358,19 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
                 });
             };
             if (!started.isValid()) {
-                if (settings.value(key("full")).toBool()) showFullScreen();
+                const bool full = settings.value(key("full")).toBool();
+                const auto last = full ? QWidget::screen()->size() : !phone && sameScreen() ? settings.value("max").toSize() : QSize();
+                if (!last.isEmpty()) {
+                    // The first picture has the size the window was created with, whatever it's told until then.
+                    if (!windowHandle()) {
+                        resize(last);
+                        winId();
+                    }
+                    setWindowState(Qt::WindowNoState);
+                    resize(normalSize()); // For later
+                }
+                if (full) showFullScreen();
+                else if (!last.isEmpty()) showMaximized();
                 else showNormal();
                 showBar();
             }

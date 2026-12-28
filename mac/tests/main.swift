@@ -93,6 +93,12 @@ for (w, h, target) in [(3420, 2214, (1920, 1242)), (2214, 3420, (1242, 1920)),
                        (2560, 2560, (1920, 1920)), (1440, 900, (1440, 900))] {
     check(HostEncoder.size(w, h) == target)
 }
+// Maximized, full screen, larger, a small window, nonsense.
+for (shown, target) in [((2065, 1335), (2062, 1334)), ((2560, 1440), (2224, 1440)), ((5120, 2880), (2226, 1442)),
+                        ((1280, 700), (1920, 1242)), ((1, 0), (1920, 1242)), ((65535, 65535), (2226, 1442))] {
+    check(HostEncoder.size(3420, 2214, shown: UInt32(shown.0 << 16 | shown.1)) == target)
+}
+check(HostEncoder.size(1440, 900, shown: 2560 << 16 | 1440) == (1440, 900))
 
 for interleaved in [false, true] {
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: interleaved)!

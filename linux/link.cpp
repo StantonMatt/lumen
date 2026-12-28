@@ -3,7 +3,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-Link::Link(const Pairing &device, bool takeover, Handler callback) : handler(std::move(callback)), queue(new QObject)
+Link::Link(const Pairing &device, bool takeover, QSize shown, Handler callback)
+    : shown(shown), handler(std::move(callback)), queue(new QObject)
 {
     queue->moveToThread(&worker);
     connect(&worker, &QThread::finished, queue, &QObject::deleteLater);
@@ -32,6 +33,7 @@ Link::Link(const Pairing &device, bool takeover, Handler callback) : handler(std
         handle = begin(device.token.toUtf8(), reinterpret_cast<const uint8_t *>(device.credentials.constData()),
                        device.credentials.size(), receive, this);
     if (!handle) post(7, 2);
+    else if (!shown.isEmpty()) lumen_send(handle, 14, shown.width(), shown.height(), 0, nullptr, 0);
 }
 
 Link::~Link()
@@ -75,7 +77,7 @@ int32_t Link::receive(void *context, uint32_t kind, uint32_t seq, const uint8_t 
     auto link = static_cast<Link *>(context);
     if (kind == 3) {
         QMetaObject::invokeMethod(link->queue, [link, seq] {
-            link->decoder->start(QSize(seq >> 16, seq & 65535));
+            link->decoder->start(QSize(seq >> 16, seq & 65535), link->shown);
         });
     } else if (kind == 4) {
         // Bound queued access units and decoded images together. A rejected unit requests a fresh IDR.

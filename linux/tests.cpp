@@ -1,3 +1,4 @@
+#include "screen.h"
 #include "stream.h"
 #include <linux/input-event-codes.h>
 #include <QApplication>
@@ -105,7 +106,7 @@ Audio::Audio(void *, std::function<void()>) { ++audioStarts; }
 Audio::~Audio() = default;
 Decoder::Decoder() {}
 Decoder::~Decoder() = default;
-void Decoder::start(QSize size) { dimensions = size; }
+void Decoder::start(QSize size, QSize) { dimensions = size; }
 std::shared_ptr<AVFrame> Decoder::decode(const uint8_t *data, size_t size)
 {
     if (!size || !data[0]) return {};
@@ -155,6 +156,13 @@ static void sessionTest(Home &home)
     pointer.release();
     pointer.leave({100, 0}, video);
     CHECK(sent.last() == Packet{5});
+    for (auto [area, picture, place] : {
+             std::tuple{QSize(2065, 1335), QSize(2064, 1336), QRect(0, 0, 2064, 1336)}, // Made for this place.
+             {QSize(2226, 1440), QSize(2226, 1442), QRect(0, -1, 2226, 1442)},
+             {QSize(2560, 1336), QSize(2064, 1336), QRect(248, 0, 2064, 1336)}, // Bars at the sides
+             {QSize(2065, 1335), QSize(1920, 1242), QRect(1, 0, 2063, 1335)}, // Any other is scaled.
+             {QSize(2560, 1440), QSize(1920, 1080), QRect(0, 0, 2560, 1440)}})
+        CHECK(Screen::fit(area, picture) == place);
     Stream stream(home);
     auto screen = stream.findChild<QOpenGLWidget *>();
     CHECK(screen);
@@ -180,7 +188,10 @@ static void sessionTest(Home &home)
     pending->send(7, 17);
     settle();
     CHECK(!pending && home.isVisible() && QSettings().value("A/last").toString().startsWith(issue(17)));
+    const Packet shown{14, screen->width(), screen->height()}; // Remembered for the next window, and as it is after a drop
+    sent.clear();
     QTest::keyClick(&home, Qt::Key_Return);
+    CHECK(sent == QList{shown});
     picture();
     sent.clear();
     key(KEY_LEFTMETA, true);
@@ -202,8 +213,10 @@ static void sessionTest(Home &home)
     const auto chord = Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier;
     key(KEY_W, false, Qt::Key_W, chord);
     CHECK(sent.contains({3, KEY_W, 0}));
+    sent.clear();
     pending->send(7, 2);
     settle();
+    CHECK(sent.contains(shown));
     picture();
     CHECK(QMetaObject::invokeMethod(&stream, "sleep", Q_ARG(bool, true)));
     CHECK(!pending);
@@ -371,10 +384,15 @@ static void phoneTest(Home &home)
     end();
     CHECK(opens("studio") == Qt::WindowNoState);
     stream.resize(700, 500);
-    stream.showMaximized(); // So this size isn't stored.
     end();
-    opens("studio");
-    CHECK(stream.size() == QSize(700, 500)); // Between two desktops nothing touches the window.
+    CHECK(opens("studio") == Qt::WindowNoState && stream.size() == QSize(700, 500));
+    qApp->sync();
+    stream.showMaximized();
+    end();
+    CHECK(opens("studio") & Qt::WindowMaximized);
+    end();
+    QSettings().setValue("screen", "unplugged");
+    CHECK(!(opens("studio") & Qt::WindowMaximized) && stream.size() == QSize(700, 500));
     end();
 }
 
