@@ -48,11 +48,12 @@ class AccessTest {
     @Test fun aSheetIgnoresTapsThatWereMeantForWhatWasThereBefore() {
         var clock = 1000L
         val sheet = Settled { clock }
+        sheet.front()
         assertFalse(sheet.takes(5000)) // Nobody has seen it yet.
-        sheet.seen()
+        sheet.shown()
         assertEquals(listOf(false, false, false, true), listOf(900L, 1000, 1499, 1500).map(sheet::takes))
         clock = 9000 // Another one above it has gone.
-        sheet.seen()
+        sheet.front()
         assertEquals(listOf(false, true), listOf(9100L, 9500).map(sheet::takes))
     }
 

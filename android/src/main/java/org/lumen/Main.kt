@@ -63,7 +63,10 @@ internal class Comparison(private val now: () -> Long = SystemClock::elapsedReal
 /** A sheet takes only what begins half a second after it could be seen. The second tap on what was there before must not decide. */
 internal class Settled(private val now: () -> Long = SystemClock::uptimeMillis) {
     private var seen = Long.MAX_VALUE
-    fun seen() { seen = now() }
+    /** Its first picture is on the screen. */
+    fun shown() { seen = now() }
+    /** It is the one in front, again perhaps. */
+    fun front() { if (seen != Long.MAX_VALUE) seen = now() }
     /** [since]: when the finger came down. */
     fun takes(since: Long) = since - 500 >= seen
 }
@@ -1051,10 +1054,10 @@ class Main : Activity() {
             }
         }
         val settled = Settled()
-        body.doOnPreDraw { settled.seen() }
+        body.doOnPreDraw { it.viewTreeObserver.registerFrameCommitCallback { main.post(settled::shown) } }
         dialog = object : Dialog(this) {
             // Also when another sheet above it has gone.
-            override fun onWindowFocusChanged(on: Boolean) { super.onWindowFocusChanged(on); if (on) settled.seen() }
+            override fun onWindowFocusChanged(on: Boolean) { super.onWindowFocusChanged(on); if (on) settled.front() }
             override fun dispatchTouchEvent(e: MotionEvent) = !settled.takes(e.downTime) || super.dispatchTouchEvent(e)
         }.apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
