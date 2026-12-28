@@ -145,7 +145,7 @@ class Share : Service() {
         notices.createNotificationChannel(NotificationChannel("asks", "Pairing", IMPORTANCE_HIGH))
         // Public, because Android hides the text of other notices while the screen is shared. It ends when the phone is locked.
         notices.notify(3, Notification.Builder(this, "asks").setSmallIcon(R.drawable.notice).setContentIntent(open(FLAG_ACTIVITY_SINGLE_TOP))
-            .setVisibility(Notification.VISIBILITY_PUBLIC).setContentTitle("${next.name} wants to control this phone").build())
+            .setVisibility(Notification.VISIBILITY_PUBLIC).setContentTitle("${next.name} wants to control this $handheld").build())
     }
 
     /** For the request whose digits were on the screen, and no other. */

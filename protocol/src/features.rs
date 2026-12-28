@@ -20,7 +20,7 @@ pub const APPS: u8 = 1;
 pub const PART: u8 = 2;
 /// Type: how large the viewer draws the whole monitor, in real pixels: width and height, 2 bytes each. It's a wish. The
 /// host's value is one byte, 1, if its pictures follow it.
-pub const SIZE: u8 = 3;
+pub const SIZE: u8 = 6;
 const LIMIT: usize = 1024;
 /// The host may first wait for a part of itself.
 const WAIT: Duration = Duration::from_secs(10);

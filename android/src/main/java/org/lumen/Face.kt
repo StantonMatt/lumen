@@ -76,6 +76,9 @@ private const val SHADE = 0x9e0b1222.toInt()
 private val lands = HashMap<Int, Land>()
 internal fun land(id: String) = Face.of(id).let { lands.getOrPut(it) { Land(it) } }
 
+/** What this device calls itself. An open foldable is as large as a tablet. */
+internal val Context.handheld get() = if (resources.configuration.smallestScreenWidthDp >= 600) "tablet" else "phone"
+
 /** A device. The frame says whose it is: this one's ([here]) or another one's. [id]: the paired computer, which gives it its landscape. */
 internal class Face(context: Context, val kind: Kind, private val look: Look, id: String?, here: Boolean, night: Boolean) : Drawable() {
     companion object {

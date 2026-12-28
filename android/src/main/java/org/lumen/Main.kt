@@ -35,7 +35,6 @@ import androidx.core.text.buildSpannedString
 import androidx.core.text.color
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_CLICK
-import androidx.core.view.children
 import androidx.core.view.doOnAttach
 import androidx.core.view.doOnDetach
 import androidx.core.view.doOnLayout
@@ -649,7 +648,7 @@ class Main : Activity() {
     private fun pill(message: CharSequence, y: Stream.() -> Float) = text(message, 14, Color.WHITE).apply {
         background = shape(0xe6202b3a.toInt())
         pad(14, 10)
-        addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> translationY = stream?.run { minOf(y(), (row.top - this@apply.height).toFloat()).coerceAtLeast(0f) } ?: 0f } // Never over the keys.
+        addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> translationY = stream?.run { minOf(y(), (row.top - this@apply.height - 4.dp).toFloat()).coerceAtLeast(0f) } ?: 0f } // Never over the keys.
         root.addView(this, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, TOP or CENTER_HORIZONTAL))
     }
 
@@ -759,7 +758,7 @@ class Main : Activity() {
         }
     }
 
-    private fun page(foot: LinearLayout? = null): LinearLayout {
+    private fun page(foot: LinearLayout? = null, span: Int = 640): LinearLayout {
         listed = false
         dialog?.dismiss()
         dialog = null
@@ -781,7 +780,7 @@ class Main : Activity() {
         cover = object : FrameLayout(this) {
             // In the middle of a tablet. A button across the whole width looks lost there.
             override fun onMeasure(w: Int, h: Int) {
-                val side = maxOf(0, (MeasureSpec.getSize(w) - 640.dp) / 2)
+                val side = maxOf(0, (MeasureSpec.getSize(w) - span.dp) / 2)
                 setPadding(side, 0, side, 0)
                 super.onMeasure(w, h)
             }
@@ -859,20 +858,31 @@ class Main : Activity() {
 
     private fun heading(title: String) = text(title, 14, sub, true).apply { pad(6, 0) }
 
-    /** How high the landscapes of one or two computers can be with their names in sight, also above a note. Rows if that isn't enough. */
+    /** How many computers stand side by side. A tablet, an open foldable and a large window have room for that. A phone on its side is too low: rows show more names. */
+    private fun columns(): Int = resources.configuration.run {
+        if (screenWidthDp < 600 || screenHeightDp < 500) 1 else ((minOf(screenWidthDp, 1080) - 20) / (278 * maxOf(1f, fontScale) + 12)).toInt().coerceIn(1, minOf(3, devices.size))
+    }
+
+    /** How high the landscapes can be with the names in sight. In one column only one or two computers have them, also above a note. Rows if that isn't enough. */
     private fun scenery(): Int {
         val config = resources.configuration
-        val room = (config.screenHeightDp - 290 - 132 * config.fontScale) / devices.size - 36 - 40 * config.fontScale
+        val columns = columns()
+        fun room(lines: Int) = (config.screenHeightDp - 290 - 132 * config.fontScale) / lines - 36 - 40 * config.fontScale
+        // The first line of cards keeps its names in sight, unless its landscapes would be mere strips.
+        if (columns > 1) return minOf(((minOf(config.screenWidthDp, span(columns)) - 20) / columns - 12) / 2f, maxOf(room(1), 120f)).toInt()
+        val room = room(devices.size)
         val wide = minOf(config.screenWidthDp, 640) - 32
         return minOf(room, wide * if (devices.size == 1) .75f else .4f).toInt().takeIf { devices.size <= 2 && it >= 96 } ?: 0
     }
+    private fun span(columns: Int) = if (columns == 1) 640 else minOf(1080, columns * 432 + 20)
     private val glow = mutableMapOf<String, Float>()
     private var place = 0 // How far the list is scrolled.
 
     private fun list(device: Device? = null, reason: Int = 0, taken: Boolean = false) {
         editing = false
         val notes = box()
-        val content = page(notes)
+        val columns = columns()
+        val content = page(notes, span(columns))
         (content.parent as ScrollView).apply {
             setOnScrollChangeListener { _, _, y, _, _ -> place = y }
             doOnLayout { scrollTo(0, place) }
@@ -901,6 +911,7 @@ class Main : Activity() {
         fun card() = box().apply { background = shape(panel, 19).apply { setStroke(1.dp, border) }; clipToOutline = true }
         val height = scenery()
         val rows = if (height > 0) box() else card()
+        val items = mutableListOf<View>()
         for (d in devices) {
             val state = if (d.pending) 13 else if (d == device) reason else states[d.id]
             val status = when (state) {
@@ -938,14 +949,18 @@ class Main : Activity() {
             item.setOnClickListener {
                 if (stuck) return@setOnClickListener menu(d)
                 // It answers at once. The page for it comes only if this takes a while.
-                rows.children.forEach { it.isClickable = false }
+                items.forEach { it.isClickable = false }
                 item.findViewWithTag<TextView>("status").apply { text = "Connecting…"; setTextColor(fg) }
                 item.contentDescription = "${d.name}, Connecting…"
                 item.findViewWithTag<ImageView>("face")?.setImageDrawable(face(d, Look.WAITING))
                 start(if (states[d.id] == 3) 2 else 3, d.name, d) // In use, says a check: ask first. The page of a session would only come and go.
             }
-            rows.put(item, if (height > 0 && d != devices.first()) 12 else 0)
+            items += item
+            if (columns == 1) rows.put(item, if (height > 0 && d != devices.first()) 12 else 0)
         }
+        if (columns > 1) for (line in items.chunked(columns)) rows.put(box(true).apply {
+            for (i in 0 until columns) addView(line.getOrNull(i) ?: Space(this@Main), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (i > 0) marginStart = 12.dp })
+        }, if (line[0] === items[0]) 0 else 12)
         content.put(rows, 12)
         if (reason == 4) content.put(button("Back to devices", 0) { home() }, 12, WRAP_CONTENT)
         else content.put(button("＋  Pair another", 0) { clear(); name = ""; entry() }, 12, WRAP_CONTENT)
@@ -989,7 +1004,7 @@ class Main : Activity() {
     private fun LinearLayout.phone() {
         if (!Share.offered) return
         val share = Share.current
-        put(heading("This phone"), 20)
+        put(heading("This $handheld"), 20)
         put(box().apply {
             background = shape(panel, 19).apply { setStroke(1.dp, border) }
             val title = share?.viewer ?: "Sharing" // One line in every state, so that the card keeps its height.
@@ -1002,7 +1017,7 @@ class Main : Activity() {
                     Share.trouble == Share.UNREADABLE -> button("Reset…", neutral) { reset() }
                     else -> button("Share", neutral) {}.apply { setOnClickListener { isEnabled = false; alpha = .45f; offer() } }
                 }, width = WRAP_CONTENT)
-                put(if (viewers.isNotEmpty()) more("this phone", ::access) else Space(this@Main).apply { minimumWidth = 9.dp }, width = WRAP_CONTENT)
+                put(if (viewers.isNotEmpty()) more("this $handheld", ::access) else Space(this@Main).apply { minimumWidth = 9.dp }, width = WRAP_CONTENT)
             })
         }, 12)
         compare(share?.request)
@@ -1016,7 +1031,7 @@ class Main : Activity() {
         put(button("Done", 0) { home() }, 14)
     }
 
-    private fun reset() = sheet("Reset sharing on this phone?") {
+    private fun reset() = sheet("Reset sharing on this $handheld?") {
         put(text("Every device then has to ask for access again. Your paired computers stay."), 14)
         put(button("Reset", danger) {
             Hosting.reset(this@Main)
@@ -1034,7 +1049,7 @@ class Main : Activity() {
             return requestPermissions(arrayOf(notify), if (viewOnly) 2 else 1)
         }
         if (Control.service != null || viewOnly) return startActivityForResult(Share.question(this), 1)
-        sheet("Allow control of this phone") {
+        sheet("Allow control of this $handheld") {
             put(text("Android calls this Accessibility. Lumen uses it only while you share. The connected device can then tap everything, even Android’s own questions."), 12)
             put(box(true).apply {
                 put(button("View only", neutral) { home(); offer(true) }, width = WRAP_CONTENT)
@@ -1062,7 +1077,7 @@ class Main : Activity() {
         if (r == null) return
         val below = dialog
         dialog = null
-        sheet("${r.name} wants to control this phone", { Share.current?.answer(r, false) }) {
+        sheet("${r.name} wants to control this $handheld", { Share.current?.answer(r, false) }) {
             devices(face(null), phone)
             put(digits(r.code), 15)
             put(text("Allow only if ${r.name} shows the same code."), 16)
@@ -1153,8 +1168,8 @@ class Main : Activity() {
             if (states[device.id] != 4) put(button("Pair again…", neutral) { start(5, device.name, device) }, 20)
             put(button("Forget…", neutral) {
                 sheet("Forget ${device.name}?") {
-                    put(text("This removes the saved pairing from this phone only. To revoke access, remove the pairing on the host."), 14)
-                    put(button("Forget on this phone", danger) { home(device.id) }, 22)
+                    put(text("This removes the saved pairing from this $handheld only. To revoke access, remove the pairing on the host."), 14)
+                    put(button("Forget on this $handheld", danger) { home(device.id) }, 22)
                     put(button("Cancel", neutral) { home() }, 12)
                 }
             }.apply { setTextColor(red) }, 12)
@@ -1164,12 +1179,12 @@ class Main : Activity() {
 
     /** First it says whether the computer is there, [found], and until then asks for nothing. */
     private fun pair(host: String, d: Device?, found: Boolean = true) {
-        sheet(if (d == null) "Pair this phone?" else "Pair this phone again?", step = true) {
+        sheet(if (d == null) "Pair this $handheld?" else "Pair this $handheld again?", step = true) {
             devices(phone, face(null))
             // In the place of the digits, so that the sheet is as high as it will be with them.
             put(digits("", text("", 14, sub)).apply { addView(identity(host, if (found) "Found via VPN" else "Looking for it…", image = null, whole = true).apply { pad(16, 6) },
                 FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, CENTER_VERTICAL)) }, 15)
-            put(text("This phone can view and control the desktop, hear audio and share clipboard text.", color = sub), 16)
+            put(text("This $handheld can view and control the desktop, hear audio and share clipboard text.", color = sub), 16)
             put(text(buildSpannedString {
                 bold { append("Other devices stay paired.") }; append(" Only one device can stream at a time.")
             }, 15, sub), 10)
@@ -1246,7 +1261,7 @@ class Main : Activity() {
             devices(phone, face(null))
             val time = text("", 14, sub)
             put(digits(code, time), 15)
-            val prompt = text("Check the phone name and all six digits on your desktop. Confirm only if they match.")
+            val prompt = text("Check the $handheld name and all six digits on your desktop. Confirm only if they match.")
             put(prompt, 16)
             put(text("Cancel if the desktop prompt is missing or the codes differ.", 15, sub).also { if (code == null) it.visibility = View.INVISIBLE }, 10)
             if (code == null) prompt.visibility = View.INVISIBLE
@@ -1377,23 +1392,23 @@ class Main : Activity() {
     private fun spinner() = ProgressBar(this).apply { indeterminateTintList = ColorStateList.valueOf(blue) }
 
     private fun issue(reason: Int) = when (reason) {
-        1 -> "Turn on Tailscale" to "Connect this phone to Tailscale, then try again."
+        1 -> "Turn on Tailscale" to "Connect this $handheld to Tailscale, then try again."
         3 -> "Another session is open" to "End the other stream before connecting."
         4 -> "Connection blocked" to "The desktop identity no longer matches or access was revoked. Check the desktop directly."
         5 -> "Pairing declined" to "The desktop declined the request. Existing pairings are unchanged."
         6 -> "Pairing expired" to "The two-minute request ended. Unlock the desktop before trying again."
         7 -> "Display unavailable" to "Check the monitor on the desktop before trying again."
         8 -> "Pairing cancelled" to "Compare all six digits and confirm on both devices."
-        9 -> "Pairing wasn’t saved" to "This phone couldn’t save the pairing securely. The host kept its existing pairings."
+        9 -> "Pairing wasn’t saved" to "This $handheld couldn’t save the pairing securely. The host kept its existing pairings."
         10 -> "Pairing stopped" to "The desktop didn’t accept this request. Try again in a minute, or check its version."
         11 -> "Pairing in progress" to "Finish or cancel pairing on the other device, then try again."
         12 -> "Desktop offline" to "Reconnect the desktop to Tailscale."
-        13 -> "Pairing unconfirmed" to "The desktop may have paired this phone. Use Pair again to restore access."
+        13 -> "Pairing unconfirmed" to "The desktop may have paired this $handheld. Use Pair again to restore access."
         14 -> "Video unavailable" to "The HEVC decoder stopped or couldn’t start."
-        15 -> "Secure storage unavailable" to "Unlock your phone and try again."
+        15 -> "Secure storage unavailable" to "Unlock your $handheld and try again."
         16 -> "Unsupported device" to "Streaming requires a hardware HEVC decoder for this desktop resolution."
         17 -> "Disconnected on the other computer" to "You can connect again."
-        else -> "Desktop unreachable" to "Check the name, this phone’s connection, and that Lumen and Tailscale are running there."
+        else -> "Desktop unreachable" to "Check the name, this $handheld’s connection, and that Lumen and Tailscale are running there."
     }
 
     /** This phone can't read what it has saved. */
