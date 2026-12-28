@@ -424,6 +424,75 @@ int main(int argc, char **argv)
         settle();
         CHECK(!pending && stored.isEmpty());
     }
+    // A double click on Retry, and the digits come between its two clicks. Nobody has compared them.
+    const int usual = QApplication::doubleClickInterval();
+    QApplication::setDoubleClickInterval(400);
+    key(Qt::Key_Return);
+    pending->send(7, 6);
+    settle();
+    auto last = [] { return QApplication::activeModalWidget()->findChildren<QPushButton *>().last(); };
+    for (bool space : {false, true}) {
+        auto press = [&](bool held = false) {
+            if (space) {
+                last()->setFocus();
+                QKeyEvent down(QEvent::KeyPress, Qt::Key_Space, {}, " ", held);
+                QApplication::sendEvent(last(), &down);
+                QTest::keyRelease(last(), Qt::Key_Space);
+            } else QTest::mouseClick(last(), Qt::LeftButton);
+            settle();
+        };
+        QTest::qWait(600);
+        CHECK(last()->text() == "Retry");
+        press();
+        CHECK(pending);
+        pending->send(1, 0, "012345");
+        settle();
+        CHECK(last()->text() == "Codes match");
+        press();
+        CHECK(pending->send(16) == 0);
+        QTest::qWait(600);
+        if (space) press(true);
+        CHECK(pending->send(16) == 0);
+        press();
+        CHECK(pending->send(16) == 1);
+        pending->send(7, 6);
+        settle();
+    }
+    // The same where double clicks may take 0.8 s. A click 0.6 s after the digits came decides, unless it is a second one.
+    QApplication::setDoubleClickInterval(800);
+    auto click = [&](QEvent::Type type) {
+        const QPointF at = last()->rect().center();
+        QMouseEvent down(type, at, last()->mapToGlobal(at), Qt::LeftButton, Qt::LeftButton, {});
+        QApplication::sendEvent(last(), &down);
+        QTest::mouseRelease(last(), Qt::LeftButton);
+        settle();
+        return pending->send(16);
+    };
+    for (auto [type, wait, decides] : {std::tuple{QEvent::MouseButtonDblClick, 600, 0}, {QEvent::MouseButtonDblClick, 850, 1},
+                                       {QEvent::MouseButtonPress, 600, 1}}) {
+        last()->click(); // Retry
+        pending->send(1, 0, "012345");
+        settle();
+        QTest::qWait(wait);
+        CHECK(click(type) == decides);
+        pending->send(7, 6);
+        settle();
+    }
+    QTest::keyClick(QApplication::activeModalWidget(), Qt::Key_Escape);
+    settle();
+    CHECK(!pending && stored.isEmpty());
+    // Qt calls the second click in a new window a first one.
+    key(Qt::Key_Return);
+    pending->send(1, 0, "012345");
+    settle();
+    QTest::qWait(600);
+    CHECK(click(QEvent::MouseButtonPress) == 0);
+    QTest::qWait(300);
+    CHECK(click(QEvent::MouseButtonPress) == 1);
+    QApplication::setDoubleClickInterval(usual);
+    QTest::keyClick(QApplication::activeModalWidget(), Qt::Key_Escape);
+    settle();
+    CHECK(!pending && stored.isEmpty());
     key(Qt::Key_Return);
     std::thread writer([] { CHECK(!pending->send(11, 0, "old")); });
     writer.join();
@@ -435,7 +504,7 @@ int main(int argc, char **argv)
     CHECK(streams == 1 && used == "old" && stored.size() == 1);
     QSettings history;
     const auto ended = QDateTime::currentDateTime();
-    home.outcome("Connection lost   ·   %1", ended, false);
+    home.outcome("Connection lost   ·   %1", ended);
     home.finished();
     settle();
     CHECK(history.value("A/ended").toDateTime() == ended && !history.contains("B/ended"));
@@ -506,7 +575,39 @@ int main(int argc, char **argv)
         settle();
         CHECK(list->currentItem()->data(Qt::AccessibleTextRole).toString().contains(text));
     }
+    // In use since the last check: it asks at once, but only once.
+    bool takeover = false;
+    before = streams;
+    home.start = [&](Pairing, bool ask) { ++streams; takeover = ask; };
     status = 0;
+    key(Qt::Key_Return);
+    CHECK(streams == before + 1 && !takeover);
+    home.finished(3);
+    CHECK(streams == before + 2 && takeover);
+    home.finished(3);
+    settle();
+    CHECK(streams == before + 2);
+    // Escape between the two leaves in peace.
+    key(Qt::Key_Return);
+    home.finished(3);
+    key(Qt::Key_Escape);
+    CHECK(streams == before + 4);
+    key(Qt::Key_Return);
+    CHECK(streams == before + 5 && !takeover);
+    key(Qt::Key_Escape);
+    // The second click on what was there before must not decide.
+    auto question = home.question("Disconnect the other viewer?", "", "Cancel", "Disconnect and Take Over");
+    int decided = 0;
+    QObject::connect(question, &QDialog::accepted, [&] { ++decided; });
+    question->open();
+    settle();
+    auto confirm = question->findChildren<QPushButton *>().last();
+    QTest::mouseClick(confirm, Qt::LeftButton);
+    CHECK(!decided && question->isVisible());
+    QTest::qWait(600);
+    QTest::mouseClick(confirm, Qt::LeftButton);
+    CHECK(decided == 1);
+    settle();
     home.open();
     settle();
     sessionTest(home);

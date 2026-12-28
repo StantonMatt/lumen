@@ -88,8 +88,10 @@ extension App {
         portrait.widthAnchor.constraint(equalToConstant: 26).isActive = true
         portrait.heightAnchor.constraint(equalToConstant: 20).isActive = true
         heading.font = .titleBarFont(ofSize: 0)
+        heading.lineBreakMode = .byTruncatingMiddle
         heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let line = NSStackView(views: [portrait, heading])
+        (watching.font, watching.textColor, watching.isHidden) = (.titleBarFont(ofSize: 0), .secondaryLabelColor, true)
+        let line = NSStackView(views: [portrait, heading, watching])
         (line.spacing, line.edgeInsets) = (7, NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8))
         line.frame.size = NSSize(width: 60, height: 28)
         left.view = line
@@ -107,10 +109,10 @@ extension App {
         behind.ignoresMouseEvents = true
         behind.setAccessibilityElement(false)
         NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: nil) { [weak self] note in
-            if (note.object as? NSWindow)?.isSheet == true { self?.settled.front = ProcessInfo.processInfo.systemUptime }
+            if (note.object as? NSWindow)?.isSheet == true { self?.settled.again() }
         }
-        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            event.window?.isSheet == true && self?.settled.takes(event.timestamp) == false ? nil : event
+        NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self] event in
+            event.window?.isSheet == true && self?.settled.takes(event) == false ? nil : event
         }
         NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .keyUp]) { [weak self] event in
             guard let self, stream.isKeyWindow, NSApp.isActive, screen.input != nil else { return event }
@@ -128,15 +130,16 @@ extension App {
         fitHeading()
     }
 
-    /// The name gets what the window's buttons and the right side leave, and is shortened. In the narrowest window only the
-    /// picture stays.
+    /// The name gets what everything else leaves, and is shortened. In the narrowest window only the picture stays, and
+    /// "View only", which explains why nothing can be clicked.
     func fitHeading() {
         guard let line = heading.superview else { return }
+        let side = watching.isHidden ? 0 : 7 + watching.intrinsicContentSize.width
         let picture: CGFloat = 42, need = min(picture + 7 + heading.intrinsicContentSize.width, 260)
         let buttons = stream.standardWindowButton(.zoomButton)?.frame.maxX ?? 70
-        let room = stream.frame.width - buttons - (corner.isHidden ? 0 : corner.frame.width) - 12
+        let room = stream.frame.width - buttons - (corner.isHidden ? 0 : corner.frame.width) - side - 12
         heading.isHidden = room < min(need, picture + 47)
-        line.frame.size.width = max(0, min(heading.isHidden ? picture : need, room))
+        line.frame.size.width = max(0, min(heading.isHidden ? picture : need, room) + side)
     }
 
     /// A phone has its own window: its place, its shape and three buttons below the picture. Desktops keep theirs.
@@ -184,6 +187,7 @@ extension App {
     /// buttons. Only the words change. A step that offers nothing to confirm yet shows the button that will come, still grey.
     func page(_ candidate: Candidate, _ title: String, _ detail: String, problem: String? = nil, digits: String? = nil, scope: String? = nil, warning: Bool = false,
               busy: Bool = false, cancel: Bool = true, _ name: String? = "Codes match", _ action: Selector? = nil, key: Bool = false) {
+        settled.again() // The button in this place means something else now.
         sheet.makeFirstResponder(nil)
         sheet.defaultButtonCell = nil
         let view = Flipped(frame: NSRect(x: 0, y: 0, width: 380, height: 264))

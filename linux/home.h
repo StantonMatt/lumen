@@ -27,6 +27,10 @@ QColor tone(Tone which);
 QPixmap monitor(Kind kind, Look look = Look::Lit, bool here = false, int face = -1);
 QPushButton *button(const QString &text, bool primary = false);
 
+void settle(QDialog *dialog);
+// How bright a landscape was, is going to be, and since when.
+struct Glow { double from = .4, to = .4; qint64 since = 0; double at() const; };
+
 class Request : public QObject {
 public:
     using Handler = std::function<void(int, int, QByteArray)>;
@@ -76,7 +80,7 @@ public:
     void open();
     void finished(int reason = 0);
     void connected(const QSize &size);
-    void outcome(QString summary, QDateTime end, bool lost);
+    void outcome(QString summary, QDateTime end);
     QDialog *question(QString title, QString message, QString cancel, QString action);
 protected:
     void closeEvent(QCloseEvent *) override;
@@ -108,7 +112,10 @@ private:
     QScrollBar *scroller;
     QWidget *banner = nullptr;
     Approval *approval = nullptr;
-    QString selected, target, lost;
+    QString selected, target;
+    QMap<QString, Glow> glow;
+    QPair<QString, qint64> waiting; // Which computer connects, and since when.
+    bool asked = false; // Whether this attempt already asks to take over.
     QString typed;
     QDeadlineTimer typedUntil;
     bool offline = false, locked = false;

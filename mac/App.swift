@@ -65,6 +65,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var phone = false
     private var shape = NSSize.zero
     let portrait = NSImageView(), heading = NSTextField(labelWithString: "") // The computer, in the title bar of its picture.
+    let watching = NSTextField(labelWithString: "View only")
     var navigation = [NSButton]()
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
@@ -751,8 +752,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let control = !phone || offered & 16 != 0
         stream.subtitle = control ? "" : "View only"
-        heading.stringValue = stream.title + (control ? "" : " · View only")
-        heading.lineBreakMode = control ? .byTruncatingMiddle : .byTruncatingTail // The name stays whole.
+        heading.stringValue = stream.title
+        watching.isHidden = control
         fitHeading()
         navigation.forEach { $0.isEnabled = control }
         screen.input = Input(suppressing: resuming ? NSEvent.modifierFlags : [], phone: phone) { [weak self, weak sender] kind, a, b, c in

@@ -94,6 +94,7 @@ internal class Opening(context: Context, id: String, private var from: RectF?, p
         val run = run ?: return
         if (!drawn || run.isStarted) return
         run.start()
+        if (gone > 0) return // The sun goes on where it is.
         begun = SystemClock.uptimeMillis()
         rise()
     }

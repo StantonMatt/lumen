@@ -198,7 +198,7 @@ void Stream::finish(int reason, bool quit)
         } else {
             summary = "Ended   ·   " + (reason == 4 ? "pairing removed or changed" : issue(reason)) + when + span;
         }
-        home.outcome(summary, end, lost);
+        home.outcome(summary, end);
         if (reason != 4 && reason != 3 && reason != 13) reason = 0;
         if (!isFullScreen() && !isMaximized()) settings.setValue(key("size"), size());
         settings.setValue(key("full"), isFullScreen());
@@ -359,7 +359,7 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
         if (data.size() != 32) return finish(2);
         auto dialog = home.question("Disconnect the other viewer?",
             "Taking over " + windowTitle() + " will end its current stream immediately. Both devices stay paired.",
-            "Keep Waiting", "Disconnect and Take Over");
+            "Cancel", "Disconnect and Take Over");
         connect(link.get(), &QObject::destroyed, dialog, &QObject::deleteLater);
         connect(dialog, &QDialog::finished, link.get(), [this, data](int result) {
             if (result == QDialog::Accepted) link->send(10, 0, 0, 0, data);

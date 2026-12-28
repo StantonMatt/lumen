@@ -199,7 +199,7 @@ final class Home: Flipped {
     // Layer colours are resolved when drawn, so draw again in the new appearance.
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        app?.render()
+        if window?.isVisible == true { app?.render() } // Showing it draws it anyway.
     }
 
     override func keyDown(with event: NSEvent) {

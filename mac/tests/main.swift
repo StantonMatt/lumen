@@ -263,7 +263,27 @@ let ended = Date() - 60
 var sheet = Settled()
 check(!sheet.takes(1e9)) // Nobody has seen it yet.
 sheet.front = 100
-check([99, 100, 100.49, 100.5].map(sheet.takes) == [false, false, false, true])
+check([99, 100, 100.49, 100.5].map { sheet.takes($0) } == [false, false, false, true])
+func press(_ at: Double, _ key: UInt16? = nil, held: Bool = false, clicks: Int = 1) -> NSEvent {
+    guard let key else {
+        return NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: at, windowNumber: 0, context: nil,
+                                  eventNumber: 0, clickCount: clicks, pressure: 1)!
+    }
+    return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: at, windowNumber: 0, context: nil,
+                            characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: key)!
+}
+// A double click on Retry, and the digits come between its two clicks.
+check(sheet.takes(press(101)))
+sheet.front = 101.1
+check([nil, 36, 49, 76].allSatisfy { !sheet.takes(press(101.3, $0)) && sheet.takes(press(101.7, $0)) })
+// Double clicks may be set to 0.8 s. A second click after 0.6 s is still one, a single click then is not.
+for (after, clicks, ok) in [(0.6, 2, false), (0.6, 1, true), (0.81, 2, true)] {
+    check(sheet.takes(press(101.1 + after, clicks: clicks), double: 0.8) == ok)
+}
+check(!sheet.takes(press(101.3, clicks: 2), double: 0.2)) // Set faster, the half second stays.
+check(!sheet.takes(press(105, 36, held: true)) && sheet.takes(press(101.2, 53))) // Escape always cancels.
+sheet.again()
+check(!sheet.takes(press(ProcessInfo.processInfo.systemUptime)))
 for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops: 1), " · 42 min · 1 drop recovered"),
                           (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min"),
                           (Outcome(kind: .stopped, at: ended, duration: 38), " · after 38 s · stopped by you"),

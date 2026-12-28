@@ -1108,6 +1108,9 @@ class Main : Activity() {
             // Also when another sheet above it has gone.
             override fun onWindowFocusChanged(on: Boolean) { super.onWindowFocusChanged(on); if (on) settled.front() }
             override fun dispatchTouchEvent(e: MotionEvent) = !settled.takes(e.downTime) || super.dispatchTouchEvent(e)
+            // Nor a key that presses a button, or is held down since before.
+            override fun dispatchKeyEvent(e: KeyEvent) = e.keyCode in listOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_DPAD_CENTER) && !settled.takes(e.downTime) || super.dispatchKeyEvent(e)
         }.apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             setContentView(body.apply { local() })

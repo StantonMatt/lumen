@@ -233,6 +233,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
     }
     row->addStretch();
     layout()->addWidget(buttons);
+    settle(this);
     // Hidden pages have no height until Qt delivers the next show event.
     for (int i = 0; i < layout()->count(); ++i) layout()->itemAt(i)->widget()->show();
     layout()->invalidate();

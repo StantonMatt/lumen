@@ -312,6 +312,7 @@ import ServiceManagement
         if !parent.isVisible { app.showHome() }
         parent.makeKeyAndOrderFront(nil)
         parent.beginSheet(window)
+        app.settled.again()
         window.defaultButtonCell = nil
         NSApp.activate()
     }
@@ -321,6 +322,7 @@ import ServiceManagement
         if button.tag == 1 && usable {
             lumen_host_answer(handle, id, true)
             window.waitForViewer()
+            app.settled.again()
             return
         }
         if button.tag == 1 { lumen_host_dismiss(handle, id) }
