@@ -177,9 +177,12 @@ do {
         ("right", [(1, .max, 32768, 0)], 6, (-1, 34.5))
     ] as [(String?, [Input], Int, (Double, Double))] {
         var seen = [CGEvent]()
-        let host = HostInput(CGRect(x: -100, y: 10, width: 100, height: 50)) { seen.append($0) }
+        let came = DispatchSemaphore(value: 0)
+        let host = HostInput(CGRect(x: -100, y: 10, width: 100, height: 50)) { seen.append($0); came.signal() }
         host.dock = { dock }
         for m in moves { _ = host.apply(m.kind, m.x, m.y, m.c) }
+        // A busy Mac pushes later. Wait for what has to come, and then a while for what must not.
+        for _ in 0..<count { _ = came.wait(timeout: .now() + 5) }
         Thread.sleep(forTimeInterval: 0.7)
         _ = host.apply(5, 0, 0, 0)
         seen.removeAll { $0.type == .leftMouseUp }
