@@ -27,7 +27,8 @@ private:
     void cleanup();
 
     std::shared_ptr<AVFrame> frame;
-    bool fresh = false, dimmed = false;
+    QSurfaceFormat requested;
+    bool fresh = false, dimmed = false, reported = false;
     std::unique_ptr<QOpenGLShaderProgram> program;
     GLuint vao = 0;
     GLuint textures[2] = {};

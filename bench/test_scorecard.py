@@ -567,6 +567,22 @@ class Scorecard(unittest.TestCase):
                     release.check(card | change, {})
                     self.assertEqual(report.getvalue().count("EXCEPTED (owner):"), 2)
 
+    def test_each_checkout_is_measured_by_its_own_list_of_files(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            (repo / "bench").mkdir()
+            for name in ("a", "b"):
+                (repo / name).write_text(name)
+            subprocess.run(["git", "init", "-q", folder], check=True)
+            marks = {}
+            for listed in ('("a",)', '("a", "b")'):
+                (repo / "bench/scorecard.py").write_text(f"SOURCES = {listed}\n")
+                before = fingerprint(repo)
+                (repo / "b").write_text(listed)
+                marks[listed] = before == fingerprint(repo)
+            self.assertEqual(list(marks.values()), [True, False])
+
     def test_source_mismatch_and_mixed_binaries_are_rejected(self):
         import json
         from scorecard import check_build, fingerprint, read_run

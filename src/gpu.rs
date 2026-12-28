@@ -20,7 +20,8 @@ use pixelforge::{Codec, VideoContext, VideoContextBuilder, VideoInstance};
 
 const KEEP: Duration = Duration::from_secs(60);
 
-static STREAMS: AtomicU32 = AtomicU32::new(0);
+/// How many views the kept device has shown.
+static VIEWS: AtomicU32 = AtomicU32::new(0);
 static INSTANCE: Mutex<Option<VideoInstance>> = Mutex::new(None);
 /// Locked while a device is created.
 static DEVICE: Mutex<Option<VideoContext>> = Mutex::new(None);
@@ -81,16 +82,19 @@ pub fn is_ready() -> bool {
 /// The context for a stream, which can encode HEVC. Call `warm` when the stream is over.
 pub fn video_context() -> Result<VideoContext, String> {
 	lock(&LEASE).until = None;
-	// At most 300 of those files, the host may open 1,024.
-	if STREAMS.fetch_add(1, Ordering::Relaxed) % 100 == 99 {
+	// At most 750 of those files. The host may open 1,024. Don't raise that, NVIDIA's libraries call select().
+	// The new device delays this view, but only after 250 without a minute's pause.
+	if VIEWS.load(Ordering::Relaxed) >= 250 {
 		forget();
 	}
+	VIEWS.fetch_add(1, Ordering::Relaxed);
 	ready()
 }
 
 /// Give the next stream a new device, after this one failed.
 pub fn forget() {
 	*lock(&DEVICE) = None;
+	VIEWS.store(0, Ordering::Relaxed);
 }
 
 /// A viewer may connect soon. Have a device ready for a minute. If that fails, the stream tries again.

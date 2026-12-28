@@ -17,7 +17,7 @@ use std::{
 use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
 	Identity, apps, features,
-	media::{self, Event, QUALITY, Receiver},
+	media::{self, Event, LATER, QUALITY, Receiver},
 	pair, part,
 	tailnet::{self, PORT},
 };
@@ -39,11 +39,22 @@ use lumen_protocol::connect;
 #[cfg(not(target_os = "android"))]
 use lumen_protocol::tailnet::{Device, Network};
 #[cfg(not(target_os = "android"))]
-use lumen_protocol::{availability, open, status};
+use lumen_protocol::{availability, look, open, status};
 #[cfg(any(target_os = "android", test))]
 mod android;
 mod audio;
-use audio::{Arrival, Playout};
+#[cfg(any(target_os = "macos", target_os = "android"))]
+#[path = "../../src/grants.rs"]
+mod grants;
+#[cfg(any(target_os = "macos", target_os = "android"))]
+mod host;
+#[cfg(any(target_os = "macos", target_os = "android"))]
+#[path = "../../src/native.rs"]
+mod native;
+#[cfg(any(target_os = "macos", target_os = "android"))]
+#[path = "../../src/session/mod.rs"]
+mod session;
+use audio::{Arrival, Later, Playout};
 
 use lumen_protocol::clipboard::{self, LIMIT as MAX_TEXT};
 const NATIVE_CLIPBOARD: bool = cfg!(all(target_os = "linux", feature = "wayland"));
@@ -148,6 +159,12 @@ pub struct Session {
 /// The worker queues received audio. Only the output device's render thread plays it.
 struct Output {
 	timing: AtomicU64,
+	/// The device's own delay in milliseconds, a very long one until it's known.
+	device: AtomicU64,
+	/// How long sound stays in the playout, a usual value until some has played, in milliseconds.
+	sound: AtomicU64,
+	/// How long the desktop's players wait for all that, in milliseconds.
+	waited: AtomicU64,
 	epoch: Instant,
 	/// Packets the worker received, and those it could not queue.
 	arrived: AtomicU64,
@@ -160,6 +177,9 @@ impl Output {
 		Self {
 			epoch: Instant::now(),
 			timing: AtomicU64::new(0),
+			device: AtomicU64::new(u64::MAX),
+			sound: AtomicU64::new(100),
+			waited: AtomicU64::new(0),
 			arrived: AtomicU64::new(0),
 			dropped: AtomicU64::new(0),
 			state: Mutex::new((queued, None)),
@@ -173,6 +193,16 @@ impl Output {
 		if packet.is_none_or(|packet| packets.try_send(packet).is_err()) {
 			self.dropped.fetch_add(1, Ordering::Relaxed);
 		}
+	}
+
+	/// Seconds that heard sound took in here, without what the desktop's players wait for. That can be more.
+	fn rest(&self) -> f64 {
+		let sample = self.timing.load(Ordering::Relaxed);
+		let age = (self.epoch.elapsed().as_millis() as u32).wrapping_sub((sample >> 32) as u32);
+		if age >= 50 {
+			return 0.0;
+		}
+		sample as u32 as f64 / 1e6 - self.waited.load(Ordering::Relaxed) as f64 / 1e3
 	}
 
 	/// One line without private data, if any audio arrived, whether or not the device played it.
@@ -302,19 +332,27 @@ fn launch(
 				let device = device.ok_or(if check { OFFLINE } else { LOST })?;
 				let host = SocketAddr::new(device.ip, PORT);
 				let Some(peer) = peer else {
+					if !device.can_host() {
+						return Err(LOST);
+					}
 					return enroll(device, host, &sink).await.map(|_| None);
 				};
 				if check {
-					let answer = timeout(Duration::from_secs(3), status(device.local, &peer.0, host, &peer.1));
+					let answer = timeout(
+						Duration::from_secs(3),
+						look(device.local, &peer.0, host, &peer.1, false),
+					);
 					let result = answer.await.map_err(|_| LOST)?.map_err(|e| match e.kind() {
 						// Status 1 means unknown on Home. An older host still supports Connect.
 						ErrorKind::Unsupported => 1,
 						_ => connect_error(e),
 					});
 					if !address.contains('/')
-						&& (device.matches(&address, true) || matches!(result, Ok(()) | Err(BUSY | PAIRING)))
+						&& (device.matches(&address, true) || matches!(result, Ok(_) | Err(BUSY | PAIRING)))
 					{
 						resolved = Some(device.token());
+					} else if matches!(result, Ok((_, true))) {
+						resolved = Some("laptop".into());
 					}
 					return result.map(|_| None);
 				}
@@ -489,6 +527,10 @@ pub unsafe extern "C" fn lumen_send(
 			tx.copies.fetch_add(1, Ordering::Relaxed);
 			true
 		},
+		(13, 0..=1000, 0, 0) => {
+			session.audio.device.store(a as u64, Ordering::Relaxed);
+			true
+		},
 		(8, _, 0 | 1, 0) => tx.decoded.try_send((a as u32, b == 0)).is_ok(),
 		(11, 0..=5, 0..=65535, 0) => tx.apps.send((a as u8, b as u16)).is_ok(),
 		(12, 0, 0, 0) | (12, 200..=65535, 200..=65535, 0) => tx.shape.send([a as u16, b as u16]).is_ok(),
@@ -521,7 +563,14 @@ pub unsafe extern "C" fn lumen_audio(session: *mut Session, frames: u32, left: *
 		&& let (packets, Some(playout)) = &mut *state
 	{
 		let elapsed = audio.epoch.elapsed();
+		// The picture has to wait here only for what the desktop's players don't wait for.
+		let waited = audio.waited.load(Ordering::Relaxed) as f64;
+		playout.output = (audio.device.load(Ordering::Relaxed) as f64 - waited) / 1e3;
 		playout.render(packets.try_iter(), left, right, elapsed.as_secs_f64());
+		if playout.stats.played > 50 {
+			let ms = playout.stats.target * 1e3;
+			audio.sound.store(ms as u64, Ordering::Relaxed);
+		}
 		if cfg!(any(target_os = "macos", target_os = "android")) {
 			let sample = playout.audible_delay(left, right).map_or(0, |delay| {
 				((elapsed.as_millis() as u64) << 32) | (delay * 1e6) as u32 as u64
@@ -535,16 +584,14 @@ pub unsafe extern "C" fn lumen_audio(session: *mut Session, frames: u32, left: *
 }
 
 /// # Safety
-/// Read only while the session is alive. Zero means no recent audible output.
+/// Read only while the session is alive. Zero means no recent audible output. What the desktop's players wait for
+/// already is left out, so the rest can be below zero.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_audio_delay(session: *mut Session) -> f64 {
 	let Some(session) = (unsafe { session.as_ref() }) else {
 		return 0.0;
 	};
-	let output = &session.audio;
-	let sample = output.timing.load(Ordering::Relaxed);
-	let age = (output.epoch.elapsed().as_millis() as u32).wrapping_sub((sample >> 32) as u32);
-	if age < 50 { sample as u32 as f64 / 1e6 } else { 0.0 }
+	session.audio.rest()
 }
 
 /// # Safety
@@ -599,27 +646,38 @@ async fn destination<'a>(net: &'a Network, address: &str, saved: bool) -> Option
 
 #[cfg(not(target_os = "android"))]
 async fn discover(net: Network, sink: &Sink) -> Result<(), u32> {
+	let hosts = net.peers.into_iter().filter(Device::can_host);
+	let (phones, computers): (Vec<_>, Vec<_>) = hosts.partition(|d| d.os == "android");
+	let probe = |device: Device| async move {
+		let answer = pair::probe(device.local, (device.ip, PORT).into()).await;
+		answer.ok().map(|_| device)
+	};
+	let report = |found: &mut Vec<Device>, more: u32| {
+		found.sort_by_key(|d| (d.name.clone(), d.ip.is_ipv6()));
+		found.dedup_by(|a, b| a.id == b.id);
+		let row = |d: &Device| d.token() + if d.os == "android" { "/phone" } else { "" };
+		let tokens = found.iter().map(row).collect::<Vec<_>>().join("\n");
+		sink.emit(10, more, tokens.as_bytes());
+	};
+	// A phone is often asleep and answers late or never. It must not hold up the computers.
+	let mut late: tokio::task::JoinSet<_> = phones.into_iter().map(probe).collect();
 	let mut found = Vec::new();
-	let mut peers = net.peers.into_iter().filter(|p| p.linux);
+	let mut peers = computers.into_iter();
 	let mut probes = tokio::task::JoinSet::new();
 	loop {
 		for device in peers.by_ref().take(8 - probes.len()) {
-			probes.spawn(async move {
-				pair::probe(device.local, (device.ip, PORT).into())
-					.await
-					.ok()
-					.map(|_| device)
-			});
+			probes.spawn(probe(device));
 		}
 		let Some(result) = probes.join_next().await else { break };
-		if let Ok(Some(device)) = result {
-			found.push(device);
-		}
+		found.extend(result.ok().flatten());
 	}
-	found.sort_by_key(|d| (d.name.clone(), d.ip.is_ipv6()));
-	found.dedup_by(|a, b| a.id == b.id);
-	let tokens = found.iter().map(Device::token).collect::<Vec<_>>().join("\n");
-	sink.emit(10, 0, tokens.as_bytes());
+	if !late.is_empty() {
+		report(&mut found, 1);
+	}
+	while let Some(result) = late.join_next().await {
+		found.extend(result.ok().flatten());
+	}
+	report(&mut found, 0);
 	Ok(())
 }
 
@@ -666,28 +724,66 @@ async fn enroll(device: &Device, host: SocketAddr, sink: &Sink) -> Result<(), u3
 		Ok(())
 	};
 	verify().await.map_err(|_: io::Error| NO_TAILNET)?;
+	pair_device(tcp, device.os != "linux", sink, verify).await
+}
+
+// Event 16 reads only this request's local decision. The protocol still
+// watches the same TLS connection and enforces the original approval deadline.
+async fn wait_for_comparison(sink: &Sink) -> io::Result<()> {
+	loop {
+		match sink.emit(16, 0, &[]) {
+			1 => return Ok(()),
+			0 => sleep(Duration::from_millis(100)).await,
+			_ => return Err(ErrorKind::PermissionDenied.into()),
+		}
+	}
+}
+
+#[cfg(not(target_os = "android"))]
+async fn pair_device(
+	tcp: tokio::net::TcpStream,
+	compare: bool,
+	sink: &Sink,
+	verify: impl AsyncFnOnce() -> io::Result<()>,
+) -> Result<(), u32> {
 	let mut pending = false;
-	let mut save_failed = false;
-	let (identity, pin) = pair::enroll(
-		tcp,
-		|binding, replacing| {
-			pending = true;
-			sink.emit(1, replacing.into(), binding.as_slice().as_flattened());
-		},
-		async |identity, pin| {
-			verify().await?;
-			let reply = sink.emit(11, 0, &Peer::encode(identity, pin));
-			if reply != 0 {
-				save_failed = reply == 9;
-				return Err(ErrorKind::ConnectionAborted.into());
-			}
-			Ok(())
-		},
-	)
-	.await
-	.map_err(|e| match e.kind() {
+	let mut failure = None;
+	let stage = async |identity: &Identity, pin: &CertificateDer<'static>| {
+		if compare {
+			wait_for_comparison(sink).await?;
+		}
+		verify().await?;
+		let reply = sink.emit(11, 0, &Peer::encode(identity, pin));
+		if reply != 0 {
+			failure = (reply == 9).then_some(9);
+			return Err(ErrorKind::ConnectionAborted.into());
+		}
+		Ok(())
+	};
+	let result = if compare {
+		pair::enroll_code(
+			tcp,
+			|digits| {
+				pending = true;
+				sink.emit(1, 0, &digits);
+			},
+			stage,
+		)
+		.await
+	} else {
+		pair::enroll(
+			tcp,
+			|binding, replacing| {
+				pending = true;
+				sink.emit(1, replacing.into(), binding.as_slice().as_flattened());
+			},
+			stage,
+		)
+		.await
+	};
+	let (identity, pin) = result.map_err(|e| match e.kind() {
 		ErrorKind::NetworkUnreachable => NO_TAILNET,
-		_ if save_failed => 9,
+		_ if failure.is_some() => failure.unwrap(),
 		ErrorKind::PermissionDenied | ErrorKind::ResourceBusy => DECLINED,
 		ErrorKind::TimedOut if pending => EXPIRED,
 		_ => LOST,
@@ -965,14 +1061,23 @@ async fn stream(
 			}
 			#[cfg(not(all(target_os = "linux", feature = "wayland")))]
 			let _ = sync_text(conn, text, sink).await;
-		}
-		if conn.close_reason().is_none() {
-			sink.emit(8, 2, &[]);
+			if conn.close_reason().is_none() {
+				sink.emit(8, 2, &[]);
+			}
 		}
 		std::future::pending::<()>().await
 	};
+	// A clipboard write can fill the window. Repeating Quinn's default limit
+	// wakes it to check for new space without sending a heartbeat.
+	let wake = async {
+		loop {
+			sleep(Duration::from_millis(100)).await;
+			conn.set_max_concurrent_uni_streams(100u32.into());
+		}
+	};
 	// Older hosts ignore the request. Never infer video loss from the return path.
 	let quality = async {
+		let mut later = Later::default();
 		loop {
 			sleep(Duration::from_secs(1)).await;
 			if paused.load(Ordering::Relaxed) {
@@ -983,6 +1088,12 @@ async fn stream(
 				conn.send_datagram_wait(Bytes::from_static(&[QUALITY])),
 			)
 			.await;
+			let device = output.device.load(Ordering::Relaxed);
+			if device != u64::MAX {
+				let ms = later.next(output.sound.load(Ordering::Relaxed) as u32, device as u32);
+				let packet = [&[LATER][..], &(ms as u16).to_be_bytes()].concat();
+				let _ = timeout(Duration::from_millis(1), conn.send_datagram_wait(packet.into())).await;
+			}
 		}
 	};
 	select! {
@@ -1001,6 +1112,7 @@ async fn stream(
 			std::future::pending::<()>().await
 		} => unreachable!(),
 		result = play(receiver, feedback, pauses, flags, sink, output, packets) => result,
+		() = wake => unreachable!(),
 		() = quality => unreachable!(),
 		() = extras(conn, flags, taps, shapes, [width, height], sink) => unreachable!(),
 	}
@@ -1201,7 +1313,7 @@ async fn play(
 ) -> io::Result<()> {
 	let mut audio = flags & 1 != 0
 		&& Playout::new().is_some_and(|playout| output.state.lock().map(|mut s| s.1 = Some(playout)).is_ok());
-	if !audio {
+	if flags & 1 != 0 && !audio {
 		sink.emit(8, 1, &[]);
 	}
 	// The app queues these for its main thread, so a host must not be able to flood it.
@@ -1237,6 +1349,7 @@ async fn play(
 			Event::Quality { rtt_ms, loss_per_mille } if due(&mut quality) => {
 				sink.emit(13, u32::from(rtt_ms) << 16 | u32::from(loss_per_mille), &[]);
 			},
+			Event::Later { ms } => output.waited.store(ms.into(), Ordering::Relaxed),
 			Event::Refused if due(&mut refused) => {
 				sink.emit(18, 0, &[]);
 			},
@@ -1299,6 +1412,87 @@ mod tests {
 	use super::*;
 	use pair::generate_identity;
 
+	#[tokio::test]
+	async fn comparison_waits_for_both_and_observes_withdrawal() {
+		#[derive(Default)]
+		struct View {
+			digits: Vec<u8>,
+			events: Vec<u32>,
+			decisions: std::collections::VecDeque<i32>,
+			waiting: Arc<tokio::sync::Notify>,
+		}
+		unsafe extern "C" fn event(ctx: *mut c_void, kind: u32, _: u32, data: *const u8, n: usize) -> i32 {
+			let view = unsafe { &mut *ctx.cast::<View>() };
+			view.events.push(kind);
+			if kind == 1 {
+				view.digits = unsafe { slice::from_raw_parts(data, n) }.to_vec();
+			}
+			if kind == 16 {
+				view.waiting.notify_one();
+				return view.decisions.pop_front().unwrap_or(0);
+			}
+			0
+		}
+		let ip = "127.0.0.1".parse().unwrap();
+		let host = generate_identity().unwrap();
+		let socket = pair::bind((ip, 0).into()).unwrap();
+		// Viewer first, host first, viewer cancels, host denies after Allow.
+		for (decisions, expected) in [
+			(vec![1], Ok(())),
+			(vec![0, 1], Ok(())),
+			(vec![-1], Err(DECLINED)),
+			(vec![], Err(DECLINED)),
+		] {
+			let deny = decisions.is_empty();
+			let mut view = View {
+				decisions: decisions.into(),
+				..Default::default()
+			};
+			let waiting = view.waiting.clone();
+			let sink = Sink {
+				callback: event,
+				context: ptr::from_mut(&mut view).cast(),
+			};
+			let client = pair::dial(ip, socket.local_addr().unwrap()).await.unwrap();
+			let (mut tcp, _) = socket.accept().await.unwrap();
+			let mut digits = [0; 6];
+			let mut saved = false;
+			let answer = async {
+				assert_eq!(pair::enrolling(&mut tcp).await.unwrap(), Some(true));
+				pair::request(
+					tcp,
+					&host,
+					false,
+					true,
+					async |proof| {
+						let pair::Approval::Compare(code) = proof else { panic!() };
+						digits = code;
+						Ok(Some(async {
+							if deny {
+								waiting.notified().await;
+							} else {
+								std::future::pending().await
+							}
+						}))
+					},
+					async || Ok(()),
+					async |_| {
+						saved = true;
+						Ok(())
+					},
+				)
+				.await
+			};
+			let (viewer, host) = tokio::join!(pair_device(client, true, &sink, async || Ok(())), answer);
+			assert_eq!(view.digits, digits);
+			assert_eq!(viewer, expected);
+			assert_eq!((host.is_ok(), saved), (viewer.is_ok(), viewer.is_ok()));
+			assert_eq!(view.events.contains(&11), saved);
+			assert_eq!(view.events.contains(&2), saved);
+			assert!(view.decisions.is_empty());
+		}
+	}
+
 	#[test]
 	fn desktop_close_reasons() {
 		for (code, message, expected) in [
@@ -1306,6 +1500,8 @@ mod tests {
 			(2, "session ended", DISPLAY),
 			(2, "disconnected by host", HOST_DISCONNECTED),
 			(4, "", 13),
+			(5, "", LOST),
+			(6, "disconnected by host", LOST),
 		] {
 			let close = quinn::ApplicationClose {
 				error_code: code.into(),
@@ -1360,6 +1556,51 @@ mod tests {
 			audio: Arc::new(Output::new(sync_channel(1).1)),
 		};
 		(Box::into_raw(Box::new(session)), stopped)
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn the_host_hears_how_late_the_sound_is_and_answers() {
+		unsafe extern "C" fn event(_: *mut c_void, _: u32, _: u32, _: *const u8, _: usize) -> i32 {
+			0
+		}
+		let sink = Sink {
+			callback: event,
+			context: ptr::null_mut(),
+		};
+		let ip = "127.0.0.1".parse().unwrap();
+		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
+		let (desktop, conn) = tokio::join!(
+			async { listener.request().await.unwrap().admit().await.unwrap() },
+			lumen_protocol::connect(ip, &viewer, listener.local_addr().unwrap(), &host.certificate)
+		);
+		media::display(&desktop, 1280, 720, 1).await.unwrap();
+		let (conn, commands, (packets, queued)) = (conn.unwrap(), OnceLock::new(), sync_channel(1));
+		let output = Output::new(queued);
+		output.device.store(183, Ordering::Relaxed);
+		let ms = |ms: u16| [&[LATER][..], &ms.to_be_bytes()].concat();
+		let answer = async {
+			while desktop.read_datagram().await.unwrap() != ms(100 + 183 - 30) {}
+			desktop.send_datagram(ms(270).into()).unwrap();
+			while output.waited.load(Ordering::Relaxed) != 270 {
+				sleep(Duration::from_millis(1)).await;
+			}
+		};
+		select! {
+			_ = stream(&conn, &commands, &sink, &output, packets) => panic!("the session ended"),
+			_ = timeout(Duration::from_secs(5), answer) => assert_eq!(output.waited.load(Ordering::Relaxed), 270),
+		}
+	}
+
+	#[test]
+	fn the_picture_waits_only_for_what_the_desktop_has_not_taken_over() {
+		let output = Output::new(sync_channel(1).1);
+		output.timing.store(110_000, Ordering::Relaxed); // Heard just now, 110 ms after it arrived.
+		// Older hosts take over nothing. With Bluetooth it's more than the sound takes in here.
+		for (waited, rest) in [(0, 0.11), (100, 0.01), (280, -0.17)] {
+			output.waited.store(waited, Ordering::Relaxed);
+			assert!((output.rest() - rest).abs() < 1e-9);
+		}
 	}
 
 	#[test]

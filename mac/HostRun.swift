@@ -1,0 +1,113 @@
+import AppKit
+import ApplicationServices
+import Synchronization
+
+func availableDisplay(_ id: CGDirectDisplayID) -> Bool {
+    guard id == CGMainDisplayID(), CGDisplayIsAsleep(id) == 0, CGDisplayIsActive(id) != 0,
+          let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+    return session[kCGSessionOnConsoleKey] as? Bool == true && session[kCGSessionLoginDoneKey] as? Bool == true &&
+           session["CGSSessionScreenIsLocked"] as? Bool != true
+}
+
+final class HostMedia {
+    let pointer: UnsafeRawPointer
+    init(_ p: UnsafeRawPointer) { pointer = p }
+    deinit { lumen_media_release(pointer) }
+}
+
+/// One generation of the listener. Join before discarding this callback context.
+final class HostRun {
+    private let vault: Vault
+    private let input: HostInput
+    private let permissions = Mutex(InputPermissions())
+    let display = CGMainDisplayID()
+    let size: (width: Int, height: Int)
+    private weak var owner: Hosting?
+    private(set) var handle: UnsafeMutableRawPointer?
+
+    init?(_ hosting: Hosting, vault: Vault) {
+        guard let mode = CGDisplayCopyDisplayMode(display) else { return nil }
+        size = HostEncoder.size(mode.pixelWidth, mode.pixelHeight)
+        self.vault = vault
+        input = HostInput(CGDisplayBounds(display))
+        owner = hosting
+    }
+
+    func start() throws -> [Allowed.Device] {
+        var key = Data()
+        if let saved = try vault.read("host-identity") {
+            guard !saved.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            key = saved
+        }
+        defer { key.resetBytes(in: 0..<key.count) }
+        let grants = try vault.read("host-grants")
+        let devices = try Allowed.read(grants)
+        let pins = grants ?? Data()
+        handle = key.withUnsafeBytes { k in pins.withUnsafeBytes { p in
+            lumen_host_start(UInt16(size.width), UInt16(size.height), k.bindMemory(to: UInt8.self).baseAddress, k.count,
+                             p.bindMemory(to: UInt8.self).baseAddress, p.count, { context, kind, seq, raw, count in
+                let run = Unmanaged<HostRun>.fromOpaque(context!).takeUnretainedValue()
+                return run.event(kind, seq, UnsafeBufferPointer(start: raw, count: count))
+            }, { context, packet, id, size in
+                let run = Unmanaged<HostRun>.fromOpaque(context!).takeUnretainedValue()
+                let media = HostMedia(packet!)
+                let node = String(decoding: UnsafeBufferPointer(start: id, count: size), as: UTF8.self)
+                run.post { $0.connected(media, node: node) }
+            }, Unmanaged.passUnretained(self).toOpaque())
+        }}
+        guard handle != nil else { throw CocoaError(.fileReadCorruptFile) }
+        return devices
+    }
+
+    func stop() {
+        if let handle { lumen_host_stop(handle); self.handle = nil }
+    }
+
+    static func permitted() -> Bool { CGPreflightScreenCaptureAccess() && AXIsProcessTrusted() }
+
+    func canControl(refresh: Bool = false) -> Bool {
+        permissions.withLock { $0.allowed(refresh: refresh, probe: Self.permitted) }
+    }
+
+    private func post(_ f: @escaping @MainActor (Hosting) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            if let self, let owner, owner.run === self { f(owner) }
+        }
+    }
+
+    private func event(_ kind: UInt32, _ seq: UInt32, _ bytes: UnsafeBufferPointer<UInt8>) -> Int32 {
+        switch kind {
+        case 1, 2:
+            do {
+                let data = Data(bytes)
+                try vault.write(kind == 1 ? "host-identity" : "host-grants", data)
+                if kind == 2 {
+                    let devices = try Allowed.read(data)
+                    post { $0.devices = devices }
+                }
+            } catch {
+                post { $0.storageFailure() }
+                return -1
+            }
+        case 3:
+            guard bytes.count > 7 else { return -1 }
+            let code = String(decoding: bytes.prefix(6), as: UTF8.self)
+            let icon = DeviceIcon(rawValue: bytes[6]) ?? .generic
+            let name = String(decoding: bytes.dropFirst(7), as: UTF8.self)
+            post { $0.approve(seq, name, code, icon) }
+        case 4: post { $0.dismiss(seq) }
+        case 5: post { $0.ready() }
+        case 6: post { $0.unavailable() }
+        case 8: post { $0.disconnected() }
+        case 9:
+            guard seq == 5 || availableDisplay(display) && canControl() else {
+                post { $0.check() }
+                return input.apply(5, 0, 0, 0)
+            }
+            func arg(_ i: Int) -> UInt16 { UInt16(bytes[i]) << 8 | UInt16(bytes[i+1]) }
+            return input.apply(seq, arg(0), arg(2), arg(4))
+        default: return -1
+        }
+        return 0
+    }
+}

@@ -6,6 +6,7 @@
 #include <QDialog>
 #include <QListWidget>
 #include <QProcess>
+#include <QScrollBar>
 #include <QSettings>
 #include <QTimer>
 
@@ -16,7 +17,9 @@ extern "C" {
 QString hint(int code);
 QString deviceId(const QString &token);
 QString issue(int code);
-QPixmap monitor();
+enum class Kind { Desktop, Laptop, Phone };
+Kind kind(const QString &id);
+QPixmap monitor(Kind kind);
 QPushButton *button(const QString &text, bool primary = false);
 
 class Request : public QObject {
@@ -25,6 +28,7 @@ public:
     Request(Pairing device, bool check, Handler callback, Vault *store = nullptr);
     ~Request() override;
     bool cancel() { return !decided.exchange(true); }
+    std::atomic_bool compared = false;
 private:
     Handler handler;
     Vault *vault;
@@ -52,6 +56,7 @@ private:
     std::unique_ptr<Request> request;
     QProcess *ssh = nullptr;
     QByteArray proof, confirmed;
+    bool comparing = false;
     bool reload = false, committing = false;
     QDeadlineTimer deadline;
     QTimer choice;
@@ -70,6 +75,7 @@ public:
     QDialog *question(QString title, QString message, QString cancel, QString action);
 protected:
     void closeEvent(QCloseEvent *) override;
+    void resizeEvent(QResizeEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
 private:
     struct Status { int code; QDeadlineTimer expiry; };
@@ -83,7 +89,7 @@ private:
     void menu(const QString &id, QPoint position);
     void forget(const QString &id);
     void select();
-    void snapshot(const QString &text);
+    void snapshot(const QString &text, bool more);
     Vault vault;
     QSettings settings;
     QMap<QString, Pairing> paired;
@@ -94,6 +100,7 @@ private:
     QSet<QString> absent, failedForget;
     QTimer timer;
     QListWidget *list;
+    QScrollBar *scroller;
     QWidget *banner = nullptr;
     Approval *approval = nullptr;
     QString selected, target, lost;

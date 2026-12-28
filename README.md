@@ -8,6 +8,7 @@ on both devices. [Install the host](#install-on-linux) and
 [build the Mac app](#build-on-macos) or [install the Kubuntu viewer](#kubuntu-viewer)
 on the other device. Open Lumen there, click **Pair…**
 and click **Allow** on the unlocked desktop. The stream starts automatically.
+You can also [open a Mac or a phone](#open-a-mac-or-a-phone).
 
 - `bench/` measures latency and quality across isolated network links.
 - [`linux/`](#kubuntu-viewer) contains the Kubuntu viewer.
@@ -99,7 +100,7 @@ grant. For code-based pairing, check the phone name and all six digits on
 the unlocked desktop. You can do this through an active stream from another
 paired viewer when adding a new phone. Open the notification bell on the
 streamed screen to find the pairing request. If the name and code match,
-tap **Codes match** on the phone, then click **Allow** on the desktop.
+confirm **Codes match** on the phone and **Allow** on the desktop in either order.
 Cancel if either prompt is missing or the codes differ.
 After **Deny**, that device can ask again in a minute.
 The digits help the desktop user identify the requesting
@@ -169,6 +170,20 @@ window that size in the lower right corner and streams only that corner.
 Setting `input = false` disables native input, clipboard
 sync, cursor metadata and this list.
 
+## Open a Mac or a phone
+
+Every viewer can open a Mac, and the Mac and Kubuntu viewers can open an Android
+phone. On the Mac, turn on **Control from my devices** in Home and allow the two
+macOS permissions. On a phone with Android 16 or newer, tap **Share** in Lumen. The
+phone can be opened until you tap **Stop**, its screen turns off or Tailscale
+disconnects. Allow a new device only if both screens show the same six digits.
+
+Picture, mouse and keyboard work on both. A phone also needs the Accessibility
+permission for Lumen, or you can only watch. A Mac sends its sound, a phone doesn't.
+Neither syncs the clipboard or lists its open windows, and Lumen never wakes or
+unlocks them. While a password field is on the phone's screen, Android makes the
+picture black.
+
 ## Kubuntu viewer
 
 On a Kubuntu 26.04 laptop, use Plasma Wayland, KWallet, PipeWire, Tailscale,
@@ -218,8 +233,8 @@ start streaming from the selected desktop. Disconnecting or reopening Home
 from the Dock leaves you on the device list.
 
 Home refreshes every 5 s while it is visible. Paired desktops show **Ready**,
-**In use**, **Not responding**, **Offline**, **Needs pairing** or **Status
-unknown**. Only a paired desktop answers whether it is in use, and only after
+**In use**, **Not shared right now**, **Offline**, **Needs pairing** or
+**Status unknown**. Only a paired desktop answers whether it is in use, and only after
 both sides prove their pinned certificates. The check never starts, replaces
 or interrupts a stream. Older hosts can still connect while their status is
 unknown. Each row also shows how its latest session ended.
@@ -229,8 +244,9 @@ After approval, the Mac saves the new credentials separately in Keychain
 before asking the desktop to commit. It keeps the old record active until
 the desktop confirms. Cancelling, declining or letting the request expire
 keeps the old pairing. If the final confirmation is lost or Keychain fails
-after the desktop commits, use **Pair Again…** to restore access. If the app shows **Desktop unreachable**, check
-both devices’ connections first. A timeout cannot prove that access was revoked.
+after the desktop commits, use **Pair Again…** to restore access. If the app shows **Device unreachable**,
+**Not shared right now** or **Offline**, check that Lumen is running there and both
+devices are connected first. A timeout cannot prove that access was revoked.
 
 **Forget…** removes this Mac's Keychain record for that desktop. Revoke access
 separately on the host.
@@ -244,7 +260,9 @@ the round-trip time once the desktop reports its packet loss. Hover over
 the indicator for desktop-to-Mac loss and frame rate.
 
 The entire monitor fits in the window. Use Control-Command-F for full screen,
-Command-W (**Window → Disconnect**) to return to Home and Command-Q to quit. Command-C, X, V, A, Z and
+Command-W (**Window → Disconnect**) to return to Home and Command-Q to quit.
+Shift-Command-O (**Open apps** in the title bar) lists the desktop's open windows
+and brings the one you pick to the monitor in view. Command-C, X, V, A, Z and
 Shift-Command-Z map to Linux Control shortcuts. Copy and paste in a recognized
 standalone terminal add Shift. Embedded terminals use their editor’s mapping.
 

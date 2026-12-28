@@ -15,7 +15,7 @@ namespace {
 struct Session {
     JavaVM* vm;
     jobject callbacks;
-    jmethodID bind, event;
+    jmethodID bind, event, connected;
     void* core;
     std::mutex dispatch;
     pthread_t monitor;
@@ -66,6 +66,21 @@ int event(void* context, uint32_t kind, uint32_t seq, const uint8_t* data, size_
         env->CallIntMethod(s->callbacks, s->event, jint(kind), jint(seq), bytes);
     env->DeleteLocalRef(bytes);
     return checked(env, result);
+}
+
+void connected(void* context, const void* media, const uint8_t* node, size_t length) {
+    auto* s = static_cast<Session*>(context);
+    auto* env = attached(s->vm);
+    jbyteArray name = env ? env->NewByteArray(length) : nullptr;
+    if (!name) {
+        if (env) checked(env, 0);
+        return lumen_media_release(media);
+    }
+    env->SetByteArrayRegion(name, 0, length, reinterpret_cast<const jbyte*>(node));
+    std::lock_guard guard(s->dispatch);
+    env->CallVoidMethod(s->callbacks, s->connected, reinterpret_cast<jlong>(media), name);
+    env->DeleteLocalRef(name);
+    checked(env, 0);
 }
 
 aaudio_data_callback_result_t render(AAudioStream*, void* context, void* output, int32_t frames) {
@@ -126,10 +141,20 @@ void* monitor(void* context) {
             AAudioStream* stream;
             s->failed = false;
             if (s->stopping || AAudioStreamBuilder_openStream(builder, &stream) != AAUDIO_OK) continue;
+            // As opened, the buffer holds up to 180 ms on Bluetooth. Two bursts play smoothly, with one more after each dropout.
+            int32_t burst = AAudioStream_getFramesPerBurst(stream), dropouts = 0;
+            AAudioStream_setBufferSizeInFrames(stream, 2 * burst);
             bool playing = !s->stopping && AAudioStream_requestStart(stream) == AAUDIO_OK;
             while (playing && !s->stopping && !s->failed && !s->quiet) {
                 s->timing = measure(stream);
-                if (s->timing) attempt = 0;
+                if (s->timing) {
+                    attempt = 0;
+                    lumen_send(s->core, 13, uint32_t(s->timing) / 1000000, 0, 0, nullptr, 0);
+                }
+                if (int32_t count = AAudioStream_getXRunCount(stream); count > dropouts) {
+                    dropouts = count;
+                    AAudioStream_setBufferSizeInFrames(stream, AAudioStream_getBufferSizeInFrames(stream) + burst);
+                }
                 usleep(10000);
             }
             s->timing = 0;
@@ -237,3 +262,82 @@ extern "C" JNIEXPORT void JNICALL Java_org_lumen_Native_stop(JNIEnv* env, jobjec
     lumen_stop(s->core);
     env->DeleteGlobalRef(s->callbacks);
 }
+
+// This phone as a host. The main thread owns the handle. Media calls come from the capture's threads.
+extern "C" JNIEXPORT jlong JNICALL Java_org_lumen_Host_start(
+    JNIEnv* env, jobject, jbyteArray local, jint tunnel, jint width, jint height, jboolean input,
+    jbyteArray key, jbyteArray grants, jobject callbacks) {
+    std::unique_ptr<Session> s(new (std::nothrow) Session{});
+    if (!s || env->GetArrayLength(local) != 4 || env->GetJavaVM(&s->vm) != JNI_OK) return 0;
+    auto cls = env->GetObjectClass(callbacks);
+    s->bind = env->GetMethodID(cls, "bind", "(II)I");
+    if (s->bind) s->event = env->GetMethodID(cls, "event", "(II[B)I");
+    if (s->event) s->connected = env->GetMethodID(cls, "connected", "(J[B)V");
+    if (s->connected) s->callbacks = env->NewGlobalRef(callbacks);
+    if (!s->callbacks) {
+        env->ExceptionClear();
+        return 0;
+    }
+    LumenAndroidHost h{};
+    env->GetByteArrayRegion(local, 0, 4, reinterpret_cast<jbyte*>(h.local));
+    h.tunnel = tunnel;
+    h.width = width;
+    h.height = height;
+    h.input = input;
+    h.key_len = env->GetArrayLength(key);
+    h.grants_len = env->GetArrayLength(grants);
+    h.bind_socket = bindSocket;
+    h.event = event;
+    h.connected = connected;
+    h.network = h.context = s.get();
+    jbyte* secret = env->GetByteArrayElements(key, nullptr);
+    jbyte* table = env->GetByteArrayElements(grants, nullptr);
+    if (secret && table) {
+        h.key = reinterpret_cast<uint8_t*>(secret);
+        h.grants = reinterpret_cast<uint8_t*>(table);
+        s->core = lumen_android_host_start(&h);
+        memset_explicit(secret, 0, h.key_len);
+    }
+    if (secret) env->ReleaseByteArrayElements(key, secret, 0);
+    if (table) env->ReleaseByteArrayElements(grants, table, JNI_ABORT);
+    if (s->core) return reinterpret_cast<jlong>(s.release());
+    env->DeleteGlobalRef(s->callbacks);
+    env->ExceptionClear();
+    return 0;
+}
+
+static void* core(jlong handle) { return reinterpret_cast<Session*>(handle)->core; }
+static const void* media(jlong handle) { return reinterpret_cast<const void*>(handle); }
+
+extern "C" JNIEXPORT jboolean JNICALL Java_org_lumen_Host_tunnel(JNIEnv*, jobject, jlong h, jint index) {
+    return lumen_android_host_tunnel(core(h), index);
+}
+extern "C" JNIEXPORT void JNICALL Java_org_lumen_Host_shape(JNIEnv*, jobject, jlong h, jint width, jint height, jboolean input) {
+    lumen_host_shape(core(h), width, height, input);
+}
+extern "C" JNIEXPORT void JNICALL Java_org_lumen_Host_answer(JNIEnv*, jobject, jlong h, jint request, jboolean allow) {
+    lumen_host_answer(core(h), request, allow);
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_org_lumen_Host_remove(JNIEnv* env, jobject, jlong h, jstring node) {
+    const char* id = env->GetStringUTFChars(node, nullptr);
+    bool removed = id && lumen_host_remove(core(h), id);
+    if (id) env->ReleaseStringUTFChars(node, id);
+    return removed;
+}
+extern "C" JNIEXPORT void JNICALL Java_org_lumen_Host_stop(JNIEnv* env, jobject, jlong h) {
+    std::unique_ptr<Session> s(reinterpret_cast<Session*>(h));
+    lumen_host_stop(s->core);
+    env->DeleteGlobalRef(s->callbacks);
+}
+extern "C" JNIEXPORT jint JNICALL Java_org_lumen_Host_budget(JNIEnv*, jobject, jlong m) {
+    return static_cast<jint>(lumen_video_budget(media(m)));
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_org_lumen_Host_waiting(JNIEnv*, jobject, jlong m, jboolean overdue) {
+    return lumen_video_refresh(media(m), overdue);
+}
+extern "C" JNIEXPORT void JNICALL Java_org_lumen_Host_turned(JNIEnv*, jobject, jlong m) { lumen_video_turned(media(m)); }
+extern "C" JNIEXPORT jboolean JNICALL Java_org_lumen_Host_send(JNIEnv* env, jobject, jlong m, jobject picture, jint size, jboolean key) {
+    auto* data = static_cast<uint8_t*>(env->GetDirectBufferAddress(picture));
+    return data && size <= env->GetDirectBufferCapacity(picture) && lumen_video_packet(media(m), data, size, key);
+}
+extern "C" JNIEXPORT void JNICALL Java_org_lumen_Host_release(JNIEnv*, jobject, jlong m) { lumen_media_release(media(m)); }

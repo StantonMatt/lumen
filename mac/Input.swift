@@ -14,16 +14,61 @@ private let evdev: [Int32] = [
 
 final class Input {
     typealias Sender = (UInt32, Int32, Int32, Int32) -> Void
-    private let send: Sender
+    private let sender: Sender
+    private var waiting = [(UInt32, Int32, Int32, Int32)]()
     private var modifiers = Set<Int32>()
     private var held = Set<Int32>()
     private var buttons = Set<Int32>()
+    private var inPicture = false
+    private var caps = false // What the desktop was last told.
     private var suppressed: NSEvent.ModifierFlags
+    /// The desktop offers its windows, so the shortcut for their list stays here.
+    var apps = false
+    /// While that list is open, everything stays here and nothing stays held there. AppKit doesn't see to that:
+    /// for it, the picture's window still has the keyboard then.
+    var paused = false { didSet { if paused { release() } } }
+    /// After a click in that list, for the time of a double click.
+    var noClicksUntil = 0.0
+    private let phone: Bool
 
-    init(suppressing flags: NSEvent.ModifierFlags = [], _ send: @escaping Sender) {
+    init(suppressing flags: NSEvent.ModifierFlags = [], phone: Bool = false, _ send: @escaping Sender) {
         suppressed = flags
-        self.send = send
+        self.phone = phone
+        sender = send
     }
+
+    private func send(_ kind: UInt32, _ a: Int32, _ b: Int32, _ c: Int32) {
+        if waiting.isEmpty { return sender(kind, a, b, c) }
+        if kind == 1, waiting.last?.0 == 1 { waiting.removeLast() } // Only the newest place of the mouse counts.
+        waiting.append((kind, a, b, c))
+    }
+
+    /// A long text goes out in small parts, or it would fill the library's queue and the phone's. What follows waits behind it.
+    private func flow() {
+        let part = waiting.prefix(8)
+        waiting.removeFirst(part.count)
+        for (kind, a, b, c) in part { sender(kind, a, b, c) }
+        if !waiting.isEmpty { DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.flow() } }
+    }
+
+    /// A phone takes characters, so that no keyboard layout has to match. Its own keys are KEYS in android Control.kt.
+    /// While an accent or a word is being composed, AppKit gets those as well.
+    func writes(_ code: UInt16, _ flags: NSEvent.ModifierFlags, composing: Bool = false) -> Bool {
+        guard phone, code < evdev.count, flags.isDisjoint(with: [.command, .control]) else { return false }
+        return composing || ![1, 14, 15, 28, 96, 111].contains(evdev[Int(code)]) && !(102...109).contains(evdev[Int(code)])
+    }
+
+    func type(_ text: String) {
+        let idle = waiting.isEmpty
+        // AppKit gives arrows and function keys private characters from F700 on.
+        for c in text.unicodeScalars.map(\.value) where c >= 32 && c != 127 && !(0xf700...0xf8ff).contains(c) {
+            waiting.append((3, Int32(c & 0xffff), 0, Int32(2 + (c >> 16))))
+        }
+        if idle { flow() }
+    }
+
+    /// The phone's own Back, Home and Apps.
+    func tap(_ key: Int32) { for down: Int32 in [1, 0] { send(3, key, down, 0) } }
 
     private func active(_ flags: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
         suppressed.formIntersection(flags)
@@ -35,11 +80,15 @@ final class Input {
         modifiers.removeAll()
         held.removeAll()
         buttons.removeAll()
+        inPicture = false
     }
 
     // Older hosts ignore this. Newer ones toggle only when the desktop disagrees.
-    func syncCaps(_ flags: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
-        send(3, 58, flags.contains(.capsLock) ? 1 : 0, 1)
+    func syncCaps(_ flags: NSEvent.ModifierFlags = NSEvent.modifierFlags, ifChanged: Bool = false) {
+        let on = flags.contains(.capsLock)
+        if ifChanged && on == caps { return }
+        caps = on
+        send(3, 58, on ? 1 : 0, 1)
     }
 
     private static let sides: [(NSEvent.ModifierFlags, Int32, Int32)] = [
@@ -73,7 +122,7 @@ final class Input {
     }
 
     func key(_ type: NSEvent.EventType, _ code: UInt16, _ flags: NSEvent.ModifierFlags, repeatKey: Bool) -> Bool {
-        guard code < evdev.count else { return false }
+        guard !paused, code < evdev.count else { return false }
         let key = evdev[Int(code)]
         guard key != 0 else { return false }
         let physical = flags.intersection([.command, .shift, .option, .control])
@@ -91,7 +140,8 @@ final class Input {
         }
         if type == .keyUp { up(key); return true }
         if (physical == .command && [16,17,15,57,41].contains(key)) ||
-            (physical == [.control, .command] && key == 33) { return false }
+            (physical == [.control, .command] && key == 33) ||
+            (apps && physical == [.shift, .command] && key == 24) { return false }
         if repeatKey { return true }
         if (mods == .command && [46,45,47,30,44].contains(key)) ||
             (mods == [.command, .shift] && key == 44) {
@@ -107,10 +157,21 @@ final class Input {
 
     func mouse(_ type: NSEvent.EventType, button: Int, at point: CGPoint, in rect: CGRect,
                scroll: CGSize = .zero, precise: Bool = false, flags: NSEvent.ModifierFlags = []) {
-        guard !rect.isEmpty, rect.contains(point) || !buttons.isEmpty else { return }
-        let x = Int32((min(1, max(0, (point.x - rect.minX) / rect.width)) * 65535).rounded())
-        let y = Int32((min(1, max(0, (rect.maxY - point.y) / rect.height)) * 65535).rounded())
+        if paused { return }
+        let inside = type != .mouseExited && rect.contains(point)
+        let leaving = inPicture && !inside && buttons.isEmpty && (type == .mouseMoved || type == .mouseExited)
+        inPicture = inside
+        guard !rect.isEmpty, inside || leaving || !buttons.isEmpty else { return }
+        func normalized(_ offset: CGFloat, _ size: CGFloat) -> Int32 {
+            if offset <= 1 { return 0 }
+            if offset >= size - 1 { return 65535 }
+            return Int32((offset / size * 65535).rounded())
+        }
+        let x = normalized(point.x - rect.minX, rect.width)
+        let y = normalized(rect.maxY - point.y, rect.height)
         switch type {
+        case .mouseExited:
+            if leaving { send(1, x, y, 0) }
         case .mouseMoved: send(1, x, y, 0)
         case .scrollWheel:
             pressModifiers(active(flags))
@@ -124,7 +185,7 @@ final class Input {
             let code = Int32([1, 3, 2][button])
             switch type {
             case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-                guard rect.contains(point) else { return }
+                guard rect.contains(point), CACurrentMediaTime() >= noClicksUntil else { return }
                 pressModifiers(active(flags))
                 buttons.insert(code)
                 send(2, x, y, code | 0x100)
@@ -134,5 +195,131 @@ final class Input {
                 if buttons.contains(code) { send(1, x, y, 0) }
             }
         }
+    }
+}
+
+// The Rust session serializes input and drives release on lease expiry and every exit.
+final class HostInput {
+    private let source = CGEventSource(stateID: .privateState)
+    private let post: (CGEvent) -> Void
+    private let rect: CGRect
+    private let interval = NSEvent.doubleClickInterval
+    private var point: CGPoint
+    private var keys = Set<UInt16>(), buttons = Set<UInt16>()
+    private var previous: (button: UInt16, at: CGPoint, time: Double, count: Int64)?
+    private var caps = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+
+    init(_ bounds: CGRect, post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
+        rect = bounds
+        point = bounds.origin
+        self.post = post
+        source?.localEventsSuppressionInterval = 0
+    }
+
+    private static let modifiers: [UInt16: CGEventFlags] = [
+        29: .maskControl, 97: .maskControl, 42: .maskShift, 54: .maskShift,
+        56: .maskAlternate, 100: .maskAlternate, 125: .maskCommand, 126: .maskCommand
+    ]
+    private func send(_ event: CGEvent?, extra: CGEventFlags = []) {
+        guard let event else { return }
+        var flags = extra.union(event.flags.intersection([.maskNumericPad, .maskSecondaryFn]))
+        if caps { flags.insert(.maskAlphaShift) }
+        if extra.isEmpty {
+            for key in keys { if let flag = Self.modifiers[key] { flags.insert(flag) } }
+        }
+        event.flags = flags
+        post(event)
+    }
+
+    private func key(_ code: UInt16, down: Bool, extra: CGEventFlags = []) {
+        guard code != 0, let index = evdev.firstIndex(of: Int32(code)) else { return }
+        let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(index), keyDown: down)
+        if Self.modifiers[code] != nil || code == 58 { event?.type = .flagsChanged }
+        send(event, extra: extra)
+    }
+
+    private func mouse(_ button: UInt16, down: Bool? = nil, from old: CGPoint? = nil) {
+        let which: CGMouseButton = button == 3 ? .right : button == 2 ? .center : .left
+        let type: CGEventType = switch down {
+        case true?: which == .right ? .rightMouseDown : which == .center ? .otherMouseDown : .leftMouseDown
+        case false?: which == .right ? .rightMouseUp : which == .center ? .otherMouseUp : .leftMouseUp
+        case nil: button == 0 ? .mouseMoved : which == .right ? .rightMouseDragged : which == .center ? .otherMouseDragged : .leftMouseDragged
+        }
+        if down == true {
+            let now = ProcessInfo.processInfo.systemUptime
+            var clicks: Int64 = 1
+            if let p = previous, p.button == button, now - p.time < interval,
+               hypot(point.x - p.at.x, point.y - p.at.y) < 4 { clicks = p.count + 1 }
+            previous = (button, point, now, clicks)
+        }
+        let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: which)
+        if let old {
+            // Absolute coordinates stop at the display boundary. Preserve a continued
+            // push there only when the viewer sends another motion event.
+            func delta(_ distance: CGFloat, _ position: CGFloat, _ min: CGFloat, _ max: CGFloat) -> Int64 {
+                if distance == 0 && position == min { return -1 }
+                if distance == 0 && position == max - 1 { return 1 }
+                return Int64(distance.rounded())
+            }
+            event?.setIntegerValueField(.mouseEventDeltaX, value: delta(point.x - old.x, point.x, rect.minX, rect.maxX))
+            event?.setIntegerValueField(.mouseEventDeltaY, value: delta(point.y - old.y, point.y, rect.minY, rect.maxY))
+        }
+        if down != nil { event?.setIntegerValueField(.mouseEventClickState, value: previous?.count ?? 1) }
+        send(event)
+    }
+
+    func apply(_ kind: UInt32, _ a: UInt16, _ b: UInt16, _ c: UInt16) -> Int32 {
+        let old = point
+        if kind == 1 || kind == 2 {
+            point = CGPoint(x: rect.minX + CGFloat(a) * (rect.width - 1) / 65535,
+                            y: rect.minY + CGFloat(b) * (rect.height - 1) / 65535)
+        }
+        switch kind {
+        case 1: mouse(buttons.min() ?? 0, from: old)
+        case 2:
+            let button = c & 255, down = c & 256 != 0
+            guard (1...3).contains(button), buttons.contains(button) != down else { break }
+            if down { buttons.insert(button) } else { buttons.remove(button) }
+            mouse(button, down: down)
+        case 3 where c > 1:
+            // A character, sent as text. A held modifier would make a shortcut of it, so let go for that moment.
+            guard let character = Unicode.Scalar(UInt32(c - 2) << 16 | UInt32(a)),
+                  character.properties.generalCategory != .control else { break }
+            let held = keys.filter { Self.modifiers[$0] != nil }
+            for code in held { keys.remove(code); key(code, down: false) }
+            let text = Array(String(character).utf16)
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
+                event?.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text)
+                send(event)
+            }
+            for code in held { keys.insert(code); key(code, down: true) }
+        case 3:
+            let down = b != 0
+            if a == 58 && c == 1 {
+                if caps != down { caps = down; key(a, down: down) }
+            } else if keys.contains(a) != down, a != 0, evdev.contains(Int32(a)) {
+                if down { keys.insert(a) } else { keys.remove(a) }
+                if a == 58 && down { caps.toggle() }
+                key(a, down: down)
+            }
+        case 4:
+            func delta(_ v: UInt16) -> Int32 { Int32((Double(Int16(bitPattern: v)) / 12).rounded()) }
+            let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                                wheel1: delta(a), wheel2: -delta(b), wheel3: 0)
+            event?.location = point
+            send(event)
+        case 5:
+            for button in buttons { mouse(button, down: false) }
+            buttons.removeAll()
+            for code in keys { keys.remove(code); key(code, down: false) }
+            previous = nil
+        case 6 where [46, 45, 47, 30, 44].contains(a):
+            let extra: CGEventFlags = b == 1 ? [.maskCommand, .maskShift] : .maskCommand
+            key(a, down: true, extra: extra)
+            key(a, down: false, extra: extra)
+        default: break
+        }
+        return !buttons.isEmpty ? 3 : keys.isEmpty ? 0 : 1
     }
 }

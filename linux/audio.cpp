@@ -32,8 +32,9 @@ bool Audio::start() {
         e.process = [](void *data) { static_cast<Audio *>(data)->process(); };
         return e;
     }();
+    // PipeWire's usual 1024 frames wait twice, in the playout's delay and in the output.
     auto *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback",
-                                    PW_KEY_MEDIA_ROLE, "Movie", nullptr);
+                                    PW_KEY_MEDIA_ROLE, "Movie", PW_KEY_NODE_LATENCY, "512/48000", nullptr);
     stream = pw_stream_new_simple(pw_thread_loop_get_loop(loop), "Lumen", props, &events, this);
     if (!stream)
         return false;

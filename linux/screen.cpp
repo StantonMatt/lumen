@@ -35,11 +35,11 @@ void main() {
 
 Screen::Screen(QWidget *parent) : QOpenGLWidget(parent)
 {
-    auto fmt = format();
-    fmt.setRenderableType(QSurfaceFormat::OpenGL);
-    fmt.setVersion(3, 3);
-    fmt.setProfile(QSurfaceFormat::CoreProfile);
-    setFormat(fmt);
+    requested = format();
+    requested.setRenderableType(QSurfaceFormat::OpenGL);
+    requested.setVersion(3, 3);
+    requested.setProfile(QSurfaceFormat::CoreProfile);
+    setFormat(requested);
 }
 
 Screen::~Screen()
@@ -118,8 +118,20 @@ void Screen::paintEvent(QPaintEvent *event)
 {
     QOpenGLWidget::paintEvent(event);
     // Qt never enters paintGL if creating the context failed.
-    if (frame && (!isValid() || allocated.isEmpty()) && failed)
+    if (frame && (!isValid() || allocated.isEmpty()) && failed) {
+        if (!std::exchange(reported, true)) {
+            auto log = qWarning();
+            auto describe = [&](const QSurfaceFormat &f) {
+                log << f.renderableType() << f.version() << f.profile();
+            };
+            log << "Lumen video display unavailable, requested";
+            describe(requested);
+            log << "received";
+            if (isValid()) describe(context()->format());
+            else log << "no context";
+        }
         failed();
+    }
 }
 
 void Screen::paintGL()

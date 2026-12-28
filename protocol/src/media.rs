@@ -390,6 +390,7 @@ pub enum Event<'a> {
 	AudioUnavailable,
 	Refused,
 	Quality { rtt_ms: u16, loss_per_mille: u16 },
+	Later { ms: u16 },
 }
 
 pub struct Receiver {
@@ -464,6 +465,7 @@ impl Receiver {
 				},
 				0x81 => return Ok(Event::AudioUnavailable),
 				0x95 => return Ok(Event::Refused),
+				LATER if packet.len() == 2 => return Ok(Event::Later { ms: packet.get_u16() }),
 				QUALITY if packet.len() == 4 => {
 					return Ok(Event::Quality {
 						rtt_ms: packet.get_u16(),

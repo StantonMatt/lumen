@@ -131,7 +131,6 @@ pub async fn probe_code(local: IpAddr, host: SocketAddr) -> io::Result<()> {
 	timeout(SETUP_TIMEOUT, capability(&mut tcp, CAPABILITY)).await?
 }
 
-#[cfg(any(target_os = "android", test))]
 pub async fn enroll_code(
 	tcp: TcpStream,
 	pending: impl FnOnce([u8; 6]),
@@ -193,6 +192,16 @@ async fn enroll_with(
 		})
 		.await??;
 		match tls.read_u8().await? {
+			// The host can withdraw while the viewer is still comparing. A closed
+			// connection must not leave a prompt that can stage credentials later.
+			APPROVED if code => tokio::select! {
+				biased;
+				byte = tls.read_u8() => return Err(match byte? {
+					DECLINED => ErrorKind::PermissionDenied,
+					_ => ErrorKind::InvalidData,
+				}.into()),
+				result = confirm(&identity, &pin) => result?,
+			},
 			APPROVED => confirm(&identity, &pin).await?,
 			DECLINED => return Err(ErrorKind::PermissionDenied.into()),
 			STREAMING => return Err(ErrorKind::ResourceBusy.into()),
@@ -296,7 +305,14 @@ pub async fn request<F: Future<Output = ()>>(
 		let confirm = async {
 			live(until)?;
 			send(&mut tls, &[APPROVED]).await?;
-			if timeout(SETUP_TIMEOUT, tls.read_u8()).await?? != ACK {
+			// A human may still be comparing the code. Keep the original deadline
+			// (including setup), and the short ACK timeout for unattended replies.
+			let reply = if code {
+				tls.read_u8().await?
+			} else {
+				timeout(SETUP_TIMEOUT, tls.read_u8()).await??
+			};
+			if reply != ACK {
 				return Err(ErrorKind::InvalidData.into());
 			}
 			tokio::select! {
@@ -307,7 +323,12 @@ pub async fn request<F: Future<Output = ()>>(
 		};
 		tokio::select! {
 			biased;
-			_ = cancelled => return Err(ErrorKind::ConnectionAborted.into()),
+			_ = cancelled => {
+				if code {
+					send(&mut tls, &[DECLINED]).await?;
+				}
+				return Err(ErrorKind::ConnectionAborted.into());
+			},
 			result = confirm => result?,
 		}
 		live(until)?;
@@ -402,6 +423,49 @@ mod tests {
 			assert_eq!(desktop, phone);
 			assert_eq!((staged, committed), (allow, allow));
 			assert_eq!((outcome.is_ok(), result.is_ok()), (applied, applied));
+		}
+	}
+
+	#[tokio::test]
+	async fn comparison_uses_the_remaining_window_for_ack() {
+		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+		let host = generate_identity().unwrap();
+		let listener = bind((ip, 0).into()).unwrap();
+		// Tokio's timer rounds up to the next millisecond, so exactly the window isn't always over yet.
+		for delay in [SETUP_TIMEOUT * 2, WINDOW + Duration::from_millis(2)] {
+			let client = dial(ip, listener.local_addr().unwrap()).await.unwrap();
+			let (mut tcp, _) = listener.accept().await.unwrap();
+			let mut saved = false;
+			let server = async {
+				assert_eq!(enrolling(&mut tcp).await.unwrap(), Some(true));
+				request(
+					tcp,
+					&host,
+					false,
+					true,
+					async |_| Ok(Some(std::future::pending())),
+					async || Ok(()),
+					async |_| {
+						saved = true;
+						Ok(())
+					},
+				)
+				.await
+			};
+			let viewer = enroll_code(
+				client,
+				|_| {},
+				async |_, _| {
+					tokio::time::pause();
+					tokio::time::advance(delay).await;
+					tokio::time::resume();
+					Ok(())
+				},
+			);
+			let (result, paired) = tokio::join!(server, viewer);
+			assert_eq!(result.is_ok(), delay < WINDOW);
+			assert_eq!(paired.is_ok(), delay < WINDOW);
+			assert_eq!(saved, delay < WINDOW);
 		}
 	}
 

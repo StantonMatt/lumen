@@ -5,11 +5,8 @@
 //! waits for each bitstream and paces QUIC datagrams independently of capture. When the queue
 //! fills, capture keeps a copy of the newest unsubmitted picture.
 
-mod adaptive;
 mod copy;
 mod encoder;
-mod fast;
-mod fec;
 mod known;
 mod tiles;
 
@@ -27,15 +24,13 @@ use pipewire as pw;
 use pixelforge::{DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext};
 use tokio::sync::watch;
 
-use super::{ANSWER, Native, NativeTelemetry, Priority, View};
+use super::{ANSWER, AdaptiveRate, Native, NativeTelemetry, Priority, View, fast::Fast, lock_rate};
 use crate::capture::{self, Buffer, Screencast};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
 
-use adaptive::AdaptiveRate;
 use copy::FrameCopy;
 use encoder::StreamEncoder;
-use fast::Fast;
 use known::Known;
 use tiles::TileHash;
 
@@ -72,10 +67,6 @@ pub(crate) enum Command {
 	Show,
 	/// End the stream.
 	Stop,
-}
-
-fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
-	rate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether an invalidation request for the lost display orders `first..=last`
@@ -992,6 +983,9 @@ fn run_sender(
 				Err(mpsc::RecvTimeoutError::Timeout) => {
 					let now = Instant::now();
 					static_refine.pause(native.telemetry.priority.borrow().pause(now));
+					if now >= static_refine.due && !lock_rate(&adaptive).has_room(native.ack(), now) {
+						static_refine.due = now + Duration::from_millis(4);
+					}
 					if let Some(command) = static_refine.on_timeout(native.ack(), last_sent, now) {
 						let _ = commands.send(command);
 					}
@@ -1099,6 +1093,7 @@ fn run_sender(
 		let pr = {
 			let rate = lock_rate(&adaptive);
 			static_refine.quick = rate.fast.rate(now).is_some();
+			static_refine.stretch(rate.refine_stretch(now));
 			(rate.pace_wait(now), native.connection.rtt())
 		};
 		if frame.arm_refresh {
@@ -1138,112 +1133,6 @@ fn run_sender(
 		tracing::info!(target: "lumen::native", "Native fast link summary: {fast}");
 	}
 	tracing::debug!("Video send thread stopped.");
-}
-
-impl Native {
-	fn ack(&self) -> u32 {
-		self.decoded.load(Ordering::Relaxed)
-	}
-
-	fn transmit(
-		&self,
-		mut picture: lumen_protocol::media::Picture<'_>,
-		(refine, burst, optional): (bool, bool, bool),
-		motion: Option<u64>,
-		rate: &Mutex<AdaptiveRate>,
-	) -> std::io::Result<bool> {
-		let id = picture.id;
-		let priority = &self.telemetry.priority;
-		let proceed = || !optional || priority.borrow().retired != id;
-		if !proceed() {
-			return Ok(false);
-		}
-		let mtu = self
-			.connection
-			.max_datagram_size()
-			.filter(|size| *size >= 600)
-			.ok_or(std::io::ErrorKind::Unsupported)?;
-		let (now, is_key) = (Instant::now(), picture.base == 0);
-		let recovery = is_key || picture.base != picture.id - 1;
-		let path = self.connection.stats().path;
-		let (parity, bytes, pace, delay) = {
-			let mut rate = lock_rate(rate);
-			let used_burst = burst && rate.consume_idle_burst(picture.data.len(), now);
-			if burst {
-				tracing::debug!(id, used_burst, "Idle bonus: >=150ms, free slot, outside input hold");
-			}
-			let stats = [path.sent_packets, path.lost_packets, path.congestion_events];
-			let (parity, bytes, (bps, at)) = rate.plan_native_frame(
-				(picture.data_shards(mtu), picture.wire_size(mtu)),
-				|m| picture.wire_size_with_parity(mtu, m),
-				(recovery, refine || used_burst, optional),
-				motion,
-				stats,
-				now,
-			);
-			let tight = is_key
-				|| ((refine || used_burst) && path.rtt > Duration::from_millis(8))
-				|| rate.congested_burst(now)
-				|| picture.id <= 30;
-			let burst = if tight { 4_800 } else { 8_400 };
-			self.telemetry.sync_rate(rate.snapshot());
-			let delay = if bytes > 8_000 {
-				at.saturating_duration_since(now).min(Duration::from_millis(45))
-			} else {
-				Duration::ZERO
-			};
-			// Losing one packet of the first picture would cost a second one, and no loss is known yet.
-			// Viewers that can't use parity ignore it.
-			let parity = if picture.id > 1 {
-				parity
-			} else {
-				(picture.data_shards(mtu) / 10).max(2)
-			};
-			// The first keyframe has no earlier media to protect.
-			let pace = (picture.id > 1).then_some((if is_key { bps.max(1_000_000) } else { bps }, burst));
-			(parity, bytes, pace, delay)
-		};
-		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));
-		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
-		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
-		let mut handed = (0, 0);
-		let mut begun = !optional;
-		// Asked before every packet, right after the first one got its time.
-		let proceed = || {
-			if !std::mem::replace(&mut begun, true) {
-				lock_rate(rate).begin_optional(id, Instant::now());
-			}
-			proceed()
-		};
-		let result = self.runtime.block_on(async {
-			let mut input = priority.subscribe();
-			let send = async {
-				if delay >= Duration::from_millis(1) {
-					let t0 = Instant::now();
-					tokio::time::sleep(delay).await;
-					picture.sent_ms = picture.sent_ms.wrapping_add(t0.elapsed().as_millis() as u32);
-				}
-				let audio = (self.datagram_capacity, self.audio);
-				picture
-					.send_paced_fec(&self.connection, (mtu, parity), pace, audio, &mut handed, proceed)
-					.await
-			};
-			tokio::select! {
-				biased;
-				_ = input.wait_for(|p| p.retired == id), if optional => Ok(0),
-				r = tokio::time::timeout(Duration::from_millis(wait), send) => r?,
-			}
-		});
-		if optional && let Some((bps, _)) = pace {
-			let size = (picture.wire_size(mtu), picture.data_shards(mtu));
-			lock_rate(rate).charge_optional(handed, size, (bps, now));
-		}
-		let waits = result?;
-		if waits > 0 {
-			lock_rate(rate).note_headroom_waits(waits);
-		}
-		Ok(handed.1 >= picture.data_shards(mtu))
-	}
 }
 
 /// Per-frame timings, summarized in the log every 5 seconds (at debug level).
@@ -1330,6 +1219,8 @@ struct StaticRefine {
 	opening: bool,
 	/// The link is fast.
 	quick: bool,
+	/// How much longer than usual a round may take.
+	stretch: f64,
 }
 
 impl StaticRefine {
@@ -1352,6 +1243,7 @@ impl StaticRefine {
 			start: REFINE_START,
 			opening: false,
 			quick: false,
+			stretch: 1.0,
 		}
 	}
 
@@ -1448,7 +1340,11 @@ impl StaticRefine {
 		}
 		let wait = pace.max(Duration::from_millis(4));
 		let stop = if arm {
-			let round = Duration::from_millis(if self.opening { 3000 } else { 500 });
+			let round = if self.opening {
+				Duration::from_secs(3)
+			} else {
+				Duration::from_millis(500).mul_f64(self.stretch)
+			};
 			cap + round + self.paused.saturating_sub(self.capture_pause)
 		} else {
 			self.stop_at
@@ -1461,7 +1357,7 @@ impl StaticRefine {
 			self.opening &= self.remaining != Some(0);
 		}
 		let done = REFINE_DONE_BYTES.min(budget / 4);
-		let more = self.step < 8 || self.opening;
+		let more = f64::from(self.step) < 8.0 * self.stretch || self.opening;
 		let cont = sent_ok && now < stop && (arm || (refine && more)) && !(refine && bytes <= done);
 		if !cont || !more || self.remaining == Some(0) {
 			self.step = 0;
@@ -1478,6 +1374,15 @@ impl StaticRefine {
 	fn deadline(&self, unacked: u32) -> Option<Instant> {
 		let ack = (unacked > 0).then_some(self.ack_due);
 		ack.into_iter().chain((self.step > 0).then_some(self.due)).min()
+	}
+
+	/// The time of a running round follows, as a link is often found full only in the middle of it.
+	fn stretch(&mut self, stretch: f64) {
+		if self.step > 0 && !self.opening {
+			let usual = Duration::from_millis(500);
+			self.stop_at = self.stop_at + usual.mul_f64(stretch) - usual.mul_f64(self.stretch);
+		}
+		self.stretch = stretch;
 	}
 
 	fn await_recovery(&mut self, now: Instant) {
@@ -2048,6 +1953,33 @@ mod tests {
 		// Loss from before the answered one.
 		assert!(!covered_by(answered, 8, 9));
 		assert!(!covered_by(None, 1, 2));
+	}
+
+	#[test]
+	fn a_full_link_gets_more_of_its_smaller_passes() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		// How much longer a round may take at its start and later, its passes, and when it ends at the latest.
+		for (start, later, passes, last) in [
+			(1.0, 1.0, 8, 500),
+			(2.4, 2.4, 20, 1200),
+			(1.0, 2.4, 20, 1200),
+			(2.4, 1.0, 8, 500),
+			(1.0, 8.0, 64, 4000),
+		] {
+			let mut r = StaticRefine::new(t);
+			r.stretch(start);
+			let frame = |r: &mut StaticRefine, arm: bool| {
+				r.on_frame((!arm, arm), (25_000, 30_000), true, None, (ms(0), ms(30)), (t, t))
+			};
+			frame(&mut r, true);
+			r.stretch(later);
+			let mut sent = 0;
+			while r.step > 0 {
+				frame(&mut r, false);
+				sent += 1;
+			}
+			assert_eq!((sent, r.stop_at), (passes, t + ms(last)));
+		}
 	}
 
 	#[test]

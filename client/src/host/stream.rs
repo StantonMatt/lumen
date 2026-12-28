@@ -1,0 +1,387 @@
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use super::{Config, Sink, io};
+use crate::session::{
+	manager::SessionShutdownReason,
+	stream::{audio, video},
+};
+use async_shutdown::ShutdownManager;
+
+pub(super) type Open = unsafe extern "C" fn(*mut std::ffi::c_void, *const Media, *const u8, usize);
+type Stop = ShutdownManager<SessionShutdownReason>;
+
+pub struct Media {
+	video: video::Sender,
+	audio: Mutex<audio::Sender>,
+	stop: Stop,
+}
+
+#[derive(Default)]
+pub(crate) struct Streams(Option<Rc<Sink>>);
+
+impl Streams {
+	pub fn start(
+		&mut self,
+		config: &Config,
+		input: bool,
+		node: &str,
+		dest: video::Native,
+		stop: &Stop,
+	) -> io::Result<(Arc<Media>, Option<Injector>)> {
+		let audio = audio::Sender::new(dest.connection.clone()).map_err(io::Error::other)?;
+		let media = Arc::new(Media {
+			video: video::Sender::new(dest),
+			audio: Mutex::new(audio),
+			stop: stop.clone(),
+		});
+		self.0 = Some(config.sink.clone());
+		// The app takes one reference. An old callback can address only its original session.
+		unsafe {
+			(config.open)(
+				config.sink.context,
+				Arc::into_raw(media.clone()),
+				node.as_ptr(),
+				node.len(),
+			)
+		};
+		// Whoever was offered no input can't send any.
+		let injector = input.then(|| Injector(config.sink.clone(), 0, media.clone()));
+		Ok((media, injector))
+	}
+
+	/// The app can't pause yet, and no viewer is offered it.
+	pub fn pause(&self, _: bool) {}
+
+	/// Players here aren't told. Without an answer, the viewer holds pictures back itself.
+	pub fn later(&self, _: u16) {}
+
+	pub fn stop(self) {
+		if let Some(sink) = self.0 {
+			sink.emit(8, 0, &[]);
+		}
+	}
+}
+
+pub(crate) struct Injector(Rc<Sink>, i32, Arc<Media>);
+impl Injector {
+	pub fn native(&mut self, kind: u8, a: u16, b: u16, c: u16) {
+		if kind != 5 && (self.2.stop.is_shutdown_triggered() || !self.2.video.started()) {
+			return;
+		}
+		let aims = kind == 4 || kind == 2 && c & 0x100 != 0;
+		if aims && !self.2.video.settled() {
+			return;
+		}
+		let args = [a.to_be_bytes(), b.to_be_bytes(), c.to_be_bytes()];
+		self.1 = self.0.emit(9, kind.into(), args.as_flattened());
+	}
+	/// Asked after a character. The app types all of them.
+	pub fn refused(&self) -> bool {
+		false
+	}
+	/// Called only when the pictures change to another part of the screen.
+	pub fn release_buttons(&mut self) {}
+	/// These four are asked only when a clipboard is lent.
+	pub fn paste(&mut self) -> Option<bool> {
+		None
+	}
+	pub fn pastes(&self, _: u8, _: u16, _: u16, _: u16) -> bool {
+		false
+	}
+	pub fn active_process(&self) -> u32 {
+		0
+	}
+	pub fn picky_process(&self) -> u32 {
+		0
+	}
+	/// Only a desktop's pictures depend on it.
+	pub fn types(&self, _code: u16) -> bool {
+		false
+	}
+	pub fn holding(&self) -> bool {
+		self.1 & 1 != 0
+	}
+	pub fn dragging(&self) -> bool {
+		self.1 & 2 != 0
+	}
+}
+
+impl Drop for Injector {
+	fn drop(&mut self) {
+		self.native(5, 0, 0, 0);
+	}
+}
+
+impl Media {
+	pub fn report_path(&self, rtt: u32, queue: u32, fec: bool) {
+		self.video.report_path(rtt, queue, fec);
+	}
+	/// Only sharpening pictures show what the link carries, and an app sends none.
+	pub fn learn(&self, _: u32, _: u32, _: u32) {}
+	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
+		self.video.loss(first, last);
+	}
+}
+
+/// # Safety
+/// The app must hold the session reference, even when the desktop is still.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_refresh(media: &Media, check_ack: bool) -> bool {
+	!media.stop.is_shutdown_triggered() && media.video.needs_key(check_ack)
+}
+
+/// The phone was turned, and the next picture is a key picture in the new shape.
+/// # Safety
+/// Use one live session on the serial sender queue.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_turned(media: &Media) {
+	media.video.turned();
+}
+
+/// # Safety
+/// Use one live session on the serial video queue. Zero means stopped. The high bit requests a keyframe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_budget(media: &Media) -> u32 {
+	if media.stop.is_shutdown_triggered() {
+		return 0;
+	}
+	media.video.budget()
+}
+
+/// # Safety
+/// Submit in display order on the serial sender queue. Bytes must remain readable for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_packet(media: &Media, data: *const u8, n: usize, key: bool) -> bool {
+	let Ok(_delay) = media.stop.delay_shutdown_token() else {
+		return false;
+	};
+	let picture = unsafe { std::slice::from_raw_parts(data, n) };
+	if !media.video.send(picture, key) {
+		let _ = media.stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
+		return false;
+	}
+	true
+}
+
+/// # Safety
+/// Pass interleaved stereo 48 kHz Float32 on one audio queue for a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_audio_packet(media: &Media, data: *const f32, frames: usize) {
+	let Ok(_delay) = media.stop.delay_shutdown_token() else {
+		return;
+	};
+	let samples = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), frames * 8) };
+	media.audio.lock().unwrap().send(samples);
+}
+
+/// # Safety
+/// Valid as long as the app holds the reference supplied at open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_media_end(media: &Media, by_user: bool) {
+	let _ = media.stop.trigger_shutdown(if by_user {
+		SessionShutdownReason::UserStopped
+	} else {
+		SessionShutdownReason::VideoStopped
+	});
+}
+
+/// # Safety
+/// Release the app's reference exactly once, after the last callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_media_release(media: *const Media) {
+	drop(unsafe { Arc::from_raw(media) });
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::shape;
+	use super::*;
+	use crate::{DISPLAY, HOST_DISCONNECTED, close_reason, connect_error, native, session::manager::Desktop};
+	use lumen_protocol::{Listener, connect, media, pair::generate_identity};
+	use std::cell::{Cell, RefCell};
+	use std::ffi::c_void;
+	use std::sync::atomic::Ordering;
+	use std::time::Duration;
+	use tokio::time::{sleep, timeout};
+
+	/// Stands in for the app.
+	#[derive(Default)]
+	struct App {
+		media: Cell<usize>,
+		input: RefCell<Vec<(u32, Vec<u8>)>>,
+	}
+
+	unsafe extern "C" fn open(app: *mut c_void, media: *const Media, _: *const u8, _: usize) {
+		unsafe { &*app.cast::<App>() }.media.set(media as usize);
+	}
+
+	unsafe extern "C" fn event(app: *mut c_void, kind: u32, seq: u32, data: *const u8, n: usize) -> i32 {
+		if kind != 9 {
+			return 0;
+		}
+		let args = unsafe { std::slice::from_raw_parts(data, n) }.to_vec();
+		let holding = seq == 3 && args[3] != 0;
+		unsafe { &*app.cast::<App>() }.input.borrow_mut().push((seq, args));
+		holding.into()
+	}
+
+	fn record(seq: u8, kind: u8, a: u16, b: u16, c: u16) -> Vec<u8> {
+		let fields = [a, b, c].map(u16::to_be_bytes);
+		[&[0, 0, 0, seq, kind, 1][..], fields.as_flattened()].concat()
+	}
+
+	#[tokio::test]
+	async fn a_session_offers_what_the_app_can_do_and_ends_from_its_menu() {
+		let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+		let (host, viewer) = (generate_identity().unwrap(), Arc::new(generate_identity().unwrap()));
+		let mut listener = Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
+		let addr = listener.local_addr().unwrap();
+		let app = App::default();
+		let sink = Sink {
+			callback: event,
+			context: std::ptr::from_ref(&app).cast_mut().cast(),
+		};
+		let config = Config {
+			shape: Arc::new(shape(640, 480, true).into()),
+			audio: true,
+			native_peer: None,
+			sink: Rc::new(sink),
+			open,
+		};
+		let (desktop, shutdown, mut lending) = (Desktop::default(), ShutdownManager::new(), Default::default());
+		let (_grants, mut pins) = tokio::sync::mpsc::channel(1);
+		let sessions = native::sessions(
+			&mut listener,
+			&host,
+			&config,
+			&desktop,
+			&shutdown,
+			&mut pins,
+			&mut lending,
+		);
+		let opened = async || {
+			while app.media.get() == 0 {
+				sleep(Duration::from_millis(1)).await;
+			}
+			app.media.take()
+		};
+		let end = |media: usize, menu| unsafe {
+			lumen_media_end(&*(media as *const Media), menu);
+			lumen_media_release(media as *const Media);
+		};
+		let picture = async |app_side: usize| {
+			let send =
+				move || unsafe { lumen_video_packet(&*(app_side as *const Media), [7; 3000].as_ptr(), 3000, true) };
+			assert!(tokio::task::spawn_blocking(send).await.unwrap());
+		};
+		let play = async {
+			for (menu, reason) in [(true, HOST_DISCONNECTED), (false, DISPLAY)] {
+				app.input.borrow_mut().clear();
+				let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
+				let flags = media::Receiver::start(&conn).await.unwrap().3;
+				// No clipboard, cursor shapes, pause or question about further features.
+				assert_eq!(flags, 1 | media::FEC | media::INPUT_LEASE | media::INPUT_COPIES);
+
+				// The first picture has repair data.
+				let app_side = opened().await;
+				picture(app_side).await;
+				let mut kinds = [0; 3];
+				while kinds[1] + kinds[2] < 5 {
+					kinds[usize::from(conn.read_datagram().await.unwrap()[0])] += 1;
+				}
+				assert_eq!(kinds, [0, 3, 2]);
+
+				// A copy arrives before the record it repeats, which then acts only once.
+				let mut keys = conn.open_uni().await.unwrap();
+				keys.write_all(b"I").await.unwrap();
+				let press = record(1, 3, 30, 1, 0);
+				let copy = [&[media::COPY, 0, 0, 0, 0][..], &press].concat();
+				conn.send_datagram(copy.into()).unwrap();
+				while app.input.borrow().is_empty() {
+					sleep(Duration::from_millis(1)).await;
+				}
+				keys.write_all(&press).await.unwrap();
+				let character = record(2, 3, 0xf1, 0, 2); // ñ
+				keys.write_all(&character).await.unwrap();
+				// A pause that was never offered only lets go.
+				keys.write_all(&record(3, 5, media::PAUSE, 0, 0)).await.unwrap();
+				while app.input.borrow().len() < 3 {
+					sleep(Duration::from_millis(1)).await;
+				}
+				let input = app.input.take();
+				assert_eq!(input[..2], [&press, &character].map(|r| (3, r[6..].to_vec())));
+				assert!(input[2..].iter().all(|i| *i == (5, vec![0; 6])), "{input:?}");
+
+				end(app_side, menu);
+				assert_eq!(close_reason(&conn.closed().await), reason);
+			}
+
+			// A phone was turned and its owner took control away. The next viewer is offered no input, and has none.
+			app.input.take();
+			config.shape.store(shape(480, 640, false), Ordering::Relaxed);
+			let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
+			let (_, width, height, flags) = media::Receiver::start(&conn).await.unwrap();
+			assert_eq!((width, height, flags), (480, 640, 1 | media::FEC));
+			let app_side = opened().await;
+			picture(app_side).await;
+			let mut keys = conn.open_uni().await.unwrap();
+			keys.write_all(&[b"I", &record(1, 3, 30, 1, 0)[..]].concat())
+				.await
+				.unwrap();
+			sleep(Duration::from_millis(50)).await;
+			end(app_side, false);
+			conn.closed().await;
+			assert!(app.input.take().is_empty());
+			config.shape.store(shape(640, 480, true), Ordering::Relaxed);
+
+			// A viewer goes out of reach with a key held, and then Disconnect is pressed. The key ends with its lease,
+			// and once more with the session. When the viewer comes back by itself, it's told.
+			let (tell, mut told) = tokio::sync::mpsc::channel(1);
+			let (gone, away) = tokio::sync::oneshot::channel();
+			let press = record(1, 3, 30, 1, 0);
+			let lost = std::thread::spawn({
+				let (viewer, pin, press) = (viewer.clone(), host.certificate.clone(), press.clone());
+				move || {
+					let runtime = tokio::runtime::Builder::new_current_thread()
+						.enable_all()
+						.build()
+						.unwrap();
+					let _open = runtime.block_on(async {
+						let conn = connect(ip, &viewer, addr, &pin).await.unwrap();
+						told.recv().await.unwrap(); // The first picture is out.
+						let mut keys = conn.open_uni().await.unwrap();
+						keys.write_all(&[b"I", &press[..]].concat()).await.unwrap();
+						told.recv().await.unwrap(); // The key is down.
+						(conn, keys)
+					});
+					gone.send(()).unwrap();
+					told.blocking_recv();
+				}
+			});
+			let app_side = opened().await;
+			app.input.take();
+			picture(app_side).await;
+			tell.send(()).await.unwrap();
+			while app.input.borrow().is_empty() {
+				sleep(Duration::from_millis(1)).await;
+			}
+			tell.send(()).await.unwrap();
+			away.await.unwrap();
+			// Its last packets arrive. In small steps: on a busy machine one long sleep can be over before they're read.
+			for _ in 0..10 {
+				sleep(Duration::from_millis(5)).await;
+			}
+			end(app_side, true);
+			let error = connect(ip, &viewer, addr, &host.certificate).await.unwrap_err();
+			assert_eq!(connect_error(error), HOST_DISCONNECTED);
+			let release = (5, vec![0; 6]);
+			assert_eq!(app.input.take(), [(3, press[6..].to_vec()), release.clone(), release]);
+			drop(tell);
+			lost.join().unwrap();
+			shutdown.trigger_shutdown(()).unwrap();
+		};
+		let both = async { tokio::join!(sessions, play) };
+		timeout(Duration::from_secs(20), both).await.unwrap();
+	}
+}

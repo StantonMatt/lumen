@@ -1,5 +1,6 @@
 """Compile locally measured native media trials and compare each row in PR CI."""
 import argparse
+import ast
 from collections import Counter
 import csv
 import hashlib
@@ -23,7 +24,9 @@ SCROLL = {"steady": 60, "starlink": 60, "slow": 30}
 SCROLL_METRICS = ("updates_s", "freeze_pct", "p50_ms", "p95_ms", "p99_ms", "vmaf", "queue_drops")
 CARD = Path("bench/media.json")
 SOURCES = ("src", "protocol/src", "protocol/examples/native.rs", "client/src", "client/examples/audio.rs",
-           "mac/App.swift", "mac/Link.swift", "mac/Media.swift", "mac/Lumen.h", "mac/build.sh",
+           "mac/App.swift", "mac/Apps.swift", "mac/Link.swift", "mac/Media.swift", "mac/Lumen.h", "mac/build.sh",
+           "mac/Capture.swift", "mac/HostEncoder.swift", "mac/HostRun.swift", "mac/Hosting.swift", "mac/Input.swift",
+           "mac/Home.swift", "mac/Desktop.swift", "mac/Windows.swift", "mac/Info.plist",
            "Cargo.toml", "Cargo.lock", "protocol/Cargo.toml", "client/Cargo.toml",
            "bench/measure.py", "bench/scorecard.py", "bench/gates.py", "bench/noise.json", "bench/link.py",
            "bench/present.swift",  # Deleted. Drop this entry once no base checkout has the file.
@@ -49,9 +52,13 @@ JOBS = [(p, w) for p in PROFILES for w in ("anim-cont", "static", "text")] + [(p
 
 
 def fingerprint(repo=Path(".")):
+    # By the checkout's own list. A longer one here must not change what the base was measured with.
+    lines = ast.parse((repo / "bench/scorecard.py").read_text()).body
+    sources = next(ast.literal_eval(line.value) for line in lines
+                   if isinstance(line, ast.Assign) and ast.unparse(line.targets[0]) == "SOURCES")
     digest = hashlib.sha256()
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others",
-                                     "--exclude-standard", "--", *SOURCES], cwd=repo).split(b"\0")
+                                     "--exclude-standard", "--", *sources], cwd=repo).split(b"\0")
     for name in sorted(filter(None, files)):
         path = repo / name.decode()
         if path.exists():

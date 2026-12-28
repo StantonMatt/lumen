@@ -3,7 +3,7 @@ use super::*;
 use aws_lc_rs::digest::{SHA256, digest};
 use std::net::IpAddr;
 
-type Bind = unsafe extern "C" fn(*mut c_void, i32, i32) -> i32;
+pub(super) type Bind = unsafe extern "C" fn(*mut c_void, i32, i32) -> i32;
 
 #[repr(C)]
 pub struct Request {
@@ -160,7 +160,10 @@ impl Operation {
 					let result = pair::enroll_code(
 						tcp,
 						|code| pending(sink, code, &mut shown),
-						async |id, pin| stage(sink, id, pin, &mut failure),
+						async |id, pin| {
+							super::wait_for_comparison(sink).await?;
+							stage(sink, id, pin, &mut failure)
+						},
 					)
 					.await;
 					finish(sink, result.map(|(id, pin)| Peer(id, pin)), shown, failure)?;
