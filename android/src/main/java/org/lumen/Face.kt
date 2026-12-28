@@ -3,7 +3,10 @@ package org.lumen
 import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.Drawable
-import androidx.core.graphics.ColorUtils
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
 import androidx.core.graphics.PathParser
 import androidx.core.graphics.withSave
 import kotlin.math.max
@@ -43,21 +46,24 @@ private class Land(face: Int) {
     fun draw(canvas: Canvas, area: RectF) = canvas.withSave {
         val scale = max(area.width() / 320, area.height() / 200)
         val half = area.width() / scale / 2
-        translate(area.centerX() - max(half, min(sun, 320 - half)) * scale, area.centerY() - 100 * scale)
+        translate(area.centerX() - max(half, min(sun, 320 - half)) * scale, area.centerY() - max(85f, area.height() / scale / 2) * scale)
         scale(scale, scale)
         drawRect(0f, 0f, 320f, 200f, sky)
         for ((path, color) in layers) drawPath(path, paint.also { it.color = color })
     }
 }
 
+private const val SHADE = 0x9e0b1222.toInt()
+private val lands = HashMap<Int, Land>()
+private fun land(id: String) = Face.of(id).let { lands.getOrPut(it) { Land(it) } }
+
 /** A device. The frame says whose it is: this one's ([here]) or another one's. [id]: the paired computer, which gives it its landscape. */
 internal class Face(context: Context, private val kind: Kind, private val look: Look, id: String?, here: Boolean, night: Boolean) : Drawable() {
     companion object {
-        private val lands = HashMap<Int, Land>()
         /** The same as lumen_face in client/src/lib.rs. The id is the digest of the computer's certificate. */
         fun of(id: String) = id.substring(0, 2).toInt(16) % 3 shl 3 or id.substring(2, 4).toInt(16) % 8
     }
-    private val land = id?.let(::of)?.let { lands.getOrPut(it) { Land(it) } }
+    private val land = id?.let(::land)
     private val unit = context.resources.displayMetrics.density
     private val color = when (look) {
         Look.OFF, Look.UNKNOWN -> Tone.QUIET
@@ -83,11 +89,10 @@ internal class Face(context: Context, private val kind: Kind, private val look: 
             clipPath(shape)
             if (look == Look.WAITING) clipRect(glass.left, glass.centerY(), glass.right, glass.bottom)
             if (look == Look.UNKNOWN) saveLayerAlpha(glass, 102)
-            if (land != null) land.draw(this, glass) else drawRect(glass, Paint().apply { // Not paired yet.
-                shader = LinearGradient(glass.left, glass.top, glass.right, glass.bottom, ColorUtils.blendARGB(this@Face.color, Color.WHITE, .25f), this@Face.color, Shader.TileMode.CLAMP)
-            })
+            if (land != null) land.draw(this, glass)
+            else drawColor(if (look == Look.USED) this@Face.color else this@Face.color and 0xffffff or 0x29000000) // This phone, or a computer that is just being paired.
             if (look == Look.USED) {
-                if (land != null) drawColor(0x9e0b1222.toInt())
+                if (land != null) drawColor(SHADE)
                 translate(0f, if (kind == Kind.PHONE) 4f else 0f)
                 paint.color = Color.WHITE
                 drawCircle(24f, 12f, 4.2f, paint)
@@ -107,4 +112,31 @@ internal class Face(context: Context, private val kind: Kind, private val look: 
     override fun setAlpha(alpha: Int) {}
     override fun setColorFilter(filter: ColorFilter?) {}
     @Deprecated("Android still asks for it") override fun getOpacity() = PixelFormat.TRANSLUCENT
+}
+
+/** The landscape of a computer across a card. What it shows fades over from [glow], how bright each one last was. */
+internal class Scene(context: Context, kind: Kind, look: Look, id: String, asking: Boolean, night: Boolean, glow: MutableMap<String, Float>) : FrameLayout(context) {
+    init {
+        val land = land(id)
+        addView(object : View(context) {
+            override fun onDraw(canvas: Canvas) {
+                land.draw(canvas, RectF(0f, 0f, width.toFloat(), height.toFloat()))
+                if (look == Look.USED) canvas.drawColor(SHADE) else if (night) canvas.drawColor(0x29000000)
+            }
+        }.apply {
+            alpha = glow[id] ?: PALE
+            val next = when {
+                asking -> max(alpha, PALE) // Until there is an answer it stays as it was.
+                look == Look.OFF || look == Look.LOST -> 0f
+                else -> if (look == Look.UNKNOWN) PALE else 1f
+            }
+            if (alpha != next) animate().alpha(next).setDuration(200).withLayer().setUpdateListener { if (isAttachedToWindow) glow[id] = alpha }
+        })
+        val unit = resources.displayMetrics.density
+        if (look == Look.OFF || look == Look.LOST || look == Look.USED) addView(ImageView(context).apply {
+            setImageDrawable(Face(context, kind, look, id, here = false, night))
+            scaleType = ImageView.ScaleType.FIT_XY
+        }, LayoutParams((88 * unit).toInt(), (66 * unit).toInt(), Gravity.CENTER))
+    }
+    private companion object { const val PALE = .4f }
 }

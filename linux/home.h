@@ -20,8 +20,8 @@ QString issue(int code);
 enum class Kind { Desktop, Laptop, Phone };
 Kind kind(const QString &id);
 // The state of a computer shows in its little screen: its landscape, half of it while connecting, a person while somebody
-// uses it, nothing if it can't be opened. The frame says whose it is: this device's (here) or another one's.
-enum class Look { Lit, Unknown, Off, Used, Waiting, Lost };
+// uses it, nothing if it can't be opened, a plus if it's not paired yet. The frame says whose it is: this device's (here) or another one's.
+enum class Look { Lit, Unknown, Off, Used, Waiting, Lost, Found };
 enum class Tone { Here, There, Notice, Stop, Quiet };
 QColor tone(Tone which);
 QPixmap monitor(Kind kind, Look look = Look::Lit, bool here = false, int face = -1);

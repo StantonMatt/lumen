@@ -77,7 +77,7 @@ static void paintFace(QPainter &p, const QRectF &area, int face)
 {
     const double scale = qMax(area.width() / 320, area.height() / 200), half = area.width() / scale / 2;
     p.save();
-    p.translate(area.center() - QPointF(qMax(half, qMin(double(lumen_face_sun(face)), 320 - half)), 100) * scale);
+    p.translate(area.center() - QPointF(qMax(half, qMin(double(lumen_face_sun(face)), 320 - half)), qMax(85., area.height() / scale / 2)) * scale);
     p.scale(scale, scale);
     QLinearGradient sky(0, 0, 0, 144);
     sky.setColorAt(0, QColor::fromRgb(lumen_face_colour(face, 0)));
@@ -110,9 +110,8 @@ QPixmap monitor(Kind kind, Look look, bool here, int face)
         shape.addRoundedRect(glass, 4.5, 4.5);
         p.setClipPath(shape);
         if (look == Look::Waiting) p.setClipRect(glass.adjusted(0, glass.height() / 2, 0, 0), Qt::IntersectClip);
-        QLinearGradient plain(glass.topLeft(), glass.bottomRight()); // Not paired yet, so no face.
-        plain.setColorAt(0, frame.lighter(130));
-        plain.setColorAt(.7, frame);
+        auto plain = frame; // This device, or one that is just being paired.
+        plain.setAlphaF(look == Look::Used ? 1 : look == Look::Found ? 0 : .16);
         if (face < 0) p.fillRect(glass, plain);
         else paintFace(p, glass, face);
         if (look == Look::Unknown) { // The whole landscape is pale, not each layer by itself.
@@ -137,6 +136,11 @@ QPixmap monitor(Kind kind, Look look, bool here, int face)
     p.setPen(QPen(frame, 2.6, Qt::SolidLine, Qt::RoundCap));
     if (laptop) p.drawLine(QPointF(3.5, 31), QPointF(44.5, 31));
     else if (!phone) p.drawLine(QPointF(17, 33), QPointF(31, 33));
+    if (look == Look::Found) {
+        const QPointF middle = glass.center(), x(4.5, 0), y(0, 4.5);
+        p.drawLine(middle - x, middle + x);
+        p.drawLine(middle - y, middle + y);
+    }
     return icon;
 }
 
@@ -454,7 +458,7 @@ void Home::render()
         auto text = saved ? QString("Checking…") : QString("Online   ·   not paired");
         auto action = !saved ? QString("Pair…") : lost == id ? QString("Reconnect") : QString("Connect");
         bool enabled = (!offline || failedForget.contains(id)) && target.isEmpty();
-        auto look = saved ? Look::Unknown : Look::Lit;
+        auto look = saved ? Look::Unknown : Look::Found;
         if (target == id && approval && approval->pending()) {
             qint64 seconds = approval->remaining();
             text = "Needs approval";

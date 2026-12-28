@@ -52,7 +52,7 @@ class Share : Service() {
         /** What the user has to know: why the last share ended by itself or never began, for example. */
         internal var trouble: String? = null
         internal const val FAILED = "Couldn’t share. Try again"
-        internal const val UNREADABLE = "This phone’s key can’t be read"
+        internal const val UNREADABLE = "Key can’t be read"
 
         /** Android's question, with the whole screen already chosen. */
         fun question(context: Context): Intent = context.getSystemService(MediaProjectionManager::class.java)

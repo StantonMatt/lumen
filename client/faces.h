@@ -5,7 +5,7 @@
 // The face of a computer: one landscape for all three apps, in three shapes and eight sets of colours, 320 by 200.
 // Which one follows from the computer's certificate (lumen_face), so it looks the same on every device.
 // The sky runs from colour 0 at the top to colour 1 at 72% of the height. The layers lie on it in this order.
-// Where only a part fits, its middle is as close to the sun (lumen_face_sun) as the edges allow.
+// Where only a part fits, its middle is as close to the sun (lumen_face_sun) and to the height of 85 as the edges allow.
 typedef struct {
     int colour, alpha; // Which of the six colours, and how much of it in percent.
     const char *path;  // Only M, L, C and Z with absolute whole numbers. NULL after the last one.

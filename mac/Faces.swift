@@ -3,8 +3,8 @@ import AppKit
 enum DeviceIcon: UInt8 { case generic = 0, desktop = 1, laptop = 2, phone = 3 }
 
 /// The state of a computer shows in its little screen: its landscape, half of it while connecting, a person while somebody
-/// uses it, nothing if it can't be opened.
-enum Look { case lit, unknown, off, used, waiting, lost }
+/// uses it, nothing if it can't be opened, a plus if it's not paired yet.
+enum Look { case lit, unknown, off, used, waiting, lost, found }
 
 extension NSColor {
     /// Lumen's own colours, all in this one place: light, dark. Here is this device, there the one it controls.
@@ -42,7 +42,8 @@ private func outline(_ text: String) -> NSBezierPath {
 /// Fills the area in a flipped view, cutting off what is too much but not the sun.
 private func drawFace(_ face: Int32, in area: NSRect) {
     let scale = max(area.width / 320, area.height / 200), half = area.width / scale / 2, middle = NSAffineTransform()
-    middle.translateX(by: area.midX - min(max(CGFloat(lumen_face_sun(face)), half), 320 - half) * scale, yBy: area.midY - 100 * scale)
+    middle.translateX(by: area.midX - min(max(CGFloat(lumen_face_sun(face)), half), 320 - half) * scale,
+                      yBy: area.midY - max(85, area.height / scale / 2) * scale)
     middle.scale(by: scale)
     middle.concat()
     let color = { NSColor.rgb(lumen_face_colour(face, $0)) }
@@ -69,7 +70,7 @@ func mark(_ device: DeviceIcon = .desktop, _ look: Look = .lit, here: Bool = fal
         case .off, .unknown: .quiet
         case .used: .notice
         case .lost: .stop
-        case .lit, .waiting: here ? .here : .there
+        case .lit, .waiting, .found: here ? .here : .there
         }
         let shape = NSBezierPath(roundedRect: glass, xRadius: 4.5, yRadius: 4.5)
         if look != .off && look != .lost {
@@ -78,11 +79,16 @@ func mark(_ device: DeviceIcon = .desktop, _ look: Look = .lit, here: Bool = fal
             if look == .waiting { NSBezierPath(rect: glass.divided(atDistance: glass.height / 2, from: .maxYEdge).slice).addClip() }
             NSGraphicsContext.saveGraphicsState()
             let context = NSGraphicsContext.current!.cgContext
-            if look == .unknown { context.setAlpha(0.4) }
-            context.beginTransparencyLayer(auxiliaryInfo: nil) // The whole landscape is pale, not each layer by itself.
+            if look == .unknown { // The whole landscape is pale, not each layer by itself.
+                context.setAlpha(0.4)
+                context.beginTransparencyLayer(auxiliaryInfo: nil)
+            }
             if face >= 0 { drawFace(face, in: glass) }
-            else { NSGradient(starting: frame.blended(withFraction: 0.25, of: .white)!, ending: frame)?.draw(in: glass, angle: 45) } // Not paired yet.
-            context.endTransparencyLayer()
+            else if look != .found { // This device, or one that is just being paired.
+                frame.withAlphaComponent(look == .used ? 1 : 0.16).setFill()
+                glass.fill(using: .sourceOver)
+            }
+            if look == .unknown { context.endTransparencyLayer() }
             NSGraphicsContext.restoreGraphicsState()
             if look == .used {
                 if face >= 0 {
@@ -103,6 +109,10 @@ func mark(_ device: DeviceIcon = .desktop, _ look: Look = .lit, here: Bool = fal
         if look == .lost { shape.setLineDash([7, 5], count: 2, phase: 0) }
         shape.stroke()
         let foot = NSBezierPath()
+        if look == .found {
+            foot.move(to: NSPoint(x: 24, y: glass.midY - 4.5)); foot.line(to: NSPoint(x: 24, y: glass.midY + 4.5))
+            foot.move(to: NSPoint(x: 19.5, y: glass.midY)); foot.line(to: NSPoint(x: 28.5, y: glass.midY))
+        }
         (foot.lineWidth, foot.lineCapStyle) = (2.6, .round)
         if device == .laptop { foot.move(to: NSPoint(x: 3.5, y: 31)); foot.line(to: NSPoint(x: 44.5, y: 31)) }
         if device == .desktop { foot.move(to: NSPoint(x: 17, y: 33)); foot.line(to: NSPoint(x: 31, y: 33)) }

@@ -32,9 +32,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let pasteboard: NSPasteboard
     private(set) var pairings = [Pairing]() {
         didSet {
-            faces = Dictionary(uniqueKeysWithValues: pairings.map { pairing in
+            faces = Dictionary(pairings.map { pairing in
                 (pairing.desktop.key, pairing.desktop.credentials.withUnsafeBytes { lumen_face($0.bindMemory(to: UInt8.self).baseAddress, $0.count) })
-            })
+            }, uniquingKeysWith: { a, _ in a })
         }
     }
     private var faces = [String: Int32]()
@@ -309,7 +309,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func row(_ candidate: Candidate) -> Row {
-        var row = Row(id: String(candidate.id), name: candidate.name, status: "Online", detail: "not paired",
+        var row = Row(id: String(candidate.id), name: candidate.name, look: .found, status: "Online", detail: "not paired",
                       button: "Pair…", enabled: link == nil && !tailnetOff, paired: false)
         if candidate.phone { row.icon = .phone }
         if target == row.id, case .pair = link?.request { waiting(&row) }
