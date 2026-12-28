@@ -34,7 +34,7 @@ final class HostEncoder {
         bitrate = rate
     }
 
-    init(width: Int, height: Int, bitrate: Int, lowLatency: Bool) throws {
+    init(width: Int, height: Int, bitrate: Int, lowLatency: Bool, perSecond: Int = 60) throws {
         self.bitrate = bitrate
         var encoder: VTCompressionSession?
         let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
@@ -48,7 +48,7 @@ final class HostEncoder {
         session = encoder!
         let properties: [CFString: Any] = [kVTCompressionPropertyKey_RealTime: true,
             kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_HEVC_Main_AutoLevel,
-            kVTCompressionPropertyKey_AllowFrameReordering: false, kVTCompressionPropertyKey_ExpectedFrameRate: 60,
+            kVTCompressionPropertyKey_AllowFrameReordering: false, kVTCompressionPropertyKey_ExpectedFrameRate: perSecond,
             kVTCompressionPropertyKey_AverageBitRate: bitrate]
         try Self.check(VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary))
         try Self.check(VTCompressionSessionPrepareToEncodeFrames(session))

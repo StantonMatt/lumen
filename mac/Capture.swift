@@ -10,6 +10,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     private let media: HostMedia
     private let display: CGDirectDisplayID
     private let size: (width: Int, height: Int)
+    private let halved: Bool, perSecond: Int
     private let video = DispatchQueue(label: "org.lumen.capture", qos: .userInteractive)
     private let sender = DispatchQueue(label: "org.lumen.send", qos: .userInteractive)
     private let audio = DispatchQueue(label: "org.lumen.sound", qos: .userInteractive)
@@ -17,7 +18,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     @MainActor private var stopped = false
     private var encoder: HostEncoder?
     private var latest: CVPixelBuffer?
-    private var sending = false, pending = false
+    private var underway = 0, pending = false
     private var captured = 0, skipped = 0, encoded = Timings(), dropped = 0
     private var checkAck: DispatchTime?
     private var retryAfter = DispatchTime.now()
@@ -26,6 +27,10 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         self.media = media
         display = run.display
         size = run.size
+        // Of 120 Hz, take every second. macOS reports 0 for some screens.
+        let hz = CGDisplayCopyDisplayMode(display)?.refreshRate ?? 0
+        halved = hz > 100
+        perSecond = hz > 0 ? Int((halved ? hz / 2 : hz).rounded()) : 60
     }
 
     @MainActor private var active: Bool {
@@ -39,7 +44,10 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             guard active, let screen = content.displays.first(where: { $0.displayID == display }) else { return end() }
             let config = SCStreamConfiguration()
             (config.width, config.height) = size
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+            // With 1/60 s, macOS leaves out every refresh of a 60 Hz screen that comes a little early.
+            config.minimumFrameInterval = halved ? CMTime(value: 9, timescale: 600) : .zero
+            lumen_video_pictures(media.pointer, UInt32(perSecond))
+            config.queueDepth = 6 // Three are kept here: two underway and the newest.
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             // As every host sends it. Unless told, macOS takes the display's own colours and any matrix.
             config.colorSpaceName = CGColorSpace.sRGB
@@ -87,67 +95,66 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         if pending { skipped += 1 }
         latest = image
         pending = true
-        if !sending { submit() }
+        submit()
     }
 
     // Loss can arrive after ScreenCaptureKit has stopped delivering changes.
     private func refresh() {
-        if !sending && latest != nil && DispatchTime.now() >= retryAfter {
+        // The encoder left the last one out.
+        if underway == 0 && pending { submit() }
+        if underway == 0 && latest != nil && DispatchTime.now() >= retryAfter {
             let overdue = checkAck.map { $0 <= .now() } ?? false
             if overdue { checkAck = nil }
             if lumen_video_refresh(media.pointer, overdue) {
                 retryAfter = .now() + .milliseconds(100)
-                submit(recovery: overdue)
+                submit(changed: 0, recovery: overdue)
             }
         }
         video.asyncAfter(deadline: .now() + .milliseconds(33)) { [weak self] in self?.refresh() }
     }
 
-    private func submit(recovery: Bool = false) {
-        let budget = lumen_video_budget(media.pointer)
-        guard budget != 0, let image = latest else { return }
-        let bitrate = Int(budget & 0x7fff_ffff)
+    // Rust lets two be underway: one is encoded while the last one leaves.
+    private func submit(changed: UInt32 = .max, recovery: Bool = false) {
+        var next = LumenPicture()
+        guard let image = latest, lumen_video_next(media.pointer, changed, &next) == 1 else { return }
+        let bitrate = Int(next.bits_per_second)
         do {
             let codec: HostEncoder
             if let encoder { codec = encoder; try codec.update(bitrate) }
             else {
-                codec = try HostEncoder(width: size.width, height: size.height, bitrate: bitrate, lowLatency: true)
+                codec = try HostEncoder(width: size.width, height: size.height, bitrate: bitrate, lowLatency: true, perSecond: perSecond)
                 encoder = codec
             }
-            sending = true
+            underway += 1
             pending = false
             checkAck = nil
             let start = CACurrentMediaTime()
-            try codec.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: budget >> 31 != 0) { [weak self] status, frame in
+            try codec.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: next.key) { [weak self] status, frame in
                 guard let self else { return }
                 guard status == noErr else { return end() }
-                guard let frame else {
-                    video.async {
-                        self.dropped += 1
-                        self.retryAfter = .now() + .milliseconds(100)
-                        self.finished()
-                    }
-                    return
-                }
                 let elapsed = CACurrentMediaTime() - start
-                guard let picture = HostEncoder.picture(frame) else { return end() }
+                let picture = frame.flatMap(HostEncoder.picture)
+                if frame != nil && picture == nil { return end() }
                 sender.async {
-                    let live = picture.data.withUnsafeBytes {
-                        lumen_video_packet(self.media.pointer, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, picture.key)
+                    let live = (picture?.data ?? Data()).withUnsafeBytes {
+                        lumen_video_packet(self.media.pointer, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, picture?.key ?? false)
                     }
-                    if live { self.video.async {
-                        self.encoded.record(elapsed)
-                        // One probe for a lost final picture. Never loop on a missing ACK.
-                        if !recovery { self.checkAck = .now() + .milliseconds(500) }
-                        self.finished()
-                    } }
+                    if live { self.video.async { self.finished(picture == nil ? nil : elapsed, recovery) } }
                 }
             }
         } catch { end() }
     }
 
-    private func finished() {
-        sending = false
+    private func finished(_ elapsed: Double?, _ recovery: Bool) {
+        underway -= 1
+        guard let elapsed else {
+            dropped += 1
+            if underway == 0 { pending = true } // Otherwise a newer one is leaving.
+            return
+        }
+        encoded.record(elapsed)
+        // One probe for a lost final picture. Never loop on a missing ACK.
+        if !recovery && underway == 0 { checkAck = .now() + .milliseconds(500) }
         if pending { submit() }
     }
 
