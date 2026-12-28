@@ -106,6 +106,12 @@ pub(super) struct AdaptiveRate {
 }
 
 impl AdaptiveRate {
+	/// So many pictures a second share the rate, or one would never look as large as it may be.
+	#[cfg_attr(target_os = "linux", allow(dead_code))] // Only an app learns this after the start.
+	pub fn pictures(&mut self, fps: u32) {
+		self.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+	}
+
 	pub fn new(max_wire_bps: usize, max_video_bps: usize, fps: u32, now: Instant) -> Self {
 		let max_video_bps = (max_video_bps as u64).clamp(1, u32::MAX as u64) as u32;
 		let max_wire_bps = (max_wire_bps as u64).max(u64::from(max_video_bps));
@@ -997,6 +1003,22 @@ mod tests {
 			r.fec.observe_path([1000, lost, lost], t);
 			assert_eq!(r.refine_wire_bps(t, 28, true) != usual, asks, "{lost}");
 			assert_eq!(r.refine_wire_bps(t, 28, false), usual);
+		}
+	}
+
+	#[test]
+	fn a_faster_screen_can_fill_the_link_too() {
+		for (fps, grows) in [(60, false), (75, true)] {
+			let t0 = Instant::now();
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t0);
+			r.pictures(fps);
+			for i in 1..=150 {
+				let t = t0 + Duration::from_secs(i) / 75;
+				// With what the packets add, a picture is a little larger than its share.
+				r.on_frame_packetized(r.usual_encoder_bps() as usize * 11 / 10 / 8 / 75, false, t);
+				r.report_path(10, 0, t);
+			}
+			assert_eq!(r.snapshot().0 > 5_500_000, grows, "{fps}");
 		}
 	}
 

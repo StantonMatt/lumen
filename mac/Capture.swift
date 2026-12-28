@@ -10,6 +10,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     private let media: HostMedia
     private let display: CGDirectDisplayID
     private let size: (width: Int, height: Int)
+    private let halved: Bool, perSecond: Int
     private let video = DispatchQueue(label: "org.lumen.capture", qos: .userInteractive)
     private let sender = DispatchQueue(label: "org.lumen.send", qos: .userInteractive)
     private let audio = DispatchQueue(label: "org.lumen.sound", qos: .userInteractive)
@@ -26,6 +27,10 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         self.media = media
         display = run.display
         size = run.size
+        // Of 120 Hz, take every second. macOS reports 0 for some screens.
+        let hz = CGDisplayCopyDisplayMode(display)?.refreshRate ?? 0
+        halved = hz > 100
+        perSecond = hz > 0 ? Int((halved ? hz / 2 : hz).rounded()) : 60
     }
 
     @MainActor private var active: Bool {
@@ -39,9 +44,9 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             guard active, let screen = content.displays.first(where: { $0.displayID == display }) else { return end() }
             let config = SCStreamConfiguration()
             (config.width, config.height) = size
-            // With 1/60 s, macOS leaves out every refresh of a 60 Hz screen that comes a little early. Of 120 Hz, take every second.
-            let fast = CGDisplayCopyDisplayMode(display).map { $0.refreshRate > 100 } ?? false
-            config.minimumFrameInterval = fast ? CMTime(value: 9, timescale: 600) : .zero
+            // With 1/60 s, macOS leaves out every refresh of a 60 Hz screen that comes a little early.
+            config.minimumFrameInterval = halved ? CMTime(value: 9, timescale: 600) : .zero
+            lumen_video_pictures(media.pointer, UInt32(perSecond))
             config.queueDepth = 6 // Three are kept here: two underway and the newest.
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             // As every host sends it. Unless told, macOS takes the display's own colours and any matrix.
@@ -95,7 +100,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
 
     // Loss can arrive after ScreenCaptureKit has stopped delivering changes.
     private func refresh() {
-        // Rust can also say no while nothing is underway, and the encoder can leave a picture out.
+        // The encoder left the last one out.
         if underway == 0 && pending { submit() }
         if underway == 0 && latest != nil && DispatchTime.now() >= retryAfter {
             let overdue = checkAck.map { $0 <= .now() } ?? false
@@ -117,7 +122,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             let codec: HostEncoder
             if let encoder { codec = encoder; try codec.update(bitrate) }
             else {
-                codec = try HostEncoder(width: size.width, height: size.height, bitrate: bitrate, lowLatency: true)
+                codec = try HostEncoder(width: size.width, height: size.height, bitrate: bitrate, lowLatency: true, perSecond: perSecond)
                 encoder = codec
             }
             underway += 1

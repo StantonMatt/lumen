@@ -58,6 +58,11 @@ impl Sender {
 		self.native.telemetry.sync_rate(rate.snapshot());
 	}
 
+	/// So many pictures a second at most come from the screen.
+	pub fn pictures(&self, fps: u32) {
+		lock_rate(&self.rate).pictures(fps);
+	}
+
 	/// The next picture, or none for now. `changed` is 0 for the same screen again.
 	pub fn next(&self, changed: u32) -> Option<Asked> {
 		let mut asked = self.asked.lock().unwrap();

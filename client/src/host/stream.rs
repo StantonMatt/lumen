@@ -149,6 +149,14 @@ pub unsafe extern "C" fn lumen_video_budget(media: &Media) -> u32 {
 	media.video.budget()
 }
 
+/// How many pictures a second the screen gives at most. 60 if the app never says it.
+/// # Safety
+/// The app must hold the session reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_pictures(media: &Media, per_second: u32) {
+	media.video.pictures(per_second);
+}
+
 #[repr(C)]
 pub struct LumenPicture {
 	bits_per_second: u32,

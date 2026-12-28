@@ -97,6 +97,8 @@ bool lumen_host_remove(void *host, const char *node);
 void lumen_host_stop(void *host);
 // Release the connected reference once, after all media callbacks have finished.
 bool lumen_video_refresh(const void *media, bool check_ack);
+// How many pictures a second the screen gives at most. 60 if never called.
+void lumen_video_pictures(const void *media, uint32_t per_second);
 typedef struct {
     uint32_t bits_per_second;
     bool key;
