@@ -24,6 +24,8 @@ final class HostRun {
     let size: (width: Int, height: Int)
     private weak var owner: Hosting?
     private(set) var handle: UnsafeMutableRawPointer?
+    /// When the viewer last scrolled or dragged. A click whose mouse slips by a pixel counts as a drag.
+    let moved = Atomic(0.0)
 
     init?(_ hosting: Hosting, vault: Vault) {
         guard let mode = CGDisplayCopyDisplayMode(display) else { return nil }
@@ -105,7 +107,9 @@ final class HostRun {
                 return input.apply(5, 0, 0, 0)
             }
             func arg(_ i: Int) -> UInt16 { UInt16(bytes[i]) << 8 | UInt16(bytes[i+1]) }
-            return input.apply(seq, arg(0), arg(2), arg(4))
+            let held = input.apply(seq, arg(0), arg(2), arg(4))
+            if seq == 4 || seq == 1 && held & 2 != 0 { moved.store(CACurrentMediaTime(), ordering: .relaxed) }
+            return held
         default: return -1
         }
         return 0

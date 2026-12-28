@@ -7,7 +7,7 @@ mkdir -p target/release
 
 if [[ ${1:-} == test ]]; then
     shift
-    "${swift[@]}" mac/{Apps,Desktop,Input,Media,HostEncoder,Permissions}.swift mac/tests/main.swift -o target/lumen-mac-tests
+    "${swift[@]}" mac/{Apps,Desktop,Input,Media,HostEncoder,Movement,Permissions}.swift mac/tests/main.swift -o target/lumen-mac-tests
     exec target/lumen-mac-tests "$@"
 fi
 
