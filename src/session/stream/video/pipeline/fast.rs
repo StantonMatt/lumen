@@ -98,6 +98,8 @@ pub(super) struct Fast {
 	rising: u32,
 	/// What was sent lately, fading, as of then.
 	load: (Instant, f64),
+	/// The same for only the pictures that are large enough to show what the link carries.
+	large: (Instant, f64),
 	/// Since when there has been a queue and the last report of it, when the rate last went down a little, and when a picture last got lost.
 	waits: Option<(Instant, Instant)>,
 	lowered: Instant,
@@ -130,6 +132,7 @@ impl Fast {
 			since: now,
 			rising: 0,
 			load: (now, 0.0),
+			large: (now, 0.0),
 			waits: None,
 			lowered: now,
 			lost: None,
@@ -152,10 +155,10 @@ impl Fast {
 		now.saturating_duration_since(self.at) > RESTED
 	}
 
-	/// Whether sharpening has to wait for the first row after a rest.
+	/// Whether sharpening has to wait for the first row after a rest. A spinner's small pictures never bring one.
 	pub fn unsure(&self, now: Instant) -> bool {
 		let most = (CAREFUL as f64 / 8.0 * self.way.as_secs_f64()).max(UNSURE);
-		self.carried >= FAST && self.rested(now) && self.loaded(now) >= most
+		self.carried >= FAST && self.rested(now) && self.decayed(self.large, now) >= most
 	}
 
 	/// The pace of a sharpening picture that asks whether the link carries more: first a little, then twice as much.
@@ -282,12 +285,19 @@ impl Fast {
 
 	pub fn sent(&mut self, bytes: usize, now: Instant) {
 		self.load = (now, self.loaded(now) + bytes as f64);
+		if bytes >= lumen_protocol::ROW {
+			self.large = (now, self.decayed(self.large, now) + bytes as f64);
+		}
 	}
 
 	/// The bytes of about the last 0.1 s, and of a round trip more: a report is that much older than what it tells.
 	fn loaded(&self, now: Instant) -> f64 {
-		let since = now.saturating_duration_since(self.load.0).as_secs_f64();
-		self.load.1 * (-since / (0.1 + self.way.as_secs_f64())).exp()
+		self.decayed(self.load, now)
+	}
+
+	fn decayed(&self, (at, bytes): (Instant, f64), now: Instant) -> f64 {
+		let since = now.saturating_duration_since(at).as_secs_f64();
+		bytes * (-since / (0.1 + self.way.as_secs_f64())).exp()
 	}
 
 	/// The queue is `queue` ms long. True if a fast rate ends with that.
@@ -607,7 +617,7 @@ mod tests {
 			assert!(!rate.fast.unsure(now + ms(8_500)));
 			for (later, waits) in [(100, false), (8_500, waits)] {
 				let at = now + ms(later);
-				rate.fast.load = (at, bytes as f64);
+				rate.fast.large = (at, bytes as f64);
 				assert_eq!(rate.fast.unsure(at), waits, "{way} {bytes} {later}");
 			}
 			// It ends with the first row, or if none ever comes.
@@ -616,6 +626,12 @@ mod tests {
 			rate.passed(ms(way), Some(row(at, 64, 12)), at + ms(20));
 			assert!(!rate.fast.unsure(at + ms(20)));
 		}
+		// A spinner alone never holds it up, one larger picture beside it does.
+		let (mut rate, now) = proven();
+		(0..1000).for_each(|n| rate.fast.sent(9_000, now + ms(10 * n)));
+		assert!(!rate.fast.unsure(now + ms(9_990)));
+		rate.fast.sent(62_000, now + ms(9_990));
+		assert!(rate.fast.unsure(now + ms(9_990)));
 		// The queue of a single smaller picture is ours too, on the fastest link.
 		let (mut rate, now) = proven();
 		rate.fast.sent(62_000, now + ms(8_500));
