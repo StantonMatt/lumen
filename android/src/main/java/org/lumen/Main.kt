@@ -18,6 +18,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.media.MediaFormat
+import android.media.MediaFormat.MIMETYPE_VIDEO_HEVC
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.*
@@ -47,6 +49,7 @@ import java.util.HexFormat
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.ForkJoinPool
 import java.util.concurrent.TimeUnit
 
 internal class Comparison(private val now: () -> Long = SystemClock::elapsedRealtime) {
@@ -157,6 +160,10 @@ class Main : Activity() {
         setRecentsScreenshotEnabled(false)
         networks.registerDefaultNetworkCallback(network, main)
         root = FrameLayout(this)
+        // Android's list of decoders takes a while the first time. Read it once this page is on the screen, before a picture waits for it.
+        root.doOnPreDraw { it.viewTreeObserver.registerFrameCommitCallback { ForkJoinPool.commonPool().execute {
+            runCatching { hardwareDecoder(MediaFormat.createVideoFormat(MIMETYPE_VIDEO_HEVC, 2560, 1440)) }
+        } } }
         root.setOnApplyWindowInsetsListener { v, insets ->
             // The list of windows has a keyboard of its own. The picture behind it stays as it is.
             val bars = if (stream?.typing != false || !insets.isVisible(WindowInsets.Type.ime())) WindowInsets.Type.systemBars() or WindowInsets.Type.ime()

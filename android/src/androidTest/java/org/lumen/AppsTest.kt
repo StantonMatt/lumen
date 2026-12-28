@@ -65,12 +65,12 @@ class AppsTest {
 
     /** A computer's card, against a plain one of Android's: the same touches count, only sooner. */
     @Test fun aCardActsOnTheSameTouchesAsAndroidDoes() {
-        class Touch(val action: Int, val y: Float, val fingers: Int = 1, val after: Long = 0)
+        class Touch(val action: Int, val y: Float, val fingers: Int = 1, val after: Long = 0, val x: Float = 50f)
         val tap = listOf(Touch(ACTION_DOWN, 50f), Touch(ACTION_UP, 52f, after = 30))
         val cases = mapOf(
             "tap" to tap, "disabled" to tap, "long press" to listOf(tap[0], Touch(ACTION_UP, 50f, after = 800)),
             "scroll" to listOf(tap[0], Touch(ACTION_MOVE, 20f, after = 20), Touch(ACTION_MOVE, -150f, after = 20), Touch(ACTION_UP, -150f, after = 20)),
-            "slid off" to listOf(tap[0], Touch(ACTION_MOVE, 50f, after = 200), Touch(ACTION_CANCEL, 50f)),
+            "slid off" to listOf(tap[0], Touch(ACTION_MOVE, 50f, after = 200, x = 700f), Touch(ACTION_UP, 50f, x = 700f)),
             "two fingers" to listOf(tap[0], Touch(ACTION_POINTER_DOWN or (1 shl 8), 50f, 2, 30), Touch(ACTION_POINTER_UP or (1 shl 8), 50f, 2, 30), Touch(ACTION_UP, 50f, after = 30)),
             "screen reader" to emptyList())
         for ((name, touches) in cases) {
@@ -90,7 +90,7 @@ class AppsTest {
                     Thread.sleep(t.after)
                     runner.runOnMainSync {
                         val who = Array(t.fingers) { i -> MotionEvent.PointerProperties().apply { id = i } }
-                        val where = Array(t.fingers) { i -> MotionEvent.PointerCoords().apply { x = 50f + 200 * i; y = t.y } }
+                        val where = Array(t.fingers) { i -> MotionEvent.PointerCoords().apply { x = t.x + 200 * i; y = t.y } }
                         page.dispatchTouchEvent(MotionEvent.obtain(down, SystemClock.uptimeMillis(), t.action, t.fingers, who, where, 0, 0, 1f, 1f, 0, 0, SOURCE_TOUCHSCREEN, 0))
                     }
                 }

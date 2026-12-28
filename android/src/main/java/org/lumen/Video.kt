@@ -168,9 +168,21 @@ class Video(
     }
 
     init {
+        foreground(view.hasWindowFocus() && view.isShown)
+        try {
+            check(view.surfaceControl.isValid)
+            layer = SurfaceControl.Builder().setParent(view.surfaceControl).setName("Lumen").build()
+            part = SurfaceControl.Builder().setParent(view.surfaceControl).setName("Lumen part").build()
+            own.post(::start)
+        } catch (_: Exception) {
+            own.post { abort() }
+        }
+    }
+
+    /** Takes 25 ms, and 60 the first time. The main thread is moving the landscape meanwhile. Pictures wait their turn behind it. */
+    private fun start() {
         var failure = 14
         try {
-            foreground(view.hasWindowFocus() && view.isShown)
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height)
             val decoder = hardwareDecoder(format)
             if (decoder == null) failure = 16
@@ -186,9 +198,6 @@ class Video(
             codec = MediaCodec.createByCodecName(decoder.name)
             val vendor = "vendor.qti-ext-dec-low-latency.enable"
             if (vendor in codec.supportedVendorParameters) format.setInteger(vendor, 1)
-            check(view.surfaceControl.isValid)
-            layer = SurfaceControl.Builder().setParent(view.surfaceControl).setName("Lumen").build()
-            part = SurfaceControl.Builder().setParent(view.surfaceControl).setName("Lumen part").build()
             // Hold decoded images, never the codec's limited output slots.
             reader = ImageReader.newInstance(width, height, ImageFormat.PRIVATE, 26,
                 HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_COMPOSER_OVERLAY)
@@ -197,9 +206,10 @@ class Video(
             codec.configure(format, reader.surface, null, 0)
             codec.start()
             verify(codec.inputFormat)
+            delivered = now() // A slow start is not a decoder that hangs.
             own.post(calm)
         } catch (_: Exception) {
-            own.post { abort(failure) }
+            abort(failure)
         }
     }
 
