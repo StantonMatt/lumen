@@ -62,6 +62,7 @@ private:
     void toggle();
     void showBar();
     void quality(uint32_t value);
+    void tell();
     void disable(int feature);
     QString warning() const;
     void showName();
@@ -79,12 +80,13 @@ private:
     QPushButton *end;
     QAction *full;
     QLabel *lost, *status, *watching, *title, *detail, *toast;
-    QTimer retry, grace, deadline, tick, watchdog, hideMenu, hideToast;
+    QTimer retry, grace, deadline, tick, watchdog, hideMenu, hideToast, wait;
+    std::function<void()> news; // The latency value that waits for a good moment.
     Pairing device;
     std::unique_ptr<Link> link;
     std::unique_ptr<Input> input;
     QDateTime started, dropped;
-    QElapsedTimer appeared, elapsed, pendingBand, sample;
+    QElapsedTimer appeared, elapsed, pendingBand, sample, flow;
     int attempts = 0, drops = 0, failure = 2, frames = 0, band = -1, nextBand = -1;
     bool suspended = false, waking = false;
     QSet<int> disabled;

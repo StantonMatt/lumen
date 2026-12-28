@@ -126,7 +126,7 @@ Stream::Stream(Home &home) : home(home)
     toast->setStyleSheet("color:white;background:rgba(20,26,32,216);border-radius:9px;padding:10px 16px");
     toast->setAttribute(Qt::WA_TransparentForMouseEvents);
     toast->hide();
-    for (auto timer : {&retry, &deadline, &grace, &watchdog, &hideMenu, &hideToast})
+    for (auto timer : {&retry, &deadline, &grace, &watchdog, &hideMenu, &hideToast, &wait})
         timer->setSingleShot(true);
     deadline.setTimerType(Qt::PreciseTimer);
     connect(&watchdog, &QTimer::timeout, this, [this] { finish(8); });
@@ -135,6 +135,7 @@ Stream::Stream(Home &home) : home(home)
     connect(&deadline, &QTimer::timeout, this, [this] { finish(failure); });
     connect(&retry, &QTimer::timeout, this, [this] { attempt(); });
     connect(&hideToast, &QTimer::timeout, toast, &QWidget::hide);
+    connect(&wait, &QTimer::timeout, this, &Stream::tell);
     connect(&hideMenu, &QTimer::timeout, this, [this] {
         if (isFullScreen() && !menu->isVisible()) {
             if (bar->underMouse()) showBar();
@@ -188,6 +189,8 @@ void Stream::stop()
     screen->unsetCursor();
     retry.stop();
     watchdog.stop();
+    wait.stop();
+    news = {};
     disabled.clear();
     band = nextBand = -1;
     status->hide();
@@ -399,7 +402,14 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
             }
         }
         if (const QSize size(frame->width, frame->height); phone && size != std::exchange(picture, size)) fit();
-        screen->present(frame);
+        if (const bool flowing = flow.isValid() && flow.elapsed() < 50; news && flowing) {
+            screen->present(frame, bar);
+            tell();
+        } else {
+            screen->present(frame);
+            if (news) wait.start(50);
+        }
+        flow.start();
         ++frames;
         break;
     case 7:
@@ -463,10 +473,22 @@ void Stream::quality(uint32_t value)
     band = level;
     nextBand = -1;
     const char *colors[] = {"#169457", "#dc8b1a", "#dc4751"};
-    status->setText(QString("<font color='%1'>●</font>  %2 ms").arg(colors[level]).arg(ms));
-    status->setToolTip(QString("Round trip %1 ms · Loss %2% · %3 fps").arg(ms).arg(loss / 10.0, 0, 'f', 1).arg(fps));
-    status->show();
-    showName();
+    // The bar takes some 4 ms to draw, and by itself a whole refresh of the screen, which makes a picture that comes just
+    // then late. So it goes along with one of many pictures, or into the pause after a single one, such as a typed letter's.
+    news = [this, text = QString("<font color='%1'>●</font>  %2 ms").arg(colors[level]).arg(ms),
+            tip = QString("Round trip %1 ms · Loss %2% · %3 fps").arg(ms).arg(loss / 10.0, 0, 'f', 1).arg(fps)] {
+        status->setText(text);
+        status->setToolTip(tip);
+        status->show();
+        showName();
+    };
+    if (!wait.isActive()) wait.start(250);
+}
+
+void Stream::tell()
+{
+    wait.stop();
+    if (auto now = std::exchange(news, {})) now();
 }
 
 // In the room that the other parts of the bar leave. The menu hangs on the name, so something of it always stays. The

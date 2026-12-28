@@ -242,8 +242,15 @@ static void sessionTest(Home &home)
             stream.showFullScreen();
             stream.windowHandle()->resize(1280, 800); // The widget's own resize() would end full screen.
         } else stream.resize(stream.minimumSize());
-        pending->send(13, 180 << 16);
-        settle();
+        // A new latency value waits for the next picture, but not for long.
+        auto status = bar->findChildren<QLabel *>().last();
+        for (int ms : {170, 180}) {
+            pending->send(13, ms << 16);
+            settle();
+            CHECK(!status->text().contains(QString::number(ms)));
+            if (ms == 170) pending->send(4, 3, "picture");
+            CHECK(QTest::qWaitFor([&] { return status->text().contains(QString::number(ms)); }, 400));
+        }
         CHECK(end->isVisible() && end->text() == "Disconnect" && end->width() >= end->sizeHint().width());
         CHECK(bar->rect().contains(QRect(end->mapTo(bar, QPoint()), end->size())));
         CHECK((bar->x() > 300) == over); // The corners stay free.

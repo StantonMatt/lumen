@@ -2,6 +2,7 @@
 #include "decoder.h"
 
 #include <QOpenGLShaderProgram>
+#include <QPaintEvent>
 #include <utility>
 
 static constexpr auto vertex = R"(#version 330 core
@@ -47,11 +48,18 @@ Screen::~Screen()
     cleanup();
 }
 
-void Screen::present(std::shared_ptr<AVFrame> next)
+// `beside` changes together with this picture. If both were to be redrawn, Qt would fill and upload the whole window anew,
+// about 5 ms on a large one. So the picture is drawn here, and the window takes it along when it redraws the other.
+void Screen::present(std::shared_ptr<AVFrame> next, QWidget *beside)
 {
     frame = std::move(next);
     fresh = true;
-    update();
+    if (!beside || !beside->isVisible() || !isValid()) return update();
+    QPaintEvent event(rect());
+    makeCurrent();
+    paintEvent(&event);
+    doneCurrent();
+    beside->update();
 }
 
 void Screen::dim(bool value)

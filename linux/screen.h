@@ -12,7 +12,7 @@ class Screen : public QOpenGLWidget, private QOpenGLExtraFunctions {
 public:
     explicit Screen(QWidget *parent = nullptr);
     ~Screen() override;
-    void present(std::shared_ptr<AVFrame> frame);
+    void present(std::shared_ptr<AVFrame> frame, QWidget *beside = nullptr);
     void clear();
     void dim(bool value);
     QRect videoRect() const;
