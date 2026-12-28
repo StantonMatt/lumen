@@ -2,9 +2,11 @@ package org.lumen
 
 import android.Manifest
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
 import android.app.NotificationManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.content.res.ColorStateList
@@ -59,6 +61,18 @@ internal class Comparison(private val now: () -> Long = SystemClock::elapsedReal
         decided = true
     }
 
+}
+
+/** Acts on a tap at once. Android leaves the click to a message, and that waits for the redraw that the ripple always has pending. */
+internal class Box(context: Context) : LinearLayout(context) {
+    private var lifted = false
+    @SuppressLint("ClickableViewAccessibility") // It is View that decides what is a click, as always.
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        lifted = event.actionMasked == MotionEvent.ACTION_UP
+        try { return super.onTouchEvent(event) } finally { lifted = false }
+    }
+    /** For a message that isn't taken, View does the same thing right away. */
+    override fun post(action: Runnable) = !lifted && super.post(action)
 }
 
 /** A sheet takes only what begins half a second after it could be seen. The second tap on what was there before must not decide. */
@@ -691,7 +705,7 @@ class Main : Activity() {
         setColor(color)
         cornerRadius = radius.dp.toFloat()
     }
-    private fun box(horizontal: Boolean = false) = LinearLayout(this).apply {
+    private fun box(horizontal: Boolean = false) = Box(this).apply {
         orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         gravity = CENTER_VERTICAL
     }

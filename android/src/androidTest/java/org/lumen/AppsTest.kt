@@ -1,13 +1,23 @@
 package org.lumen
 
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.RippleDrawable
+import android.os.SystemClock
+import android.view.InputDevice.SOURCE_TOUCHSCREEN
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.MotionEvent.*
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inspector.WindowInspector
+import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
@@ -53,6 +63,47 @@ class AppsTest {
     }
     @After fun close() { if (::apps.isInitialized) main { apps.close() }; if (::activity.isInitialized) activity.finish() }
 
+    /** A computer's card, against a plain one of Android's: the same touches count, only sooner. */
+    @Test fun aCardActsOnTheSameTouchesAsAndroidDoes() {
+        class Touch(val action: Int, val y: Float, val fingers: Int = 1, val after: Long = 0)
+        val tap = listOf(Touch(ACTION_DOWN, 50f), Touch(ACTION_UP, 52f, after = 30))
+        val cases = mapOf(
+            "tap" to tap, "disabled" to tap, "long press" to listOf(tap[0], Touch(ACTION_UP, 50f, after = 800)),
+            "scroll" to listOf(tap[0], Touch(ACTION_MOVE, 20f, after = 20), Touch(ACTION_MOVE, -150f, after = 20), Touch(ACTION_UP, -150f, after = 20)),
+            "slid off" to listOf(tap[0], Touch(ACTION_MOVE, 50f, after = 200), Touch(ACTION_CANCEL, 50f)),
+            "two fingers" to listOf(tap[0], Touch(ACTION_POINTER_DOWN or (1 shl 8), 50f, 2, 30), Touch(ACTION_POINTER_UP or (1 shl 8), 50f, 2, 30), Touch(ACTION_UP, 50f, after = 30)),
+            "screen reader" to emptyList())
+        for ((name, touches) in cases) {
+            val (plain, ours) = listOf(LinearLayout(activity), Box(activity)).map { card ->
+                var clicks = 0
+                main { card.apply {
+                    foreground = RippleDrawable(ColorStateList.valueOf(Color.GRAY), null, null)
+                    isEnabled = name != "disabled"
+                    setOnClickListener { clicks++ }
+                } }
+                val page = main { ScrollView(activity).also { page ->
+                    page.addView(LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; addView(card, 600, 300); addView(View(activity), 600, 9000) })
+                    activity.setContentView(page)
+                } }
+                val down = SystemClock.uptimeMillis()
+                for (t in touches) {
+                    Thread.sleep(t.after)
+                    runner.runOnMainSync {
+                        val who = Array(t.fingers) { i -> MotionEvent.PointerProperties().apply { id = i } }
+                        val where = Array(t.fingers) { i -> MotionEvent.PointerCoords().apply { x = 50f + 200 * i; y = t.y } }
+                        page.dispatchTouchEvent(MotionEvent.obtain(down, SystemClock.uptimeMillis(), t.action, t.fingers, who, where, 0, 0, 1f, 1f, 0, 0, SOURCE_TOUCHSCREEN, 0))
+                    }
+                }
+                if (name == "screen reader") main { card.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null) }
+                val atOnce = clicks
+                Thread.sleep(200)
+                main { clicks to (if (card is Box) atOnce else clicks) }
+            }
+            assertEquals(name, plain.first, ours.first)
+            assertEquals("$name, when the finger lifts", plain.first, ours.second)
+            assertEquals(name, if (name in listOf("tap", "long press", "two fingers", "screen reader")) 1 else 0, ours.first)
+        }
+    }
     @Test fun rowsStayWhereTheyAreWhateverHappensAroundThem() {
         main { list.scrollListBy(1500) }
         val before = main { places }
