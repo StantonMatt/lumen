@@ -46,13 +46,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var failures = [String: UInt32]()
     private(set) var selected: String?
     private var target: String?
-    private var lost: String?
     private var approval: Date?
     private var tailnetOff = false, loadFailed = false, sheetOpen = false
     private(set) var session: Session?
     private var link: Link?
     private var network: NWPathMonitor?, path: NWPath?
     private var confirmation: NSWindow?
+    var settled = Settled()
     private var probes = [String: Link]()
     private var refresh: Timer?, countdown: Timer?, ticker: Timer?
     private var streaming = false, asleep = false
@@ -274,7 +274,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func row(_ desktop: Desktop) -> Row {
         let key = desktop.key, info = infos[key] ?? Info()
         var row = Row(id: key, name: desktop.address, look: .unknown, status: "Checking…", tone: .secondaryLabelColor,
-                      last: info.last, button: info.refused ? "Pair Again…" : lost == key ? "Reconnect" : "Connect", paired: true)
+                      last: info.last, button: failedForget.contains(key) ? "Forget…" : info.refused ? "Pair Again…" : "Connect", paired: true)
         let check = statuses[key]
         row.enabled = link == nil && (!tailnetOff || failedForget.contains(key))
         row.face = faces[key] ?? -1
@@ -290,8 +290,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let (title, hint) = issue(reason)
             (row.look, row.status, row.tone) = (.lost, title, .stop)
             row.hint = hint.isEmpty ? nil : info.phone == true && reason == 2 ? "Open Lumen on the phone and tap Share." : hint
-            row.button = "Retry"
-            if reason == 14 { (row.button, row.look, row.tone, row.detail) = ("Take Over…", .used, .inUse, "Timed out") }
+            if reason == 14 { (row.look, row.tone, row.detail) = (.used, .inUse, "Timed out") }
         } else if tailnetOff || check.map({ Date().timeIntervalSince($0.1) > 15 || $0.0 == .unknown }) == true {
             row.status = "Status unknown"
         } else if let (status, _) = check {
@@ -300,7 +299,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case let .busy(pairing):
                 (row.look, row.status, row.tone) = (.used, "In use", .inUse)
                 if pairing { row.detail = "pairing in progress" }
-                else { row.button = "Take Over…" }
             case .silent: (row.look, row.status) = (.off, "Not shared right now")
             case .offline, .refused, .unknown: (row.look, row.status) = (.off, "Offline")
             }
@@ -393,7 +391,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.failedForget.remove(id)
                 self.resolved[id] = nil
                 (self.infos[id], self.statuses[id], self.failures[id]) = (nil, nil, nil)
-                if self.lost == id { self.lost = nil }
                 self.persist()
             }
             self.showHome()
@@ -585,7 +582,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let alert = NSAlert()
             alert.messageText = "Disconnect the other viewer?"
             alert.informativeText = "Taking over \(desktop.address) will end its current stream immediately. Both devices stay paired."
-            let back = alert.addButton(withTitle: "Keep Waiting")
+            let back = alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Disconnect and Take Over").hasDestructiveAction = true
             back.keyEquivalent = "\r"
             alert.window.contentView?.addSubview(CancelOnEscape())
@@ -734,7 +731,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         session.waking = false
         (session.dropped, session.retrying, session.attempts, session.shown) = (nil, nil, 0, false)
         self.session = session
-        lost = nil
         var info = infos[session.desktop.key] ?? Info()
         (info.used, info.refused, info.display) = (Date(), false, "\(dimensions >> 16) × \(dimensions & 65535)")
         infos[session.desktop.key] = info
@@ -939,7 +935,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let outcome = Outcome(kind: kind, at: at, duration: at.timeIntervalSince(started), drops: session.drops,
                                   reason: reason.map(ending))
             infos[session.desktop.key, default: Info()].last = outcome
-            if kind == .failed { lost = session.desktop.key }
             persist()
         }
         (session, asleep) = (nil, false)
@@ -975,6 +970,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
             return
         }
+        let asked = network != nil
         stop()
         session = nil
         switch attempt {
@@ -984,6 +980,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             page(candidate, "Pair with \(candidate.name)", reason == 5 ? "No pairing was saved." : hint, problem: title,
                  "Retry", #selector(retryPair(_:)), key: true)
         case let .connect(desktop):
+            if reason == 3 && !asked { return connect(desktop, takeover: true) } // In use since the last check. Now ask.
             failures[desktop.key] = [0, 3, 13].contains(reason) ? nil : reason
             if reason == 4 {
                 infos[desktop.key, default: Info()].refused = true
@@ -1012,7 +1009,7 @@ func issue(_ reason: UInt32) -> (String, String) {
     case 8: ("HEVC video decoder unavailable", "")
     case 9: ("Keychain unavailable", "Check access to your login keychain.")
     case 10: ("Metal display unavailable", "")
-    default: ("Device unreachable", "Check that Lumen and Tailscale are running there.")
+    default: ("Device unreachable", "Check Lumen and Tailscale there.")
     }
 }
 

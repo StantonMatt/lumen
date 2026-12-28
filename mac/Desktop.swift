@@ -305,6 +305,13 @@ func follow(_ selected: String?, from old: [String], to new: [String]) -> String
     return old[index...].first(where: new.contains) ?? new.last
 }
 
+/// A sheet takes only clicks that begin half a second after it came to the front. The second click on what was there before
+/// must not decide.
+struct Settled {
+    var front = Double.infinity
+    func takes(_ click: Double) -> Bool { click - 0.5 >= front }
+}
+
 /// Keep the title bar's colour and reading together until a new band holds for 3 s.
 struct Quality {
     private var level: Int?

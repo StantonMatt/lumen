@@ -11,10 +11,12 @@ import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.withSave
+import androidx.core.view.doOnPreDraw
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Lies over the session's page until there is a picture: the computer's landscape moves from its place in the [list] to where the
@@ -24,9 +26,7 @@ internal class Opening(context: Context, id: String, private var from: RectF?, p
                        private val color: Int, private val around: (Int) -> Unit, private val cancel: View) : FrameLayout(context) {
     private val land = land(id)
     private val unit = resources.displayMetrics.density
-    // Drawn once. After that they only move, with the sun between them.
-    private val sky = RenderNode("Sky").apply { setUseCompositingLayer(true, null) }
-    private val front = RenderNode("Front").apply { setUseCompositingLayer(true, null) }
+    private val front = RenderNode("Front").apply { setUseCompositingLayer(true, null) } // Drawn once. After that it only moves.
     private val begun = SystemClock.uptimeMillis()
     private var sharp = 0f
     private var to = RectF()
@@ -68,19 +68,18 @@ internal class Opening(context: Context, id: String, private var from: RectF?, p
         val scale = ceil(40 * max(land.scale(to), from?.let(land::scale) ?: 0f)) / 40 // Whole pixels, or the edge would be see-through.
         if (scale > sharp) {
             sharp = scale
-            for ((node, draw) in listOf(sky to land::sky, front to land::front)) {
-                node.setPosition(0, 0, (320 * scale).toInt(), (200 * scale).toInt())
-                node.beginRecording().run { scale(scale, scale); draw(this) }
-                node.endRecording()
-            }
+            front.setPosition(0, 0, (320 * scale).roundToInt(), (200 * scale).roundToInt())
+            front.beginRecording().run { scale(scale, scale); land.front(this) }
+            front.endRecording()
         }
         invalidate()
         if (t < 1 && run == null) run = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 240
             interpolator = PathInterpolator(.2f, .8f, .2f, 1f)
             addUpdateListener { step(it.animatedValue as Float) }
-            start()
         }
+        // The first time the session's page takes a while to draw. The movement begins once that's done.
+        begin()
     }
 
     /** On its side the phone hides its bars now. The list stays where it was until it is gone. */
@@ -89,6 +88,9 @@ internal class Opening(context: Context, id: String, private var from: RectF?, p
         list?.translationX = (startX - left).toFloat()
         list?.translationY = (startY - top).toFloat()
     }
+
+    private var drawn = false
+    private fun begin() { if (drawn) run?.run { if (!isStarted) start() } }
 
     private fun step(value: Float) {
         t = value
@@ -121,19 +123,24 @@ internal class Opening(context: Context, id: String, private var from: RectF?, p
             clipPath(shape)
             withSave {
                 land.fit(this, now)
-                withSave { scale(1 / sharp, 1 / sharp); drawRenderNode(sky) }
+                land.sky(this)
                 land.sun(this, up, glow)
                 scale(1 / sharp, 1 / sharp); drawRenderNode(front)
             }
             if (dim && gone < 1) drawColor(((1 - gone) * 0x29).toInt() shl 24)
         }
-        if (moving) postInvalidateOnAnimation() else if (ValueAnimator.areAnimatorsEnabled()) postInvalidateDelayed(1 - waited)
+        if (moving) postInvalidateOnAnimation()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        postInvalidateDelayed(601) // For the sun. Earlier Android would forget it.
+        doOnPreDraw { viewTreeObserver.registerFrameCommitCallback { post { drawn = true; begin() } } }
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         run?.cancel()
-        sky.discardDisplayList()
         front.discardDisplayList()
     }
 

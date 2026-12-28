@@ -369,7 +369,7 @@ private final class PairingSheet: NSWindow {
         detail.textColor = .secondaryLabelColor
         var y: CGFloat = 121
         for field in [detail, heading] {
-            field.lineBreakMode = .byCharWrapping
+            field.lineBreakMode = wrapping(name)
             field.alignment = .center
             field.preferredMaxLayoutWidth = width - 36
             field.frame = NSRect(x: 18, y: y, width: width - 36, height: ceil(field.fittingSize.height))

@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 // The face of a computer: one landscape for all three apps, in three shapes and eight sets of colours, 320 by 200.
-// Which one follows from the computer's certificate (lumen_face), so it looks the same on every device.
+// Which one follows from the computer's certificate (lumen_face), so it looks the same on every device. Any number is harmless.
 // The sky runs from colour 0 at the top to colour 1 at 72% of the height. The layers lie on it in this order.
 // Where only a part fits, its middle is as close to the sun (lumen_face_sun) and to the height of 85 as the edges allow.
 typedef struct {
@@ -23,13 +23,13 @@ static inline uint32_t lumen_face_colour(int face, int i)
         {0xf7a8c4, 0xfde0e4, 0xfff6d8, 0xcf6b92, 0x83355f, 0x421c38},
         {0xb7c4d6, 0xe6ecf3, 0xffffff, 0x7d8fa8, 0x43536b, 0x212c3d},
     };
-    return all[face & 7][i];
+    return all[(unsigned)face % 24 & 7][(unsigned)i % 6];
 }
 
 static inline int lumen_face_sun(int face)
 {
     static const int all[3] = {214, 92, 168};
-    return all[face >> 3];
+    return all[(unsigned)face % 24 >> 3];
 }
 
 static inline LumenLayer lumen_face_layer(int face, int i)
@@ -51,5 +51,5 @@ static inline LumenLayer lumen_face_layer(int face, int i)
          WATER},
     };
 #undef WATER
-    return all[face >> 3][i];
+    return all[(unsigned)face % 24 >> 3][i < 0 || i > 6 ? 6 : i]; // The last one is NULL.
 }

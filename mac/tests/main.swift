@@ -260,6 +260,10 @@ for (date, text) in [(day(17, 17, 50), "17:50"), (day(16, 9, 14), "Yesterday 09:
 }
 check([38, 2520, 7500, 7200].map(span) == ["38 s", "42 min", "2 h 5 min", "2 h"])
 let ended = Date() - 60
+var sheet = Settled()
+check(!sheet.takes(1e9)) // Nobody has seen it yet.
+sheet.front = 100
+check([99, 100, 100.49, 100.5].map(sheet.takes) == [false, false, false, true])
 for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops: 1), " · 42 min · 1 drop recovered"),
                           (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min"),
                           (Outcome(kind: .stopped, at: ended, duration: 38), " · after 38 s · stopped by you"),

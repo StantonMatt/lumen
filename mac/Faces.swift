@@ -40,7 +40,7 @@ private func outline(_ text: String) -> NSBezierPath {
 }
 
 /// Fills the area in a flipped view, cutting off what is too much but not the sun.
-private func drawFace(_ face: Int32, in area: NSRect) {
+func drawFace(_ face: Int32, in area: NSRect) {
     let scale = max(area.width / 320, area.height / 200), half = area.width / scale / 2, middle = NSAffineTransform()
     middle.translateX(by: area.midX - min(max(CGFloat(lumen_face_sun(face)), half), 320 - half) * scale,
                       yBy: area.midY - max(85, area.height / scale / 2) * scale)

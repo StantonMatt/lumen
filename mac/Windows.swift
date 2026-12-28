@@ -22,6 +22,11 @@ func link(_ left: DeviceIcon, _ right: DeviceIcon, viewing: Bool = true) -> NSVi
     return view
 }
 
+/// Names break at their hyphens, and inside a word only if a part of the name fills a line by itself.
+func wrapping(_ name: String) -> NSLineBreakMode {
+    name.split(separator: "-").contains { $0.count > 28 } ? .byCharWrapping : .byWordWrapping
+}
+
 private final class Notice: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
@@ -88,6 +93,12 @@ extension App {
         behind.backgroundColor = .black
         behind.ignoresMouseEvents = true
         behind.setAccessibilityElement(false)
+        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: nil) { [weak self] note in
+            if (note.object as? NSWindow)?.isSheet == true { self?.settled.front = ProcessInfo.processInfo.systemUptime }
+        }
+        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            event.window?.isSheet == true && self?.settled.takes(event.timestamp) == false ? nil : event
+        }
         NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .keyUp]) { [weak self] event in
             guard let self, stream.isKeyWindow, NSApp.isActive, screen.input != nil else { return event }
             return screen.interact(input: true) { self.screen.press(event) } ? nil : event
@@ -177,7 +188,7 @@ extension App {
         let link = link(.laptop, candidate.phone ? .phone : .desktop)
         link.frame.origin = NSPoint(x: 100, y: 18)
         view.addSubview(link)
-        text(styled(title, .systemFont(ofSize: 16, weight: .semibold), .labelColor, .byCharWrapping), 64, 40)
+        text(styled(title, .systemFont(ofSize: 16, weight: .semibold), .labelColor, wrapping(candidate.name)), 64, 40)
         let words = styled(problem.map { $0 + (detail.isEmpty ? "" : "\n") } ?? "", .systemFont(ofSize: 13, weight: .semibold), .systemRed)
         words.append(styled(detail, .systemFont(ofSize: 13), .secondaryLabelColor))
         text(words, 104, 36)

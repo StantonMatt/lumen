@@ -263,7 +263,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         covered = Rect(0,0,w,h); wanted = covered; goal = covered; view.set(covered)
         movie.holder.setFixedSize(w,h); requestLayout()
     }
-    fun live() { if (!closed) { spot = null; waits.visibility = INVISIBLE; tools.visibility = VISIBLE; active = true; shown = true; connected(); keepScreenOn = true; idle(); teach(); invalidate(); point() } }
+    fun live() { if (!closed) { if (spot != null) { spot = null; waits.visibility = INVISIBLE; tools.visibility = VISIBLE }; active = true; shown = true; connected(); keepScreenOn = true; idle(); teach(); invalidate(); point() } }
     private var dimmed = false
     /** Whether the picture is old, because nothing arrives. */
     fun dim(on: Boolean) { if (dimmed != on) { dimmed = on; invalidate() } }

@@ -464,7 +464,7 @@ class Main : Activity() {
             clear()
             if (!running) return
             if (result == 15 || op == 1 || op == 5) return problem(result, host)
-            states[device!!.id] = result
+            if (result == 3) states.remove(device!!.id) else states[device!!.id] = result // Only a check knows whether there is an offer.
             list(device, result, taken = taken)
             recheck(15_000)
         }
@@ -875,7 +875,7 @@ class Main : Activity() {
         // Also if only a check has found it. It can mean that somebody else answers in this computer's name.
         val blocked = devices.filter { !it.pending && (if (it == device) reason else states[it.id]) == 4 }
         if (blocked.isNotEmpty()) note(alarm) { put(text(blocked.joinToString { it.name } + ": " + issue(4).second, 15)) }
-        if (device != null && reason != 0 && reason != 4) {
+        if (device != null && reason != 0 && reason != 4 && (reason != 3 || call == null)) { // Else the question about it comes next.
             val ended = reason == 17 // Somebody ended it there. Nothing went wrong.
             val (title, message) = issue(reason)
             note(if (ended) neutral else if (reason == 3) warning else alarm) {
@@ -929,7 +929,7 @@ class Main : Activity() {
                 item.findViewWithTag<TextView>("status").apply { text = "Connecting…"; setTextColor(fg) }
                 item.contentDescription = "${d.name}, Connecting…"
                 item.findViewWithTag<ImageView>("face")?.setImageDrawable(face(d, Look.WAITING))
-                start(if (state == 3 && d != device) 2 else 3, d.name, d) // In use, says a check: ask first. The page of a session would only come and go.
+                start(if (states[d.id] == 3) 2 else 3, d.name, d) // In use, says a check: ask first. The page of a session would only come and go.
             }
             rows.put(item, if (height > 0 && d != devices.first()) 12 else 0)
         }

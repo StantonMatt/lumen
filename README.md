@@ -240,7 +240,8 @@ Home refreshes every 5 s while it is visible. Paired desktops show **Ready**,
 **Status unknown**. Only a paired desktop answers whether it is in use, and only after
 both sides prove their pinned certificates. The check never starts, replaces
 or interrupts a stream. Older hosts can still connect while their status is
-unknown. Each row also shows how its latest session ended.
+unknown. Each row also shows how its latest session ended. **Connect** also works for a
+desktop that is in use: it asks before it disconnects the other viewer.
 
 To replace a pairing, choose **••• → Pair Again…** on that desktop.
 After approval, the Mac saves the new credentials separately in Keychain
@@ -258,7 +259,7 @@ If the connection drops, Lumen dims the stream and retries for 10 s. It
 resumes only with a newly authenticated connection and a fresh frame, and
 never replays keys held during the drop. When the Mac sleeps, Lumen releases
 input, pauses the session and retries for 10 s after waking. If the retries
-fail, Home shows **Connection lost** with **Reconnect**. The title bar shows
+fail, Home shows **Connection lost**. The title bar shows
 the round-trip time once the desktop reports its packet loss. Hover over
 the indicator for desktop-to-Mac loss and frame rate.
 
