@@ -215,6 +215,8 @@ pub(crate) async fn sessions(
 		let mut message: &[u8] = b"session ended";
 		let reason: u32 = {
 			#[cfg(target_os = "linux")]
+			let _shown = desktop.show(&_name); // In Lumen's own window as long as in the tray.
+			#[cfg(target_os = "linux")]
 			let disconnect = tray::show(_name);
 			// Disconnect in the app's menu. It ends the media too, so this must be looked at before `stop`.
 			#[cfg(not(target_os = "linux"))]

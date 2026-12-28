@@ -14,7 +14,7 @@ use lumen_protocol::{Identity, Listener, pair, tailnet};
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
 	ShutdownReason,
@@ -291,6 +291,9 @@ async fn run(
 							let _ = cli.write_u8(0).await;
 						},
 					},
+					Ok(Ok(b'S')) => {
+						tokio::spawn(report(cli, desktop.viewer()));
+					},
 					Ok(Ok(b'A')) => forward_approval(cli, binding.get(), &mut remote).await,
 					Ok(Ok(op @ (b'U' | b'R'))) => {
 						let mut id = Vec::new();
@@ -327,6 +330,26 @@ async fn run(
 		}
 		if let Some(ip) = refused.into_inner() {
 			denied.record(ip);
+		}
+	}
+}
+
+/// Tells Lumen's own window who is connected, at once and with every change, until it closes: a length and
+/// the name, or 0 for nobody. Nothing else, and no address where Tailscale gives no name.
+async fn report(mut window: UnixStream, mut viewer: watch::Receiver<String>) {
+	loop {
+		let name = match viewer.borrow_and_update().as_str() {
+			address if address.parse::<IpAddr>().is_ok() => "Another device".into(),
+			name => name.to_owned(),
+		};
+		let mut message = vec![name.len() as u8];
+		message.extend_from_slice(name.as_bytes());
+		if window.write_all(&message).await.is_err() {
+			return;
+		}
+		tokio::select! {
+			_ = window.read_u8() => return,
+			changed = viewer.changed() => if changed.is_err() { return },
 		}
 	}
 }
@@ -503,6 +526,26 @@ pub fn command(target: Option<&str>) -> ExitCode {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn the_window_hears_who_is_connected() {
+		let desktop = Desktop::default();
+		let (mut window, host) = UnixStream::pair().unwrap();
+		let task = tokio::spawn(report(host, desktop.viewer()));
+		assert_eq!(window.read_u8().await.unwrap(), 0);
+		let shown = desktop.show("galaxy");
+		let mut name = [0; 7];
+		window.read_exact(&mut name).await.unwrap();
+		assert_eq!(&name, b"\x06galaxy");
+		drop(shown);
+		assert_eq!(window.read_u8().await.unwrap(), 0);
+		let _shown = desktop.show("100.64.0.7");
+		let mut name = [0; 15];
+		window.read_exact(&mut name).await.unwrap();
+		assert_eq!(&name, b"\x0eAnother device");
+		drop(window);
+		task.await.unwrap();
+	}
 
 	#[test]
 	fn an_age_changes_from_minutes_to_hours_to_days() {
