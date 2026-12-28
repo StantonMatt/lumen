@@ -1,5 +1,8 @@
 #include "home.h"
 #include <QCloseEvent>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QMenu>
@@ -7,6 +10,7 @@
 #include <QPainterPath>
 #include <QPixmapCache>
 #include <QPushButton>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QVBoxLayout>
 
@@ -168,6 +172,15 @@ QPixmap monitor(Kind kind, Look look, bool here, int face, bool dark)
 }
 
 QString clockTime(qint64 seconds) { return QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0')); }
+
+// This desktop's own landscape. Everybody it is paired with sees the same.
+static int own()
+{
+    QFile file(qEnvironmentVariable("XDG_STATE_HOME", QDir::homePath() + "/.local/state") + "/lumen/native/host.der");
+    if (!file.open(QFile::ReadOnly)) return -1;
+    const auto id = QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256);
+    return uchar(id[0]) % 3 << 3 | uchar(id[1]) % 8; // As lumen_face does.
+}
 
 static qint64 now()
 {
@@ -372,6 +385,13 @@ Home::Home()
     connect(list, &QListWidget::currentItemChanged, this, [this](auto *item) {
         if (item) { selected = item->data(Qt::UserRole).toString(); select(); }
     });
+    connect(&host, &QLocalSocket::connected, this, [this] { host.write("S"); });
+    connect(&host, &QLocalSocket::readyRead, this, &Home::hear);
+    connect(&host, &QLocalSocket::disconnected, this, [this] { // It has ended, or is too old to say it.
+        heard.clear();
+        guest.clear();
+        if (std::exchange(shared, false) && isVisible()) render();
+    });
     connect(list, &QListWidget::itemDoubleClicked, this, [this](auto *) { activate(selected); });
     connect(list, &QListWidget::customContextMenuRequested, this, [this](QPoint pos) {
         auto item = list->itemAt(pos);
@@ -383,7 +403,7 @@ Home::Home()
     connect(&timer, &QTimer::timeout, this, &Home::refresh);
 }
 
-Home::~Home() { delete approval; halt(); }
+Home::~Home() { host.disconnect(); delete approval; halt(); }
 
 void Home::open()
 {
@@ -399,6 +419,9 @@ void Home::open()
     }
     if (locked)
         paired.clear();
+    // Its card must not push the others down a moment later. The answer comes at once, if there is a host.
+    ask();
+    if (!shared && host.waitForConnected(100)) host.waitForReadyRead(100);
     render();
     show();
     refresh();
@@ -406,15 +429,34 @@ void Home::open()
 
 void Home::refresh()
 {
-    if (locked || !target.isEmpty())
+    ask();
+    if (!target.isEmpty())
         return;
     timer.start(5000);
-    if (isMinimized() || !isVisible())
+    if (locked || isMinimized() || !isVisible())
         return;
     inspect({});
     for (const auto &[id, device] : paired.asKeyValueRange())
         if (!offline && !settings.value(id + "/refused").toBool())
             inspect(device);
+}
+
+void Home::ask()
+{
+    if (host.state() == QLocalSocket::UnconnectedState)
+        host.connectToServer(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/lumen-native.sock");
+}
+
+// The host answers with the length of a name and the name, now and with every change. 0 is nobody.
+void Home::hear()
+{
+    heard += host.readAll();
+    while (!heard.isEmpty() && heard.size() > uchar(heard[0])) {
+        shared = true;
+        guest = QString::fromUtf8(heard.mid(1, uchar(heard[0])));
+        heard.remove(0, 1 + uchar(heard[0]));
+    }
+    if (isVisible()) render();
 }
 
 void Home::halt()
@@ -511,7 +553,7 @@ void Home::render()
     const int scroll = list->verticalScrollBar()->value();
     QStringList previous;
     for (int i = qMax(0, list->currentRow()); i < list->count(); ++i)
-        previous << list->item(i)->data(Qt::UserRole).toString();
+        if (auto id = list->item(i)->data(Qt::UserRole).toString(); !id.isEmpty()) previous << id;
     list->clear();
     QList<QString> devices = paired.keys();
     std::sort(devices.begin(), devices.end(), [this](const auto &a, const auto &b) {
@@ -526,8 +568,10 @@ void Home::render()
             available[id] = token;
         }
     }
-    list->setVisible(!locked && !devices.isEmpty());
-    if (locked || devices.isEmpty()) {
+    if (locked) devices.clear();
+    list->setVisible(shared || !devices.isEmpty());
+    list->setMaximumHeight(devices.isEmpty() ? 89 : QWIDGETSIZE_MAX); // This desktop alone, above what is to be said.
+    if (devices.isEmpty()) {
         banner = new QWidget;
         auto box = new QVBoxLayout(banner);
         box->setAlignment(Qt::AlignCenter);
@@ -543,7 +587,7 @@ void Home::render()
             connect(retry, &QPushButton::clicked, this, &Home::open);
         }
         layout()->addWidget(banner);
-        return;
+        if (!shared) return;
     }
     auto tinted = [this](QColor color, int percent) {
         auto base = palette().base().color();
@@ -561,7 +605,38 @@ void Home::render()
         list->setItemWidget(item, widget);
         return item;
     };
-    if (!devices.contains(selected)) {
+    if (shared) {
+        auto header = new QWidget;
+        auto line = new QHBoxLayout(header);
+        line->setContentsMargins(6, 0, 6, 0);
+        line->addWidget(label("This desktop", 12, true));
+        add(header, 27);
+        auto row = new QWidget;
+        row->setObjectName("device");
+        row->setStyleSheet("#device{background:palette(base);border:1px solid palette(midlight);border-radius:8px}");
+        line = new QHBoxLayout(row);
+        line->setContentsMargins(12, 4, 8, 4);
+        line->setSpacing(12);
+        auto icon = new QLabel;
+        icon->setPixmap(monitor(Kind::Desktop, guest.isEmpty() ? Look::Lit : Look::Used, true, own()));
+        line->addWidget(icon);
+        auto side = new QVBoxLayout;
+        side->setSpacing(2);
+        side->setAlignment(Qt::AlignVCenter);
+        auto title = label({}, 15, true);
+        title->setText(title->fontMetrics().elidedText(guest.isEmpty() ? "Control from my devices" : guest, Qt::ElideMiddle, 440));
+        title->setToolTip(guest);
+        side->addWidget(title);
+        auto status = label(guest.isEmpty() ? "On" : "Connected", 13);
+        if (!guest.isEmpty()) {
+            status->setForegroundRole(QPalette::WindowText);
+            status->setStyleSheet("color:" + amber);
+        }
+        side->addWidget(status);
+        line->addLayout(side, 1);
+        add(row, 62);
+    }
+    if (!devices.isEmpty() && !devices.contains(selected)) {
         if (previous.isEmpty()) selected = devices.first();
         else {
             selected = devices.last();
@@ -590,7 +665,7 @@ void Home::render()
                 connect(retry, &QPushButton::clicked, this, &Home::open);
                 line->addWidget(retry);
             }
-            add(header, i ? 35 : 27);
+            add(header, i || shared ? 35 : 27);
         }
         auto name = (saved ? paired[id].token : available[id]).section('/', 0, 0);
         QString history = settings.value(id + "/last").toString();

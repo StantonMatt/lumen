@@ -386,9 +386,16 @@ final class Home: Flipped {
             toggle.target = app!.hosting
             toggle.action = #selector(Hosting.toggle(_:))
             toggle.state = app!.hosting.enabled || app!.hosting.settingUp ? .on : .off
-            toggle.setAccessibilityLabel(row.name)
+            toggle.setAccessibilityLabel("Control from my devices")
             toggle.sizeToFit()
-            action = toggle
+            if row.button.isEmpty { action = toggle } else { // Somebody is connected.
+                let end = button(row.button, #selector(Hosting.disconnect)), both = NSControl()
+                end.target = app!.hosting
+                both.frame.size = NSSize(width: end.frame.width + 12 + toggle.frame.width, height: end.frame.height)
+                toggle.frame.origin = NSPoint(x: end.frame.width + 12, y: (end.frame.height - toggle.frame.height) / 2)
+                both.subviews = [end, toggle]
+                action = both
+            }
         } else {
             let press = button(row.button, #selector(App.press(_:)), id: row.id)
             press.isEnabled = row.enabled

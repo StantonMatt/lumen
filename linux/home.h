@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QElapsedTimer>
 #include <QListWidget>
+#include <QLocalSocket>
 #include <QPointer>
 #include <QProcess>
 #include <QScrollBar>
@@ -107,6 +108,8 @@ private:
     void forget(const QString &id);
     void select();
     void snapshot(const QString &text, bool more);
+    void ask();
+    void hear();
     Vault vault;
     QSettings settings;
     QMap<QString, Pairing> paired;
@@ -128,4 +131,9 @@ private:
     QString typed;
     QDeadlineTimer typedUntil;
     bool offline = false, locked = false;
+    // This desktop, if it can be controlled from other devices. Its host says who is connected.
+    QLocalSocket host;
+    QByteArray heard;
+    QString guest;
+    bool shared = false;
 };

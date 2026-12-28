@@ -996,7 +996,7 @@ class Main : Activity() {
             val status = if (share?.viewer != null) "Connected" else if (share != null) "On" else Share.trouble ?: "Off"
             val color = if (share?.viewer != null) amber else if (share == null && Share.trouble != null) red else sub
             val look = if (share?.viewer != null) Look.USED else if (share != null) Look.LIT else if (Share.trouble != null) Look.LOST else Look.OFF
-            put(identity(title, status, color, Face(this@Main, Kind.PHONE, look, null, here = true, night), whole = share == null && Share.trouble != null).apply {
+            put(identity(title, status, color, Face(this@Main, Kind.PHONE, look, laptops.getString("this phone", null), here = true, night), whole = share == null && Share.trouble != null).apply {
                 put(when {
                     share != null -> button("Stop", danger) { share.end() }
                     Share.trouble == Share.UNREADABLE -> button("Reset…", neutral) { reset() }

@@ -4,6 +4,7 @@
 #include <QAccessible>
 #include <QApplication>
 #include <QHostAddress>
+#include <QLocalServer>
 #include <QMenu>
 #include <QPushButton>
 #include <QTemporaryDir>
@@ -455,6 +456,7 @@ int main(int argc, char **argv)
     QTemporaryDir dir;
     CHECK(dir.isValid());
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, dir.path());
+    qputenv("XDG_RUNTIME_DIR", dir.path().toUtf8()); // Never this desktop's real host.
     app.setOrganizationName("ViewerTests");
     app.setApplicationName("Home");
     const auto token = QString("studio/A/") + QHostAddress(0x64400001).toString();
@@ -703,6 +705,46 @@ int main(int argc, char **argv)
     settle();
     home.open();
     settle();
+    // The card of this desktop says at once what its host says, and goes with it.
+    auto shows = [&](const QString &text) {
+        settle();
+        const auto labels = home.findChild<QListWidget *>()->findChildren<QLabel *>();
+        return std::ranges::any_of(labels, [&](auto l) { return l->isVisible() && l->text() == text; });
+    };
+    auto says = [&](const QString &text) { return QTest::qWaitFor([&] { return shows(text); }); };
+    CHECK(home.isVisible() && !shows("This desktop"));
+    QLocalServer server;
+    CHECK(server.listen(dir.path() + "/lumen-native.sock"));
+    home.open();
+    CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }));
+    auto host = server.nextPendingConnection();
+    CHECK(QTest::qWaitFor([&] { return host->bytesAvailable() || host->waitForReadyRead(10); }) && host->readAll() == "S");
+    host->write(QByteArray(1, 0));
+    CHECK(says("This desktop") && says("On") && !shows("Connected"));
+    host->write("\6gal");
+    host->flush();
+    settle();
+    host->write("axy");
+    CHECK(says("galaxy") && says("Connected"));
+    host->write(QByteArray(1, 0));
+    CHECK(says("On"));
+    // The card is no computer: when the first ones are found, the first of them is selected.
+    const auto kept = std::exchange(stored, {});
+    const auto ip = [](int last) { return QHostAddress(0x64400000 + last).toString(); };
+    for (const QByteArray &found : {QByteArray(""), QByteArray(""), QByteArray(""), ("den/X/" + ip(11) + "\nloft/Y/" + ip(12)).toUtf8()}) {
+        snapshot = found;
+        home.open();
+        settle();
+    }
+    CHECK(home.findChild<QListWidget *>()->currentItem()->data(Qt::UserRole) == "X");
+    stored = kept;
+    snapshot = token.toUtf8();
+    for (int i = 0; i < 3; ++i) { home.open(); settle(); }
+    host->write("\5attic");
+    CHECK(says("attic"));
+    server.close();
+    delete host;
+    CHECK(QTest::qWaitFor([&] { return !shows("This desktop"); }));
     sessionTest(home);
     phoneTest(home);
     return 0;

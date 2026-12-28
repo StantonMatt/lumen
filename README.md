@@ -202,6 +202,8 @@ cmake --install build/viewer
 ```
 
 Open **Lumen** from the application launcher. Unlock the wallet if prompted.
+If this desktop can be controlled from your devices, the window says so at the
+top, and which device is connected.
 The viewer tries Intel VA-API first, then NVIDIA NVDEC. Use a driver with
 HEVC Main support and OpenGL 3.3. On hybrid laptops the GPU that displays
 the desktop can differ from the one decoding the stream.

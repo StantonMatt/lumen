@@ -20,6 +20,11 @@ import ServiceManagement
     var devices = [Allowed.Device]() {
         didSet { removing.formIntersection(devices.map(\.node)); refresh() }
     }
+    /// Remembered, because drawing it must not open the key.
+    var face: Int? {
+        get { app.defaults.object(forKey: "HostFace") as? Int }
+        set { if let newValue { app.defaults.set(newValue, forKey: "HostFace") } }
+    }
     var enabled: Bool { app.defaults.bool(forKey: "Hosting") }
 
     init(_ app: App) { self.app = app }
@@ -49,11 +54,12 @@ import ServiceManagement
     }
 
     var row: Row {
-        var detail = controller.map { $0 + " · Connected" } ?? status
+        var detail = controller == nil ? status : "Connected"
         if !removing.isEmpty && run == nil { detail += " · Device not removed" }
         if !removing.isEmpty, !devices.isEmpty { detail += " · " + devices.map(\.name).joined(separator: ", ") }
-        return Row(id: "", name: "Control from my devices", look: controller != nil ? .used : status == "On" ? .lit : .off,
-                   status: detail, tone: controller != nil || enabled && status != "On" ? .inUse : .secondaryLabelColor, button: "", paired: true)
+        return Row(id: "", name: controller ?? "Control from my devices", look: controller != nil ? .used : status == "On" ? .lit : .off,
+                   status: detail, tone: controller != nil || enabled && status != "On" ? .inUse : .secondaryLabelColor,
+                   button: controller == nil ? "" : "Disconnect", paired: true, face: Int32(face ?? -1))
     }
 
     @objc func toggle(_ sender: NSSwitch) {
@@ -121,6 +127,7 @@ import ServiceManagement
         run = worker
         do {
             devices = try worker.start()
+            face = worker.face
         } catch { storageFailure() }
     }
 
@@ -196,7 +203,7 @@ import ServiceManagement
     }
 
     // The session may wait up to a second for the viewer. The capture and the menu don't.
-    @objc private func disconnect() { capture?.end(byUser: true); disconnected() }
+    @objc func disconnect() { capture?.end(byUser: true); disconnected() }
     func connected(_ media: HostMedia, node: String) {
         guard usable, let run, let device = devices.first(where: { $0.node == node }) else {
             lumen_media_end(media.pointer, false)

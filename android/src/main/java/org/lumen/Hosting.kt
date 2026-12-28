@@ -16,6 +16,8 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -58,6 +60,7 @@ internal class Hosting(private val share: Share) : HostCallbacks, Closeable {
             check(Share.current == null) // A running host would write its list again.
             Allowed(context).reset()
             Sealed(context, "host-identity").delete()
+            context.getSharedPreferences("laptops", Context.MODE_PRIVATE).edit().remove("this phone").apply()
         }
     }
 
@@ -109,10 +112,19 @@ internal class Hosting(private val share: Share) : HostCallbacks, Closeable {
         }
     }
 
+    /** The landscape that the other devices see for this phone comes from its certificate. Drawing it must not open the key. */
+    private fun remember(identity: ByteArray) {
+        if (identity.size <= 4) return
+        val size = ByteBuffer.wrap(identity).int
+        val id = MessageDigest.getInstance("SHA-256").apply { update(identity, 4, size) }.digest()
+        share.getSharedPreferences("laptops", Context.MODE_PRIVATE).edit().putString("this phone", HexFormat.of().formatHex(id)).apply()
+    }
+
     private fun open(t: Tunnel) {
         try {
             val key = identity.read()
             try {
+                remember(key)
                 val (width, height) = share.shape()
                 names.putAll(allowed.all())
                 handle = Host.start(t.address.address, t.index, width, height, Control.service != null, key, allowed.read(), this)
@@ -151,7 +163,7 @@ internal class Hosting(private val share: Share) : HostCallbacks, Closeable {
         when (kind) {
             1, 2 -> try {
                 check(!closed) // An old host must not change the list under a new one.
-                if (kind == 1) identity.write(bytes) else allowed.write(bytes, names)
+                if (kind == 1) { identity.write(bytes); remember(bytes) } else allowed.write(bytes, names)
                 main.post { Share.changed() }
             } catch (_: Exception) { return -1 } finally { bytes.fill(0) }
             3 -> {

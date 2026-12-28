@@ -15,6 +15,7 @@ use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 use crate::{
 	ShutdownReason,
@@ -153,6 +154,7 @@ async fn run(
 ) -> io::Result<()> {
 	let local = listener.local_addr()?.ip();
 	let mut denied = Denials::default();
+	let mut windows = JoinSet::new(); // They end with this listener, or they would go on saying that it is there.
 	loop {
 		let refused = OnceLock::new();
 		let (offer, mut waiting) = oneshot::channel();
@@ -292,7 +294,8 @@ async fn run(
 						},
 					},
 					Ok(Ok(b'S')) => {
-						tokio::spawn(report(cli, desktop.viewer()));
+						while windows.try_join_next().is_some() {}
+						windows.spawn(report(cli, desktop.viewer()));
 					},
 					Ok(Ok(b'A')) => forward_approval(cli, binding.get(), &mut remote).await,
 					Ok(Ok(op @ (b'U' | b'R'))) => {
@@ -334,8 +337,9 @@ async fn run(
 	}
 }
 
-/// Tells Lumen's own window who is connected, at once and with every change, until it closes: a length and
-/// the name, or 0 for nobody. Nothing else, and no address where Tailscale gives no name.
+/// Tells Lumen's own window who is connected now, and again when that has changed, until it closes: a length
+/// and the name, or 0 for nobody. A slow window hears only the current state. Nothing else, and no address
+/// where Tailscale gives no name.
 async fn report(mut window: UnixStream, mut viewer: watch::Receiver<String>) {
 	loop {
 		let name = match viewer.borrow_and_update().as_str() {
