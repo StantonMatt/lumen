@@ -167,6 +167,8 @@ QPixmap monitor(Kind kind, Look look, bool here, int face, bool dark)
     return icon;
 }
 
+QString clockTime(qint64 seconds) { return QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0')); }
+
 static qint64 now()
 {
     static const auto clock = [] { QElapsedTimer t; t.start(); return t; }();
@@ -245,39 +247,44 @@ private:
 };
 
 // A window with a decision takes only what begins half a second after it came to the front or its page changed (each page
-// calls this). The second click on what was there before must not decide, not even where a slower double click is set.
+// calls settle). The second click on what was there before must not decide, not even where a slower double click is set.
+class Settle : public QObject {
+public:
+    using QObject::QObject;
+    static Settle *of(const QDialog *dialog) { return static_cast<Settle *>(dialog->findChild<QObject *>("settle", Qt::FindDirectChildrenOnly)); }
+    // In a window that has just opened Qt doesn't say that a click is the second one.
+    static int slow() { return qMax(500, QApplication::doubleClickInterval()); }
+    bool early(int more = 0) const { return !opened.isValid() || opened.elapsed() < slow() + more || changed.elapsed() < 500 + more; }
+    bool eventFilter(QObject *object, QEvent *event) override
+    {
+        if (object == parent()) {
+            if (event->type() == QEvent::Show || event->type() == QEvent::WindowActivate) opened.start();
+            return false;
+        }
+        if (event->type() == QEvent::MouseButtonPress) return early();
+        if (event->type() == QEvent::MouseButtonDblClick) return early() || changed.elapsed() < slow();
+        if (event->type() != QEvent::KeyPress) return false;
+        const auto key = static_cast<QKeyEvent *>(event);
+        return (early() || key->isAutoRepeat()) // Held down, it never decides.
+            && QList<int>{Qt::Key_Space, Qt::Key_Return, Qt::Key_Enter, Qt::Key_Select}.contains(key->key());
+    }
+    QElapsedTimer opened, changed;
+};
+
 void settle(QDialog *dialog)
 {
-    class Filter : public QObject {
-    public:
-        using QObject::QObject;
-        bool eventFilter(QObject *object, QEvent *event) override
-        {
-            if (object == parent()) {
-                if (event->type() == QEvent::Show || event->type() == QEvent::WindowActivate) opened.start();
-                return false;
-            }
-            // In a window that has just opened Qt doesn't say that a click is the second one.
-            const int slow = qMax(500, QApplication::doubleClickInterval());
-            const bool early = !opened.isValid() || opened.elapsed() < slow || changed.elapsed() < 500;
-            if (event->type() == QEvent::MouseButtonPress) return early;
-            if (event->type() == QEvent::MouseButtonDblClick) return early || changed.elapsed() < slow;
-            if (event->type() != QEvent::KeyPress) return false;
-            const auto key = static_cast<QKeyEvent *>(event);
-            return (early || key->isAutoRepeat()) // Held down, it never decides.
-                && QList<int>{Qt::Key_Space, Qt::Key_Return, Qt::Key_Enter, Qt::Key_Select}.contains(key->key());
-        }
-        QElapsedTimer opened, changed;
-    };
-    auto filter = static_cast<Filter *>(dialog->findChild<QObject *>("settle", Qt::FindDirectChildrenOnly));
+    auto filter = Settle::of(dialog);
     if (!filter) {
-        filter = new Filter(dialog);
+        filter = new Settle(dialog);
         filter->setObjectName("settle");
         dialog->installEventFilter(filter);
     }
     filter->changed.start();
     for (auto b : dialog->findChildren<QPushButton *>()) b->installEventFilter(filter);
 }
+
+// For the action itself: a screen reader presses without a click or a key. Qt passes that on 0.1 s later.
+bool settled(const QDialog *dialog) { return !Settle::of(dialog)->early(100); }
 
 QPushButton *button(const QString &text, bool primary)
 {
@@ -602,9 +609,11 @@ void Home::render()
         auto look = saved ? Look::Unknown : Look::Found;
         if (target == id && approval && approval->pending()) {
             qint64 seconds = approval->remaining();
-            text = "Needs approval";
-            if (seconds) text += QString("   ·   %1:%2 left").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
-            look = Look::Used;
+            text = "Pairing…";
+            if (seconds) { // The other device asks somebody now.
+                text = "Needs approval   ·   " + clockTime(seconds) + " left";
+                look = Look::Used;
+            }
             if (saved) action = "Pair Again…";
         } else if (target == id && !approval) {
             text = "Connecting…"; action = "Cancel"; enabled = true; look = Look::Waiting;
@@ -809,7 +818,10 @@ void Home::pair(const QString &id)
     errors.remove(id);
     approval = new Approval(this, vault, token);
     auto tick = new QTimer(approval);
-    connect(tick, &QTimer::timeout, this, &Home::render);
+    connect(tick, &QTimer::timeout, this, [this] {
+        if (approval) approval->count();
+        render();
+    });
     tick->start(1000);
     connect(approval, &QDialog::finished, this, [this, id](int result) {
         approval->deleteLater();

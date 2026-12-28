@@ -5,8 +5,10 @@
 #include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDialog>
+#include <QLabel>
 #include <QElapsedTimer>
 #include <QListWidget>
+#include <QPointer>
 #include <QProcess>
 #include <QScrollBar>
 #include <QSettings>
@@ -19,6 +21,7 @@ extern "C" {
 QString hint(int code);
 QString deviceId(const QString &token);
 QString issue(int code);
+QString clockTime(qint64 seconds);
 enum class Kind { Desktop, Laptop, Phone };
 Kind kind(const QString &id);
 // The state of a computer shows in its little screen: its landscape, half of it while connecting, a person while somebody
@@ -30,6 +33,7 @@ QPixmap monitor(Kind kind, Look look = Look::Lit, bool here = false, int face = 
 QPushButton *button(const QString &text, bool primary = false);
 
 void settle(QDialog *dialog);
+bool settled(const QDialog *dialog);
 // How bright a landscape was, is going to be, and since when.
 struct Glow { double from = .4, to = .4; qint64 since = 0; double at() const; };
 
@@ -55,6 +59,7 @@ public:
     ~Approval() override;
     void reject() override;
     qint64 remaining() const;
+    void count(); // Every second.
     bool pending() const { return request != nullptr; }
 private:
     void start();
@@ -71,6 +76,7 @@ private:
     bool reload = false, committing = false;
     QDeadlineTimer deadline;
     QTimer choice;
+    QPointer<QLabel> left; // The time beside the digits.
 };
 
 class Home : public QWidget {

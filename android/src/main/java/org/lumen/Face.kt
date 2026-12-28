@@ -77,7 +77,7 @@ private val lands = HashMap<Int, Land>()
 internal fun land(id: String) = Face.of(id).let { lands.getOrPut(it) { Land(it) } }
 
 /** A device. The frame says whose it is: this one's ([here]) or another one's. [id]: the paired computer, which gives it its landscape. */
-internal class Face(context: Context, private val kind: Kind, private val look: Look, id: String?, here: Boolean, night: Boolean) : Drawable() {
+internal class Face(context: Context, val kind: Kind, private val look: Look, id: String?, here: Boolean, night: Boolean) : Drawable() {
     companion object {
         /** The same as lumen_face in client/src/lib.rs. The id is the digest of the computer's certificate. */
         fun of(id: String) = id.substring(0, 2).toInt(16) % 3 shl 3 or id.substring(2, 4).toInt(16) % 8

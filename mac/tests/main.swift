@@ -359,7 +359,9 @@ for (after, clicks, ok) in [(0.6, 2, false), (0.6, 1, true), (0.81, 2, true)] {
 check(!sheet.takes(press(101.3, clicks: 2), double: 0.2)) // Set faster, the half second stays.
 check(!sheet.takes(press(105, 36, held: true)) && sheet.takes(press(101.2, 53))) // Escape always cancels.
 sheet.again()
-check(!sheet.takes(press(ProcessInfo.processInfo.systemUptime)))
+check(!sheet.takes(press(ProcessInfo.processInfo.systemUptime)) && !sheet.now)
+sheet.front -= 0.5
+check(sheet.now)
 for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops: 1), " · 42 min · 1 drop recovered"),
                           (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min"),
                           (Outcome(kind: .stopped, at: ended, duration: 38), " · after 38 s · stopped by you"),

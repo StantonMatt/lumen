@@ -1,6 +1,7 @@
 #include "screen.h"
 #include "stream.h"
 #include <linux/input-event-codes.h>
+#include <QAccessible>
 #include <QApplication>
 #include <QHostAddress>
 #include <QMenu>
@@ -479,6 +480,8 @@ int main(int argc, char **argv)
     QTest::keyClick(sheet, Qt::Key_Escape);
     settle();
     CHECK(!pending && stored.isEmpty());
+    const int usual = QApplication::doubleClickInterval();
+    QApplication::setDoubleClickInterval(400);
     for (bool match : {false, true}) {
         key(Qt::Key_Return);
         pending->send(1, 0, "012345");
@@ -486,7 +489,21 @@ int main(int argc, char **argv)
         auto dialog = QApplication::activeModalWidget();
         QTest::keyClick(dialog, Qt::Key_Return); // Looks like the main button, but only a click confirms.
         CHECK(dialog && pending->send(16) == 0);
-        if (match) dialog->findChildren<QPushButton *>().last()->click();
+        if (match) { // As a screen reader presses it, without a mouse or a key: not before somebody could compare.
+            auto press = [&](int after) {
+                QTest::qWait(after);
+                QAccessible::queryAccessibleInterface(dialog->findChildren<QPushButton *>().last())
+                    ->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+                QTest::qWait(200); // Qt clicks a little later.
+                return pending->send(16);
+            };
+            CHECK(press(450) == 0);
+            QEvent front(QEvent::WindowActivate); // The digits came while the window was minimized.
+            QApplication::sendEvent(dialog, &front);
+            CHECK(press(450) == 0);
+            QApplication::sendEvent(dialog, &front);
+            CHECK(press(650) == 1);
+        }
         settle();
         CHECK(pending->send(16) == int(match));
         QTest::keyClick(dialog, Qt::Key_Escape);
@@ -494,8 +511,6 @@ int main(int argc, char **argv)
         CHECK(!pending && stored.isEmpty());
     }
     // A double click on Retry, and the digits come between its two clicks. Nobody has compared them.
-    const int usual = QApplication::doubleClickInterval();
-    QApplication::setDoubleClickInterval(400);
     key(Qt::Key_Return);
     pending->send(7, 6);
     settle();
@@ -510,7 +525,7 @@ int main(int argc, char **argv)
             } else QTest::mouseClick(last(), Qt::LeftButton);
             settle();
         };
-        QTest::qWait(600);
+        QTest::qWait(700);
         CHECK(last()->text() == "Retry");
         press();
         CHECK(pending);
@@ -519,7 +534,7 @@ int main(int argc, char **argv)
         CHECK(last()->text() == "Codes match");
         press();
         CHECK(pending->send(16) == 0);
-        QTest::qWait(600);
+        QTest::qWait(700);
         if (space) press(true);
         CHECK(pending->send(16) == 0);
         press();
@@ -538,7 +553,7 @@ int main(int argc, char **argv)
         return pending->send(16);
     };
     for (auto [type, wait, decides] : {std::tuple{QEvent::MouseButtonDblClick, 600, 0}, {QEvent::MouseButtonDblClick, 850, 1},
-                                       {QEvent::MouseButtonPress, 600, 1}}) {
+                                       {QEvent::MouseButtonPress, 700, 1}}) {
         last()->click(); // Retry
         pending->send(1, 0, "012345");
         settle();
@@ -556,7 +571,7 @@ int main(int argc, char **argv)
     settle();
     QTest::qWait(600);
     CHECK(click(QEvent::MouseButtonPress) == 0);
-    QTest::qWait(300);
+    QTest::qWait(400);
     CHECK(click(QEvent::MouseButtonPress) == 1);
     QApplication::setDoubleClickInterval(400);
     QTest::keyClick(QApplication::activeModalWidget(), Qt::Key_Escape);

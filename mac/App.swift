@@ -67,6 +67,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var shape = NSSize.zero
     let portrait = NSImageView(), heading = NSTextField(labelWithString: "") // The computer, in the title bar of its picture.
     let watching = NSTextField(labelWithString: "View only")
+    let remaining = NSTextField(labelWithString: "") // The time beside the digits of a pairing.
     var navigation = [NSButton]()
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
@@ -263,10 +264,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func waiting(_ row: inout Row) {
-        (row.look, row.status, row.tone) = (.used, "Needs approval", .inUse)
-        let left = max(0, Int((approval ?? .distantPast).timeIntervalSinceNow.rounded(.up)))
-        row.detail = approval == nil ? "" : String(format: "%d:%02d left", left / 60, left % 60)
+        if approval == nil { (row.status, row.detail) = ("Pairing…", "") } // From here on the other device asks somebody.
+        else { (row.look, row.status, row.tone, row.detail) = (.used, "Needs approval", .inUse, timeLeft + " left") }
         (row.button, row.enabled) = (row.paired ? "Pair Again…" : "Pair…", false)
+    }
+
+    var timeLeft: String {
+        let left = max(0, Int((approval ?? .distantPast).timeIntervalSinceNow.rounded(.up)))
+        return String(format: "%d:%02d", left / 60, left % 60)
     }
 
     private func canTakeOver(_ key: String) -> Bool {
@@ -549,13 +554,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func codesMatch(_ button: NSButton) {
-        guard button.window === sheet, let link, case .pair = link.request else { return }
+        guard button.window === sheet, settled.now, let link, case .pair = link.request else { return }
         link.compared.store(true, ordering: .releasing)
         (button.title, button.isEnabled, button.bezelColor) = ("Waiting…", false, nil) // White on pale blue can't be read.
     }
 
     @objc func approve(_ button: NSButton) {
-        guard button.window === sheet, let link, case let .pair(candidate) = link.request,
+        guard button.window === sheet, settled.now, let link, case let .pair(candidate) = link.request,
               let proof, ssh == nil else { return }
         page(candidate, "Approving on \(candidate.name)…", "Using this Mac’s existing SSH access.", busy: true, "Approve from This Mac")
         let process = Process(), input = Pipe(), errors = Pipe()
@@ -609,7 +614,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case let .awaitingApproval(binding, replacing):
             guard case let .pair(candidate) = sender.request else { failure(5); return }
             approval = Date() + 120
-            countdown = after(1, repeats: true) { self.render() }
+            countdown = after(1, repeats: true) {
+                self.remaining.stringValue = self.timeLeft
+                self.render()
+            }
             render()
             if binding.count == 6 {
                 return page(candidate, "Pair with \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",

@@ -27,6 +27,63 @@ func wrapping(_ name: String) -> NSLineBreakMode {
     name.split(separator: "-").contains { $0.count > 28 } ? .byCharWrapping : .byWordWrapping
 }
 
+/// Every step of pairing in the same frame, on both sides: devices, title, sentence, then the digits or what the device may do,
+/// then two buttons. Only the words change. A step that offers nothing to confirm yet shows the button that will come, still grey.
+func pairingPage(_ link: NSView, _ name: String, _ title: String, _ detail: String, problem: String? = nil, digits: String? = nil, remaining: NSTextField? = nil,
+                 scope: String? = nil, warning: Bool = false, busy: Bool = false, _ back: NSButton, _ next: NSButton) -> NSView {
+    let view = Flipped(frame: NSRect(x: 0, y: 0, width: 380, height: 264))
+    /// All of it, whatever the name: smaller until it fits.
+    func text(_ value: NSMutableAttributedString, _ y: CGFloat, _ height: CGFloat) {
+        let line = NSTextField(wrappingLabelWithString: "")
+        line.alignment = .center
+        line.preferredMaxLayoutWidth = 336
+        line.attributedStringValue = value
+        while line.intrinsicContentSize.height > height, let font = value.attribute(.font, at: 0, effectiveRange: nil) as? NSFont, font.pointSize > 9 {
+            value.enumerateAttribute(.font, in: NSRange(location: 0, length: value.length)) { old, range, _ in
+                let old = old as! NSFont
+                value.addAttribute(.font, value: old.withSize(old.pointSize - 1), range: range)
+            }
+            line.attributedStringValue = value
+        }
+        let need = min(height, line.intrinsicContentSize.height)
+        line.frame = NSRect(x: 22, y: y + ((height - need) / 2).rounded(), width: 336, height: need)
+        line.toolTip = value.string
+        view.addSubview(line)
+    }
+    func styled(_ string: String, _ font: NSFont, _ color: NSColor, _ wrap: NSLineBreakMode = .byWordWrapping) -> NSMutableAttributedString {
+        let style = NSMutableParagraphStyle()
+        (style.lineBreakMode, style.alignment) = (wrap, .center)
+        return NSMutableAttributedString(string: string, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
+    }
+    link.frame.origin = NSPoint(x: 100, y: 18)
+    view.addSubview(link)
+    text(styled(title, .systemFont(ofSize: 16, weight: .semibold), .labelColor, wrapping(name)), 64, 40)
+    let words = styled(problem.map { $0 + (detail.isEmpty ? "" : "\n") } ?? "", .systemFont(ofSize: 13, weight: .semibold), .systemRed)
+    words.append(styled(detail, .systemFont(ofSize: 13), .secondaryLabelColor))
+    text(words, 104, 36)
+    if let digits { text(styled("\(digits.prefix(3)) \(digits.suffix(3))", .monospacedSystemFont(ofSize: 36, weight: .semibold), .labelColor), 148, 46) }
+    if let remaining {
+        (remaining.font, remaining.textColor, remaining.alignment) = (.monospacedDigitSystemFont(ofSize: 13, weight: .regular), .secondaryLabelColor, .right)
+        remaining.toolTip = "Time left"
+        remaining.setAccessibilityLabel("Time left")
+        remaining.frame = NSRect(x: 298, y: 163, width: 60, height: 17)
+        view.addSubview(remaining)
+    }
+    if let scope { text(styled(scope, .systemFont(ofSize: 12), warning ? .systemRed : .secondaryLabelColor), 148, 46) }
+    if busy {
+        let spinner = NSProgressIndicator(frame: NSRect(x: 178, y: 159, width: 24, height: 24))
+        spinner.style = .spinning
+        spinner.startAnimation(nil)
+        view.addSubview(spinner)
+    }
+    for (button, x) in [(back, 22), (next, 195)] {
+        button.controlSize = .large
+        button.frame = NSRect(x: CGFloat(x), y: 214, width: 163, height: 32)
+        view.addSubview(button)
+    }
+    return view
+}
+
 private final class Notice: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
@@ -183,52 +240,11 @@ extension App {
         stream.setFrameAutosaveName(name)
     }
 
-    /// Every step of pairing in the same frame: devices, title, sentence, then the digits or what the device may do, then two
-    /// buttons. Only the words change. A step that offers nothing to confirm yet shows the button that will come, still grey.
     func page(_ candidate: Candidate, _ title: String, _ detail: String, problem: String? = nil, digits: String? = nil, scope: String? = nil, warning: Bool = false,
               busy: Bool = false, cancel: Bool = true, _ name: String? = "Codes match", _ action: Selector? = nil, key: Bool = false) {
         settled.again() // The button in this place means something else now.
         sheet.makeFirstResponder(nil)
         sheet.defaultButtonCell = nil
-        let view = Flipped(frame: NSRect(x: 0, y: 0, width: 380, height: 264))
-        /// All of it, whatever the name: smaller until it fits.
-        func text(_ value: NSMutableAttributedString, _ y: CGFloat, _ height: CGFloat) {
-            let line = NSTextField(wrappingLabelWithString: "")
-            line.alignment = .center
-            line.preferredMaxLayoutWidth = 336
-            line.attributedStringValue = value
-            while line.intrinsicContentSize.height > height, let font = value.attribute(.font, at: 0, effectiveRange: nil) as? NSFont, font.pointSize > 9 {
-                value.enumerateAttribute(.font, in: NSRange(location: 0, length: value.length)) { old, range, _ in
-                    let old = old as! NSFont
-                    value.addAttribute(.font, value: old.withSize(old.pointSize - 1), range: range)
-                }
-                line.attributedStringValue = value
-            }
-            let need = min(height, line.intrinsicContentSize.height)
-            line.frame = NSRect(x: 22, y: y + ((height - need) / 2).rounded(), width: 336, height: need)
-            line.toolTip = value.string
-            view.addSubview(line)
-        }
-        func styled(_ string: String, _ font: NSFont, _ color: NSColor, _ wrap: NSLineBreakMode = .byWordWrapping) -> NSMutableAttributedString {
-            let style = NSMutableParagraphStyle()
-            (style.lineBreakMode, style.alignment) = (wrap, .center)
-            return NSMutableAttributedString(string: string, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
-        }
-        let link = link(.laptop, candidate.phone ? .phone : .desktop)
-        link.frame.origin = NSPoint(x: 100, y: 18)
-        view.addSubview(link)
-        text(styled(title, .systemFont(ofSize: 16, weight: .semibold), .labelColor, wrapping(candidate.name)), 64, 40)
-        let words = styled(problem.map { $0 + (detail.isEmpty ? "" : "\n") } ?? "", .systemFont(ofSize: 13, weight: .semibold), .systemRed)
-        words.append(styled(detail, .systemFont(ofSize: 13), .secondaryLabelColor))
-        text(words, 104, 36)
-        if let digits { text(styled("\(digits.prefix(3)) \(digits.suffix(3))", .monospacedSystemFont(ofSize: 36, weight: .semibold), .labelColor), 148, 46) }
-        if let scope { text(styled(scope, .systemFont(ofSize: 12), warning ? .systemRed : .secondaryLabelColor), 148, 46) }
-        if busy {
-            let spinner = NSProgressIndicator(frame: NSRect(x: 178, y: 159, width: 24, height: 24))
-            spinner.style = .spinning
-            spinner.startAnimation(nil)
-            view.addSubview(spinner)
-        }
         let back = NSButton(title: "Cancel", target: self, action: #selector(self.cancel))
         back.keyEquivalent = "\u{1b}"
         back.isEnabled = cancel
@@ -237,12 +253,9 @@ extension App {
         (next.isEnabled, next.isHidden) = (action != nil, name == nil)
         // Return confirms only a retry.
         if key { next.keyEquivalent = "\r" } else if action != nil { next.bezelColor = .controlAccentColor }
-        for (button, x) in [(back, 22), (next, 195)] {
-            button.controlSize = .large
-            button.frame = NSRect(x: CGFloat(x), y: 214, width: 163, height: 32)
-            view.addSubview(button)
-        }
-        sheet.contentView = view
+        remaining.stringValue = timeLeft
+        sheet.contentView = pairingPage(link(.laptop, candidate.phone ? .phone : .desktop), candidate.name, title, detail, problem: problem, digits: digits,
+                                        remaining: digits == nil ? nil : remaining, scope: scope, warning: warning, busy: busy, back, next)
     }
 
     func remoteChoice(_ candidate: Candidate, replacing: Bool) {

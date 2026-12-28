@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.ConnectivityManager
@@ -70,6 +71,8 @@ internal class Settled(private val now: () -> Long = SystemClock::uptimeMillis) 
     fun front() { if (seen != Long.MAX_VALUE) seen = now() }
     /** [since]: when the finger came down. */
     fun takes(since: Long) = since - 500 >= seen
+    /** For the action itself. */
+    val ready get() = takes(now())
 }
 
 internal fun connectStatus(reason: Int, ticket: ByteArray) = if (reason == 3 && ticket.isEmpty()) 0 else reason
@@ -125,7 +128,7 @@ class Main : Activity() {
     // The page over the picture until there is one. "Connecting…" only if that takes a while.
     private var cover: View? = null
     private var opening: Opening? = null // Lies over the session's page as long.
-    private val connecting = Runnable { call?.run { progress(op, host) } }
+    private val connecting = Runnable { call?.run { progress(host) } }
     private val show = Runnable {
         stream?.dim(true)
         if (sign != null) return@Runnable
@@ -196,10 +199,13 @@ class Main : Activity() {
         if (focus) call?.clips?.poll()
     }
 
-    private fun clear() {
+    /** [sheet]: the one of a pairing stays, its next step follows at once. */
+    private fun clear(sheet: Boolean = false) {
         generation++
-        dialog?.dismiss()
-        dialog = null
+        if (!sheet) {
+            dialog?.dismiss()
+            dialog = null
+        }
         val old = call
         for (task in listOf(show, hide, expire, recheck, leaveFor, connecting)) main.removeCallbacks(task)
         checks.forEach { it.close() }
@@ -238,7 +244,7 @@ class Main : Activity() {
             val allowed = runCatching { Allowed(this).all() }.getOrDefault(emptyMap())
             main.post {
                 if (token != generation) return@post
-                if (list == null) return@post problem(15)
+                if (list == null) return@post problem()
                 devices = list
                 viewers = allowed
                 if (list.isEmpty()) entry() else { list(); check() }
@@ -271,10 +277,14 @@ class Main : Activity() {
     private fun start(op: Int, host: String, d: Device? = null) {
         // The desktop makes a second attempt wait while it still hears a first one from this phone.
         val before = checks.filter { it.device == d && it.asking }
-        clear()
+        clear(sheet = op == 1 || op == 5)
         val c = Call(op, host, d, silent = false)
         call = c
-        if (op == 2) main.postDelayed(connecting, 500) else if (op != 3) progress(op, host)
+        when (op) {
+            1 -> pairing(c, "Requesting pairing…")
+            2 -> main.postDelayed(connecting, 500)
+            5 -> pair(host, d, found = false)
+        }
         c.begin(before)
         if (op == 3) c.open()
     }
@@ -337,7 +347,7 @@ class Main : Activity() {
         override fun event(kind: Int, seq: Int, bytes: ByteArray): Int {
             if (closed && kind != 11 && kind != 2) return -1
             when (kind) {
-                1 -> post { approval(this, bytes.decodeToString()) }
+                1 -> post { pairing(this, "Compare codes on $host", bytes.decodeToString()) }
                 16 -> return if (comparison.valid) 1 else 0
                 14 -> id = HexFormat.of().formatHex(bytes)
                 11, 2 -> try {
@@ -349,7 +359,7 @@ class Main : Activity() {
                         }
                         if (closed || !route!!.valid() || !comparison.valid) return 9
                         staging = true
-                        post { if (running) progress(11, host) }
+                        post { if (running) pairing(this, "Finishing pairing…") }
                         vault.stage(host, id, bytes, device?.id) { !closed && route!!.valid() && comparison.valid }
                     } else {
                         finalizing = true
@@ -434,8 +444,7 @@ class Main : Activity() {
                     main.postDelayed({ if (call === this && op == 2) failed(3) }, expires - SystemClock.elapsedRealtime())
                 } else failed(reason)
             } else if (op == 5) {
-                clear()
-                entry()
+                clear(sheet = true)
                 pair(host, device)
             } else {
                 op = 3
@@ -461,9 +470,11 @@ class Main : Activity() {
             val taken = reason == 3 && (stream?.shown == true || size != 0)
             // An older desktop that is in use can't offer a takeover.
             val result = if (staging && reason != 9) 13 else if (op == 2 && reason == 10) 3 else reason
-            clear()
+            val pairing = running && (op == 1 || op == 5)
+            clear(sheet = pairing)
             if (!running) return
-            if (result == 15 || op == 1 || op == 5) return problem(result, host)
+            if (pairing) return stopped(this, result)
+            if (result == 15) return problem()
             if (result == 3) states.remove(device!!.id) else states[device!!.id] = result // Only a check knows whether there is an offer.
             list(device, result, taken = taken)
             recheck(15_000)
@@ -670,6 +681,7 @@ class Main : Activity() {
     private val panel get() = tone(0xffffff, 0x19212c)
     private val border get() = tone(0xdde4ec, 0x293440)
     private val triangle = "M12 3L22 21H2ZM12 10V14M12 17v.3"
+    private val lock = "M6 11H18V20H6ZM8.5 11V8A3.5 3.5 0 0 1 15.5 8V11"
     private val red get() = tone(0xb32627, 0xffb0ab)
     private val danger = 0xffb3292c.toInt()
     private val amber get() = tone(0x994f02, 0xffd293)
@@ -705,7 +717,8 @@ class Main : Activity() {
             minHeight = 52.dp
             pad(15, 8)
             background = shape(bg)
-            setOnClickListener { action() }
+            // Also here, because a screen reader presses without a finger or a key.
+            setOnClickListener { if ((rootView.tag as? Settled)?.ready != false) action() }
         }
 
     private fun bars() {
@@ -1050,27 +1063,41 @@ class Main : Activity() {
         val below = dialog
         dialog = null
         sheet("${r.name} wants to control this phone", { Share.current?.answer(r, false) }) {
-            put(text(r.code.chunked(3).joinToString(" "), 38, fg, true).apply {
-                fontFeatureSettings = "tnum"
-                letterSpacing = .07f
-                gravity = CENTER
-                background = shape(neutral)
-                pad(12, 15)
-            }, 15)
+            devices(face(null), phone)
+            put(digits(r.code), 15)
             put(text("Allow only if ${r.name} shows the same code."), 16)
-            put(box(true).apply {
-                put(button("Deny", neutral) { Share.current?.answer(r, false) }, width = WRAP_CONTENT)
-                put(Space(this@Main), width = 10.dp)
-                put(button("Allow") { Share.current?.answer(r, true) }.apply { filterTouchesWhenObscured = true }, width = 0, weight = 1f)
-            }, 16)
+            put(answers(button("Deny", neutral) { Share.current?.answer(r, false) },
+                button("Allow") { Share.current?.answer(r, true) }.apply { filterTouchesWhenObscured = true }), 16)
         }
         question = r to dialog!!.apply { setCanceledOnTouchOutside(false) } // That would mean Deny.
         dialog = below
     }
 
-    private fun sheet(title: String, cancel: () -> Unit = { home() }, warningIcon: Boolean = false, tips: Boolean = false,
+    private inner class Sheet : Dialog(this@Main) {
+        private var settled = Settled()
+        init { requestWindowFeature(Window.FEATURE_NO_TITLE) }
+        /** Shows this now. Whatever it is, it takes only what begins half a second after it could be seen. */
+        fun turn(body: View, cancel: () -> Unit) {
+            val next = Settled()
+            settled = next
+            window!!.decorView.tag = next
+            body.doOnPreDraw { it.viewTreeObserver.registerFrameCommitCallback { main.post(next::shown) } }
+            setContentView(body)
+            setOnCancelListener { cancel() }
+        }
+        // Also when another sheet above it has gone.
+        override fun onWindowFocusChanged(on: Boolean) { super.onWindowFocusChanged(on); if (on) settled.front() }
+        override fun dispatchTouchEvent(e: MotionEvent) = !settled.takes(e.downTime) || super.dispatchTouchEvent(e)
+        // Nor a key that presses a button, or is held down since before.
+        override fun dispatchKeyEvent(e: KeyEvent) = e.keyCode in listOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+            KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_DPAD_CENTER) && !settled.takes(e.downTime) || super.dispatchKeyEvent(e)
+    }
+
+    /** [step]: the next step of a pairing. The sheet stays where it is and only its content changes. */
+    private fun sheet(title: String, cancel: () -> Unit = { home() }, warningIcon: Boolean = false, tips: Boolean = false, step: Boolean = false,
                       build: LinearLayout.() -> Unit) {
-        dialog?.dismiss()
+        val same = (dialog as? Sheet)?.takeIf { step && it.isShowing }
+        if (same == null) dialog?.dismiss()
         val wide = tips && landscape
         val content = box()
         if (warningIcon) content.put(ImageView(this).apply {
@@ -1086,7 +1113,8 @@ class Main : Activity() {
         val answers = (content.getChildAt(content.childCount - 1) as? LinearLayout)?.takeIf { it.orientation == LinearLayout.HORIZONTAL }
         content.removeView(answers)
         val body = Column(content, answers) {
-            List(2, content::getChildAt).sumOf { it.measuredHeight + (it.layoutParams as LinearLayout.LayoutParams).topMargin }
+            val last = (0 until content.childCount).firstOrNull { content.getChildAt(it).tag == "digits" } ?: 1
+            List(last + 1, content::getChildAt).sumOf { it.measuredHeight + (it.layoutParams as LinearLayout.LayoutParams).topMargin }
         }.apply {
             scroll.apply { // Its bar stands in the margin.
                 setPadding(0, 0, 14.dp, 0); scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
@@ -1102,19 +1130,10 @@ class Main : Activity() {
                 insets
             }
         }
-        val settled = Settled()
-        body.doOnPreDraw { it.viewTreeObserver.registerFrameCommitCallback { main.post(settled::shown) } }
-        dialog = object : Dialog(this) {
-            // Also when another sheet above it has gone.
-            override fun onWindowFocusChanged(on: Boolean) { super.onWindowFocusChanged(on); if (on) settled.front() }
-            override fun dispatchTouchEvent(e: MotionEvent) = !settled.takes(e.downTime) || super.dispatchTouchEvent(e)
-            // Nor a key that presses a button, or is held down since before.
-            override fun dispatchKeyEvent(e: KeyEvent) = e.keyCode in listOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
-                KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_DPAD_CENTER) && !settled.takes(e.downTime) || super.dispatchKeyEvent(e)
-        }.apply {
-            requestWindowFeature(Window.FEATURE_NO_TITLE)
-            setContentView(body.apply { local() })
-            setOnCancelListener { cancel() }
+        dialog = (same ?: Sheet()).apply {
+            turn(body.apply { local() }, cancel)
+            setCancelable(true)
+            setCanceledOnTouchOutside(true)
             window!!.apply {
                 setBackgroundDrawableResource(android.R.color.transparent)
                 setDecorFitsSystemWindows(false)
@@ -1143,58 +1162,131 @@ class Main : Activity() {
         }
     }
 
-    private fun pair(host: String, d: Device?) {
-        sheet(if (d == null) "Pair this phone?" else "Pair this phone again?") {
-            put(identity(host, "Found via VPN", whole = true).apply { background = shape(neutral) }, 14)
-            put(text("This phone can view and control the desktop, hear audio and share clipboard text.", color = sub), 14)
+    /** First it says whether the computer is there, [found], and until then asks for nothing. */
+    private fun pair(host: String, d: Device?, found: Boolean = true) {
+        sheet(if (d == null) "Pair this phone?" else "Pair this phone again?", step = true) {
+            devices(phone, face(null))
+            // In the place of the digits, so that the sheet is as high as it will be with them.
+            put(digits("", text("", 14, sub)).apply { addView(identity(host, if (found) "Found via VPN" else "Looking for it…", image = null, whole = true).apply { pad(16, 6) },
+                FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, CENTER_VERTICAL)) }, 15)
+            put(text("This phone can view and control the desktop, hear audio and share clipboard text.", color = sub), 16)
             put(text(buildSpannedString {
                 bold { append("Other devices stay paired.") }; append(" Only one device can stream at a time.")
-            }, color = sub), 12)
-            put(button("Request pairing") { start(1, host, d) }, 22)
-            put(button("Cancel", neutral) { home() }, 12)
+            }, 15, sub), 10)
+            put(answers(button("Cancel", neutral) { home() }, button("Request pairing") { start(1, host, d) }.apply { ready(found) }), 16)
         }
     }
 
-    private fun approval(pending: Call, code: String) {
-        val match = pending.comparison
+    /** Side by side, or below each other where the longest word of the second one would break. */
+    private fun answers(no: TextView, yes: TextView) = object : LinearLayout(this) {
+        private var tight: Boolean? = null
+        override fun onMeasure(w: Int, h: Int) {
+            no.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED)
+            val word = yes.text.split(' ').maxOf(yes.paint::measureText) + yes.paddingLeft + yes.paddingRight
+            val now = no.measuredWidth + 10.dp + word > MeasureSpec.getSize(w)
+            if (now != tight) {
+                tight = now
+                orientation = if (now) VERTICAL else HORIZONTAL
+                no.layoutParams = LayoutParams(if (now) MATCH_PARENT else WRAP_CONTENT, WRAP_CONTENT)
+                yes.layoutParams = (if (now) LayoutParams(MATCH_PARENT, WRAP_CONTENT) else LayoutParams(0, WRAP_CONTENT, 1f))
+                    .apply { if (now) topMargin = 10.dp else marginStart = 10.dp }
+            }
+            super.onMeasure(w, h)
+        }
+    }.apply { gravity = CENTER_VERTICAL; addView(no); addView(yes) }
+    private fun View.ready(on: Boolean) { isEnabled = on; alpha = if (on) 1f else .45f }
+
+    /** Above the title the two devices of a pairing, with a lock between them. In a low window the words need the room. */
+    private fun LinearLayout.devices(left: Face, right: Face) {
+        if (resources.configuration.screenHeightDp < 500) return
+        addView(box(true).apply {
+            setPadding(if (left.kind == Kind.PHONE) -12.dp else -3.dp, 0, 0, 14.dp) // The drawing begins at the title's edge.
+            fun dots() = text("···", 17, sub, true).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+            fun image(d: Drawable) = ImageView(this@Main).apply { setImageDrawable(d) }
+            for (v in listOf(image(left), dots(), image(icon(this@Main, lock, sub, 18)), dots(), image(right)))
+                addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = 9.dp })
+        }, 0)
+    }
+    private val phone get() = Face(this, Kind.PHONE, Look.LIT, null, here = true, night)
+
+    /** The six digits, or the place where they will be. What is left of the two minutes stands beside them, or below them if both
+     *  don't fit. Digits that can't be read whole must not be confirmed. */
+    private fun digits(code: String?, time: TextView? = null): FrameLayout {
+        val number = text(code?.chunked(3)?.joinToString(" ") ?: "", 38, fg, true).apply {
+            fontFeatureSettings = "tnum"
+            letterSpacing = .07f
+            gravity = CENTER
+            pad(12, 15)
+        }
+        time?.apply { fontFeatureSettings = "tnum"; pad(16, 6) }
+        return object : FrameLayout(this) {
+            override fun onMeasure(w: Int, h: Int) {
+                time?.run {
+                    measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED)
+                    val both = number.paint.measureText("000 000") / 2 + paint.measureText("0:00") + paddingLeft + paddingRight
+                    val below = both > MeasureSpec.getSize(w) / 2
+                    number.setPadding(12.dp, 15.dp, 12.dp, if (below) 9.dp + measuredHeight else 15.dp)
+                    (layoutParams as LayoutParams).gravity = if (below) BOTTOM or CENTER_HORIZONTAL else CENTER_VERTICAL or END
+                }
+                super.onMeasure(w, h)
+            }
+        }.apply {
+            tag = "digits"
+            background = shape(neutral)
+            addView(number, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            time?.let { addView(it, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
+            if (code == null) addView(spinner(), FrameLayout.LayoutParams(34.dp, 34.dp, CENTER))
+        }
+    }
+
+    /** One step after the request: everything stands where it will stay. Without a [code] there is nothing to confirm. */
+    private fun pairing(pending: Call, title: String, code: String? = null) {
         fun cancel() { if (call === pending && !pending.staging) home() }
-        sheet("Compare codes on ${pending.host}", ::cancel) {
-            put(text(code.chunked(3).joinToString(" "), 38, fg, true).apply {
-                fontFeatureSettings = "tnum"
-                letterSpacing = .07f
-                gravity = CENTER
-                background = shape(neutral)
-                pad(12, 15)
-            }, 15)
+        sheet(title, ::cancel, step = true) {
+            devices(phone, face(null))
+            val time = text("", 14, sub)
+            put(digits(code, time), 15)
             val prompt = text("Check the phone name and all six digits on your desktop. Confirm only if they match.")
             put(prompt, 16)
-            put(text("Cancel if the desktop prompt is missing or the codes differ.", 15, sub), 10)
-            val time = text("", 15, blue)
-            put(time, 14)
+            put(text("Cancel if the desktop prompt is missing or the codes differ.", 15, sub).also { if (code == null) it.visibility = View.INVISIBLE }, 10)
+            if (code == null) prompt.visibility = View.INVISIBLE
+            var decide = {}
+            val yes = button("Codes match") { decide() }.apply { filterTouchesWhenObscured = true; ready(code != null) }
+            put(answers(button("Cancel", neutral, ::cancel).apply { ready(!pending.staging) }, yes), 16)
+            if (code == null) return@sheet
+            val match = pending.comparison
             fun tick() {
                 if (call !== pending || pending.staging) return
                 val s = (match.remaining + 999) / 1000
-                if (s == 0L) { clear(); problem(6); return }
-                time.text = "%d:%02d left".format(s / 60, s % 60)
-                if (s > 0) time.postDelayed(::tick, 1000)
+                if (s == 0L) return pending.failed(6)
+                time.text = "%d:%02d".format(s / 60, s % 60)
+                time.contentDescription = "${time.text} left"
+                time.postDelayed(::tick, 1000)
             }
             tick()
-            put(box(true).apply {
-                put(button("Cancel", neutral, ::cancel), width = WRAP_CONTENT)
-                put(Space(this@Main), width = 10.dp)
-                put(button("Codes match") {}.apply {
-                    filterTouchesWhenObscured = true
-                    setOnClickListener {
-                        if (call === pending && !match.valid) {
-                            match.decide(true)
-                            if (match.valid) {
-                                prompt.minHeight = prompt.height // The digits stay where they are.
-                                prompt.text = "Waiting for approval on your desktop…"; isEnabled = false; alpha = .45f
-                            }
-                        }
+            decide = {
+                if (call === pending && !match.valid) {
+                    match.decide(true)
+                    if (match.valid) {
+                        prompt.minHeight = prompt.height // Nothing moves.
+                        prompt.text = "Waiting for approval on your desktop…"
+                        yes.ready(false)
                     }
-                }, width = 0, weight = 1f)
-            }, 16)
+                }
+            }
+        }
+        dialog!!.setCanceledOnTouchOutside(false) // Only its buttons and Back end a pairing.
+        dialog!!.setCancelable(!pending.staging)
+    }
+
+    /** Why a pairing came to nothing, in the same place. */
+    private fun stopped(c: Call, reason: Int) {
+        val (title, message) = issue(reason)
+        sheet(title, step = true) {
+            put(text(message, color = sub), 14)
+            // Unconfirmed, the desktop may have paired this phone. The list then offers "Pair again".
+            put(if (reason == 13) button("Back to devices") { home() }
+                else answers(button("Cancel", neutral) { home() }, button("Try again") { start(5, c.host, c.device) }), 22)
         }
     }
 
@@ -1275,21 +1367,14 @@ class Main : Activity() {
         }
     }
 
-    private fun progress(op: Int, host: String) {
-        val title = when (op) {
-            1 -> "Requesting pairing…"
-            5 -> "Looking for $host…"
-            11 -> "Finishing pairing…"
-            else -> "Connecting…"
-        }
-        page().apply {
-            gravity = CENTER_HORIZONTAL
-            put(ProgressBar(this@Main).apply { indeterminateTintList = ColorStateList.valueOf(blue) }, 86, WRAP_CONTENT)
-            put(text(title, 23, fg, true), 20, WRAP_CONTENT)
-            if (op != 5) put(text(host, 16, sub), 10, WRAP_CONTENT)
-            if (op != 11) put(button("Cancel", neutral) { if (call?.staging == false) home() }, 20, WRAP_CONTENT)
-        }
+    private fun progress(host: String) = page().run {
+        gravity = CENTER_HORIZONTAL
+        put(spinner(), 86, WRAP_CONTENT)
+        put(text("Connecting…", 23, fg, true), 20, WRAP_CONTENT)
+        put(text(host, 16, sub), 10, WRAP_CONTENT)
+        put(button("Cancel", neutral) { home() }, 20, WRAP_CONTENT)
     }
+    private fun spinner() = ProgressBar(this).apply { indeterminateTintList = ColorStateList.valueOf(blue) }
 
     private fun issue(reason: Int) = when (reason) {
         1 -> "Turn on Tailscale" to "Connect this phone to Tailscale, then try again."
@@ -1311,22 +1396,20 @@ class Main : Activity() {
         else -> "Desktop unreachable" to "Check the name, this phone’s connection, and that Lumen and Tailscale are running there."
     }
 
-    private fun problem(reason: Int, host: String = "") {
+    /** This phone can't read what it has saved. */
+    private fun problem() {
         editing = false
-        val (title, message) = issue(reason)
+        val (title, message) = issue(15)
         page().apply {
             gravity = CENTER_HORIZONTAL
-            val warn = reason == 1
             put(ImageView(this@Main).apply {
-                setImageDrawable(icon(this@Main, triangle, if (warn) amber else red, 29))
-                background = shape(if (warn) warning else tone(0xffebeb, 0x412325), 22)
+                setImageDrawable(icon(this@Main, triangle, red, 29))
+                background = shape(tone(0xffebeb, 0x412325), 22)
                 pad(19, 19)
             }, 105, WRAP_CONTENT)
             put(text(title, 23, fg, true).apply { gravity = CENTER }, 17)
             put(text(message, 15, sub).apply { gravity = CENTER; pad(18, 0) }, 8)
-            put(button(if (reason == 1 || reason == 15 || devices.isEmpty() && reason != 13) "Try again" else "Back to devices") {
-                if (reason == 1 && host.isNotEmpty() && devices.isEmpty()) entry() else home()
-            }, 22, WRAP_CONTENT)
+            put(button("Try again") { home() }, 22, WRAP_CONTENT)
         }
     }
 }

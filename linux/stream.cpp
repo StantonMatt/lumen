@@ -542,6 +542,7 @@ void Stream::changeEvent(QEvent *event)
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange) { // Style sheets and icons keep the old colours otherwise.
         bar->setStyleSheet({});
+        launcher->setIcon(monitor(kind(deviceId(device.token)), Look::Lit, false, device.face));
         resizeEvent(nullptr);
     }
 }
