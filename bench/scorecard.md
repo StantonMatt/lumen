@@ -6,7 +6,8 @@ hardware comparison on a trusted machine for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-See [the current card](#shared-host-code-and-slow-links),
+See [the current card](#a-mac-as-a-smoother-host),
+[the card its rows come from](#shared-host-code-and-slow-links),
 [the card for a fast home network](#a-fast-home-network),
 [the card for answers first and typed characters](#answers-first-and-typed-characters),
 [the card for connecting and windows](#connecting-windows-and-real-time-priority),
@@ -370,9 +371,24 @@ to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
 
+## A Mac as a smoother host
+
+The [current card](media.json) compares source `bbdf9d94` with `e7baeb35`, the
+candidate of the card below. It measured no video. **The update changes only
+the Mac:** what it runs as a host, and which clicks and keys its sheets take.
+Built for Linux in the same way, both sources give the same host and the same
+receiver, byte for byte. So the video rows of the card below are kept. The
+sound rows were measured again and match.
+
+The programs have other checksums than in the card below, although `e7baeb35`
+is the same source. They contain the path of the folder they were built in, and
+that had another name.
+
+No row covers a Mac as a host. Its picture was measured separately.
+
 ## Shared host code and slow links
 
-The [December 28 card](media.json) compares source `e7baeb35` with `9006fa25`,
+The December 28 card compared source `e7baeb35` with `9006fa25`,
 the candidate of the card before. All required checks passed without
 exceptions. Audio remains the only qualification, and the synthetic audio
 results match the base.

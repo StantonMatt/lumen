@@ -305,6 +305,19 @@ func follow(_ selected: String?, from old: [String], to new: [String]) -> String
     return old[index...].first(where: new.contains) ?? new.last
 }
 
+/// A sheet takes only what begins half a second after it came to the front or changed. The second click on what was there
+/// before must not decide, not even where a slower double click is set.
+struct Settled {
+    var front = Double.infinity
+    mutating func again() { front = ProcessInfo.processInfo.systemUptime }
+    func takes(_ click: Double, after wait: Double = 0.5) -> Bool { click - wait >= front }
+    /// A click, or a key that presses a button. One that is held down never does.
+    func takes(_ event: NSEvent, double: Double = NSEvent.doubleClickInterval) -> Bool {
+        guard event.type == .keyDown else { return takes(event.timestamp, after: event.clickCount > 1 ? max(0.5, double) : 0.5) }
+        return ![36, 49, 76].contains(event.keyCode) || !event.isARepeat && takes(event.timestamp) // Return, Space, Enter
+    }
+}
+
 /// Keep the title bar's colour and reading together until a new band holds for 3 s.
 struct Quality {
     private var level: Int?

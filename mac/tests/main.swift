@@ -159,6 +159,40 @@ do {
         check(move.getIntegerValueField(.mouseEventDeltaX) == (edge == 0 ? -1 : 1))
         check(move.getIntegerValueField(.mouseEventDeltaY) == (edge == 0 ? -1 : 1))
     }
+    // At the Dock's edge the pointer stays through small moves, is pushed five times, and then goes where it was moved to. A
+    // real move, a corner, a click or the end stops that. Positions are in 1/65535 of 100 x 50 points.
+    typealias Input = (kind: UInt32, x: UInt16, y: UInt16, c: UInt16)
+    for (dock, moves, count, end) in [
+        (nil, [(1, 32768, .max, 0)], 6, (-50.5, 59)),
+        ("bottom", [(1, 32768, .max, 0), (1, 34754, .max, 0)], 7, (-47.5, 59)), // 3 points to the side
+        ("bottom", [(1, 32768, .max, 0), (1, 32768, 62861, 0)], 7, (-50.5, 57)), // 2 points up
+        ("bottom", [(1, 32768, .max, 0), (1, 46000, .max, 0)], 7, (-30.5, 59)),
+        ("bottom", [(1, 64000, .max, 0), (1, .max, .max, 0)], 2, (-1, 59)), // 2 points into the corner
+        ("bottom", [(1, 32768, .max, 0), (2, 32768, .max, 257)], 2, (-50.5, 59)),
+        ("bottom", [(1, 32768, .max, 0), (5, 0, 0, 0)], 1, (-50.5, 59)),
+        ("bottom", [(1, 32768, 0, 0)], 1, (-50.5, 10)), // the menu bar
+        ("bottom", [(1, .max, 32768, 0)], 1, (-1, 34.5)), // a scroll bar
+        ("left", [(1, 32768, .max, 0)], 1, (-50.5, 59)),
+        ("left", [(1, 0, 32768, 0)], 6, (-100, 34.5)),
+        ("right", [(1, .max, 32768, 0)], 6, (-1, 34.5))
+    ] as [(String?, [Input], Int, (Double, Double))] {
+        var seen = [CGEvent]()
+        let came = DispatchSemaphore(value: 0)
+        let host = HostInput(CGRect(x: -100, y: 10, width: 100, height: 50)) { seen.append($0); came.signal() }
+        host.dock = { dock }
+        for m in moves { _ = host.apply(m.kind, m.x, m.y, m.c) }
+        // A busy Mac pushes later. Wait for what has to come, and then a while for what must not.
+        for _ in 0..<count { _ = came.wait(timeout: .now() + 5) }
+        Thread.sleep(forTimeInterval: 0.7)
+        _ = host.apply(5, 0, 0, 0)
+        seen.removeAll { $0.type == .leftMouseUp }
+        check(seen.count == count)
+        check(abs(seen.last!.location.x - end.0) < 0.1 && abs(seen.last!.location.y - end.1) < 0.1)
+        if count > 5 { // Pushed outwards in place
+            let field: CGEventField = dock == "left" || dock == "right" ? .mouseEventDeltaX : .mouseEventDeltaY
+            check(seen[count == 6 ? 5 : 3].getIntegerValueField(field) == (dock == "left" ? -1 : 1))
+        }
+    }
     for i in 1...2 {
         check(host.apply(2, 3, 4, 259) == 3)
         check(host.apply(2, 3, 4, 3) == 0)
@@ -260,6 +294,30 @@ for (date, text) in [(day(17, 17, 50), "17:50"), (day(16, 9, 14), "Yesterday 09:
 }
 check([38, 2520, 7500, 7200].map(span) == ["38 s", "42 min", "2 h 5 min", "2 h"])
 let ended = Date() - 60
+var sheet = Settled()
+check(!sheet.takes(1e9)) // Nobody has seen it yet.
+sheet.front = 100
+check([99, 100, 100.49, 100.5].map { sheet.takes($0) } == [false, false, false, true])
+func press(_ at: Double, _ key: UInt16? = nil, held: Bool = false, clicks: Int = 1) -> NSEvent {
+    guard let key else {
+        return NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: at, windowNumber: 0, context: nil,
+                                  eventNumber: 0, clickCount: clicks, pressure: 1)!
+    }
+    return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: at, windowNumber: 0, context: nil,
+                            characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: key)!
+}
+// A double click on Retry, and the digits come between its two clicks.
+check(sheet.takes(press(101)))
+sheet.front = 101.1
+check([nil, 36, 49, 76].allSatisfy { !sheet.takes(press(101.3, $0)) && sheet.takes(press(101.7, $0)) })
+// Double clicks may be set to 0.8 s. A second click after 0.6 s is still one, a single click then is not.
+for (after, clicks, ok) in [(0.6, 2, false), (0.6, 1, true), (0.81, 2, true)] {
+    check(sheet.takes(press(101.1 + after, clicks: clicks), double: 0.8) == ok)
+}
+check(!sheet.takes(press(101.3, clicks: 2), double: 0.2)) // Set faster, the half second stays.
+check(!sheet.takes(press(105, 36, held: true)) && sheet.takes(press(101.2, 53))) // Escape always cancels.
+sheet.again()
+check(!sheet.takes(press(ProcessInfo.processInfo.systemUptime)))
 for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops: 1), " · 42 min · 1 drop recovered"),
                           (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min"),
                           (Outcome(kind: .stopped, at: ended, duration: 38), " · after 38 s · stopped by you"),

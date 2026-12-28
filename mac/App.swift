@@ -58,6 +58,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var phone = false
     private var picture = NSSize.zero
     var navigation = [NSButton]()
+    var settled = Settled()
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
     private var proof: Data?

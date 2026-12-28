@@ -132,6 +132,12 @@ extension App {
         behind.backgroundColor = .black
         behind.ignoresMouseEvents = true
         behind.setAccessibilityElement(false)
+        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: nil) { [weak self] note in
+            if (note.object as? NSWindow)?.isSheet == true { self?.settled.again() }
+        }
+        NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self] event in
+            event.window?.isSheet == true && self?.settled.takes(event) == false ? nil : event
+        }
         NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .keyUp]) { [weak self] event in
             guard let self, stream.isKeyWindow, NSApp.isActive, screen.input != nil else { return event }
             return screen.interact(input: true) { self.screen.press(event) } ? nil : event
@@ -192,6 +198,7 @@ extension App {
     /// buttons. Only the words change. A step that offers nothing to confirm yet shows the button that will come, still grey.
     func page(_ candidate: Candidate, _ title: String, _ detail: String, problem: String? = nil, digits: String? = nil, scope: String? = nil, warning: Bool = false,
               busy: Bool = false, cancel: Bool = true, _ name: String? = "Codes match", _ action: Selector? = nil, key: Bool = false) {
+        settled.again() // The button in this place means something else now.
         sheet.makeFirstResponder(nil)
         sheet.defaultButtonCell = nil
         let view = Flipped(frame: NSRect(x: 0, y: 0, width: 380, height: 264))
