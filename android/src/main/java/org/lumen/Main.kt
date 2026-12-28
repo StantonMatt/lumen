@@ -630,7 +630,9 @@ class Main : Activity() {
     private fun tone(light: Int, dark: Int) = (if (night) dark else light) or Color.BLACK
     private val fg get() = tone(0x111c2b, 0xf2f6fc)
     private val sub get() = tone(0x596574, 0xb0bccb)
-    private val blue get() = tone(0x115ccc, 0x9ac4ff)
+    private val blue get() = Tone.LINK.of(night)
+    private val filled get() = Tone.HERE.of(night)
+    private val onFilled get() = tone(0xffffff, 0x0d1527)
     private val neutral get() = tone(0xedf1f6, 0x283344)
     private val panel get() = tone(0xffffff, 0x19212c)
     private val border get() = tone(0xdde4ec, 0x293440)
@@ -659,10 +661,10 @@ class Main : Activity() {
     private fun LinearLayout.put(v: View, gap: Int = 0, width: Int = MATCH_PARENT, weight: Float = 0f) {
         addView(v, LinearLayout.LayoutParams(width, WRAP_CONTENT, weight).apply { topMargin = gap.dp })
     }
-    private fun button(title: String, bg: Int = blue, action: () -> Unit) =
+    private fun button(title: String, bg: Int = filled, action: () -> Unit) =
         text(title, 15, when (bg) {
             danger -> Color.WHITE
-            blue -> tone(0xffffff, 0x002f65)
+            filled -> onFilled
             neutral -> fg
             else -> blue
         }, true).apply {
@@ -723,8 +725,8 @@ class Main : Activity() {
         val content = box().apply { gravity = TOP; pad(if (editing) 24 else 16, 24) }
         val brand = box(true).apply {
             pad(if (editing) 0 else 7, 12)
-            put(ImageView(this@Main).apply { setImageResource(R.drawable.lumen) }, width = WRAP_CONTENT)
-            put(text("Lumen", 33, fg, true).apply { letterSpacing = -.04f; pad(13, 0) })
+            addView(ImageView(this@Main).apply { setImageResource(R.drawable.lumen) }, 44.dp, 44.dp)
+            put(ImageView(this@Main).apply { setImageResource(R.drawable.word); setColorFilter(fg); pad(13, 0); contentDescription = "Lumen" }, width = WRAP_CONTENT)
         }
         if (resources.configuration.screenHeightDp >= 500) content.put(brand) // On its side the phone has no room for it.
         cover = object : FrameLayout(this) {
@@ -769,8 +771,8 @@ class Main : Activity() {
             find.isEnabled = valid
             find.alpha = if (valid) 1f else .48f
             if (!valid) find.background = shape(neutral)
-            else find.background = shape(blue)
-            find.setTextColor(if (valid) tone(0xffffff, 0x002f65) else sub)
+            else find.background = shape(filled)
+            find.setTextColor(if (valid) onFilled else sub)
             caption.text = if (bad) "Use the desktop’s Tailscale name. IP addresses aren’t accepted."
                 else "Use the name shown in Tailscale on your desktop."
             caption.setTextColor(if (bad) red else sub)
@@ -1189,8 +1191,8 @@ class Main : Activity() {
             }
             put(button("Done") { dialog?.dismiss(); dialog = null }.apply {
                 minHeight = if (wide) 42.dp else 48.dp
-                textSize = 15.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(0xff0a2c5c.toInt())
-                background = shape(0xff9cc4ff.toInt(),15)
+                textSize = 15.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(0xff0d1527.toInt())
+                background = shape(Tone.HERE.of(true),15)
             },if (wide) 13 else 18)
             if (ValueAnimator.areAnimatorsEnabled()) doOnAttach {
                 val ticker = ValueAnimator.ofFloat(0f,1f).apply {

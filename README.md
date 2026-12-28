@@ -1,4 +1,7 @@
-# lumen
+<h1><picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/lumen-dark.svg">
+  <img src=".github/lumen-light.svg" alt="Lumen" height="64">
+</picture></h1>
 
 lumen streams one monitor, desktop audio, keyboard and mouse from a KDE Plasma
 Wayland desktop with an NVIDIA GPU to a Mac or Kubuntu viewer.

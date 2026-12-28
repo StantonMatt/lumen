@@ -52,7 +52,7 @@ Kind kind(const QString &id)
 // Lumen's own colours, all in this one place: light, dark.
 QColor tone(Tone which)
 {
-    static const char *const all[][2] = {{"#1b5fda", "#6ba1ff"}, {"#12b3a2", "#2dd4bf"}, {"#c97f12", "#f5b84b"},
+    static const char *const all[][2] = {{"#1b5fda", "#3b82ff"}, {"#0c9a8a", "#1cc8b4"}, {"#bf7810", "#f5b84b"},
                                          {"#c22f3d", "#ff8088"}, {"#697881", "#8d99a3"}};
     return QColor(all[int(which)][QApplication::palette().base().color().lightness() < 128]);
 }

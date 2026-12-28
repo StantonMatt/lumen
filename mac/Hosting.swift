@@ -89,9 +89,6 @@ import ServiceManagement
     private func start() {
         retry = .distantPast
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let icon = NSApp.applicationIconImage?.copy() as? NSImage
-        icon?.size = NSSize(width: 17, height: 17)
-        item?.button?.image = icon
         item?.button?.imagePosition = .imageLeading
         let monitor = NWPathMonitor()
         self.monitor = monitor
@@ -179,7 +176,10 @@ import ServiceManagement
 
     private func refresh() {
         if app.small.isVisible { app.render() }
-        item?.button?.title = controller.map { " " + $0 } ?? ""
+        let icon = NSImage(named: controller == nil ? "MenuBar" : "MenuBarConnected")
+        icon?.isTemplate = true
+        item?.button?.image = icon
+        item?.button?.title = controller.map { " " + $0 } ?? (icon == nil ? "Lumen" : "") // Never an item that nobody can see.
         let menu = NSMenu()
         if let controller {
             menu.addItem(withTitle: "\(controller) is controlling this Mac", action: nil, keyEquivalent: "")

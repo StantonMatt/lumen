@@ -26,6 +26,7 @@ include(GNUInstallDirs)
 configure_file(org.lumen.client.desktop.in org.lumen.client.desktop @ONLY)
 install(TARGETS lumen-viewer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.lumen.client.desktop" DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(DIRECTORY icons/hicolor DESTINATION ${CMAKE_INSTALL_DATADIR}/icons FILES_MATCHING PATTERN "*/apps/*")
 
 include(CTest)
 if(BUILD_TESTING)

@@ -24,7 +24,7 @@ if command -v pkg-config >/dev/null && pkg-config --exists opus; then
 fi
 "${swift[@]}" -import-objc-header mac/Lumen.h mac/*.swift "${libraries[@]}" \
     -o "$app/Contents/MacOS/Lumen"
-cp mac/Lumen.icns "$app/Contents/Resources/"
+cp mac/{Lumen.icns,Assets.car,MenuBar*.png} "$app/Contents/Resources/"
 cp mac/Info.plist "$app/Contents/"
 # Without the hardened runtime any program could run its code inside Lumen, with Lumen's permissions and Keychain items.
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" --timestamp=none "$app"

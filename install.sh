@@ -11,6 +11,9 @@ units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$bin" "$apps" "$units"
 install -m 755 "$target/release/lumen" "$bin/lumen.new"
 mv -f "$bin/lumen.new" "$bin/lumen"
+for icon in linux/icons/hicolor/*/status/*.svg; do # For the tray, before the program that names them runs.
+    install -Dm 644 "$icon" "${XDG_DATA_HOME:-$HOME/.local/share}/icons/${icon#linux/icons/}"
+done
 cat > "$apps/lumen.desktop" <<ENTRY
 [Desktop Entry]
 Type=Application

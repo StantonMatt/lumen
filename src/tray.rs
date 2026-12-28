@@ -54,6 +54,12 @@ impl ksni::Tray for Item {
 		"lumen".into()
 	}
 
+	/// It follows the panel's colours. install.sh brings the files.
+	fn icon_name(&self) -> String {
+		"org.lumen.client-tray-connected".into()
+	}
+
+	/// For panels that don't find the files.
 	fn icon_pixmap(&self) -> Vec<ksni::Icon> {
 		PICTURES.clone()
 	}
@@ -88,7 +94,11 @@ impl ksni::Tray for Item {
 
 /// Lumen's icon in the sizes panels use.
 static PICTURES: LazyLock<Vec<ksni::Icon>> = LazyLock::new(|| {
-	let svg = usvg::Tree::from_str(include_str!("lumen.svg"), &usvg::Options::default()).expect("our own file");
+	let svg = usvg::Tree::from_str(
+		include_str!("../linux/icons/hicolor/scalable/apps/org.lumen.client.svg"),
+		&usvg::Options::default(),
+	)
+	.expect("our own file");
 	let draw = |side: u32| {
 		let mut picture = tiny_skia::Pixmap::new(side, side).expect("not empty");
 		let scale = side as f32 / svg.size().width();

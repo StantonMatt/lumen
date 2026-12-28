@@ -19,9 +19,9 @@ import kotlin.math.min
 internal enum class Look { LIT, UNKNOWN, OFF, USED, WAITING, LOST }
 internal enum class Kind { DESKTOP, LAPTOP, PHONE }
 
-/** Lumen's own colours, all in this one place: light, dark. Here is this phone, there the computer it controls. */
+/** Lumen's own colours, all in this one place: light, dark. Here is this phone, there the computer it controls. LINK is HERE as text. */
 internal enum class Tone(private val light: Int, private val dark: Int) {
-    HERE(0x1b5fda, 0x6ba1ff), THERE(0x12b3a2, 0x2dd4bf), NOTICE(0xc97f12, 0xf5b84b), STOP(0xc22f3d, 0xff8088), QUIET(0x6b778c, 0x9ba8c3);
+    HERE(0x1b5fda, 0x3b82ff), LINK(0x1b5fda, 0x79aaff), THERE(0x0c9a8a, 0x1cc8b4), NOTICE(0xbf7810, 0xf5b84b), STOP(0xc22f3d, 0xff8088), QUIET(0x6b778c, 0x9ba8c3);
     fun of(night: Boolean) = (if (night) dark else light) or Color.BLACK
 }
 

@@ -140,7 +140,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         val path = "M4 3.5H15.3Q17.5 3.5 17.5 5.7V13.8Q17.5 16 15.3 16H4.2Q2 16 2 13.8V5.7Q2 3.5 4.2 3.5M2 7.5H17.5M6.5 19Q6.5 20.5 8.2 20.5H19.8Q22 20.5 22 18V9.8Q22 8.1 20.5 8.1"
         tool("Open apps",path) { windowInsetsController?.hide(ime); apps?.invoke() }.apply {
             tools.removeView(this); tools.addView(this,2)
-            setTextColor(0xff9ac4ff.toInt()); typeface = Typeface.create(Typeface.DEFAULT,600,false)
+            setTextColor(Tone.LINK.of(true)); typeface = Typeface.create(Typeface.DEFAULT,600,false)
             val tile = GradientDrawable().apply { setColor(0xff1e3d63.toInt()); cornerRadius = dp(13).toFloat() }
             setCompoundDrawablesWithIntrinsicBounds(null,LayerDrawable(arrayOf(tile,icon(context,path,currentTextColor))).apply {
                 setLayerInset(0,-dp(13),-dp(6),-dp(13),-dp(6))
@@ -468,7 +468,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         if (!active) return
         val drag = stroke == Stroke.DRAG
         if (drag && !land && !part) {
-            paint.color = 0xff9ac4ff.toInt()
+            paint.color = Tone.LINK.of(true)
             canvas.drawText("Left button held",pad.exactCenterX(),(frame.bottom+pad.bottom)/2f+dp(5),paint)
         }
         if (drag || stroke == Stroke.TAP) pulseAt?.let { with(canvas) {
