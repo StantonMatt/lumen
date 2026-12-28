@@ -14,8 +14,10 @@ struct AVPacket;
 
 class Decoder {
 public:
-    explicit Decoder(QSize dimensions);
+    // Opens the hardware, which can take longer than the whole connection.
+    Decoder();
     ~Decoder();
+    void start(QSize dimensions);
     Decoder(const Decoder &) = delete;
     Decoder &operator=(const Decoder &) = delete;
 
@@ -26,8 +28,14 @@ public:
 private:
     bool open(AVPixelFormat format);
     std::shared_ptr<AVFrame> receive();
+    // A phone may be turned while it's streamed.
+    bool expects(int width, int height) const
+    {
+        return dimensions == QSize(width, height) || dimensions == QSize(height, width);
+    }
 
     QSize dimensions;
+    AVBufferRef *device = nullptr;
     AVCodecContext *context = nullptr;
     AVPacket *packet;
     AVFrame *surface;

@@ -27,6 +27,7 @@ struct Candidate {
     let name: String
     let token: String
     let ip: String
+    var phone = false
     var id: Substring { token.split(separator: "/")[1] }
 
     init?(_ token: String) {
@@ -45,7 +46,12 @@ struct Candidate {
     static func snapshot(_ text: String) -> [Candidate]? {
         if text.isEmpty { return [] }
         let rows = text.split(separator: "\n", omittingEmptySubsequences: false)
-        let choices = rows.compactMap { Candidate(String($0)) }
+        let choices = rows.compactMap { row -> Candidate? in
+            let phone = row.hasSuffix("/phone")
+            var choice = Candidate(String(phone ? row.dropLast(6) : row))
+            choice?.phone = phone
+            return choice
+        }
         guard choices.count == rows.count, Set(choices.map(\.name)).count == rows.count else { return nil }
         return choices
     }
@@ -111,7 +117,26 @@ struct Pairing {
     var accounts: [String]
 }
 
+struct Allowed: Codable {
+    struct Device: Codable { let name: String, node: String, ip: String, certificate: [UInt8] }
+    var devices: [Device]
+
+    static func read(_ pins: Data?) throws -> [Device] {
+        guard let pins else { return [] }
+        return try JSONDecoder().decode(Self.self, from: pins).devices
+    }
+}
+
 extension Vault {
+    // Only when the listener has joined. While live, Rust updates the pins and closes a revoked session.
+    func revoke(_ node: String) throws -> [Allowed.Device] {
+        var allowed = try Allowed.read(read("host-grants"))
+        guard let index = allowed.firstIndex(where: { $0.node == node }) else { return allowed }
+        allowed.remove(at: index)
+        try write("host-grants", JSONEncoder().encode(Allowed(devices: allowed)))
+        return allowed
+    }
+
     // The single record from earlier versions stays until its desktop is saved again or forgotten.
     func pairings() throws -> [Pairing] {
         var found = [String: Pairing]()
@@ -205,7 +230,7 @@ struct Outcome: Codable, Equatable {
         let time = clock(at, now: now), length = duration.map(span) ?? "?"
         switch kind {
         case .you: return " · \(time) · \(length)" + (drops > 0 ? " · \(drops) drop\(drops == 1 ? "" : "s") recovered" : "")
-        case .failed: return " · \(time) · after \(length) · reconnect failed"
+        case .failed: return " · \(time) · after \(length)"
         case .stopped: return " · \(time) · after \(length) · stopped by you"
         case .ended: return " · \(reason ?? "") · \(time)" + (duration.map { " · " + span($0) } ?? "")
         case .inUse: return " · \(time) · \(length)"
@@ -219,6 +244,7 @@ struct Info: Codable {
     var display: String?
     var refused = false
     var last: Outcome?
+    var phone: Bool?, laptop: Bool?
 }
 
 func span(_ seconds: TimeInterval) -> String {
@@ -255,6 +281,17 @@ enum Status: Equatable {
     }
 }
 
+/// Whether a check knows better than the last failure. Tailscale knows whether a device is offline (12) or there, but
+/// without an answer from Lumen (2). A phone keeps the hint to tap Share. An answer of any kind means it can be reached.
+func outdated(_ failure: UInt32?, by code: UInt32, phone: Bool) -> Bool {
+    switch (failure, code) {
+    case (2, 12), (2, 0), (2, 11), (11, 0): true
+    case (2, 2): !phone
+    case (14, _): code != 3
+    default: code == 3
+    }
+}
+
 /// Found hosts stay until they miss two refreshes. New ones go at the end.
 func merge(_ found: [(Candidate, Int)], _ snapshot: [Candidate]) -> [(Candidate, Int)] {
     let seen = Dictionary(snapshot.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -287,6 +324,7 @@ struct Quality {
 }
 
 final class Clipboard {
+    private static let chromiumSource = NSPasteboard.PasteboardType("org.chromium.source-url")
     private let board: NSPasteboard
     private var seen: Int
 
@@ -300,7 +338,7 @@ final class Clipboard {
             .string, .rtf, .html, .init("NSStringPboardType"), .init("public.plain-text"), .init("public.utf16-plain-text"),
             .init("public.utf16-external-plain-text"), .init("com.apple.traditional-mac-plain-text"),
             .init("com.apple.flat-rtfd"), .init("com.apple.webarchive"), .init("com.apple.WebKit.pasteboardSmartPaste"),
-            .init("org.chromium.source-url"), .init("org.nspasteboard.source")
+            chromiumSource, .init("org.nspasteboard.source")
         ]
         return types.contains(.string) && types.allSatisfy(allowed.contains)
     }
@@ -315,7 +353,15 @@ final class Clipboard {
         if board.accessBehavior == .alwaysDeny { return false }
         guard let items = board.pasteboardItems else { return false }
         guard items.count == 1, Self.permits(items[0].types) else { return true }
-        guard let text = items[0].string(forType: .string) else { return false }
+        // Chrome extension copies may contain passwords with no concealment marker.
+        // A copy attributed to a web page cannot be distinguished from one made in a frame there.
+        let item = items[0]
+        if item.types.contains(Self.chromiumSource) {
+            guard let source = item.string(forType: Self.chromiumSource), !source.isEmpty,
+                  source.range(of: "chrome-extension:", options: [.anchored, .caseInsensitive]) == nil,
+                  seen == board.changeCount else { return true }
+        }
+        guard let text = item.string(forType: .string) else { return false }
         guard seen == board.changeCount, Self.valid(text) else { return true }
         return send(Data(text.utf8))
     }

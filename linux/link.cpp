@@ -8,6 +8,7 @@ Link::Link(const Pairing &device, bool takeover, Handler callback) : handler(std
     queue->moveToThread(&worker);
     connect(&worker, &QThread::finished, queue, &QObject::deleteLater);
     worker.start();
+    QMetaObject::invokeMethod(queue, [this] { decoder = std::make_unique<Decoder>(); });
     if (takeover) {
         int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
         sockaddr_nl addr{};
@@ -74,7 +75,7 @@ int32_t Link::receive(void *context, uint32_t kind, uint32_t seq, const uint8_t 
     auto link = static_cast<Link *>(context);
     if (kind == 3) {
         QMetaObject::invokeMethod(link->queue, [link, seq] {
-            link->decoder = std::make_unique<Decoder>(QSize(seq >> 16, seq & 65535));
+            link->decoder->start(QSize(seq >> 16, seq & 65535));
         });
     } else if (kind == 4) {
         // Bound queued access units and decoded images together. A rejected unit requests a fresh IDR.

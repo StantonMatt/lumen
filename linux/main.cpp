@@ -5,6 +5,8 @@
 int main(int argc, char **argv)
 {
     QSurfaceFormat format;
+    // Qt defaults to OpenGL ES on NVIDIA EGL. The backing store shares desktop GL with Screen.
+    format.setRenderableType(QSurfaceFormat::OpenGL);
     format.setVersion(3, 3);
     format.setProfile(QSurfaceFormat::CoreProfile);
     QSurfaceFormat::setDefaultFormat(format);

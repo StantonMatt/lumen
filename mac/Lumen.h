@@ -4,18 +4,22 @@
 
 // All callbacks run serially off the UI thread. Copy bytes before returning.
 // Events 1 awaiting approval (seq 1 if replacing, 32-byte TLS exporter for
-// SSH stdin only or empty for a local-only host), 2 paired credentials (binary,
-// save in Keychain then connect), 3 admitted (seq = width << 16 | height),
+// SSH stdin only, empty for a local-only host, or six ASCII digits for manual comparison), 2 paired credentials (binary,
+// save in Keychain then connect), 3 admitted (seq = width << 16 | height,
+// one byte of display flags: bit 0 audio, bit 1 clipboard, bit 4 a phone accepts input),
 // 4 HEVC Annex B access unit (seq = frame number), 5 unused (audio is
 // pulled with lumen_audio), 6 clipboard UTF-8, 7 disconnected/error (seq = reason below),
 // 8 unavailable feature (seq 1 audio, 2 clipboard), 9 cursor (four BE u16s
 // width, height, hotspot x, hotspot y followed by premultiplied RGBA8,
-// empty restores arrow), 10 discovery snapshot (UTF-8 name/id/ip tokens
-// separated by newlines, empty if none), 11 stage approved credentials (binary),
+// empty restores arrow), 10 discovery snapshot (UTF-8 name/id/ip tokens, a phone's
+// followed by /phone, separated by newlines, empty if none. seq 1: phones may still
+// follow, and another snapshot comes), 11 stage approved credentials (binary),
 // 12 status from lumen_check (seq 0 free or a reason below, optional resolved
-// name/id/ip token for legacy records), 13 path quality
+// name/id/ip token for legacy records, or "laptop" from a free computer that is one), 13 path quality
 // when sampled (seq = round trip ms << 16 | desktop-to-Mac loss per mille).
 // 15 takeover offer (32 opaque bytes). Never log or persist it.
+// 16 host approved comparison. Return 1 for Codes match on this handle,
+// 0 while waiting (queried again), or negative to decline before staging.
 // 19 what the desktop offers (seq 1 its open windows, 2 starting programs, 4 icons, 8 a part of the
 // monitor in the viewer's shape, added together), once.
 // None from an older desktop. 20 from the list of windows while it is open (seq 1 windows, 2 programs,
@@ -31,6 +35,7 @@
 // Reasons 1 no tailnet, 2 unreachable/session lost, 3 busy, 4 identity/revoked,
 // 5 declined, 6 expired, 7 display unavailable, 11 pairing in progress, 12 offline, 13 taken over.
 // During an offer, 0 means the desktop became free and 14 means the offer expired.
+// 17 means the user disconnected at the host.
 // Never log the exporter or credentials.
 typedef int32_t (*LumenEvent)(void *, uint32_t, uint32_t, const uint8_t *, size_t);
 // Empty credentials discover once for an empty address or request pairing
@@ -47,7 +52,7 @@ void *lumen_check(const char *address, const uint8_t *credentials, size_t length
 void *lumen_offer(const char *address, const uint8_t *credentials, size_t length, LumenEvent event, void *context);
 // kind 1 pointer (a,b = normalized x,y 0..65535), 2 button (a,b = x,y,
 // c = 1 left, 2 middle, 3 right; OR 0x100 for pressed), 3 key (a = evdev,
-// b = pressed; c = 1 with a = 58 sets Caps Lock to b), 4 scroll (a vertical, b horizontal, signed 120/detent,
+// b = pressed; c = 1 with a = 58 sets Caps Lock to b; c >= 2 types the character (c - 2) << 16 | a on a phone), 4 scroll (a vertical, b horizontal, signed 120/detent,
 // positive up/right, c = (int32_t)((uint32_t)x << 16 | (uint32_t)y)), 5 release all, 6 shortcut (a evdev C/X/V/A/Z, b = shift),
 // 7 clipboard (UTF-8 data up to 64 KiB), 8 decoded (a = frame number,
 // b 0 success or 1 decoder error). Wayland builds use kind 9 to begin native
@@ -56,6 +61,8 @@ void *lumen_offer(const char *address, const uint8_t *credentials, size_t length
 // 3 send icon of program b, 4 send the programs that can be started). Ignored while the list is closed.
 // 12 a part of the monitor for a picked window (a = width, b = height that fit the viewer, at least 200 each, in
 // the desktop's units), or 0,0 for all of it. Windows stay in the corner after 0,0 until the session ends.
+// 13 how long the sound output itself takes (a = 0 to 1000 ms), again whenever it may have changed. Any thread.
+// Until it's known, nothing is kept in hand for pauses of the connection.
 // Empty data for other kinds.
 // Serialize kinds 1-7 on one thread.
 // If kind 7 fails, skip its paste shortcut. Only accepted copies count.
@@ -66,8 +73,33 @@ void lumen_stop(void *session);
 // Fills deinterleaved 48 kHz stereo audio, silence until the stream plays. Call
 // only from the output render thread, and stop that thread before lumen_stop.
 void lumen_audio(void *session, uint32_t frames, float *left, float *right);
-// Seconds from arrival to audible playout, zero when unavailable or stale.
+// Seconds from arrival to audible playout, zero when unavailable or stale. Without what the desktop's players
+// wait for already, so it can be below zero.
 double lumen_audio_delay(void *session);
 // After stopping the render thread, writes a NUL-terminated per-session audio
 // summary with no private data. Returns its length, zero if no audio arrived.
 size_t lumen_audio_summary(void *session, uint8_t *buffer, size_t capacity);
+
+#ifdef __APPLE__
+#include <stdbool.h>
+// The app's host worker uses a separate context and event space. All its callbacks
+// are serial. Save 1 identity and 2 grants synchronously, returning zero on success.
+// 3 compare (six digits, one byte 0 generic/1 desktop/2 laptop/3 phone, then name, seq request ID),
+// 4 withdraw, 5 ready, 6 failed,
+// 8 disconnected, 9 input (seq kind, three BE u16s, return holding | dragging << 1). Kind 3 with c >= 2
+// is the character (c - 2) << 16 | a.
+typedef void (*LumenConnected)(void *, const void *media, const uint8_t *node, size_t length);
+void *lumen_host_start(uint16_t width, uint16_t height, const uint8_t *key, size_t keyLen,
+                       const uint8_t *pins, size_t pinsLen, LumenEvent event, LumenConnected connected, void *context);
+void lumen_host_answer(void *host, uint32_t request, bool allow);
+void lumen_host_dismiss(void *host, uint32_t request);
+bool lumen_host_remove(void *host, const char *node);
+void lumen_host_stop(void *host);
+// Release the connected reference once, after all media callbacks have finished.
+bool lumen_video_refresh(const void *media, bool check_ack);
+uint32_t lumen_video_budget(const void *media);
+bool lumen_video_packet(const void *media, const uint8_t *data, size_t size, bool key);
+void lumen_audio_packet(const void *media, const float *stereo, size_t frames);
+void lumen_media_end(const void *media, bool by_user);
+void lumen_media_release(const void *media);
+#endif

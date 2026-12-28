@@ -1,6 +1,5 @@
 //! Native client enrollment and revocation over a local Unix control socket.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Error, ErrorKind, IsTerminal, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -8,68 +7,22 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
 use lumen_protocol::{Identity, Listener, pair, tailnet};
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
 	ShutdownReason,
+	grants::{Denials, Grant, Pin, Update, accept},
 	session::manager::{Activity, Desktop},
 	state::write_private,
 };
 
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Grant {
-	pub ip: IpAddr,
-	pub node: String,
-	pub certificate: Vec<u8>,
-}
-#[derive(serde::Deserialize, serde::Serialize, Default)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Pin {
-	pub devices: Vec<Grant>,
-}
-
-impl Pin {
-	fn validate(&self) -> io::Result<()> {
-		for (i, g) in self.devices.iter().enumerate() {
-			if !(1..=96).contains(&g.node.len())
-				|| !g.node.bytes().all(|c| c.is_ascii_alphanumeric())
-				|| g.certificate.is_empty()
-				|| g.ip.is_loopback()
-				|| lumen_protocol::check_path(g.ip, g.ip).is_err()
-				|| self.devices[..i]
-					.iter()
-					.any(|p| p.node == g.node || p.ip == g.ip || p.certificate == g.certificate)
-			{
-				return Err(ErrorKind::InvalidData.into());
-			}
-		}
-		Ok(())
-	}
-
-	pub fn apply(self, listener: &mut Listener, host: &Identity, allowed: Option<IpAddr>) -> io::Result<()> {
-		let grants = self.devices.into_iter().filter(|g| allowed.is_none_or(|ip| ip == g.ip));
-		listener.set_pins(host, grants.map(|g| (g.ip, g.certificate.into(), g.node)))
-	}
-
-	fn revoke(&mut self, id: &[u8]) -> io::Result<()> {
-		if id == b"--all" || id.is_empty() && self.devices.len() == 1 {
-			self.devices.clear();
-		} else {
-			let index = self.devices.iter().position(|g| g.node.as_bytes() == id);
-			self.devices.remove(index.ok_or(ErrorKind::InvalidInput)?);
-		}
-		Ok(())
-	}
-}
-pub(crate) type Update = (Pin, oneshot::Sender<io::Result<()>>);
 type Registration = (Arc<Identity>, Listener, mpsc::Receiver<Update>);
 
 fn socket_path() -> io::Result<PathBuf> {
@@ -189,17 +142,6 @@ async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin, adding: bool
 	synced
 }
 
-async fn accept(listener: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
-	match listener.accept().await {
-		Ok(accepted) => Some(accepted),
-		Err(e) => {
-			tracing::warn!("Failed to accept a connection: {e}");
-			tokio::time::sleep(Duration::from_millis(100)).await;
-			None
-		},
-	}
-}
-
 async fn run(
 	listener: &TcpListener,
 	allowed: Option<IpAddr>,
@@ -210,9 +152,7 @@ async fn run(
 	desktop: &Desktop,
 ) -> io::Result<()> {
 	let local = listener.local_addr()?.ip();
-	// After the user refused a device, it can't ask again for this long, and others can.
-	const DENIED: Duration = Duration::from_secs(60);
-	let mut denied = HashMap::<IpAddr, Instant>::new();
+	let mut denied = Denials::default();
 	loop {
 		let refused = OnceLock::new();
 		let (offer, mut waiting) = oneshot::channel();
@@ -228,8 +168,7 @@ async fn run(
 					return Ok(());
 				};
 				let _ = started.send(());
-				let paused = denied.get(&addr.ip()).is_some_and(|at| at.elapsed() < DENIED);
-				if paused || allowed.is_some_and(|ip| ip != addr.ip()) {
+				if denied.paused(addr.ip()) || allowed.is_some_and(|ip| ip != addr.ip()) {
 					return Err(ErrorKind::PermissionDenied.into());
 				}
 				let peer = tailnet::identify(local, addr, "tcp").await?;
@@ -387,7 +326,7 @@ async fn run(
 			let _ = cli.write_u8(if result.is_ok() { b'Y' } else { b'N' }).await;
 		}
 		if let Some(ip) = refused.into_inner() {
-			denied.insert(ip, Instant::now());
+			denied.record(ip);
 		}
 	}
 }

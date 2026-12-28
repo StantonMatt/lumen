@@ -1,5 +1,6 @@
 import AppKit
 import Network
+import Synchronization
 
 /// The desktop being streamed, from Connect until the session ends.
 struct Session {
@@ -14,10 +15,18 @@ struct Session {
 
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let small: NSWindow, sheet: NSWindow, stream: NSWindow
+    /// Still and black, right behind a stream that fills the screen. Another window there would show through at the round
+    /// corners, and while it repaints, macOS shows our pictures one to three refreshes later.
+    let behind = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
     let screen = Screen(frame: .zero)
     let home = Home(frame: .zero)
+    @MainActor lazy var hosting = Hosting(self)
     let quality = NSTextField(labelWithString: "")
+    let corner = NSStackView()
     let closeItem = NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    let appsItem = NSMenuItem(title: "Open Apps", action: #selector(App.showApps), keyEquivalent: "O")
+    let appsButton = NSButton(title: "Open apps ⇧⌘O", image: NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "Open apps")!,
+                              target: nil, action: #selector(App.showApps))
     let vault: Vault
     let defaults: UserDefaults
     let pasteboard: NSPasteboard
@@ -30,7 +39,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var failures = [String: UInt32]()
     private(set) var selected: String?
     private var target: String?
-    private var lost: (String, Outcome)?
+    private var lost: String?
     private var approval: Date?
     private var tailnetOff = false, loadFailed = false, sheetOpen = false
     private(set) var session: Session?
@@ -45,10 +54,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var deferredFrame: VideoFrame?
     private var interruption: UInt32 = 2
     private var audio: Audio?, clipboard: Clipboard?
+    private var offered: UInt8 = 0
+    private var phone = false
+    private var picture = NSSize.zero
+    var navigation = [NSButton]()
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
     private var proof: Data?
     private var ssh: Process?
+    private var apps: Apps? { didSet { offer(apps: apps != nil) } }
     private var overlay: NSView?, notice: NSView?, attempt: NSTextField?
     private var level = Quality(), frames = 0, sampleStart = 0.0
 
@@ -59,16 +73,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.vault = vault
         self.defaults = defaults
         self.pasteboard = pasteboard
-        small = window(NSRect(x: 0, y: 0, width: 580, height: 300), [.titled, .closable, .miniaturizable])
-        sheet = window(NSRect(x: 0, y: 0, width: 410, height: 202), [.titled, .closable])
+        small = window(NSRect(x: 0, y: 0, width: 580, height: 480), [.titled, .closable, .miniaturizable, .resizable])
+        sheet = window(NSRect(x: 0, y: 0, width: 380, height: 264), [.titled, .closable])
         stream = window(NSRect(x: 0, y: 0, width: 1280, height: 720), [.titled, .closable, .miniaturizable, .resizable])
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Holding a letter repeats it, also on a phone. Otherwise macOS offers accents and types a second letter.
+        defaults.register(defaults: ["ApplePressAndHoldEnabled": false])
         configure()
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(sleep), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+        if hosting.launch() { return }
         showHome()
         NSApp.activate()
     }
@@ -81,6 +98,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !hosting.restarting else { return false }
         if streaming { stream.makeKeyAndOrderFront(nil) }
         else if !small.isVisible { showHome() }
         else { small.makeKeyAndOrderFront(nil) }
@@ -88,10 +106,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        link?.mayCancel() == false ? .terminateCancel : .terminateNow
+        guard link?.mayCancel() != false else { return .terminateCancel }
+        hosting.prepareToQuit()
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        hosting.stop()
         end(session?.dropped == nil ? .you : .stopped)
         stopProbes()
     }
@@ -101,6 +122,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else if link?.mayCancel() != false {
             end(.you)
             closeSheet()
+            hosting.closing(small)
             small.orderOut(nil)
             stopProbes()
         }
@@ -109,8 +131,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard (notification.object as? NSWindow) === stream else { return }
-        if !stream.occlusionState.contains(.visible) { screen.interact {} }
-        else { presentLatest() }
+        placeBehind()
+        if !stream.occlusionState.contains(.visible) {
+            screen.interact {}
+            apps?.close() // No titles where nobody sees the picture.
+        } else { presentLatest() }
     }
 
     // A hidden window can block nextDrawable. Keep the final update even if
@@ -122,15 +147,43 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else { failure(10) }
     }
 
+    func windowWillBeginSheet(_ notification: Notification) { apps?.close() } // It takes the keyboard.
     func windowDidResignKey(_ notification: Notification) {
         if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.release() } }
     }
     func windowDidBecomeKey(_ notification: Notification) {
         if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.syncCaps() } }
     }
-    func windowDidEnterFullScreen(_ notification: Notification) { defaults.set(true, forKey: "FullScreen") }
+    /// Not behind a smaller window, where it would be seen, in full screen, where it would cover the picture, or while this
+    /// Mac's own screen is shared. It goes in once the stream can be seen, so never alone or on another Space.
+    func placeBehind(entering: Bool = false) {
+        if let room = stream.screen?.visibleFrame, streaming, stream.isVisible, !entering,
+           !stream.styleMask.contains(.fullScreen), stream.frame.insetBy(dx: -24, dy: -24).contains(room),
+           MainActor.assumeIsolated({ hosting.capture == nil }) {
+            behind.setFrame(room, display: true)
+            if behind.parent == nil, stream.occlusionState.contains(.visible) { stream.addChildWindow(behind, ordered: .below) }
+        } else if behind.parent != nil {
+            stream.removeChildWindow(behind)
+            behind.orderOut(nil)
+        }
+    }
+    func applicationDidChangeScreenParameters(_ notification: Notification) { placeBehind() }
+    func windowDidMove(_ notification: Notification) { placeBehind() }
+    func windowDidResize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === small { return render() }
+        apps?.close() // The list has lost its place.
+        placeBehind()
+        corner.isHidden = stream.frame.width < 340 // The name of the device needs the room.
+    }
+    func windowWillEnterFullScreen(_ notification: Notification) { placeBehind(entering: true) }
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        if !phone { defaults.set(true, forKey: "FullScreen") }
+        if screen.input != nil { toast(stream.title + (unavailable.isEmpty ? "" : " · " + warning)) } // The title bar is gone.
+        placeBehind()
+    }
     func windowDidExitFullScreen(_ notification: Notification) {
-        if streaming { defaults.set(false, forKey: "FullScreen") }
+        if phone { fit() } else if streaming { defaults.set(false, forKey: "FullScreen") }
+        placeBehind()
     }
 
     // MARK: Home
@@ -176,7 +229,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func render() {
         if loadFailed {
-            resize(262)
             home.center("Keychain unavailable", detail: "Check access to your login keychain.", spin: false,
                         button: "Retry", action: #selector(showHome))
             return
@@ -184,43 +236,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let desktops = paired
         let others = found.map(\.0).filter { candidate in !desktops.contains { matches($0, candidate) } }
         if desktops.isEmpty && others.isEmpty {
-            resize(262)
             if tailnetOff {
                 home.center("Tailscale is off", detail: "", spin: false, button: "Open Tailscale", action: #selector(openTailscale))
             } else {
-                home.center("Start Lumen on your desktop", detail: "Looking for desktops on Tailscale…", spin: true)
+                home.center("Start Lumen on the other device", detail: "Looking for devices on Tailscale…", spin: true)
             }
             return
         }
         selected = follow(selected, from: home.order, to: desktops.map(\.key) + others.map { String($0.id) })
-        let banner = self.banner
         var rows = (desktops.map(row), others.map(row))
-        for index in rows.0.indices { rows.0[index].primary = rows.0[index].id == selected && banner == nil }
-        for index in rows.1.indices { rows.1[index].primary = rows.1[index].id == selected && banner == nil }
-        small.effectiveAppearance.performAsCurrentDrawingAppearance {
-            resize(home.show(banner: banner, paired: rows.0, found: rows.1, selected: selected, width: 580))
-        }
+        for index in rows.0.indices { rows.0[index].primary = rows.0[index].id == selected && !tailnetOff }
+        for index in rows.1.indices { rows.1[index].primary = rows.1[index].id == selected && !tailnetOff }
+        home.show(paired: rows.0, found: rows.1, selected: selected, offline: tailnetOff)
         if small.attachedSheet == nil { small.makeFirstResponder(home) }
-    }
-
-    private func resize(_ content: CGFloat) {
-        let old = small.frame
-        var frame = small.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 580, height: min(700, max(262, content))))
-        frame.origin = NSPoint(x: old.minX, y: old.maxY - frame.height)
-        if frame.size != old.size { small.setFrame(frame, display: true) }
-    }
-
-    private var banner: Banner? {
-        if tailnetOff {
-            return Banner(symbol: "network.slash", tint: .systemOrange, title: "Tailscale is off", detail: nil,
-                          button: "Open Tailscale", action: #selector(openTailscale))
-        }
-        guard link == nil, let (key, outcome) = lost, !failedForget.contains(key), infos[key]?.refused != true,
-              let desktop = paired.first(where: { $0.key == key }) else { return nil }
-        return Banner(symbol: "exclamationmark.triangle.fill", tint: .systemRed,
-                      title: "Connection lost · \(desktop.address)",
-                      detail: "\(clock(outcome.at, now: Date())) · reconnect failed" + (outcome.reason.map { " · " + $0 } ?? ""),
-                      button: "Reconnect", action: #selector(reconnect), dismiss: #selector(dismiss))
     }
 
     private func waiting(_ row: inout Row) {
@@ -239,20 +267,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func row(_ desktop: Desktop) -> Row {
         let key = desktop.key, info = infos[key] ?? Info()
         var row = Row(id: key, name: desktop.address, mark: .spin, status: "Checking…", tone: .secondaryLabelColor,
-                      last: info.last, button: info.refused ? "Pair Again…" : "Connect", paired: true)
+                      last: info.last, button: info.refused ? "Pair Again…" : lost == key ? "Reconnect" : "Connect", paired: true)
         let check = statuses[key]
         row.enabled = link == nil && (!tailnetOff || failedForget.contains(key))
+        row.icon = info.phone == true ? .phone : info.laptop == true ? .laptop : .desktop
         if target == key, case .pair = link?.request {
             waiting(&row)
         } else if target == key, link != nil {
             (row.status, row.tone, row.button, row.enabled) = ("Connecting…", .controlAccentColor, "Cancel", true)
         } else if info.refused && !failedForget.contains(key) {
             (row.mark, row.tint, row.status, row.tone) = (.dot, .systemRed, "Needs pairing", .systemRed)
-            if let reason = failures[key] { row.hint = issue(reason).1 }
+            if let hint = failures[key].map({ issue($0).1 }), !hint.isEmpty { row.hint = hint }
         } else if let reason = failures[key] {
             let (title, hint) = issue(reason)
             (row.mark, row.tint, row.status, row.tone) = (.dot, .systemRed, title, .systemRed)
-            row.hint = hint.isEmpty ? nil : hint
+            row.hint = hint.isEmpty ? nil : info.phone == true && reason == 2 ? "Open Lumen on the phone and tap Share." : hint
             row.button = "Retry"
             if reason == 14 { (row.button, row.tint, row.tone, row.detail) = ("Take Over…", .systemOrange, .inUse, "Timed out") }
         } else if tailnetOff || check.map({ Date().timeIntervalSince($0.1) > 15 || $0.0 == .unknown }) == true {
@@ -265,7 +294,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 (row.tint, row.status, row.tone) = (.systemOrange, "In use", .inUse)
                 if pairing { row.detail = "pairing in progress" }
                 else { row.button = "Take Over…" }
-            case .silent: (row.mark, row.tint, row.status) = (.ring, .systemYellow, "Not responding")
+            case .silent where info.phone == true:
+                (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Not shared right now", .secondaryLabelColor)
+            case .silent: (row.mark, row.tint, row.status) = (.ring, .systemYellow, "Not shared right now")
             case .offline, .refused, .unknown:
                 (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Offline", .secondaryLabelColor)
             }
@@ -276,6 +307,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func row(_ candidate: Candidate) -> Row {
         var row = Row(id: String(candidate.id), name: candidate.name, status: "Online", detail: "not paired",
                       button: "Pair…", enabled: link == nil && !tailnetOff, paired: false)
+        if candidate.phone { row.icon = .phone }
         if target == row.id, case .pair = link?.request { waiting(&row) }
         return row
     }
@@ -342,7 +374,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let pairing = pairings.first(where: { $0.desktop.key == id }) else { return }
         let alert = NSAlert()
         alert.messageText = "Forget \(pairing.desktop.address)?"
-        alert.informativeText = "This removes the saved pairing on this Mac. Revoke access on the desktop separately."
+        alert.informativeText = "This removes the saved pairing on this Mac. Revoke access on the other device separately."
         let cancel = alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Forget").hasDestructiveAction = true
         cancel.keyEquivalent = "\r"
@@ -357,7 +389,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.failedForget.remove(id)
                 self.resolved[id] = nil
                 (self.infos[id], self.statuses[id], self.failures[id]) = (nil, nil, nil)
-                if self.lost?.0 == id { self.lost = nil }
+                if self.lost == id { self.lost = nil }
                 self.persist()
             }
             self.showHome()
@@ -369,15 +401,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let app = ["io.tailscale.ipn.macsys", "io.tailscale.ipn.macos"].lazy
             .compactMap(space.urlForApplication(withBundleIdentifier:)).first else { return }
         space.openApplication(at: app, configuration: .init())
-    }
-
-    @objc func reconnect() {
-        if let key = lost?.0, let desktop = paired.first(where: { $0.key == key }) { connect(desktop) }
-    }
-
-    @objc func dismiss() {
-        lost = nil
-        render()
     }
 
     // Refresh statuses every 5 s while Home is visible and nothing else is running.
@@ -397,19 +420,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard probes[key] == nil else { return }
         probes[key] = Link(request) { [weak self] sender, event in
             guard let self, self.probes[key] === sender else { return }
+            if case let .snapshot(text, true) = event {
+                // The computers. A phone takes longer to answer, so it isn't missing yet, and another list follows.
+                found += (Candidate.snapshot(text) ?? []).filter { new in !self.found.contains { $0.0.id == new.id } }.map { ($0, 0) }
+                return render()
+            }
             self.probes[key] = nil
             sender.stop()
             switch event {
-            case let .snapshot(text):
+            case let .snapshot(text, _):
                 guard let list = Candidate.snapshot(text) else { return }
                 (tailnetOff, found) = (false, merge(found, list))
-            case .lost(1) where key.isEmpty: (tailnetOff, found) = (true, [])
-            case let .status(code, candidate):
-                if let candidate { resolved[key] = candidate }
-                let error = failures[key]
-                if error == 14 && code != 3 || error == 11 && code == 0 || code == 3 && error != 14 && !failedForget.contains(key) {
-                    failures[key] = nil
+                for candidate in list {
+                    guard let key = paired.first(where: { self.matches($0, candidate) })?.key,
+                          (infos[key]?.phone ?? false) != candidate.phone else { continue }
+                    infos[key, default: Info()].phone = candidate.phone
+                    persist()
                 }
+            case .lost(1) where key.isEmpty: (tailnetOff, found) = (true, [])
+            case let .status(code, candidate, laptop):
+                if let candidate { resolved[key] = candidate }
+                // Remembered, so that its picture doesn't change while it's in use or away.
+                else if code == 0, (infos[key]?.laptop ?? false) != laptop { infos[key, default: Info()].laptop = laptop; persist() }
+                if outdated(failures[key], by: code, phone: infos[key]?.phone == true), !failedForget.contains(key) { failures[key] = nil }
                 statuses[key] = (Status(code), Date())
                 if code == 4 { infos[key, default: Info()].refused = true; persist() }
             default: return
@@ -426,8 +459,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Connect and pair
 
+    var canSetUpHosting: Bool { link == nil && session == nil && small.attachedSheet == nil }
+
     func connect(_ desktop: Desktop, takeover: Bool = false) {
         guard link == nil, infos[desktop.key]?.refused != true else { return }
+        MainActor.assumeIsolated { hosting.cancelSetup() }
         stopProbes()
         failedForget.remove(desktop.key)
         (failures[desktop.key], target, selected) = (nil, desktop.key, desktop.key)
@@ -459,6 +495,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func pair(_ candidate: Candidate) {
         guard link == nil else { return }
+        MainActor.assumeIsolated { hosting.cancelSetup() }
         stopProbes()
         let id = id(for: candidate)
         failedForget.remove(id)
@@ -483,7 +520,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func start(_ request: Link.Request, takeover: Bool = false) {
         guard link == nil else { return }
-        if case let .pair(candidate) = request { pending("Connecting to \(candidate.name)…") }
+        if case let .pair(candidate) = request { page(candidate, "Pair with \(candidate.name)", "Connecting…", busy: true) }
         link = Link(request, vault: vault, takeover: takeover) { [weak self] sender, event in
             guard let self, self.link === sender else { return }
             self.receive(event, sender)
@@ -497,10 +534,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return timer
     }
 
+    @objc func codesMatch(_ button: NSButton) {
+        guard button.window === sheet, let link, case .pair = link.request else { return }
+        link.compared.store(true, ordering: .releasing)
+        (button.title, button.isEnabled, button.bezelColor) = ("Waiting…", false, nil) // White on pale blue can't be read.
+    }
+
     @objc func approve(_ button: NSButton) {
         guard button.window === sheet, let link, case let .pair(candidate) = link.request,
               let proof, ssh == nil else { return }
-        pending("Approving on \(candidate.name)…", detail: "Using this Mac’s existing SSH access.")
+        page(candidate, "Approving on \(candidate.name)…", "Using this Mac’s existing SSH access.", busy: true, "Approve from This Mac")
         let process = Process(), input = Pipe(), errors = Pipe()
         let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
@@ -554,10 +597,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             approval = Date() + 120
             countdown = after(1, repeats: true) { self.render() }
             render()
-            pending("Approve on \(candidate.name)", detail: "Click Allow for control, audio and clipboard access.",
-                    cancel: binding.isEmpty)
+            if binding.count == 6 {
+                return page(candidate, "Pair with \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",
+                            digits: String(decoding: binding, as: UTF8.self), "Codes match", #selector(codesMatch(_:)))
+            }
+            page(candidate, "Approve on \(candidate.name)", "Click Allow for control, audio and clipboard access.", busy: true,
+                 binding.isEmpty ? nil : "Approve from This Mac")
             if !binding.isEmpty {
-                buttons("Approve from This Mac", nil, candidate: candidate)
                 watchdog = after(3) {
                     self.proof = binding
                     self.remoteChoice(candidate, replacing: replacing)
@@ -566,7 +612,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .committing:
             watchdog?.invalidate()
             proof = nil
-            pending("Pairing…", cancel: false)
+            if case let .pair(candidate) = sender.request { page(candidate, "Pair with \(candidate.name)", "Saving…", busy: true, cancel: false) }
         case .paired(let credentials):
             guard case let .pair(candidate) = sender.request else { failure(5); return }
             let desktop = candidate.paired(credentials)
@@ -575,15 +621,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for record in old { resolved[record.desktop.key] = nil }
             // History moves with the desktop. A new pairing may be a different display.
             var info = old.first.flatMap { infos.removeValue(forKey: $0.desktop.key) } ?? Info()
-            (info.refused, info.display) = (false, nil)
+            (info.refused, info.display, info.phone) = (false, nil, candidate.phone || info.phone == true)
             infos[desktop.key] = info
             persist()
             stop()
             closeSheet()
             load()
             connect(desktop)
-        case .admitted(let size):
+        case .admitted(let size, let features):
             stopOffer()
+            offered = features
             dimensions = size
             sampleStart = CACurrentMediaTime()
             watchDecoder()
@@ -610,18 +657,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return
             }
             if screen.input == nil { resume(sender) }
+            if phone, picture != image.size {
+                picture = image.size
+                fit()
+            }
             sender.send(8, Int32(bitPattern: seq))
         case .clipboard(let bytes):
             if clipboard?.receive(bytes) == false { disable(2) }
         case .unavailable(let feature): disable(feature)
         case .cursor(let shape): screen.setCursor(shape)
         case let .quality(value): show(quality: Int(value >> 16), loss: Double(value & 0xffff) / 1000)
+        case let .offers(what) where what & 1 != 0:
+            apps = Apps(Int(what), button: appsButton, screen: screen,
+                        send: { [weak sender] in sender?.send(11, Int32($0), Int32($1)) }, say: { [weak self] in self?.toast($0) })
+        case let .apps(kind, data): apps?.receive(Int(kind), data)
         case .lost(let reason):
             if streaming && (reason == 1 || reason == 2) { recover(reason) }
             else { failure(reason) }
-        case .snapshot, .status: break
+        case .snapshot, .status, .offers: break
         }
     }
+
+    @objc func showApps() { apps?.toggle() }
 
     private func show(quality rtt: Int, loss: Double) {
         guard screen.input != nil else { return }
@@ -649,15 +706,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard var session else { return }
         if !streaming {
             streaming = true
+            MainActor.assumeIsolated { hosting.closing(small) }
             small.orderOut(nil)
             stopProbes()
             stream.title = session.desktop.address
+            phone = infos[session.desktop.key]?.phone == true
+            picture = .zero
+            dress(phone: phone)
             closeItem.title = "Disconnect"
             stream.makeKeyAndOrderFront(nil)
             stream.makeFirstResponder(screen)
-            if defaults.object(forKey: "FullScreen") as? Bool == true, !stream.styleMask.contains(.fullScreen) {
+            if !phone, defaults.object(forKey: "FullScreen") as? Bool == true, !stream.styleMask.contains(.fullScreen) {
                 stream.toggleFullScreen(nil)
-            }
+            } else { placeBehind() }
         }
         let resuming = session.started != nil
         var recovered: String?
@@ -681,22 +742,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             deferredFrame = frame
             presentLatest(live: true)
         }
-        screen.input = Input(suppressing: resuming ? NSEvent.modifierFlags : []) { [weak self, weak sender] kind, a, b, c in
-            guard let self, let sender else { return }
+        let control = !phone || offered & 16 != 0
+        stream.subtitle = control ? "" : "View only"
+        navigation.forEach { $0.isEnabled = control }
+        screen.input = Input(suppressing: resuming ? NSEvent.modifierFlags : [], phone: phone) { [weak self, weak sender] kind, a, b, c in
+            guard let self, let sender, control else { return }
             if kind == 6 && a == 47 && !syncClipboard(sender) { return }
             sender.send(kind, a, b, c)
         }
+        screen.input?.apps = apps != nil
         screen.input?.syncCaps()
-        if audio == nil && !unavailable.contains(1) {
+        if offered & 1 != 0 && audio == nil && !unavailable.contains(1) {
             let output = Audio(sender.render)
             do {
                 try output.start { [weak self] in self?.disable(1) }
                 audio = output
                 output.routeChanged = { [weak self] in self?.screen.interact {} }
                 screen.timing = { [weak output, weak sender] in (sender?.audioDelay ?? 0, output?.deviceDelay ?? 0) }
+                Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak output, weak sender] timer in
+                    guard let output, let sender else { return timer.invalidate() }
+                    let delay = output.deviceDelay
+                    if delay > 0 { sender.send(13, Int32(min(delay, 1) * 1000)) }
+                }
             } catch { disable(1) }
         }
-        if !unavailable.contains(2) {
+        if control && offered & 2 != 0 && !unavailable.contains(2) {
             clipboard = Clipboard(board: pasteboard)
             let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
                 _ = self?.syncClipboard(sender)
@@ -706,6 +776,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let recovered { toast(recovered + (unavailable.isEmpty ? "" : " · " + warning)) }
         else if !unavailable.isEmpty { toast(warning) }
+    }
+
+    // The window takes the shape of the phone's picture and turns with it. Its long side stays as it was.
+    private func fit() {
+        guard picture.width > 0, let room = stream.screen?.visibleFrame.size, !stream.styleMask.contains(.fullScreen) else { return }
+        stream.layoutIfNeeded()
+        let extra = stream.frame.height - screen.frame.height
+        let scale = min(max(screen.frame.width, screen.frame.height) / max(picture.width, picture.height),
+                        room.width / picture.width, (room.height - extra) / picture.height)
+        var frame = stream.frame
+        frame.size = NSSize(width: (picture.width * scale).rounded(), height: (picture.height * scale).rounded() + extra)
+        frame.origin.y = stream.frame.maxY - frame.height
+        stream.setFrame(stream.constrainFrameRect(frame, to: stream.screen), display: true)
+    }
+
+    @objc func navigate(_ button: NSButton) {
+        screen.input?.tap(Int32(button.tag))
     }
 
     private func syncClipboard(_ sender: Link) -> Bool {
@@ -751,6 +838,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let ssh, ssh.isRunning { ssh.terminate() }
         ssh = nil
         proof = nil
+        apps?.close()
+        apps = nil
         screen.resetWatching()
         (screen.pending, screen.restore, screen.timing) = (nil, nil, nil)
         screen.input?.release()
@@ -846,7 +935,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let outcome = Outcome(kind: kind, at: at, duration: at.timeIntervalSince(started), drops: session.drops,
                                   reason: reason.map(ending))
             infos[session.desktop.key, default: Info()].last = outcome
-            if kind == .failed { lost = (session.desktop.key, outcome) }
+            if kind == .failed { lost = session.desktop.key }
             persist()
         }
         (session, asleep) = (nil, false)
@@ -855,6 +944,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard streaming else { return false }
         streaming = false
         closeItem.title = "Close"
+        MainActor.assumeIsolated { hosting.closing(stream) }
+        placeBehind() // Never alone on the screen.
         stream.close()
         screen.clearVideo()
         return true
@@ -885,12 +976,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch attempt {
         case let .pair(candidate):
             render()
-            clear()
             let (title, hint) = issue(reason)
-            label(candidate.name, y: 145)
-            label(title, y: 107, size: 13, color: .systemRed)
-            label(reason == 5 ? "No pairing was saved." : hint, y: 82, size: 12, color: .secondaryLabelColor)
-            buttons("Retry", #selector(retryPair(_:)), candidate: candidate, key: true)
+            page(candidate, "Pair with \(candidate.name)", reason == 5 ? "No pairing was saved." : hint, problem: title,
+                 "Retry", #selector(retryPair(_:)), key: true)
         case let .connect(desktop):
             failures[desktop.key] = [0, 3, 13].contains(reason) ? nil : reason
             if reason == 4 {
@@ -911,16 +999,16 @@ func issue(_ reason: UInt32) -> (String, String) {
     case 3: ("In use by another device", "")
     case 13: ("Taken over by another device", "")
     case 14: ("In use", "")
-    case 17: ("Disconnected at the desktop", "")
-    case 11: ("Pairing in progress", "Finish or cancel pairing in Lumen on the other device, then try again.")
-    case 4: ("Desktop identity changed", "Pair again only if you expected this change.")
+    case 11: ("Pairing in progress", "Finish or cancel pairing on the other device.")
+    case 4: ("Device identity changed", "Pair again only if you expected this change.")
     case 5: ("Pairing declined", "")
-    case 6: ("Pairing expired", "Make sure the desktop is unlocked, then retry.")
-    case 7: ("Desktop display unavailable", "")
+    case 6: ("Pairing expired", "Make sure the other device is unlocked, then retry.")
+    case 7: ("Display unavailable", "")
+    case 17: ("Disconnected on the other device", "")
     case 8: ("HEVC video decoder unavailable", "")
     case 9: ("Keychain unavailable", "Check access to your login keychain.")
     case 10: ("Metal display unavailable", "")
-    default: ("Desktop unreachable", "Check that both devices are on Tailscale.")
+    default: ("Device unreachable", "Check that Lumen and Tailscale are running there.")
     }
 }
 

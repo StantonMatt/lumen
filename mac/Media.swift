@@ -1,6 +1,6 @@
 import AppKit
 import AVFoundation
-import CoreImage
+import CoreAudio
 import CryptoKit
 import os
 import VideoToolbox
@@ -63,7 +63,8 @@ final class Decoder {
             guard sets.count == 3 else { return false }
             let description = try CMVideoFormatDescription(hevcParameterSets: (32...34).map { sets[$0]! })
             let size = description.dimensions
-            guard size.width == dimensions >> 16, size.height == dimensions & 0xffff else { return false }
+            // A phone may be turned while it's streamed.
+            guard [size.width, size.height].sorted() == [Int32(dimensions >> 16), Int32(dimensions & 0xffff)].sorted() else { return false }
             format = description
             let spec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true]
             let attrs: [CFString: Any] = [kCVPixelBufferMetalCompatibilityKey: true,
@@ -109,14 +110,18 @@ struct Timings {
 
 struct VideoStats {
     var start: Double?
-    var received = 0, lastID = 0, failed = 0, submitted = 0, skipped = 0
+    var received = 0, lastID = 0, failed = 0, submitted = 0, skipped = 0, rested = 0
     var decode = Timings(), toScreen = Timings(), interval = Timings(), active = Timings(), jitter = Timings()
     private var previous: Double?
     private(set) var path = 0.0, measured = 0.0
     private(set) var late = 0, gaps = 0, reordered = 0
 
-    mutating func presented(_ time: Double, receivedAt: Double, held: Double = 0) {
-        guard time > 0 else { skipped += 1; return }
+    // macOS shows the first picture after a rest, but gives no time for it.
+    mutating func presented(_ time: Double, receivedAt: Double, held: Double = 0, rested: Bool = false) {
+        guard time > 0 else {
+            if rested { self.rested += 1 } else { skipped += 1 }
+            return
+        }
         toScreen.record(time - receivedAt)
         if time - receivedAt > 1.0 / 60 { late += 1 }
         if let previous {
@@ -141,7 +146,8 @@ struct VideoStats {
         return "seconds=\(Int(end - start)) received=\(received) rx_fps=\(fps(received)) seq_gaps=\(lastID - received) " +
             "presented=\(toScreen.count) presented_fps=\(fps(toScreen.count)) late_60hz=\(late) gaps_100ms=\(gaps) " +
             "decode_failed=\(failed) decode_pending=\(received - failed - decode.count) unsubmitted=\(decode.count - submitted) " +
-            "metal_skipped=\(skipped) metal_pending=\(submitted - skipped - toScreen.count) reordered=\(reordered) " +
+            "metal_skipped=\(skipped) after_rest=\(rested) metal_pending=\(submitted - skipped - rested - toScreen.count) " +
+            "reordered=\(reordered) " +
             "ms_p50/p95/p99 decode=\(decode.percentiles) rx_to_screen=\(toScreen.percentiles) " +
             "interval=\(interval.percentiles) interval_lt100=\(active.percentiles) jitter_lt100_p95=\(jitter.ms(95))"
     }
@@ -151,6 +157,7 @@ struct VideoFrame {
     let buffer: CVPixelBuffer
     let receivedAt: Double
     let stats: OSAllocatedUnfairLock<VideoStats>
+    var size: NSSize { NSSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)) }
 }
 
 func fitted(_ size: CGSize, in bounds: CGRect) -> CGRect {
@@ -159,9 +166,61 @@ func fitted(_ size: CGSize, in bounds: CGRect) -> CGRect {
     return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
 }
 
-// Core Image already orients a CAMetalLayer drawable for display.
-func metalImage(_ buffer: CVPixelBuffer) -> CIImage {
-    CIImage(cvPixelBuffer: buffer)
+/// Draws decoded pictures with the screen's own values, as the hosts send them. Their streams claim BT.709's curve.
+final class Painter {
+    let queue: MTLCommandQueue
+    private var pipeline: MTLRenderPipelineState?
+    // The first time on a Mac this takes half a second. A picture that comes sooner waits for it.
+    private let compiler = DispatchQueue(label: "org.lumen.shader", qos: .userInteractive)
+    private static let shader = """
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 corner(uint i [[vertex_id]]) { // One triangle covers the picture.
+            return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1);
+        }
+        fragment float4 paint(float4 at [[position]], texture2d<float> luma [[texture(0)]],
+                              texture2d<float> chroma [[texture(1)]]) {
+            // Colour sits on the left one of two columns, midway between two rows.
+            constexpr sampler smooth(coord::pixel, filter::linear);
+            float2 c = (chroma.sample(smooth, (at.xy + float2(0.5, 0)) / 2).rg * 255 - 128) / 224;
+            float y = (luma.read(uint2(at.xy)).r * 255 - 16) / 219;
+            return float4(y + 1.5748 * c.y, y - 0.187324 * c.x - 0.468124 * c.y, y + 1.8556 * c.x, 1);
+        }
+        """
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
+        self.queue = queue
+        compiler.async { [self] in
+            guard let library = try? device.makeLibrary(source: Self.shader, options: nil) else { return }
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "corner")
+            descriptor.fragmentFunction = library.makeFunction(name: "paint")
+            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            pipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
+        }
+    }
+
+    func paint(_ picture: CVPixelBuffer, on target: MTLTexture, _ command: MTLCommandBuffer) -> Bool {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .dontCare
+        guard let pipeline = compiler.sync(execute: { pipeline }),
+              let surface = CVPixelBufferGetIOSurface(picture)?.takeUnretainedValue(),
+              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        encoder.setRenderPipelineState(pipeline)
+        for plane in 0..<2 {
+            let shape = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: plane == 0 ? .r8Unorm : .rg8Unorm,
+                width: CVPixelBufferGetWidthOfPlane(picture, plane), height: CVPixelBufferGetHeightOfPlane(picture, plane),
+                mipmapped: false)
+            encoder.setFragmentTexture(queue.device.makeTexture(descriptor: shape, iosurface: surface, plane: plane), index: plane)
+        }
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        // The decoder must not reuse its picture before it has been read.
+        command.addCompletedHandler { _ in withExtendedLifetime(picture) {} }
+        return true
+    }
 }
 
 final class Cursors {
@@ -200,9 +259,25 @@ struct Watching<Picture> {
     private(set) var latest: Picture?
     private(set) var delay = 0.0
     private var ticked = 0.0, arrived = 0.0
+    /// The last picture, the time between two of them, smoothed, and when that was last too long for a film.
+    private var came = 0.0, pace = 0.5, slow = 0.0
     var activity = CACurrentMediaTime()
+    /// When the oldest picture is due.
+    var next: Double? { frames.first.map { $0.0 + delay } }
 
-    mutating func reset() { self = Watching(activity: activity) }
+    mutating func reset() { (frames, latest) = ([], nil) }
+
+    /// After a still scene the film goes on with its last delay, so that it doesn't run ahead of the sound. Not after an input.
+    mutating func begin(target: Double) { delay = activity < ticked ? min(delay, target) : 0 }
+
+    /// Whether a film plays, asked for each picture. Letters and a blinking caret come too slowly. A single gap, however
+    /// long, ends nothing.
+    mutating func plays(_ now: Double) -> Bool {
+        pace += (min(0.4, now - came) - pace) / 10
+        came = now
+        if pace > 0.08 { slow = now }
+        return now - slow >= 1
+    }
 
     static func target(now: Double, activity: Double, playout: Double, device: Double,
                        path: Double, measured: Double) -> Double? {
@@ -221,10 +296,8 @@ struct Watching<Picture> {
         frames.append((now, picture))
     }
 
-    func stalled(_ now: Double) -> Bool { now - arrived >= 1 || now - ticked >= 1 }
-
     mutating func due(at now: Double, target: Double) -> (Double, Picture)? {
-        let step = min(1.0 / 60, max(0, now - ticked)) * 0.02
+        let step = min(0.05, max(0, now - ticked)) * 0.02
         ticked = now
         if now - arrived < 0.1 { delay += min(step, max(-step, target - delay)) }
         guard let i = frames.lastIndex(where: { $0.0 <= now - delay }) else { return nil }
@@ -236,8 +309,7 @@ struct Watching<Picture> {
 
 final class Screen: NSView {
     private var video = CAMetalLayer()
-    private var context: CIContext?
-    private var queue: MTLCommandQueue?
+    private let painter = Painter()
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private let cursors = Cursors()
     private var cursor = Data()
@@ -246,17 +318,21 @@ final class Screen: NSView {
     var pending: (() -> VideoFrame?)?
     var restore: ((VideoFrame) -> Void)?
     private var history = Watching<VideoFrame>()
-    private var clock: CADisplayLink?
-    private var rendering: CAMetalDrawable?
+    /// While a film plays: when the next picture has waited long enough for the sound. A display link would be simpler, but
+    /// ticks unevenly for a layer that doesn't wait for the refresh, and one that does shows an answer 20 ms later.
+    private var timer: DispatchSourceTimer?
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical, .normal], queue: .main)
     private var constrained = false, published = -1.0
+    // The last picture drawn, and when.
+    private var last: VideoFrame?, drawn = 0.0
+    private static let rest = 0.7
+    private var composing = ""
 
     @discardableResult
     func resetWatching() -> VideoFrame? {
-        guard let clock else { return nil }
-        clock.invalidate()
-        self.clock = nil
-        rendering = nil
+        guard let timer else { return nil }
+        timer.cancel()
+        self.timer = nil
         let latest = history.latest
         history.reset()
         if let next = pending?(), next.receivedAt > (latest?.receivedAt ?? 0) { return next }
@@ -270,7 +346,17 @@ final class Screen: NSView {
         let result = forward()
         withExtendedLifetime(retained) {} // Release the decoder surfaces only after dispatch.
         if let newest { restore?(newest) }
+        if CACurrentMediaTime() - drawn > Self.rest { stayAwake() }
         return result
+    }
+
+    /// A second without a new picture puts the layer to sleep, and macOS shows the next one 15 ms later or more. So the
+    /// last one is shown again and again until a minute after the last input. Then an answer never has to wait for that.
+    private func stayAwake() {
+        guard timer == nil, pending?() == nil, window?.occlusionState.contains(.visible) == true,
+              let last, let (command, drawable) = draw(last) else { return }
+        command.present(drawable)
+        command.commit()
     }
 
     private func target(_ frame: VideoFrame, _ now: Double) -> Double? {
@@ -284,27 +370,34 @@ final class Screen: NSView {
     }
 
     func display(_ frame: VideoFrame) -> Bool {
-        let now = CACurrentMediaTime()
-        if clock == nil {
-            guard let goal = target(frame, now), goal > 0 else { return drawFrame(frame) }
-            clock = displayLink(target: self, selector: #selector(tick))
-            clock?.add(to: .main, forMode: .common)
-        } else if history.stalled(now) {
+        let now = CACurrentMediaTime(), plays = history.plays(now)
+        if timer == nil {
+            guard plays, let goal = target(frame, now), goal > 0 else { return drawFrame(frame) }
+            history.begin(target: goal)
+            timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+            timer?.setEventHandler { [weak self] in self?.tick() }
+            timer?.resume()
+        } else if !plays {
             resetWatching()
             return drawFrame(frame)
         }
         history.append(frame, at: now)
+        if history.count == 1 { wait() }
         return true
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
-        guard clock === link, let newest = history.latest else { return }
+    private func wait() {
+        guard let next = history.next else { return }
+        timer?.schedule(deadline: .now() + max(0, next - CACurrentMediaTime()), leeway: .nanoseconds(0))
+    }
+
+    private func tick() {
+        guard timer != nil, let newest = history.latest else { return }
         let now = CACurrentMediaTime()
-        // A zero goal keeps the display link running while timing is unavailable.
-        guard let goal = target(newest, now), !history.stalled(now) else { return interact {} }
-        guard rendering == nil else { return }
-        if let (held, frame) = history.due(at: now, target: goal),
-           !drawFrame(frame, held: held, watching: link) { interact {} }
+        // A zero goal goes on while timing is unavailable.
+        guard let goal = target(newest, now) else { return interact {} }
+        if let (held, frame) = history.due(at: now, target: goal), !drawFrame(frame, held: held) { return interact {} }
+        wait()
     }
 
     func setCursor(_ data: Data) {
@@ -320,16 +413,44 @@ final class Screen: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    /// A desktop gets keys, as ever. Only for a phone does AppKit look for text here.
+    var writes = false
+    override var inputContext: NSTextInputContext? { writes ? super.inputContext : nil }
+    private var pressed: NSEvent?
+
+    /// For a phone AppKit turns keys into characters, with dead keys and input methods.
+    func press(_ event: NSEvent, compose: ((NSEvent) -> Void)? = nil) -> Bool {
+        guard let input else { return false }
+        if event.type == .keyDown, input.writes(event.keyCode, event.modifierFlags, composing: hasMarkedText()) {
+            pressed = event
+            if let compose { compose(event) } else { interpretKeyEvents([event]) }
+            pressed = nil
+            return true
+        }
+        return input.key(event.type, event.keyCode, event.modifierFlags,
+                         repeatKey: event.type == .keyDown && event.isARepeat)
+    }
+
+    /// A key AppKit has no use for, such as Return after an accent, is the phone's.
+    override func doCommand(by selector: Selector) {
+        guard let event = pressed else { return }
+        pressed = nil
+        _ = input?.key(.keyDown, event.keyCode, event.modifierFlags, repeatKey: event.isARepeat)
+    }
+
     private func pointer(_ event: NSEvent) {
         guard let input, window?.isKeyWindow == true, NSApp.isActive else { return }
         let scroll = event.type == .scrollWheel
-        interact(input: true) { input.mouse(event.type, button: scroll ? 0 : event.buttonNumber,
+        let exit = event.type == .mouseExited
+        if exit && NSEvent.pressedMouseButtons != 0 { return }
+        interact(input: true) { input.mouse(event.type, button: scroll || exit ? 0 : event.buttonNumber,
             at: convert(event.locationInWindow, from: nil), in: video.frame,
             scroll: scroll ? CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY) : .zero,
             precise: scroll && event.hasPreciseScrollingDeltas, flags: event.modifierFlags) }
     }
 
     override func mouseMoved(with event: NSEvent) { pointer(event) }
+    override func mouseExited(with event: NSEvent) { pointer(event) }
     override func mouseDown(with event: NSEvent) { pointer(event) }
     override func rightMouseDown(with event: NSEvent) { pointer(event) }
     override func otherMouseDown(with event: NSEvent) { pointer(event) }
@@ -343,6 +464,8 @@ final class Screen: NSView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
         pressure.setEventHandler { [weak self] in
             guard let self else { return }
             constrained = !pressure.data.contains(.normal)
@@ -351,18 +474,14 @@ final class Screen: NSView {
         pressure.resume()
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return }
-        self.queue = queue
-        context = CIContext(mtlCommandQueue: queue, options: [.cacheIntermediates: false])
         clearVideo()
     }
 
     func clearVideo() {
-        published = -1
+        (published, last) = (-1, nil)
         video.removeFromSuperlayer()
         video = CAMetalLayer()
-        video.device = queue?.device
-        video.framebufferOnly = false
+        video.device = painter?.queue.device
         video.displaySyncEnabled = false
         video.colorspace = colorSpace
         layer?.insertSublayer(video, at: 0)
@@ -381,48 +500,56 @@ final class Screen: NSView {
         }
     }
 
-    func drawFrame(_ frame: VideoFrame, held: Double = 0, watching: CADisplayLink? = nil) -> Bool {
+    private func draw(_ frame: VideoFrame) -> (MTLCommandBuffer, CAMetalDrawable)? {
+        guard let command = painter?.queue.makeCommandBuffer(), let drawable = video.nextDrawable(),
+              painter?.paint(frame.buffer, on: drawable.texture, command) == true else { return nil }
+        (last, drawn) = (frame, CACurrentMediaTime())
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.rest) { [weak self, drawn] in
+            guard let self, self.drawn == drawn else { return }
+            if let newest = resetWatching() { restore?(newest) } // The film stands still or is over.
+            if self.drawn == drawn, drawn - history.activity < 60 { stayAwake() }
+        }
+        return (command, drawable)
+    }
+
+    func drawFrame(_ frame: VideoFrame, held: Double = 0) -> Bool {
         if frame.receivedAt == published { return true }
-        let image = metalImage(frame.buffer)
-        if video.drawableSize != image.extent.size {
-            video.drawableSize = image.extent.size
+        let size = CGSize(width: CVPixelBufferGetWidth(frame.buffer), height: CVPixelBufferGetHeight(frame.buffer))
+        if video.drawableSize != size {
+            video.drawableSize = size
             needsLayout = true
             layoutSubtreeIfNeeded()
         }
-        guard let context, let command = queue?.makeCommandBuffer(), let drawable = video.nextDrawable() else {
-            return false
-        }
-        context.render(image, to: drawable.texture, commandBuffer: command, bounds: image.extent, colorSpace: colorSpace)
+        let rested = CACurrentMediaTime() - drawn > Self.rest
+        guard let (command, drawable) = draw(frame) else { return false }
         frame.stats.withLock { $0.submitted += 1 }
-        let presented: MTLDrawablePresentedHandler = { [stats = frame.stats, receivedAt = frame.receivedAt] drawable in
-            stats.withLock { $0.presented(drawable.presentedTime, receivedAt: receivedAt, held: held) }
+        published = frame.receivedAt
+        drawable.addPresentedHandler { [stats = frame.stats, receivedAt = frame.receivedAt] drawable in
+            stats.withLock { $0.presented(drawable.presentedTime, receivedAt: receivedAt, held: held, rested: rested) }
         }
-        if let watching {
-            // Wait for the GPU off the input path. Only the current display link can publish a held picture.
-            rendering = drawable
-            command.addCompletedHandler { [weak self] command in
-                DispatchQueue.main.async {
-                    guard let self, self.clock === watching else {
-                        frame.stats.withLock { $0.skipped += 1 }
-                        return
-                    }
-                    guard command.status == .completed, let drawable = self.rendering else {
-                        frame.stats.withLock { $0.skipped += 1 }
-                        return self.interact {}
-                    }
-                    self.rendering = nil
-                    self.published = frame.receivedAt
-                    drawable.addPresentedHandler(presented)
-                    drawable.present()
-                }
-            }
-        } else {
-            published = frame.receivedAt
-            drawable.addPresentedHandler(presented)
-            command.present(drawable)
-        }
+        command.present(drawable)
         command.commit()
         return true
+    }
+}
+
+/// AppKit composes the characters for a phone here, dead keys included.
+extension Screen: NSTextInputClient {
+    private func plain(_ text: Any) -> String { (text as? NSAttributedString)?.string ?? text as? String ?? "" }
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        composing = ""
+        input?.type(plain(string))
+    }
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) { composing = plain(string) }
+    func unmarkText() { composing = "" }
+    func hasMarkedText() -> Bool { !composing.isEmpty }
+    func markedRange() -> NSRange { NSRange(location: composing.isEmpty ? NSNotFound : 0, length: composing.utf16.count) }
+    func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? { nil }
+    func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        window?.convertToScreen(convert(bounds, to: nil)) ?? .zero
     }
 }
 
@@ -437,7 +564,8 @@ final class Audio {
 
     var deviceDelay: Double {
         let now = CACurrentMediaTime()
-        if now - sampled > 0.25 {
+        // Asking macOS holds up the main thread for 3 ms. A change of the output resets `sampled`.
+        if now - sampled > (latency > 0 ? 5 : 0.25) {
             // AVAudioIONode reports the device and stream latency together in seconds.
             latency = engine.isRunning ? engine.outputNode.presentationLatency : 0
             sampled = now
@@ -467,13 +595,23 @@ final class Audio {
                 self?.restart(attempts: 5, onFailure)
             }
         }
-        do { try engine.start() } catch { stop(); throw error }
+        do { try begin() } catch { stop(); throw error }
+    }
+
+    // The playout delay includes one output block, and Core Audio holds another. A new device has its own size.
+    private func begin() throws {
+        var frames: UInt32 = 256
+        if let unit = engine.outputNode.audioUnit {
+            AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0,
+                                 &frames, UInt32(MemoryLayout<UInt32>.size))
+        }
+        try engine.start()
     }
 
     // A new device can refuse to start for a moment: retry for about two seconds, until stopped.
     private func restart(attempts: Int, _ onFailure: @escaping () -> Void) {
         guard observer != nil, !engine.isRunning else { return }
-        do { try engine.start() } catch {
+        do { try begin() } catch {
             guard attempts > 1 else { return onFailure() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.restart(attempts: attempts - 1, onFailure)

@@ -855,12 +855,16 @@ dependencies = [
 name = "lumen-client"
 version = "0.1.0"
 dependencies = [
+ "async-shutdown",
  "aws-lc-rs",
  "bytes",
  "lumen-protocol",
  "opus",
  "quinn",
+ "serde",
+ "serde_json",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -870,6 +874,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "if-addrs",
+ "libc",
  "quinn",
  "quinn-proto",
  "rcgen",

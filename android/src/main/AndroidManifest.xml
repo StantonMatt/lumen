@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application android:label="Lumen" android:icon="@drawable/lumen" android:allowBackup="false"
@@ -17,5 +18,10 @@
             </intent-filter>
         </activity>
         <service android:name=".Keep" android:exported="false" android:foregroundServiceType="connectedDevice" />
+        <service android:name=".Share" android:exported="false" android:foregroundServiceType="mediaProjection" />
+        <service android:name=".Control" android:label="Lumen" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true">
+            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/control" />
+        </service>
     </application>
 </manifest>

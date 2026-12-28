@@ -112,6 +112,8 @@ internal class Watching<T>(
 }
 
 private fun now() = System.nanoTime() / 1e9
+// A relay can hold everything back and then deliver it at once. Decoding a second of pictures takes less time than asking for a new one.
+private const val ROOM = 64
 private const val FAST = 32767 // As fast as it can. On the phone it was tried on, 120 and 240 change nothing.
 
 internal fun hardwareDecoder(format: MediaFormat,
@@ -148,6 +150,8 @@ class Video(
     private var moving = false // The first picture of another place is on its way there. The next ones wait for it.
     private lateinit var reader: ImageReader
     private var newest = 0u
+    private var drawn = 0.0
+    private var delivered = 0.0
     private var scheduled = false
     private var shown = false
     @Volatile private var closed = false
@@ -199,11 +203,19 @@ class Video(
         }
     }
 
+    /** A jam may fill all of [ROOM]. A decoder that is just too slow gets a key frame instead of an ever longer delay. */
+    private fun full() = pending.size >= 8 && (pending.size >= ROOM || now() - (pending.values.minOrNull() ?: now()) > 0.3)
+
     @Synchronized fun submit(id: Int, bytes: ByteArray): Boolean {
-        if (closed || pending.size >= 8 || bytes.isEmpty() || pending.putIfAbsent(id, now()) != null) return false
+        if (closed || full() || bytes.isEmpty() || pending.putIfAbsent(id, now()) != null) return false
         own.post { guard { packets.addLast(id to bytes); feed() } }
-        own.postDelayed({ if (pending.containsKey(id)) abort() }, 1000)
+        watch(id)
         return true
+    }
+
+    /** Behind many others a picture may take longer than a second. A decoder that delivers nothing for that long hangs. */
+    private fun watch(id: Int) {
+        own.postDelayed({ if (pending.containsKey(id)) if (now() - delivered < 1) watch(id) else abort() }, 1000)
     }
 
     private fun feed() {
@@ -246,6 +258,7 @@ class Video(
     private fun receive() {
         val image = reader.acquireNextImage() ?: return
         val id = (image.timestamp / 1000).toInt()
+        delivered = now()
         take(image, id, checkNotNull(pending.remove(id)))
     }
 
@@ -253,6 +266,8 @@ class Video(
         if (id.toUInt() < newest) return image.close()
         newest = id.toUInt()
         val place = place(Size(image.cropRect.width(), image.cropRect.height()))
+        // Far behind. A few of them are enough to see that it goes on, and the next one answers for this one too.
+        if (pending.size >= 8 && now() - drawn < 0.03) return image.close()
         if (place == null) { // The word about its place got lost and comes again.
             check(now() - received < 2)
             own.postDelayed({ guard { take(image, id, received) } }, 5)
@@ -262,6 +277,7 @@ class Video(
         val owed = place != covered || moving
         if (!owed) decoded(id, true)
         if (closed) return
+        drawn = now()
         history.append(now(), Picture(image, place, received, if (owed) id else 0))
         if (history.watching) schedule() else show()
     }
@@ -361,7 +377,7 @@ class Video(
         }
         thread.join() // From here on nothing uses the layer or the session.
         if (!keep) clear()
-        pending.keys.forEach { decoded(it, false) }
+        pending.keys.maxOrNull()?.let { decoded(it, false) } // One answer is enough for a new start.
         pending.clear()
     }
 

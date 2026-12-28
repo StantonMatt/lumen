@@ -1,7 +1,6 @@
 import AppKit
 import AVFoundation
 import VideoToolbox
-import CoreImage
 
 var checks = 0
 func check(_ value: Bool, line: UInt = #line) {
@@ -10,6 +9,161 @@ func check(_ value: Bool, line: UInt = #line) {
         exit(1)
     }
     checks += 1
+}
+
+// This test executable stands in for Lumen. No real privacy API is called.
+if CommandLine.arguments.dropFirst().elementsEqual(["--preflight-screen"]) { exit(0) }
+try MainActor.assumeIsolated {
+    let probe = ScreenProbe()
+    var replies = [Int]()
+    try probe.check { replies.append(1) }
+    probe.cancel()
+    try probe.check { replies.append(2) }
+    try probe.check { replies.append(3) }
+    let limit = Date() + 5
+    while replies.isEmpty && Date() < limit { RunLoop.main.run(until: Date() + 0.05) }
+    check(replies == [2])
+}
+
+do {
+    let start = ContinuousClock.now
+    var wait = RestartWait()
+    check(wait.next(dialog: false, now: start) == .wait)
+    check(wait.next(dialog: true, now: start + .seconds(1)) == .wait)
+    check(wait.next(dialog: true, now: start + .seconds(8)) == .wait)
+    check(wait.next(dialog: false, now: start + .seconds(9)) == .wait)
+    check(wait.next(dialog: false, now: start + .seconds(11)) == .restart)
+    var stuck = RestartWait()
+    check(stuck.next(dialog: true, now: start) == .wait)
+    check(stuck.next(dialog: true, now: start + .seconds(120)) == .cancel)
+
+    var permission = InputPermissions()
+    var probes = 0
+    func granted() -> Bool { probes += 1; return probes == 1 }
+    check(permission.allowed(refresh: true, now: start, probe: granted))
+    check(permission.allowed(now: start + .milliseconds(999), probe: granted) && probes == 1)
+    check(!permission.allowed(now: start + .seconds(1), probe: granted) && probes == 2)
+    check(permission.allowed(now: start + .seconds(2)) { true })
+    check(!permission.allowed(refresh: true, now: start + .milliseconds(2100)) { false })
+    check(!permission.allowed(now: start + .milliseconds(2200)) { false })
+}
+
+do {
+    check(PermissionStep.next(input: false, screen: false) == .input)
+    check(PermissionStep.next(input: false, screen: true) == .input)
+    check(PermissionStep.next(input: true, screen: false) == .screen)
+    check(PermissionStep.next(input: true, screen: true) == nil)
+
+    // Only in memory. For a suite of its own, macOS leaves an empty file behind, and writes it again if it's deleted.
+    final class Defaults: UserDefaults {
+        var values = [String: Any]()
+        override func object(forKey key: String) -> Any? { values[key] }
+        override func set(_ value: Any?, forKey key: String) { values[key] = value }
+        override func removeObject(forKey key: String) { values[key] = nil }
+    }
+    let defaults = Defaults(suiteName: nil)!
+    let now = Date()
+    for (delay, quiet, resume) in [(2.0, false, true), (20, false, false), (-1, false, false), (1, true, false)] {
+        PermissionStep.prepareRestart(defaults, now: now)
+        check(PermissionStep.takeRestart(defaults, quiet: quiet, now: now + delay) == resume)
+        check(!PermissionStep.takeRestart(defaults, quiet: false, now: now))
+    }
+    PermissionStep.prepareRestart(defaults)
+    PermissionStep.cancelRestart(defaults)
+    check(!PermissionStep.takeRestart(defaults, quiet: false))
+    check(defaults.values.isEmpty)
+
+    let display = CGRect(x: -1024, y: 60, width: 1024, height: 768)
+    let pane = CGRect(x: -920, y: 180, width: 800, height: 640)
+    let below = PermissionStep.frame(by: pane, in: display)!
+    check(display.contains(below) && below.maxY < pane.minY && below.midX == pane.midX)
+    for dx: CGFloat in [-104, 120] {
+        let moved = pane.offsetBy(dx: dx, dy: -75)
+        let side = PermissionStep.frame(by: moved, in: display)!
+        check(display.contains(side) && (dx < 0 ? side.minX > moved.maxX : side.maxX < moved.minX))
+    }
+    let centered = CGRect(x: -912, y: 132, width: 800, height: 624)
+    check(PermissionStep.frame(by: centered, in: display)!.maxY < centered.minY)
+    let low = pane.offsetBy(dx: 0, dy: -120)
+    check(PermissionStep.frame(by: low, in: display)!.minY > low.maxY)
+    check(PermissionStep.frame(by: display, in: display) == nil)
+}
+
+for (w, h, target) in [(3420, 2214, (1920, 1242)), (2214, 3420, (1242, 1920)),
+                       (2560, 2560, (1920, 1920)), (1440, 900, (1440, 900))] {
+    check(HostEncoder.size(w, h) == target)
+}
+
+for interleaved in [false, true] {
+    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: interleaved)!
+    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 3)!
+    pcm.frameLength = 3
+    let buffers = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
+    let stereo: [Float] = [0, 1, -0.25, 0.25, -1, 0]
+    for i in stereo.indices {
+        buffers[i % buffers.count].mData!.assumingMemoryBound(to: Float.self)[i / buffers.count] = stereo[i]
+    }
+    var received = [Float]()
+    try sendStereo(buffers, frames: 3) { received = Array(UnsafeBufferPointer(start: $0, count: 6)) }
+    check(received == stereo)
+    do {
+        try sendStereo(buffers, frames: 4) { _ in check(false) }
+        check(false)
+    } catch CocoaError.fileReadCorruptFile {}
+}
+
+// A fake event tap exercises host mapping without Accessibility or real input.
+do {
+    var posted = [CGEvent]()
+    let host = HostInput(CGRect(x: -100, y: 10, width: 100, height: 50)) { posted.append($0) }
+    check(host.apply(3, 42, 1, 0) == 1)
+    check(host.apply(2, 0, 0, 257) == 3)
+    check(host.apply(1, .max, .max, 0) == 3)
+    check(posted.last?.type == .leftMouseDragged && posted.last?.location == CGPoint(x: -1, y: 59))
+    check(posted.last!.flags.contains(.maskShift))
+    check(posted.last!.getIntegerValueField(.mouseEventDeltaX) == 99)
+    check(posted.last!.getIntegerValueField(.mouseEventDeltaY) == 49)
+    check(host.apply(5, 0, 0, 0) == 0)
+    check(posted.suffix(2).map(\.type) == [.leftMouseUp, .flagsChanged])
+    check(!posted.last!.flags.contains(.maskShift))
+    check(host.apply(5, 0, 0, 0) == 0 && posted.count == 5)
+    check(host.apply(6, 44, 1, 0) == 0)
+    check(posted.last!.flags.contains([.maskCommand, .maskShift]))
+    check(posted.last!.getIntegerValueField(.keyboardEventKeycode) == 6)
+    check(host.apply(3, 29, 1, 0) == 1)
+    for key: UInt16 in [46, 47] {
+        check(host.apply(6, key, 0, 0) == 1)
+        check(posted.suffix(2).allSatisfy { $0.flags.contains(.maskCommand) && !$0.flags.contains(.maskControl) })
+    }
+    check(host.apply(3, 30, 1, 0) == 1 && posted.last!.flags.contains(.maskControl))
+    check(host.apply(5, 0, 0, 0) == 0)
+    // Characters arrive as text in one event each, not as a shortcut, and the modifier is held again afterwards.
+    for (low, high, text) in [(0xf1, 2, "ñ"), (0xf600, 3, "😀")] as [(UInt16, UInt16, String)] {
+        check(host.apply(3, 42, 1, 0) == 1)
+        posted = []
+        check(host.apply(3, low, 0, high) == 1)
+        check(posted.map(\.type) == [.flagsChanged, .keyDown, .keyUp, .flagsChanged])
+        check(posted.map { $0.flags.contains(.maskShift) } == [false, false, false, true])
+        var units = [UniChar](repeating: 0, count: 4), n = 0
+        posted[1].keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &n, unicodeString: &units)
+        check(String(decoding: units.prefix(n), as: UTF16.self) == text)
+        check(host.apply(3, 42, 0, 0) == 0)
+    }
+    posted = []
+    for (low, high) in [(27, 2), (0xd800, 2), (0, 19)] as [(UInt16, UInt16)] { check(host.apply(3, low, 0, high) == 0) }
+    check(posted.isEmpty) // Escape, half a character and a number beyond Unicode.
+    for edge: UInt16 in [0, .max] {
+        for _ in 0..<2 { check(host.apply(1, edge, edge, 0) == 0) }
+        let move = posted.last!
+        check(move.type == .mouseMoved && move.location == posted[posted.count - 2].location)
+        check(move.getIntegerValueField(.mouseEventDeltaX) == (edge == 0 ? -1 : 1))
+        check(move.getIntegerValueField(.mouseEventDeltaY) == (edge == 0 ? -1 : 1))
+    }
+    for i in 1...2 {
+        check(host.apply(2, 3, 4, 259) == 3)
+        check(host.apply(2, 3, 4, 3) == 0)
+        check(posted.last!.type == .rightMouseUp && posted.last!.getIntegerValueField(.mouseEventClickState) == i)
+    }
 }
 
 for address in ["Studio", "display-1.example.", "a.b.c"] { check(validAddress(address)) }
@@ -21,6 +175,7 @@ let longName = String(repeating: "w", count: 63)
 let other = "\(longName)/Z9/fd7a:115c:a1e0::2"
 check(Candidate.snapshot("")?.isEmpty == true)
 check(Candidate.snapshot(token)?.first?.token == token)
+check(Candidate.snapshot(token + "/phone").map { $0[0].phone && $0[0].token == token } == true)
 let choices = Candidate.snapshot("\(token)\n\(other)")
 check(choices?.map(\.name) == ["studio", longName] && choices?.last?.token == other)
 for invalid in ["studio", "a/b", "/abc/100.70.0.1", "a//100.70.0.1", "a/b/127.0.0.1",
@@ -80,6 +235,22 @@ do {
     check((try? vault.pairings()) == nil)
 }
 
+do {
+    let vault = Memory()
+    let grants = Data(#"{"devices":[{"name":"peer","node":"n1","ip":"100.70.0.1","certificate":[1,2]},{"name":"peer","node":"n2","ip":"100.70.0.2","certificate":[0,255]}]}"#.utf8)
+    vault.items = ["host-grants": grants, "host-identity": Data([9])]
+    check(try vault.pairings().isEmpty)
+    vault.refuse = true
+    check((try? vault.revoke("n1")) == nil && vault.items["host-grants"] == grants)
+    vault.refuse = false
+    check(try vault.revoke("n1").map(\.node) == ["n2"])
+    let saved = try Allowed.read(vault.items["host-grants"])
+    check(saved.count == 1 && saved[0].name == "peer" && saved[0].ip == "100.70.0.2" && saved[0].certificate == [0,255])
+    check(try vault.revoke("n1").count == 1 && vault.items["host-identity"] == Data([9]))
+    vault.items["host-grants"] = Data()
+    check((try? vault.revoke("n2")) == nil && vault.items["host-grants"] == Data())
+}
+
 var calendar = Calendar(identifier: .gregorian)
 (calendar.timeZone, calendar.locale) = (TimeZone(identifier: "UTC")!, Locale(identifier: "en_GB"))
 func day(_ d: Int, _ h: Int, _ m: Int) -> Date { calendar.date(from: DateComponents(year: 2026, month: 12, day: d, hour: h, minute: m))! }
@@ -90,14 +261,15 @@ for (date, text) in [(day(17, 17, 50), "17:50"), (day(16, 9, 14), "Yesterday 09:
 check([38, 2520, 7500, 7200].map(span) == ["38 s", "42 min", "2 h 5 min", "2 h"])
 let ended = Date() - 60
 for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops: 1), " · 42 min · 1 drop recovered"),
-                          (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min · reconnect failed"),
+                          (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min"),
                           (Outcome(kind: .stopped, at: ended, duration: 38), " · after 38 s · stopped by you"),
                           (Outcome(kind: .ended, at: ended, reason: "pairing removed or changed"), "")] {
     check(outcome.detail().hasSuffix(suffix) && outcome.detail().hasPrefix(outcome.kind == .ended ? " · pairing" : " · "))
 }
 
 let endings: [(UInt32, Bool, Outcome.Kind)] = [(13, false, .inUse), (13, true, .inUse),
-                                              (3, true, .inUse), (2, true, .failed), (11, true, .failed), (17, true, .ended)]
+                                              (17, false, .ended), (17, true, .ended),
+                                              (3, true, .inUse), (2, true, .failed), (11, true, .failed)]
 for (code, retry, expected) in endings {
     check(Outcome.disconnected(code, retrying: retry) == expected)
 }
@@ -108,6 +280,12 @@ for (rtt, loss, time, band) in [(20, 0.0, 0.0, 0), (150, 0, 1, nil), (60, 0, 2, 
 }
 check([0, 1, 2, 3, 4, 11, 12].map(Status.init) == [.ready, .unknown, .silent, .busy(pairing: false), .refused,
                                                    .busy(pairing: true), .offline])
+for (failure, code, phone, expected) in [(2, 12, true, true), (2, 2, false, true), (2, 2, true, false), (2, 0, false, true),
+                                         (2, 3, false, true), (11, 0, false, true), (11, 2, false, false), (14, 0, false, true),
+                                         (14, 3, false, false), (8, 2, false, false), (2, 0, true, true), (2, 11, false, true),
+                                         (8, 0, false, false)] as [(UInt32, UInt32, Bool, Bool)] {
+    check(outdated(failure, by: code, phone: phone) == expected)
+}
 let hosts = ["b/B1/100.64.0.2", "a/A1/100.64.0.1", "c/C1/100.64.0.3"].map { Candidate($0)! }
 var shown = merge(merge([], [hosts[0], hosts[1]]), [hosts[2], hosts[1]])
 check(shown.map(\.0.name) == ["b", "a", "c"] && shown[0].1 == 1)
@@ -146,6 +324,17 @@ do {
     check(clipboard.poll(record) && sent == [Data("recent".utf8)])
     check(clipboard.receive(remote) && board.string(forType: .string) == "remote")
     check(clipboard.poll(record) && sent.count == 1)
+
+    for (source, allowed) in [("chrome-extension://abc/popup.html", false), ("ChRoMe-ExTeNsIoN:", false),
+                              ("", false), ("https://example.org/", true)] {
+        let item = NSPasteboardItem()
+        check(item.setString("sample", forType: .string))
+        check(item.setString(source, forType: .init("org.chromium.source-url")))
+        board.clearContents()
+        check(board.writeObjects([item]))
+        sent.removeAll()
+        check(clipboard.poll(record) && sent == (allowed ? [Data("sample".utf8)] : []))
+    }
 }
 
 let cursors = Cursors()
@@ -174,7 +363,20 @@ let input = Input { events.append([Int32($0), $1, $2, $3]) }
 input.mouse(.leftMouseDown, button: 0, at: .zero, in: rect)
 input.mouse(.leftMouseDragged, button: 0, at: CGPoint(x: 100,y: 200), in: rect)
 check(events.isEmpty)
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 0.5, y: 150.5), in: rect)
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 1599, y: 1049), in: rect)
+check(events == [[1,0,65535,0], [1,65535,0,0]])
+events.removeAll()
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 800, y: 140), in: rect)
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 800, y: 100), in: rect)
+input.mouse(.mouseExited, button: 0, at: .zero, in: rect)
+check(events == [[1,32768,65535,0]])
+input.mouse(.mouseMoved, button: 0, at: CGPoint(x: 800, y: 600), in: rect)
+input.mouse(.mouseExited, button: 0, at: CGPoint(x: -1, y: 1051), in: rect)
+check(events.count == 3 && events.last == [1,0,0,0])
+events.removeAll()
 input.mouse(.rightMouseDown, button: 1, at: CGPoint(x: 800, y: 600), in: rect)
+input.mouse(.mouseExited, button: 0, at: .zero, in: rect)
 input.mouse(.rightMouseDragged, button: 1, at: CGPoint(x: -50, y: 1200), in: rect)
 input.mouse(.rightMouseUp, button: 1, at: CGPoint(x: 1800, y: 0), in: rect)
 check(events == [[2,32768,32768,259], [1,0,0,0], [2,65535,65535,3]])
@@ -210,6 +412,290 @@ key(.keyDown, 0, .shift)
 key(.keyUp, 0, .shift)
 key(.flagsChanged, 60)
 check(events == [[3,42,1,0], [3,30,1,0], [3,30,0,0], [3,42,0,0]])
+do {
+    // A phone gets what was typed, and keeps its own keys and shortcuts.
+    var sent = [[Int32]]()
+    let phone = Input(phone: true) { sent.append([Int32($0), $1, $2, $3]) }
+    check(phone.writes(41, []) && phone.writes(14, [.option, .shift]) && !input.writes(41, []))
+    for (code, flags) in [(36, []), (51, []), (123, .shift), (8, .command), (0, .control)] as [(UInt16, NSEvent.ModifierFlags)] {
+        check(!phone.writes(code, flags))
+    }
+    phone.type("ñ😀\r\u{f702}")
+    check(sent == [[3,0xf1,0,2], [3,0xf600,0,3]])
+    check(phone.key(.keyDown, 36, [], repeatKey: false) && sent.last == [3,28,1,0])
+    phone.release()
+
+    // AppKit's part of accents and input methods, played by hand. What does the phone get?
+    let screen = Screen(frame: .zero)
+    screen.input = phone
+    check(screen.inputContext == nil)
+    func press(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], appKit: ((Screen) -> Void)? = nil) {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,
+                                         context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+            check(screen.press(event) { _ in appKit!(screen) })
+        }
+    }
+    let none = NSRange(location: NSNotFound, length: 0)
+    func accent() { press(14, .option) { $0.setMarkedText("´", selectedRange: none, replacementRange: none) } }
+    sent = []
+    accent() // Backspace takes only the accent away, the next one is the phone's.
+    press(51) { $0.setMarkedText("", selectedRange: none, replacementRange: none) }
+    check(sent.isEmpty)
+    press(51)
+    check(sent == [[3,14,1,0], [3,14,0,0]])
+    sent = []
+    accent() // Return ends the accent first.
+    press(36) { $0.insertText("´", replacementRange: none); $0.doCommand(by: #selector(NSResponder.insertNewline(_:))) }
+    check(sent == [[3,0xb4,0,2], [3,28,1,0], [3,28,0,0]])
+    sent = []
+    press(40) { $0.setMarkedText("か", selectedRange: none, replacementRange: none) }
+    press(36) { $0.insertText("か", replacementRange: none) } // An input method keeps the Return that confirms.
+    check(sent == [[3,0x304b,0,2]])
+
+    // A dictated text goes out in parts, and what follows waits for its end.
+    sent = []
+    phone.type(String(repeating: "a", count: 200))
+    for x in 100..<200 { phone.mouse(.mouseMoved, button: 0, at: CGPoint(x: x, y: 600), in: rect) }
+    press(36)
+    check(sent.count == 8)
+    let limit = Date() + 10
+    while sent.count < 203 && Date() < limit { RunLoop.main.run(until: Date() + 0.05) }
+    check(sent == Array(repeating: [3,97,0,2], count: 200) + [[1,8151,32768,0], [3,28,1,0], [3,28,0,0]])
+}
+
+// "Open apps" stays on the Mac only where the desktop offers it, and nothing reaches the desktop while it's open.
+events.removeAll()
+key(.keyDown, 31, [.command,.shift])
+check(events.contains([3,24,1,0]))
+input.apps = true
+check(!input.key(.keyDown, 31, [.command,.shift], repeatKey: false))
+key(.keyDown, 31, .command)
+input.mouse(.leftMouseDown, button: 0, at: CGPoint(x: 800, y: 600), in: rect)
+events.removeAll()
+input.paused = true
+check(events == [[5,0,0,0]])
+check(!input.key(.keyDown, 8, .command, repeatKey: false) && !input.key(.keyUp, 31, [], repeatKey: false))
+for type in [NSEvent.EventType.mouseMoved, .leftMouseDown, .leftMouseUp, .scrollWheel] {
+    input.mouse(type, button: 0, at: CGPoint(x: 800, y: 600), in: rect, scroll: CGSize(width: 0, height: 1))
+}
+input.paused = false
+input.mouse(.leftMouseUp, button: 0, at: CGPoint(x: 800, y: 600), in: rect)
+check(events.count == 1)
+key(.keyDown, 0)
+check(events.last == [3,30,1,0])
+
+/// A message of protocol/src/apps.rs: three monitors, you see the middle one.
+func message(_ names: [String], _ windows: [(id: UInt8, program: UInt8, monitor: UInt8, flags: UInt8, title: String)]? = nil) -> Data {
+    var data = Data(windows == nil ? [] : [0, 3, 1, 0, UInt8(names.count)])
+    func put(_ bytes: [UInt8], _ text: String) { data += bytes + [UInt8(text.utf8.count)] + Array(text.utf8) }
+    for (id, name) in names.enumerated() { put([0, UInt8(id)], name) }
+    for w in windows ?? [] { put([0, w.id, 0, w.program, w.monitor, w.flags], w.title) }
+    return data
+}
+let names = ["Text Editor", "Photos", "Music", "Mail"]
+let open = message(names, [(10, 0, 1, 4, "Trip notes.txt"), (13, 2, 2, 1, "Coast radio"), (11, 1, 0, 0, "North coast.jpg"),
+                           (12, 3, 0, 8, "Canción"), (14, 3, 2, 3, ""), (15, 0, 1, 0, "To do")])
+do {
+    var list = AppList()
+    list.starts = true
+    check(list.chosen == nil && list.nothing == nil)
+    list.search("coast") // Before the desktop has answered.
+    list.read(1, open)
+    check(list.rows.map(\.title) == ["Coast radio", "North coast.jpg"] && list.rows.map(\.beside) == ["Right", "Left"] && list.chosen == 0)
+    check(list.rows[0].below == "Music · Minimized")
+    for (text, found) in [("CANCION", ["Canción"]), ("ＣＯＡＳＴ photos", ["North coast.jpg"]), ("coast mail", []), ("mail", ["Canción", "Mail"])] {
+        list.search(text)
+        check(list.rows.map(\.title) == found)
+    }
+    check(list.rows[1].below == "Minimized" && list.rows[1].beside == "Other desktop" && list.marks("Mail").compactMap { $0 }.count == 1)
+    list.search(" ")
+    check(list.rows.map(\.title) == ["Here", "Trip notes.txt", "To do", "Left monitor", "North coast.jpg", "Canción",
+                                     "Right monitor", "Coast radio", "Other desktop", "Mail"])
+    check(list.rows.filter { $0.key < 0 }.map(\.monitors) == [[1], [0], [2], [2]] && list.rows.filter(\.alert).map(\.title) == ["Canción"])
+
+    // Return alone brings what was used last somewhere else. If everything is here, not the window in use.
+    check(list.chosen == 7 && list.rows[7].title == "Coast radio")
+    for (windows, chosen) in [([(1, 0, 1, 4, "a"), (2, 0, 1, 0, "b"), (3, 0, 0, 2, "c")], "c"), ([(1, 0, 1, 4, "a"), (2, 0, 1, 0, "b")], "b"),
+                              ([(1, 0, 1, 0, "a"), (2, 0, 1, 4, "b")], "a"), ([(1, 0, 1, 4, "a")], "a")]
+        as [([(UInt8, UInt8, UInt8, UInt8, String)], String)] {
+        var fresh = AppList()
+        fresh.read(1, message(names, windows))
+        check(fresh.rows[fresh.chosen!].title == chosen)
+    }
+
+    // Arrow keys go over the headings, and through the button below back to the top.
+    var way = [Int?]()
+    for step in [1, 1, 1, 1, 1, 1, 1, -1, -1, -1] { list.move(step); way.append(list.chosen) }
+    check(way == [9, 10, 1, 2, 4, 5, 7, 5, 4, 2] && list.pick()! == (1, 15))
+
+    // Nothing moves by itself, but a row follows its window. The next letter shows the rest.
+    let later = message(names, [(16, 1, 1, 0, "New"), (11, 1, 1, 1, "South coast.jpg"), (14, 3, 2, 3, "")])
+    let before = list.rows.map(\.key)
+    list.read(1, later)
+    check(list.rows.map(\.key) == before && list.rows[4].title == "South coast.jpg" && list.rows[1].title == "Trip notes.txt")
+    list.search("")
+    check(list.rows.map(\.title) == ["Here", "New", "South coast.jpg", "Other desktop", "Mail"])
+
+    // A row waits for its own answer, says why it failed and can be tried again. Others don't have to wait.
+    list.choose(1)
+    list.choose(0) // A heading.
+    check(list.chosen == 1 && list.pick()! == (1, 16) && list.pick() == nil)
+    check(list.answer(1, 11, 0) == (false, nil) && list.answer(1, 16, 2) == (false, "Already closed"))
+    list.read(1, later)
+    check(list.rows[1].beside == "Already closed" && list.rows[1].failed && list.pick()! == (1, 16))
+    list.choose(2)
+    check(list.pick()! == (1, 11) && list.answer(1, 16, 0) == (false, nil) && list.answer(1, 11, 3) == (false, "Couldn’t move"))
+    check(list.rows[2].beside == "Couldn’t move" && list.pick() != nil && list.answer(1, 11, 1) == (true, nil))
+    check(list.answer(1, 11, 0) == (true, "Photos moved here"))
+    list.choose(1) // It never got its answer. That doesn't block it for good.
+    check(list.rows[1].waits && list.pick()! == (1, 16))
+
+    // Typing on doesn't undo a request, even if the row is no longer there. But the row can be picked again.
+    list.search("coast")
+    check(list.pick()! == (1, 11) && list.pick() == nil)
+    list.search("zz")
+    check(list.answer(1, 11, 0) == (true, "Photos moved here") && list.answer(1, 11, 2) == (false, "Already closed"))
+    list.search("coast")
+    check(list.pick()! == (1, 11))
+
+    // What isn't open can be started under the same name.
+    list.search("calc")
+    check(list.nothing == "No matches" && list.chosen == list.rows.count)
+    list.turn()
+    check(list.starting && list.query == "calc" && list.chosen == nil && list.nothing == nil)
+    list.read(2, message(["Calculator", "Files"]))
+    check(list.rows.map(\.title) == ["Calculator"] && list.pick()! == (2, 0) && list.pick() == nil && list.rows[0].beside == "Starting…")
+    check(list.answer(1, 0, 0) == (false, nil) && list.answer(2, 0, 3) == (false, "Couldn’t start") && list.rows[0].beside == "Couldn’t start")
+    check(list.pick()! == (2, 0) && list.answer(2, 0, 0) == (true, "Calculator started"))
+    list.turn()
+    check(!list.starting && list.query == "" && list.rows.count == 5)
+
+    list.read(1, Data([1]))
+    check(list.nothing == "The desktop is locked" && list.rows.isEmpty && !list.turns && list.chosen == nil)
+    list.read(1, message(names, []))
+    check(list.nothing == "No open apps" && list.turns)
+}
+
+do {
+    // The real list, but its popover never comes on screen.
+    final class Hidden: NSPopover {
+        var works = true
+        override var isShown: Bool { works }
+        override func show(relativeTo rect: NSRect, of view: NSView, preferredEdge edge: NSRectEdge) {}
+        override func close() {}
+    }
+    let screen = Screen(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
+    let window = NSWindow(contentRect: screen.frame, styleMask: .titled, backing: .buffered, defer: true)
+    window.contentView = screen
+    var sent = [[Int]](), said = [String]()
+    let popover = Hidden()
+    let apps = Apps(7, button: NSButton(), screen: screen, popover: popover, send: { sent.append([$0, $1]) }, say: { said.append($0) })
+    apps.toggle()
+    check(sent.isEmpty) // Not before the first picture.
+    screen.input = Input { _, _, _, _ in }
+    apps.toggle()
+    check(screen.input!.paused && sent == [[5, 0]])
+    apps.receive(1, open)
+    let page = apps.page!
+    func press(_ key: Selector) { check(page.control(page.field, textView: NSTextView(), doCommandBy: key)) }
+    page.view.frame.size = page.preferredContentSize
+    page.view.layoutSubtreeIfNeeded()
+    // Every program on screen is asked for its icon once, and only that icon is taken.
+    check(sent.dropFirst().sorted { $0[1] < $1[1] } == [[3, 0], [3, 1], [3, 2], [3, 3]] && page.table.selectedRow == 7)
+    apps.receive(3, Data([0, 1]))
+    apps.receive(3, Data([0, 9]))
+    check(apps.icon(.init(id: 1, name: "Photos")) != nil && apps.icon(.init(id: 9, name: "Other")) == nil && sent.last == [3, 9])
+    press(#selector(NSResponder.moveUp))
+    press(#selector(NSResponder.moveUp))
+    check(page.table.selectedRow == 4)
+    press(#selector(NSResponder.insertNewline))
+    check(sent.last == [1, 11] && apps.page != nil)
+    apps.receive(4, Data([1, 0, 11, 0]))
+    check(apps.page == nil && !screen.input!.paused && sent.last == [0, 0] && said == ["Photos moved here"])
+    apps.receive(1, open) // Too late.
+    check(apps.page == nil)
+
+    // A double or triple click on a row: the answer comes before the last click, which then lands on the picture.
+    var desktop = [UInt32]()
+    screen.input = Input { kind, _, _, _ in desktop.append(kind) }
+    func mouse(_ types: NSEvent.EventType...) {
+        for type in types { screen.input!.mouse(type, button: 0, at: CGPoint(x: 9, y: 9), in: screen.bounds) }
+    }
+    func handling(_ click: Int) { // What AppKit calls the current event.
+        NSApp.postEvent(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                           eventNumber: 0, clickCount: click, pressure: 0)!, atStart: true)
+        _ = NSApp.nextEvent(matching: .leftMouseUp, until: nil, inMode: .default, dequeue: true)
+    }
+    for clicks in 1...2 {
+        apps.toggle()
+        apps.receive(1, open)
+        for click in 1...clicks {
+            screen.input!.noClicksUntil = 0 // Any click before was too long ago.
+            handling(click)
+            apps.page!.pick(byMouse: true)
+        }
+        handling(1)
+        apps.receive(4, Data([1, 0, 13, 0]))
+        desktop.removeAll()
+        mouse(.leftMouseDown, .leftMouseUp, .mouseMoved)
+        check(apps.page == nil && desktop == [1])
+        screen.input!.noClicksUntil -= NSEvent.doubleClickInterval
+        mouse(.leftMouseDown, .leftMouseUp)
+        check(desktop == [1, 2, 2])
+    }
+    // Caps Lock pressed while the list is open: closing it tells the desktop, once, and only if it changed.
+    let caps = NSEvent.modifierFlags.contains(.capsLock)
+    var told = [[Int32]]()
+    screen.input = Input { told.append([Int32($0), $1, $2, $3]) }
+    for before in [caps, !caps] {
+        screen.input!.syncCaps(before ? .capsLock : [])
+        apps.toggle()
+        told.removeAll()
+        apps.toggle()
+        check(told == (before == caps ? [] : [[3, 58, caps ? 1 : 0, 1]]))
+    }
+    // With the window in the Dock the list can't be shown. That cuts nothing off, and the next time it opens again.
+    popover.works = false
+    apps.toggle()
+    check(apps.page == nil && !screen.input!.paused && sent.last == [0, 0])
+    popover.works = true
+
+    // Another app comes to the front: the list goes, and its titles with it.
+    apps.toggle()
+    NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+    check(apps.page == nil && !screen.input!.paused)
+
+    // Of many windows, the chosen one and its heading are on screen from the start.
+    apps.toggle()
+    apps.receive(1, message(names, (0..<60).map { (UInt8($0), 0, $0 < 59 ? 1 : 2, 0, "Window \($0)") }))
+    let far = apps.page!.table, seen = far.enclosingScrollView!.documentVisibleRect
+    check(far.selectedRow == 61 && [1, 60, 61].map { seen.contains(far.rect(ofRow: $0)) } == [false, true, true])
+    apps.toggle()
+
+    // Real keys, typed so fast that Return comes before anything else: it must see what was typed.
+    apps.toggle()
+    apps.receive(1, open)
+    let typing = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: true)
+    typing.contentView = apps.page!.view
+    typing.makeFirstResponder(apps.page!.field)
+    for (code, text) in [(6, "z"), (6, "z"), (36, "\r")] as [(UInt16, String)] {
+        typing.firstResponder!.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
+    }
+    check(apps.page!.list.query == "zz" && apps.page!.list.starting && sent.last == [4, 0])
+    apps.receive(0, Data())
+    check(apps.page == nil && said.last == "Open apps isn’t available right now")
+    weak var titles: AppsPage?
+    autoreleasepool {
+        apps.toggle()
+        apps.receive(1, open)
+        titles = apps.page
+        apps.toggle()
+    }
+    RunLoop.main.run(until: Date() + 0.1)
+    check(titles == nil && !screen.input!.paused && sent.last == [0, 0]) // They're gone with the list.
+}
 
 do {
     // The device pulls deinterleaved stereo from the render callback, without a real device.
@@ -256,6 +742,15 @@ do {
     stats.presented(4, receivedAt: 3.75, held: 0.24)
     check(abs(stats.path - 0.01) < 1e-6)
 
+    // The times between pictures, and whether the last one belongs to a film.
+    func every(_ gap: Double, _ seconds: Double) -> [Double] { Array(repeating: gap, count: Int(seconds / gap)) }
+    let film = every(1.0 / 24, 3), letters = every(0.125, 1.5)
+    for (gaps, plays) in [(every(1.0 / 60, 1), false), (film, true), (every(1.0 / 60, 2), true), (every(0.125, 30), false),
+                          (film + [2], true), (film + [1, 1], false), (film + letters, false), (letters + film, true)] {
+        var q = Queue(), now = 5.0, last = false
+        for gap in gaps { now += gap; q.reset(); last = q.plays(now) }
+        check(last == plays)
+    }
     for fps in [24, 30, 60] {
         var q = Queue(), last = -1, lastTick = 0, next = 0
         for tick in 0..<1200 {
@@ -265,7 +760,6 @@ do {
                 next += 1
             }
             let before = q.delay
-            check(!q.stalled(now))
             if let (held, id) = q.due(at: now, target: 0.3) {
                 check(id > last && held <= 0.3 + 1.0 / 60 + 1e-6)
                 check(tick - lastTick <= 3)
@@ -277,7 +771,7 @@ do {
         if fps == 60 {
             check(q.count == 18)
             for i in 0..<3 { q.append(next + i, at: 19.995 + Double(i) / 1000) }
-            check(!q.stalled(20) && q.count == 20 && q.latest == next + 2)
+            check(q.count == 20 && q.latest == next + 2)
         }
         // Missing playout tapers the hold. Input during the same gap still exits.
         let missing = goal(7, 0, 0.14, 0.01)
@@ -286,21 +780,27 @@ do {
             let now = 20 + Double(tick) / 60, before = q.delay
             q.append(next + 3 + tick, at: now)
             _ = q.due(at: now, target: missing!)
-            check(q.delay < before && before - q.delay <= 0.000334 && !q.stalled(now))
+            check(q.delay < before && before - q.delay <= 0.000334)
         }
         let reduced = q.delay
         _ = q.due(at: 20.5, target: 0.3)
-        check(q.delay > reduced && q.delay - reduced <= 0.000334)
+        check(q.delay > reduced && q.delay - reduced <= 0.001001)
         let held = q.delay
-        check(!q.stalled(21))
         _ = q.due(at: 21, target: 0)
-        check(q.delay == held && q.stalled(21.7))
+        check(q.delay == held)
         q.append(next + 33, at: 21.5)
         _ = q.due(at: 21.5, target: 0)
-        check(q.delay < held && held - q.delay <= 0.000334)
+        check(q.delay < held && held - q.delay <= 0.001001)
+        check(q.next == 21.5 + q.delay)
+        let kept = q.delay
         q.activity = 6
         q.reset()
-        check(goal(q.activity, 0.06, 0.14, 0.01)! > 0)
+        check(q.count == 0 && q.latest == nil && goal(q.activity, 0.06, 0.14, 0.01)! > 0)
+        for (target, input, delay) in [(0.3, 6.0, kept), (0.05, 6, 0.05), (0.3, 22, 0)] {
+            q.activity = input
+            q.begin(target: target)
+            check(q.delay == delay)
+        }
     }
 }
 
@@ -323,55 +823,57 @@ do {
     stats.presented(1.05, receivedAt: 1.02)
     stats.presented(1.04, receivedAt: 1.035)
     stats.presented(1.25, receivedAt: 1.03)
-    check(stats.toScreen.count == 5 && stats.skipped == 1 && stats.late == 2)
+    stats.presented(0, receivedAt: 1.3, rested: true)
+    check(stats.toScreen.count == 5 && stats.skipped == 1 && stats.rested == 1 && stats.late == 2)
     check(stats.gaps == 1 && stats.reordered == 1)
     check(stats.interval.percentiles == "33.3/100+/100+")
     check(stats.active.percentiles == "16.7/33.3/33.3" && stats.jitter.ms(95) == "16.6")
     check(stats.toScreen.ms(99) == "100+")
 }
 
-// Core Image renders a plain Metal texture and a layer drawable with opposite row order.
-if let device = MTLCreateSystemDefaultDevice() {
-    let corners: [UInt32] = [0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00]
+// The first row is the top one, and the colours are the desktop's own values, also the grey.
+if let painter = Painter() {
     var pixels: CVPixelBuffer?
-    check(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &pixels) == kCVReturnSuccess)
+    check(CVPixelBufferCreate(nil, 8, 8, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        [kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any]()] as CFDictionary, &pixels) == kCVReturnSuccess)
     let buffer = pixels!
     check(CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess)
-    let address = CVPixelBufferGetBaseAddress(buffer)!
-    for (i, color) in corners.enumerated() {
-        let offset = (i / 2) * CVPixelBufferGetBytesPerRow(buffer) + (i % 2) * 4
-        address.storeBytes(of: color, toByteOffset: offset, as: UInt32.self)
+    let quarters: [[UInt8]] = [[63, 102, 240], [173, 42, 26], [32, 240, 118], [126, 128, 128]]
+    for plane in 0..<2 {
+        let bytes = CVPixelBufferGetBaseAddressOfPlane(buffer, plane)!.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<8 >> plane {
+            for x in 0..<8 {
+                let color = quarters[y / (4 >> plane) * 2 + x / 4]
+                bytes[y * CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) + x] = color[plane == 0 ? 0 : 1 + x % 2]
+            }
+        }
     }
     CVPixelBufferUnlockBaseAddress(buffer, [])
 
     let layer = CAMetalLayer()
-    layer.device = device
+    layer.device = painter.queue.device
     layer.framebufferOnly = false
-    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    layer.colorspace = colorSpace
-    let image = metalImage(buffer)
-    layer.drawableSize = image.extent.size
+    layer.drawableSize = CGSize(width: 8, height: 8)
     let drawable = layer.nextDrawable()!
-    let queue = device.makeCommandQueue()!
-    let command = queue.makeCommandBuffer()!
-    let context = CIContext(mtlCommandQueue: queue, options: [.cacheIntermediates: false])
-    context.render(image, to: drawable.texture, commandBuffer: command,
-                   bounds: image.extent, colorSpace: colorSpace)
-
-    let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 2, height: 2, mipmapped: false)
+    let command = painter.queue.makeCommandBuffer()!
+    check(painter.paint(buffer, on: drawable.texture, command))
+    let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 8, height: 8, mipmapped: false)
     descriptor.storageMode = .shared
-    let target = device.makeTexture(descriptor: descriptor)!
+    let target = painter.queue.device.makeTexture(descriptor: descriptor)!
     let blit = command.makeBlitCommandEncoder()!
     blit.copy(from: drawable.texture, to: target)
     blit.endEncoding()
     command.commit()
     command.waitUntilCompleted()
     check(command.status == .completed)
-    var actual = [UInt32](repeating: 0, count: 4)
-    target.getBytes(&actual, bytesPerRow: 8, from: MTLRegionMake2D(0,0,2,2), mipmapLevel: 0)
-    check(actual == corners)
+    var seen = [UInt8](repeating: 0, count: 256)
+    target.getBytes(&seen, bytesPerRow: 32, from: MTLRegionMake2D(0, 0, 8, 8), mipmapLevel: 0)
+    // Blue, green, red. Pixel 4 shows whether the colour sits on the left one of two columns.
+    for (pixel, expected) in [(0, [0, 0, 255]), (4, [0, 255, 0]), (7, [0, 255, 0]), (56, [255, 0, 0]), (63, [128, 128, 128])] {
+        check((0..<3).allSatisfy { abs(Int(seen[pixel * 4 + $0]) - expected[$0]) <= 1 })
+    }
 } else {
-    print("No Metal device available. Skipping the drawable orientation check.")
+    print("No Metal device available. Skipping the drawing check.")
 }
 
 // Optional single-frame 2560x1440 Annex B fixture for headless hardware decode.
