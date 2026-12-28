@@ -17,7 +17,8 @@ public:
     // Opens the hardware, which can take longer than the whole connection.
     Decoder();
     ~Decoder();
-    void start(QSize dimensions);
+    // The host may follow the size that this viewer asked for.
+    void start(QSize dimensions, QSize asked);
     Decoder(const Decoder &) = delete;
     Decoder &operator=(const Decoder &) = delete;
 
@@ -31,10 +32,11 @@ private:
     // A phone may be turned while it's streamed.
     bool expects(int width, int height) const
     {
-        return dimensions == QSize(width, height) || dimensions == QSize(height, width);
+        return dimensions == QSize(width, height) || dimensions == QSize(height, width)
+            || (width <= asked.width() && height <= asked.height());
     }
 
-    QSize dimensions;
+    QSize dimensions, asked;
     AVBufferRef *device = nullptr;
     AVCodecContext *context = nullptr;
     AVPacket *packet;

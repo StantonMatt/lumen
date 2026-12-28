@@ -66,12 +66,28 @@ void Screen::clear()
     present(nullptr);
 }
 
+// In the screen's own pixels. A picture made for this place is off by at most what whole and even numbers cost.
+// Scaling it for that would blur every line, so it keeps its size and may lose a row at the edge.
+QRect Screen::fit(QSize area, QSize picture)
+{
+    const auto spare = area - picture;
+    const bool made = spare.width() >= -2 && spare.height() >= -2 && qMin(spare.width(), spare.height()) <= 2;
+    const auto size = made ? picture : picture.scaled(area, Qt::KeepAspectRatio);
+    return {(area.width() - size.width()) / 2, (area.height() - size.height()) / 2, size.width(), size.height()};
+}
+
+QRect Screen::pixels() const
+{
+    return fit(area(), {frame->width, frame->height});
+}
+
 QRect Screen::videoRect() const
 {
     if (!frame)
         return {};
-    const auto fit = QSize(frame->width, frame->height).scaled(size(), Qt::KeepAspectRatio);
-    return {(width() - fit.width()) / 2, (height() - fit.height()) / 2, fit.width(), fit.height()};
+    const auto r = pixels();
+    const auto scale = devicePixelRatioF();
+    return QRectF(QPointF(r.topLeft()) / scale, QSizeF(r.size()) / scale).toRect();
 }
 
 void Screen::cleanup()
@@ -172,10 +188,8 @@ void Screen::paintGL()
         allocated = {};
         return;
     }
-    const auto r = videoRect();
-    const auto scale = devicePixelRatioF();
-    const auto viewport = QRectF(QPointF(r.topLeft()) * scale, QSizeF(r.size()) * scale).toRect();
-    glViewport(viewport.x(), qRound(height() * scale) - viewport.y() - viewport.height(),
+    const auto viewport = pixels();
+    glViewport(viewport.x(), qRound(height() * devicePixelRatioF()) - viewport.y() - viewport.height(),
                viewport.width(), viewport.height());
     program->bind();
     program->setUniformValue("dimmed", GLint(dimmed));

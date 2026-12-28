@@ -93,6 +93,12 @@ for (w, h, target) in [(3420, 2214, (1920, 1242)), (2214, 3420, (1242, 1920)),
                        (2560, 2560, (1920, 1920)), (1440, 900, (1440, 900))] {
     check(HostEncoder.size(w, h) == target)
 }
+// Maximized, full screen, larger, a small window, nonsense.
+for (shown, target) in [((2065, 1335), (2062, 1334)), ((2560, 1440), (2224, 1440)), ((5120, 2880), (2226, 1442)),
+                        ((1280, 700), (1920, 1242)), ((1, 0), (1920, 1242)), ((65535, 65535), (2226, 1442))] {
+    check(HostEncoder.size(3420, 2214, shown: UInt32(shown.0 << 16 | shown.1)) == target)
+}
+check(HostEncoder.size(1440, 900, shown: 2560 << 16 | 1440) == (1440, 900))
 
 for interleaved in [false, true] {
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: interleaved)!
@@ -158,6 +164,37 @@ do {
         check(move.type == .mouseMoved && move.location == posted[posted.count - 2].location)
         check(move.getIntegerValueField(.mouseEventDeltaX) == (edge == 0 ? -1 : 1))
         check(move.getIntegerValueField(.mouseEventDeltaY) == (edge == 0 ? -1 : 1))
+    }
+    // At the Dock's edge the pointer stays through small moves, is pushed five times, and then goes where it was moved to. A
+    // real move, a corner, a click or the end stops that. Positions are in 1/65535 of 100 x 50 points.
+    typealias Input = (kind: UInt32, x: UInt16, y: UInt16, c: UInt16)
+    for (dock, moves, count, end) in [
+        (nil, [(1, 32768, .max, 0)], 6, (-50.5, 59)),
+        ("bottom", [(1, 32768, .max, 0), (1, 34754, .max, 0)], 7, (-47.5, 59)), // 3 points to the side
+        ("bottom", [(1, 32768, .max, 0), (1, 32768, 62861, 0)], 7, (-50.5, 57)), // 2 points up
+        ("bottom", [(1, 32768, .max, 0), (1, 46000, .max, 0)], 7, (-30.5, 59)),
+        ("bottom", [(1, 64000, .max, 0), (1, .max, .max, 0)], 2, (-1, 59)), // 2 points into the corner
+        ("bottom", [(1, 32768, .max, 0), (2, 32768, .max, 257)], 2, (-50.5, 59)),
+        ("bottom", [(1, 32768, .max, 0), (5, 0, 0, 0)], 1, (-50.5, 59)),
+        ("bottom", [(1, 32768, 0, 0)], 1, (-50.5, 10)), // the menu bar
+        ("bottom", [(1, .max, 32768, 0)], 1, (-1, 34.5)), // a scroll bar
+        ("left", [(1, 32768, .max, 0)], 1, (-50.5, 59)),
+        ("left", [(1, 0, 32768, 0)], 6, (-100, 34.5)),
+        ("right", [(1, .max, 32768, 0)], 6, (-1, 34.5))
+    ] as [(String?, [Input], Int, (Double, Double))] {
+        var seen = [CGEvent]()
+        let host = HostInput(CGRect(x: -100, y: 10, width: 100, height: 50)) { seen.append($0) }
+        host.dock = { dock }
+        for m in moves { _ = host.apply(m.kind, m.x, m.y, m.c) }
+        Thread.sleep(forTimeInterval: 0.7)
+        _ = host.apply(5, 0, 0, 0)
+        seen.removeAll { $0.type == .leftMouseUp }
+        check(seen.count == count)
+        check(abs(seen.last!.location.x - end.0) < 0.1 && abs(seen.last!.location.y - end.1) < 0.1)
+        if count > 5 { // Pushed outwards in place
+            let field: CGEventField = dock == "left" || dock == "right" ? .mouseEventDeltaX : .mouseEventDeltaY
+            check(seen[count == 6 ? 5 : 3].getIntegerValueField(field) == (dock == "left" ? -1 : 1))
+        }
     }
     for i in 1...2 {
         check(host.apply(2, 3, 4, 259) == 3)

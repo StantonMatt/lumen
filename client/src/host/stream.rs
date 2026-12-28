@@ -1,5 +1,8 @@
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+	Arc, Mutex,
+	atomic::{AtomicU32, Ordering},
+};
 
 use super::{Config, Sink, io};
 use crate::session::{
@@ -15,6 +18,7 @@ pub struct Media {
 	video: video::Sender,
 	audio: Mutex<audio::Sender>,
 	stop: Stop,
+	wish: AtomicU32,
 }
 
 #[derive(Default)]
@@ -34,6 +38,7 @@ impl Streams {
 			video: video::Sender::new(dest),
 			audio: Mutex::new(audio),
 			stop: stop.clone(),
+			wish: AtomicU32::new(0),
 		});
 		self.0 = Some(config.sink.clone());
 		// The app takes one reference. An old callback can address only its original session.
@@ -117,6 +122,9 @@ impl Media {
 	pub fn report_path(&self, rtt: u32, queue: u32, fec: bool) {
 		self.video.report_path(rtt, queue, fec);
 	}
+	pub fn wish(&self, size: u32) {
+		self.wish.store(size, Ordering::Relaxed);
+	}
 	/// Only sharpening pictures show what the link carries, and an app sends none.
 	pub fn learn(&self, _: u32, _: u32, _: u32) {}
 	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
@@ -149,6 +157,48 @@ pub unsafe extern "C" fn lumen_video_budget(media: &Media) -> u32 {
 	media.video.budget()
 }
 
+/// How many pictures a second the screen gives at most. 60 if the app never says it.
+/// # Safety
+/// The app must hold the session reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_pictures(media: &Media, per_second: u32) {
+	media.video.pictures(per_second);
+}
+
+/// How large the viewer shows the pictures: width << 16 | height in its screen's pixels, unchecked. 0 until it says so.
+/// # Safety
+/// The app must hold the session reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_size(media: &Media) -> u32 {
+	media.wish.load(Ordering::Relaxed)
+}
+
+#[repr(C)]
+pub struct LumenPicture {
+	bits_per_second: u32,
+	key: bool,
+}
+
+/// What `lumen_video_budget` says, for an app that encodes the next picture while the last one leaves. 1: encode it now,
+/// 0: not now, but as soon as `lumen_video_packet` has returned, -1: the session is over. `changed` is 0 for the same
+/// screen again and `u32::MAX` if the system doesn't say.
+/// # Safety
+/// Use one live session on the serial video queue. Every 1 needs one `lumen_video_packet`, in the same order.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_next(media: &Media, changed: u32, picture: &mut LumenPicture) -> i32 {
+	if media.stop.is_shutdown_triggered() {
+		return -1;
+	}
+	let Some(next) = media.video.next(changed) else {
+		return 0;
+	};
+	*picture = LumenPicture {
+		bits_per_second: next.bps,
+		key: next.key,
+	};
+	1
+}
+
 /// # Safety
 /// Submit in display order on the serial sender queue. Bytes must remain readable for this call.
 #[unsafe(no_mangle)]
@@ -156,7 +206,11 @@ pub unsafe extern "C" fn lumen_video_packet(media: &Media, data: *const u8, n: u
 	let Ok(_delay) = media.stop.delay_shutdown_token() else {
 		return false;
 	};
-	let picture = unsafe { std::slice::from_raw_parts(data, n) };
+	let picture = if n > 0 {
+		unsafe { std::slice::from_raw_parts(data, n) }
+	} else {
+		&[]
+	};
 	if !media.video.send(picture, key) {
 		let _ = media.stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 		return false;
@@ -198,10 +252,9 @@ mod tests {
 	use super::super::shape;
 	use super::*;
 	use crate::{DISPLAY, HOST_DISCONNECTED, close_reason, connect_error, native, session::manager::Desktop};
-	use lumen_protocol::{Listener, connect, media, pair::generate_identity};
+	use lumen_protocol::{Listener, connect, features, media, pair::generate_identity};
 	use std::cell::{Cell, RefCell};
 	use std::ffi::c_void;
-	use std::sync::atomic::Ordering;
 	use std::time::Duration;
 	use tokio::time::{sleep, timeout};
 
@@ -275,22 +328,61 @@ mod tests {
 				move || unsafe { lumen_video_packet(&*(app_side as *const Media), [7; 3000].as_ptr(), 3000, true) };
 			assert!(tokio::task::spawn_blocking(send).await.unwrap());
 		};
+		let ask = |app_side: usize, changed| {
+			let mut next = LumenPicture {
+				bits_per_second: 0,
+				key: false,
+			};
+			let answer = unsafe { lumen_video_next(&*(app_side as *const Media), changed, &mut next) };
+			(answer, next.key)
+		};
+		let left_out =
+			|app_side: usize| unsafe { lumen_video_packet(&*(app_side as *const Media), [].as_ptr(), 0, false) };
 		let play = async {
 			for (menu, reason) in [(true, HOST_DISCONNECTED), (false, DISPLAY)] {
 				app.input.borrow_mut().clear();
 				let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
 				let flags = media::Receiver::start(&conn).await.unwrap().3;
-				// No clipboard, cursor shapes, pause or question about further features.
-				assert_eq!(flags, 1 | media::FEC | media::INPUT_LEASE | media::INPUT_COPIES);
+				// No clipboard, cursor shapes or pause.
+				let keys = media::INPUT_LEASE | media::INPUT_COPIES;
+				assert_eq!(flags, 1 | media::FEC | keys | features::ASK);
+
+				// The viewer says how large it shows the pictures. One from before that must get them as announced.
+				let app_side = opened().await;
+				let shown = || unsafe { lumen_video_size(&*(app_side as *const Media)) };
+				assert_eq!(shown(), 0);
+				let (mut question, mut offer) = conn.open_bi().await.unwrap();
+				let size = [200, 1, 9, features::SIZE, 4, 8, 17, 5, 55];
+				let kinds: &[u8] = if menu {
+					&size
+				} else {
+					&[features::APPS, 0, features::PART, 0]
+				};
+				question
+					.write_all(&[&[features::QUESTION], kinds].concat())
+					.await
+					.unwrap();
+				question.finish().unwrap();
+				assert_eq!(offer.read_to_end(9).await.unwrap(), [features::SIZE, 1, 1]);
+				while menu && shown() == 0 {
+					sleep(Duration::from_millis(1)).await;
+				}
 
 				// The first picture has repair data.
-				let app_side = opened().await;
+				// Two on their way at most, and one key picture answers for both. If the encoder leaves it out, the next is one.
+				assert_eq!([1, 2, 3].map(|n| ask(app_side, n)), [(1, true), (1, false), (0, false)]);
+				assert!(left_out(app_side));
+				assert_eq!(ask(app_side, 4), (1, true));
+				assert!(left_out(app_side) && left_out(app_side));
 				picture(app_side).await;
 				let mut kinds = [0; 3];
 				while kinds[1] + kinds[2] < 5 {
 					kinds[usize::from(conn.read_datagram().await.unwrap()[0])] += 1;
 				}
 				assert_eq!(kinds, [0, 3, 2]);
+				// The same screen again only answers a loss.
+				assert_eq!([0, 1].map(|n| ask(app_side, n)), [(0, false), (1, false)]);
+				assert!(left_out(app_side));
 
 				// A copy arrives before the record it repeats, which then acts only once.
 				let mut keys = conn.open_uni().await.unwrap();
@@ -313,7 +405,10 @@ mod tests {
 				assert_eq!(input[..2], [&press, &character].map(|r| (3, r[6..].to_vec())));
 				assert!(input[2..].iter().all(|i| *i == (5, vec![0; 6])), "{input:?}");
 
-				end(app_side, menu);
+				assert_eq!(shown(), if menu { 2065 << 16 | 1335 } else { 0 });
+				unsafe { lumen_media_end(&*(app_side as *const Media), menu) };
+				assert_eq!(ask(app_side, 1).0, -1);
+				unsafe { lumen_media_release(app_side as *const Media) };
 				assert_eq!(close_reason(&conn.closed().await), reason);
 			}
 
@@ -322,7 +417,7 @@ mod tests {
 			config.shape.store(shape(480, 640, false), Ordering::Relaxed);
 			let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
 			let (_, width, height, flags) = media::Receiver::start(&conn).await.unwrap();
-			assert_eq!((width, height, flags), (480, 640, 1 | media::FEC));
+			assert_eq!((width, height, flags), (480, 640, 1 | media::FEC | features::ASK));
 			let app_side = opened().await;
 			picture(app_side).await;
 			let mut keys = conn.open_uni().await.unwrap();

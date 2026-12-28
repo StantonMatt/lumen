@@ -106,6 +106,12 @@ pub(super) struct AdaptiveRate {
 }
 
 impl AdaptiveRate {
+	/// So many pictures a second share the rate, or one would never look as large as it may be.
+	#[cfg_attr(target_os = "linux", allow(dead_code))] // Only an app learns this after the start.
+	pub fn pictures(&mut self, fps: u32) {
+		self.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+	}
+
 	pub fn new(max_wire_bps: usize, max_video_bps: usize, fps: u32, now: Instant) -> Self {
 		let max_video_bps = (max_video_bps as u64).clamp(1, u32::MAX as u64) as u32;
 		let max_wire_bps = (max_wire_bps as u64).max(u64::from(max_video_bps));
@@ -160,10 +166,15 @@ impl AdaptiveRate {
 		}
 	}
 
-	/// A fast link got a queue or lost a picture. Go on like a new session does.
+	/// A fast link got a queue or lost a picture. Go on like a new session does, but after a queue with the cut that the
+	/// usual rate control makes at the first one. Otherwise that comes only with the next queue, and letters wait until then.
 	fn slow_down(&mut self, now: Instant) {
 		self.target_wire_bps = self.initial_wire_bps;
 		(self.last_cut, self.high_delay, self.ceiling, self.clean_probes) = (None, None, None, 0);
+		if self.fast.over_by_queue() {
+			self.target_wire_bps /= 2;
+			self.last_cut = Some((now, self.target_wire_bps));
+		}
 		self.carried = None;
 		self.sharpening.clear();
 		(self.pace_until, self.wire_at) = (now, now);
@@ -256,7 +267,7 @@ impl AdaptiveRate {
 			self.slow_down(now);
 		}
 		if let Some(row) = row
-			&& self.known(now).is_none_or(|c| c.full.is_none())
+			&& (self.fast.rate(now).is_some() || self.known(now).is_none_or(|c| c.full.is_none()))
 			&& self.fast.learn(row, now)
 		{
 			self.slow_down(now);
@@ -412,7 +423,7 @@ impl AdaptiveRate {
 	pub fn encoder_bps(&self, now: Instant) -> u32 {
 		let fast = self
 			.fast
-			.rate(now)
+			.size_rate(now)
 			.map_or(0, |bps| (bps as f64 / self.native_wire_floor()) as u32);
 		fast.max(self.usual_encoder_bps())
 	}
@@ -992,6 +1003,22 @@ mod tests {
 			r.fec.observe_path([1000, lost, lost], t);
 			assert_eq!(r.refine_wire_bps(t, 28, true) != usual, asks, "{lost}");
 			assert_eq!(r.refine_wire_bps(t, 28, false), usual);
+		}
+	}
+
+	#[test]
+	fn a_faster_screen_can_fill_the_link_too() {
+		for (fps, grows) in [(60, false), (75, true)] {
+			let t0 = Instant::now();
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t0);
+			r.pictures(fps);
+			for i in 1..=150 {
+				let t = t0 + Duration::from_secs(i) / 75;
+				// With what the packets add, a picture is a little larger than its share.
+				r.on_frame_packetized(r.usual_encoder_bps() as usize * 11 / 10 / 8 / 75, false, t);
+				r.report_path(10, 0, t);
+			}
+			assert_eq!(r.snapshot().0 > 5_500_000, grows, "{fps}");
 		}
 	}
 

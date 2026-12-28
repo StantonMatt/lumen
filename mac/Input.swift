@@ -208,6 +208,9 @@ final class HostInput {
     private var keys = Set<UInt16>(), buttons = Set<UInt16>()
     private var previous: (button: UInt16, at: CGPoint, time: Double, count: Int64)?
     private var caps = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+    private let queue = DispatchQueue(label: "org.lumen.input", qos: .userInteractive)
+    private var edge: CGPoint?, moved: CGPoint?, pushes: DispatchWorkItem?
+    var dock = { CFPreferencesCopyAppValue("orientation" as CFString, "com.apple.dock" as CFString) as? String }
 
     init(_ bounds: CGRect, post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
         rect = bounds
@@ -254,8 +257,7 @@ final class HostInput {
         }
         let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: which)
         if let old {
-            // Absolute coordinates stop at the display boundary. Preserve a continued
-            // push there only when the viewer sends another motion event.
+            // Absolute coordinates stop at the display boundary, so a move in place there is a push against it.
             func delta(_ distance: CGFloat, _ position: CGFloat, _ min: CGFloat, _ max: CGFloat) -> Int64 {
                 if distance == 0 && position == min { return -1 }
                 if distance == 0 && position == max - 1 { return 1 }
@@ -268,17 +270,64 @@ final class HostInput {
         send(event)
     }
 
+    /// Behind a full-screen app, the Dock comes only if the pointer keeps pushing, and no viewer can send that.
+    private func push(_ left: Int = 5, after wait: Double = 0.2) {
+        let next = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if left > 0 {
+                mouse(0, from: point)
+                return push(left - 1, after: 0.06)
+            }
+            if let moved, let edge { point = moved; mouse(0, from: edge) }
+            leave()
+        }
+        pushes = next
+        queue.asyncAfter(deadline: .now() + wait, execute: next)
+    }
+
+    /// The Dock comes after 0.18 s without the smallest move at its edge, and a hand hardly ever holds a mouse that still.
+    /// So the pointer stays where it reached the edge until it has been pushed, or has really moved.
+    private func stays() -> Bool {
+        let left = point.x == rect.minX, right = point.x == rect.maxX - 1
+        let top = point.y == rect.minY, bottom = point.y == rect.maxY - 1
+        let corner = (left || right) && (top || bottom) // It can have an action of its own.
+        if let edge, !corner, hypot(point.x - edge.x, point.y - edge.y) <= 4 {
+            (moved, point) = (point, edge)
+            return true
+        }
+        leave()
+        guard !corner, left || right || bottom else { return false }
+        let side = dock()
+        if side == "left" ? left : side == "right" ? right : bottom {
+            edge = point
+            push()
+        }
+        return false
+    }
+
+    private func leave() {
+        pushes?.cancel()
+        (edge, moved) = (nil, nil)
+    }
+
     func apply(_ kind: UInt32, _ a: UInt16, _ b: UInt16, _ c: UInt16) -> Int32 {
+        queue.sync { act(kind, a, b, c) }
+    }
+
+    private func act(_ kind: UInt32, _ a: UInt16, _ b: UInt16, _ c: UInt16) -> Int32 {
         let old = point
         if kind == 1 || kind == 2 {
             point = CGPoint(x: rect.minX + CGFloat(a) * (rect.width - 1) / 65535,
                             y: rect.minY + CGFloat(b) * (rect.height - 1) / 65535)
         }
         switch kind {
-        case 1: mouse(buttons.min() ?? 0, from: old)
+        case 1:
+            if buttons.isEmpty && stays() { break }
+            mouse(buttons.min() ?? 0, from: old)
         case 2:
             let button = c & 255, down = c & 256 != 0
             guard (1...3).contains(button), buttons.contains(button) != down else { break }
+            leave()
             if down { buttons.insert(button) } else { buttons.remove(button) }
             mouse(button, down: down)
         case 3 where c > 1:
@@ -310,6 +359,7 @@ final class HostInput {
             event?.location = point
             send(event)
         case 5:
+            leave()
             for button in buttons { mouse(button, down: false) }
             buttons.removeAll()
             for code in keys { keys.remove(code); key(code, down: false) }

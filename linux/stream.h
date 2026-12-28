@@ -16,7 +16,7 @@
 class Link : public QObject {
 public:
     using Handler = std::function<void(int, uint32_t, QByteArray, std::shared_ptr<AVFrame>)>;
-    Link(const Pairing &device, bool takeover, Handler callback);
+    Link(const Pairing &device, bool takeover, QSize shown, Handler callback);
     ~Link() override;
     bool offering() const { return network != nullptr; }
     bool send(int kind, int a = 0, int b = 0, int c = 0, const QByteArray &data = {});
@@ -25,6 +25,7 @@ public:
 private:
     static int32_t receive(void *, uint32_t, uint32_t, const uint8_t *, size_t);
     void post(int kind, uint32_t seq, QByteArray data = {}, std::shared_ptr<AVFrame> image = {});
+    const QSize shown;
     Handler handler;
     void *handle = nullptr;
     QSocketNotifier *network = nullptr;
@@ -65,7 +66,9 @@ private:
     void showName();
     void cursor(const QByteArray &data);
     QString key(const char *name) const { return (phone ? "phone-" : "") + QString(name); }
+    QSize normalSize() const { return settings.value(key("size"), phone ? QSize(430, 900) : QSize(1280, 750)).toSize(); }
     void fit();
+    bool sameScreen() const;
 
     Home &home;
     Screen *screen;
