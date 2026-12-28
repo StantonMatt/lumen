@@ -28,6 +28,7 @@ final class HostRun {
     private(set) var face: Int?
     /// When the viewer last scrolled or dragged. A click whose mouse slips by a pixel counts as a drag.
     let moved = Atomic(0.0)
+    var paged: Double { input.paged.load(ordering: .relaxed) }
 
     init?(_ hosting: Hosting, vault: Vault) {
         guard let mode = CGDisplayCopyDisplayMode(display) else { return nil }

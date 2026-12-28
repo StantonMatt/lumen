@@ -1,4 +1,5 @@
 import AppKit
+import Synchronization
 
 // Physical Apple virtual key codes to Linux evdev. Zero leaves the key local.
 private let evdev: [Int32] = [
@@ -210,6 +211,9 @@ final class HostInput {
     private var caps = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
     private let queue = DispatchQueue(label: "org.lumen.input", qos: .userInteractive)
     private var edge: CGPoint?, moved: CGPoint?, pushes: DispatchWorkItem?
+    /// When a key that can scroll was last down. Never over while one is held, as macOS repeats it.
+    let paged = Atomic(0.0)
+    private static let paging: Set<UInt16> = [57, 102, 103, 104, 105, 106, 107, 108, 109] // Space, Home to Page Down
     var dock = { CFPreferencesCopyAppValue("orientation" as CFString, "com.apple.dock" as CFString) as? String }
 
     init(_ bounds: CGRect, post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
@@ -315,7 +319,7 @@ final class HostInput {
     }
 
     private func act(_ kind: UInt32, _ a: UInt16, _ b: UInt16, _ c: UInt16) -> Int32 {
-        let old = point
+        let old = point, held = !keys.isDisjoint(with: Self.paging)
         if kind == 1 || kind == 2 {
             point = CGPoint(x: rect.minX + CGFloat(a) * (rect.width - 1) / 65535,
                             y: rect.minY + CGFloat(b) * (rect.height - 1) / 65535)
@@ -370,6 +374,8 @@ final class HostInput {
             key(a, down: false, extra: extra)
         default: break
         }
+        let holds = !keys.isDisjoint(with: Self.paging)
+        if held || holds { paged.store(holds ? .infinity : CACurrentMediaTime(), ordering: .relaxed) }
         return !buttons.isEmpty ? 3 : keys.isEmpty ? 0 : 1
     }
 }

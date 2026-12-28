@@ -134,7 +134,8 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
                 encoder = codec
             }
             let start = CACurrentMediaTime()
-            let (finest, moves) = movement.next(new: pending, sinceInput: start - run.moved.load(ordering: .relaxed), bitrate: bitrate, at: start)
+            let (finest, moves) = movement.next(new: pending, sinceInput: start - run.moved.load(ordering: .relaxed),
+                                                sinceKey: start - run.paged, bitrate: bitrate, at: start)
             codec.limit(finest)
             underway += 1
             pending = false

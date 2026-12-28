@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Synchronization
 import VideoToolbox
 
 var checks = 0
@@ -101,8 +102,8 @@ for (shown, target) in [((2065, 1335), (2062, 1334)), ((2560, 1440), (2224, 1440
 check(HostEncoder.size(1440, 900, shown: 2560 << 16 | 1440) == (1440, 900))
 
 // The order of events decides how finely the next picture may be drawn, and how often the last one goes out again.
-// l: a letter or a clock, s: a scrolled picture, m: one that moves without input, M: such a one that is late,
-// x: a repeat that the encoder left out, -: 0.4 s of rest, .: 5 s of rest. Written as limits, and repeats after each rest.
+// l: a letter or a clock, s: a scrolled picture, k: one after Page Down, m: one that moves without input, M: such a one that is late,
+// x: a repeat that the encoder left out, r: a picture that answers a loss, -: 0.4 s of rest, .: 5 s of rest. Written as limits, and repeats after each rest.
 for (events, bitrate, expected) in [
     ("llllss.", 15_800_000, "1 1 1 1 30 30 x8"), // Type, then scroll.
     ("llllss.ss.", 15_800_000, "1 1 1 1 30 30 x8 30 30 x0"), // And scroll again: as without typing.
@@ -114,6 +115,10 @@ for (events, bitrate, expected) in [
     ("lllls-s.", 15_800_000, "1 1 1 1 30 x8 30 x0"),
     ("lllls-s.", 4_400_000, "1 1 1 1 30 x0 30 x8"), // A slower link waits for a full second of rest.
     ("llllMmm.", 4_400_000, "1 1 1 1 1 1 1 x0"),
+    ("llllkk.", 15_800_000, "1 1 1 1 30 30 x8"), // Page Down after typing, as with the wheel.
+    ("llllkk.kk.ss.kk.", 15_800_000, "1 1 1 1 30 30 x8 30 30 x8 30 30 x0 1 1 x0"), // And the next one, on the page that got fine again.
+    ("kkrkk.", 15_800_000, "1 1 1 1 x0"), // A loss while reading makes nothing fine.
+    ("kk.lkk.", 15_800_000, "1 1 x0 1 1 1 x0"), // While reading, it stays as sharp as ever.
 ] {
     var movement = Movement(), now = 10.0, seen = [String]()
     let screen = CGSize(width: 1920, height: 1242), letter = CGRect(x: 9, y: 9, width: 20, height: 30)
@@ -123,16 +128,18 @@ for (events, bitrate, expected) in [
             for _ in 0..<(event == "." ? 150 : 12) {
                 now += 1.0 / 30
                 guard movement.again(at: now) else { continue }
-                _ = movement.next(new: false, sinceInput: 9, bitrate: bitrate, at: now)
+                _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
                 repeats += 1
             }
             seen.append("x\(repeats)")
             continue
         }
         now += 1.0 / 60
+        if event == "r" { _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now); continue }
         if event != "x" { movement.changed(event == "l" ? [letter] : [CGRect(x: 0, y: 0, width: 960, height: 1242)], of: screen, waiting: false, at: now) }
-        else { _ = movement.next(new: false, sinceInput: 9, bitrate: bitrate, at: now) }
-        let (finest, moves) = movement.next(new: true, sinceInput: event == "s" || event == "x" ? 0.02 : 9, bitrate: bitrate, at: now)
+        else { _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now) }
+        let (finest, moves) = movement.next(new: true, sinceInput: event == "s" || event == "x" ? 0.02 : 9,
+                                            sinceKey: event == "k" ? 0.02 : 9, bitrate: bitrate, at: now)
         if moves { movement.took(event == "M" ? 0.2 : 0.01, asked: now) }
         seen.append("\(finest)")
     }
@@ -182,6 +189,18 @@ do {
     }
     check(host.apply(3, 30, 1, 0) == 1 && posted.last!.flags.contains(.maskControl))
     check(host.apply(5, 0, 0, 0) == 0)
+    // Keys that can scroll announce a movement for as long as they're held. Letters, text and the wheel don't.
+    for (inputs, expected) in [
+        ([(4, 0, 0, 0)], "never"), ([(3, 30, 1, 0), (3, 30, 0, 0), (3, 57, 0, 2)], "never"),
+        ([(3, 109, 1, 0), (3, 30, 1, 0)], "held"), ([(3, 109, 1, 0), (3, 109, 0, 0)], "now"), ([(3, 57, 1, 0), (5, 0, 0, 0)], "now")
+    ] as [([(UInt32, UInt16, UInt16, UInt16)], String)] {
+        let host = HostInput(CGRect(x: 0, y: 0, width: 100, height: 50)) { _ in }
+        for i in inputs { _ = host.apply(i.0, i.1, i.2, i.3) }
+        let last = host.paged.load(ordering: .relaxed)
+        check((last == 0 ? "never" : last == .infinity ? "held" : "now") == expected)
+        _ = host.apply(5, 0, 0, 0)
+        check(host.paged.load(ordering: .relaxed) < .infinity)
+    }
     // Characters arrive as text in one event each, not as a shortcut, and the modifier is held again afterwards.
     for (low, high, text) in [(0xf1, 2, "ñ"), (0xf600, 3, "😀")] as [(UInt16, UInt16, String)] {
         check(host.apply(3, 42, 1, 0) == 1)
