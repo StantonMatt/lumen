@@ -60,13 +60,13 @@ int32_t Request::receiveEvent(void *context, uint32_t kind, uint32_t seq, const 
 // This desktop, a lock and the other device.
 static QPixmap link(Kind other)
 {
-    QPixmap image(360, 64);
-    image.setDevicePixelRatio(2);
+    QPixmap image(540, 99);
+    image.setDevicePixelRatio(3);
     image.fill(Qt::transparent);
     QPainter p(&image);
     p.setRenderHint(QPainter::Antialiasing);
-    p.drawPixmap(0, 0, monitor(Kind::Desktop));
-    p.drawPixmap(138, 0, monitor(other));
+    p.drawPixmap(0, 0, monitor(Kind::Desktop, Look::Lit, true));
+    p.drawPixmap(136, 0, monitor(other));
     const QColor grey("#8a949c");
     p.setPen(Qt::NoPen);
     p.setBrush(grey);

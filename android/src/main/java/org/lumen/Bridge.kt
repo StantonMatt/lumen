@@ -15,6 +15,8 @@ object Native {
     external fun copy(handle: Long, text: ByteArray): Int
     external fun audio(handle: Long): Boolean
     external fun delays(handle: Long): DoubleArray
+    /** A landscape from client/faces.h: six colours and the place of the sun, then a line for each layer with its colour, how much of it, and its path. */
+    external fun face(face: Int): String
     // Transfer ownership to the shutdown executor after the last call on main.
     external fun stop(handle: Long)
 }

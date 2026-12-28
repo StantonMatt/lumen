@@ -49,11 +49,11 @@ import ServiceManagement
     }
 
     var row: Row {
-        var detail = status
+        var detail = controller.map { $0 + " · Connected" } ?? status
         if !removing.isEmpty && run == nil { detail += " · Device not removed" }
         if !removing.isEmpty, !devices.isEmpty { detail += " · " + devices.map(\.name).joined(separator: ", ") }
-        return Row(id: "", name: "Control from my devices", tint: status == "On" ? .systemGreen : enabled ? .systemOrange : .secondaryLabelColor,
-                   status: detail, tone: .secondaryLabelColor, button: "", paired: true)
+        return Row(id: "", name: "Control from my devices", look: controller != nil ? .used : status == "On" ? .lit : .off,
+                   status: detail, tone: controller != nil || enabled && status != "On" ? .inUse : .secondaryLabelColor, button: "", paired: true)
     }
 
     @objc func toggle(_ sender: NSSwitch) {
@@ -376,7 +376,7 @@ private final class PairingSheet: NSWindow {
             view.addSubview(field)
             y = field.frame.maxY + 4
         }
-        let link = link(requester, .laptop)
+        let link = link(requester, .laptop, viewing: false)
         link.frame.origin = NSPoint(x: 84, y: y + 8)
         view.addSubview(link)
         spinner.frame = NSRect(x: 116, y: y + 7, width: 16, height: 16)

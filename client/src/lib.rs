@@ -14,6 +14,8 @@ use std::{
 	time::{Duration, Instant},
 };
 
+#[cfg(not(target_os = "android"))]
+use aws_lc_rs::digest;
 use bytes::{BufMut, Bytes, BytesMut};
 use lumen_protocol::{
 	Identity, apps, features,
@@ -109,7 +111,8 @@ impl Peer {
 		out
 	}
 
-	fn parse(mut data: &[u8]) -> Option<Self> {
+	/// This device's certificate and key, and the certificate of the other one.
+	fn fields(mut data: &[u8]) -> Option<[&[u8]; 3]> {
 		let mut field = || {
 			let (size, rest) = data.split_at_checked(4)?;
 			let len = u32::from_be_bytes(size.try_into().ok()?) as usize;
@@ -117,16 +120,19 @@ impl Peer {
 			data = tail;
 			(!value.is_empty()).then_some(value)
 		};
-		let (cert, key, pin) = (field()?, field()?, field()?);
-		data.is_empty().then(|| {
-			Self(
-				Identity {
-					certificate: cert.to_vec().into(),
-					key: PrivatePkcs8KeyDer::from(key.to_vec()).into(),
-				},
-				pin.to_vec().into(),
-			)
-		})
+		let fields = [field()?, field()?, field()?];
+		data.is_empty().then_some(fields)
+	}
+
+	fn parse(data: &[u8]) -> Option<Self> {
+		let [cert, key, pin] = Self::fields(data)?;
+		Some(Self(
+			Identity {
+				certificate: cert.to_vec().into(),
+				key: PrivatePkcs8KeyDer::from(key.to_vec()).into(),
+			},
+			pin.to_vec().into(),
+		))
 	}
 }
 
@@ -236,6 +242,26 @@ pub unsafe extern "C" fn lumen_start(
 	context: *mut c_void,
 ) -> *mut Session {
 	unsafe { start(address, credentials, length, event, context, Request::Start) }
+}
+
+/// The face of a paired computer for client/faces.h, or -1. Three shapes and eight sets of colours from the digest that
+/// the phone already uses as the computer's id, so it is the same on every device. Never copies the private key.
+///
+/// # Safety
+/// The credentials must be readable for the given length.
+#[unsafe(no_mangle)]
+#[cfg(not(target_os = "android"))]
+pub unsafe extern "C" fn lumen_face(credentials: *const u8, length: usize) -> i32 {
+	if credentials.is_null() {
+		return -1;
+	}
+	Peer::fields(unsafe { slice::from_raw_parts(credentials, length) }).map_or(-1, |[_, _, pin]| face(pin))
+}
+
+#[cfg(not(target_os = "android"))]
+fn face(pin: &[u8]) -> i32 {
+	let id = digest::digest(&digest::SHA256, pin);
+	i32::from(((id.as_ref()[0] % 3) << 3) | (id.as_ref()[1] % 8))
 }
 
 /// # Safety
@@ -1491,6 +1517,21 @@ mod tests {
 			assert_eq!(view.events.contains(&2), saved);
 			assert!(view.decisions.is_empty());
 		}
+	}
+
+	/// AccessTest.kt checks the same three certificates on the phone.
+	#[test]
+	fn a_computer_has_the_same_face_everywhere() {
+		let faces = [&b"pin"[..], b"studio", b"certificate"].map(|pin| {
+			let identity = Identity {
+				certificate: vec![1].into(),
+				key: PrivatePkcs8KeyDer::from(vec![2]).into(),
+			};
+			let bytes = Peer::encode(&identity, &pin.to_vec().into());
+			unsafe { lumen_face(bytes.as_ptr(), bytes.len()) }
+		});
+		assert_eq!(faces, [12, 21, 6]);
+		assert_eq!(unsafe { lumen_face(b"no".as_ptr(), 2) }, -1);
 	}
 
 	#[test]

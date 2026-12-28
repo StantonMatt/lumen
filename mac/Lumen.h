@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "../client/faces.h"
 
 // All callbacks run serially off the UI thread. Copy bytes before returning.
 // Events 1 awaiting approval (seq 1 if replacing, 32-byte TLS exporter for
@@ -47,6 +48,8 @@ void *lumen_start(const char *address, const uint8_t *credentials, size_t length
 // Like lumen_start with saved credentials, but only asks the paired desktop
 // whether it is busy and reports one event 12. Never starts or replaces a session.
 void *lumen_check(const char *address, const uint8_t *credentials, size_t length, LumenEvent event, void *context);
+// The face of a paired computer from its credentials, for the drawing in client/faces.h. -1 if there is none.
+int32_t lumen_face(const uint8_t *credentials, size_t length);
 // Ask for an offer on explicit user request. To open, return event 15's bytes once
 // via kind 10 on this handle after confirmation within 30 s. Stop on cancel or network change.
 void *lumen_offer(const char *address, const uint8_t *credentials, size_t length, LumenEvent event, void *context);

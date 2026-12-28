@@ -1,12 +1,20 @@
 package org.lumen
 
 import java.net.InetAddress
+import java.security.MessageDigest
+import java.util.HexFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AccessTest {
+    /** The library checks the same three certificates in client/src/lib.rs, for the Mac and the desktop. */
+    @Test fun aComputerHasTheSameFaceEverywhere() {
+        val ids = listOf("pin", "studio", "certificate").map { HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(it.toByteArray())) }
+        assertEquals(listOf(12, 21, 6), ids.map(Face::of))
+    }
+
     @Test fun ticketlessBusyAllowsNormalOpenButTakeoverStillNeedsConsent() {
         assertEquals(0, connectStatus(3, byteArrayOf()))
         assertEquals(3, connectStatus(3, ByteArray(32)))

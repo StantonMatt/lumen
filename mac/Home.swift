@@ -1,20 +1,10 @@
 import AppKit
 
-extension NSColor {
-    static let inUse = NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(srgbRed: 1, green: 209/255, blue: 115/255, alpha: 1)
-            : NSColor(srgbRed: 114/255, green: 67/255, blue: 0, alpha: 1)
-    }
-}
-
 /// One desktop on Home, as the controller describes it.
 struct Row {
-    enum Mark { case dot, ring, clock, dash, spin }
     let id: String
     let name: String
-    var mark = Mark.dot
-    var tint = NSColor.systemGreen
+    var look = Look.lit
     var status: String
     var tone = NSColor.labelColor
     var detail = ""
@@ -24,7 +14,7 @@ struct Row {
     var enabled = true
     var paired: Bool
     var primary = false
-    var icon = DeviceIcon.desktop
+    var icon = DeviceIcon.desktop, face: Int32 = -1
 }
 
 class Flipped: NSView {
@@ -260,18 +250,6 @@ final class Home: Flipped {
         action.autoresizingMask = .minXMargin
         action.frame.origin.x = width - 44 - action.frame.width
         var lines: [NSView] = [text([(row.name, .systemFont(ofSize: 13.5, weight: .semibold), .labelColor)], truncate: .byTruncatingMiddle)]
-        let glyph: NSView = switch row.mark {
-        case .spin: {
-            let spinner = NSProgressIndicator()
-            spinner.style = .spinning
-            spinner.controlSize = .mini
-            spinner.startAnimation(nil)
-            return spinner
-        }()
-        case .dot, .ring: symbol(row.mark == .dot ? "circle.fill" : "circle", row.tint, size: 7)
-        case .clock: symbol("clock.fill", row.tint, size: 12)
-        case .dash: symbol("minus", row.tint, size: 9)
-        }
         lines.append(text([(row.status, .systemFont(ofSize: 12), row.tone),
                            (row.detail.isEmpty ? "" : " · " + row.detail, .systemFont(ofSize: 12), row.tone == .inUse ? .inUse : .secondaryLabelColor)]))
         if let hint = row.hint { lines.append(text([(hint, .systemFont(ofSize: 12), .secondaryLabelColor)])) }
@@ -293,20 +271,20 @@ final class Home: Flipped {
         let height: CGFloat = row.paired && !local ? 71 : 58
         view.frame.size = NSSize(width: width, height: height)
         view.autoresizingMask = .width
-        let icons = NSImageView(image: mark(local ? .laptop : row.icon))
-        icons.frame = NSRect(x: 12, y: (height - 27) / 2, width: 36, height: 27)
+        let icons = NSImageView(image: mark(local ? .laptop : row.icon, row.look, here: local, face: row.face))
+        icons.frame = NSRect(x: 8, y: (height - 33) / 2, width: 44, height: 33)
+        icons.imageScaling = .scaleProportionallyDown
         var y: CGFloat = row.paired && !local ? 9 : 11
         let textWidth = action.frame.minX - 70
         for (index, (line, h)) in zip(lines, heights).enumerated() {
-            let indent: CGFloat = index == 0 || index == 2 && row.hint != nil ? 0 : 16
+            let indent: CGFloat = index == 2 && icon != nil ? 16 : 0
             line.frame = NSRect(x: 60 + indent, y: y, width: textWidth - indent, height: h)
             line.autoresizingMask = .width
             y += h + 1.5
         }
-        glyph.frame = NSRect(x: 60, y: lines[1].frame.minY + 2, width: 11, height: 12)
         icon?.frame = NSRect(x: 59, y: lines.last!.frame.minY + 1.5, width: 13, height: 13)
         action.frame.origin.y = (height - action.frame.height) / 2
-        view.subviews = [icons, glyph] + lines + [action] + (icon.map { [$0] } ?? [])
+        view.subviews = [icons] + lines + [action] + (icon.map { [$0] } ?? [])
         if row.paired {
             let more = NSButton(image: NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)!,
                                 target: app, action: #selector(App.more(_:)))

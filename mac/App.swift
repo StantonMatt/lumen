@@ -30,7 +30,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let vault: Vault
     let defaults: UserDefaults
     let pasteboard: NSPasteboard
-    private(set) var pairings = [Pairing]()
+    private(set) var pairings = [Pairing]() {
+        didSet {
+            faces = Dictionary(uniqueKeysWithValues: pairings.map { pairing in
+                (pairing.desktop.key, pairing.desktop.credentials.withUnsafeBytes { lumen_face($0.bindMemory(to: UInt8.self).baseAddress, $0.count) })
+            })
+        }
+    }
+    private var faces = [String: Int32]()
     private(set) var infos = [String: Info]()
     private(set) var found = [(Candidate, Int)]()
     private var statuses = [String: (Status, Date)]()
@@ -252,7 +259,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func waiting(_ row: inout Row) {
-        (row.mark, row.tint, row.status, row.tone) = (.clock, .systemOrange, "Needs approval", .systemOrange)
+        (row.look, row.status, row.tone) = (.used, "Needs approval", .inUse)
         let left = max(0, Int((approval ?? .distantPast).timeIntervalSinceNow.rounded(.up)))
         row.detail = approval == nil ? "" : String(format: "%d:%02d left", left / 60, left % 60)
         (row.button, row.enabled) = (row.paired ? "Pair Again…" : "Pair…", false)
@@ -266,39 +273,36 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func row(_ desktop: Desktop) -> Row {
         let key = desktop.key, info = infos[key] ?? Info()
-        var row = Row(id: key, name: desktop.address, mark: .spin, status: "Checking…", tone: .secondaryLabelColor,
+        var row = Row(id: key, name: desktop.address, look: .unknown, status: "Checking…", tone: .secondaryLabelColor,
                       last: info.last, button: info.refused ? "Pair Again…" : lost == key ? "Reconnect" : "Connect", paired: true)
         let check = statuses[key]
         row.enabled = link == nil && (!tailnetOff || failedForget.contains(key))
+        row.face = faces[key] ?? -1
         row.icon = info.phone == true ? .phone : info.laptop == true ? .laptop : .desktop
         if target == key, case .pair = link?.request {
             waiting(&row)
         } else if target == key, link != nil {
-            (row.status, row.tone, row.button, row.enabled) = ("Connecting…", .controlAccentColor, "Cancel", true)
+            (row.look, row.status, row.tone, row.button, row.enabled) = (.waiting, "Connecting…", .labelColor, "Cancel", true)
         } else if info.refused && !failedForget.contains(key) {
-            (row.mark, row.tint, row.status, row.tone) = (.dot, .systemRed, "Needs pairing", .systemRed)
+            (row.look, row.status, row.tone) = (.lost, "Needs pairing", .stop)
             if let hint = failures[key].map({ issue($0).1 }), !hint.isEmpty { row.hint = hint }
         } else if let reason = failures[key] {
             let (title, hint) = issue(reason)
-            (row.mark, row.tint, row.status, row.tone) = (.dot, .systemRed, title, .systemRed)
+            (row.look, row.status, row.tone) = (.lost, title, .stop)
             row.hint = hint.isEmpty ? nil : info.phone == true && reason == 2 ? "Open Lumen on the phone and tap Share." : hint
             row.button = "Retry"
-            if reason == 14 { (row.button, row.tint, row.tone, row.detail) = ("Take Over…", .systemOrange, .inUse, "Timed out") }
+            if reason == 14 { (row.button, row.look, row.tone, row.detail) = ("Take Over…", .used, .inUse, "Timed out") }
         } else if tailnetOff || check.map({ Date().timeIntervalSince($0.1) > 15 || $0.0 == .unknown }) == true {
-            (row.mark, row.tint, row.status) = (.dash, .secondaryLabelColor, "Status unknown")
+            row.status = "Status unknown"
         } else if let (status, _) = check {
-            (row.mark, row.tone) = (.dot, .labelColor)
             switch status {
-            case .ready: (row.status, row.detail) = ("Ready", info.display ?? "")
+            case .ready: (row.look, row.status, row.tone, row.detail) = (.lit, "Ready", .labelColor, info.display ?? "")
             case let .busy(pairing):
-                (row.tint, row.status, row.tone) = (.systemOrange, "In use", .inUse)
+                (row.look, row.status, row.tone) = (.used, "In use", .inUse)
                 if pairing { row.detail = "pairing in progress" }
                 else { row.button = "Take Over…" }
-            case .silent where info.phone == true:
-                (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Not shared right now", .secondaryLabelColor)
-            case .silent: (row.mark, row.tint, row.status) = (.ring, .systemYellow, "Not shared right now")
-            case .offline, .refused, .unknown:
-                (row.mark, row.tint, row.status, row.tone) = (.ring, .secondaryLabelColor, "Offline", .secondaryLabelColor)
+            case .silent: (row.look, row.status) = (.off, "Not shared right now")
+            case .offline, .refused, .unknown: (row.look, row.status) = (.off, "Offline")
             }
         }
         return row

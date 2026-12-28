@@ -557,7 +557,7 @@ class Main : Activity() {
             }
             reserve(screen)
             screen.header(host, null)
-            screen.mark.setImageResource(icon(device))
+            screen.mark.setImageDrawable(face(device, night = true))
             screen.size(w, h)
             play()
             if (offered and 1 != 0 && !Native.audio(handle)) warn(1)
@@ -775,21 +775,18 @@ class Main : Activity() {
     // A laptop says so when it answers a check, and "apps" whether it lists its windows. Remembered, so nothing changes under the finger.
     private val laptops by lazy { getSharedPreferences("laptops", MODE_PRIVATE) }
     private val once by lazy { getSharedPreferences("once", MODE_PRIVATE) }
-    private fun icon(d: Device?) = if (laptops.getBoolean(d?.id, false)) R.drawable.laptop else R.drawable.desktop
+    private fun face(d: Device?, look: Look = Look.LIT, night: Boolean = this.night) =
+        Face(this, if (laptops.getBoolean(d?.id, false)) Kind.LAPTOP else Kind.DESKTOP, look, d?.id, here = false, night)
 
-    private fun identity(title: String, status: String, color: Int? = null, d: Device? = null, image: Int = icon(d), whole: Boolean = false) = box(true).apply {
+    private fun identity(title: String, status: String, color: Int = sub, image: Face = face(null), whole: Boolean = false) = box(true).apply {
         setPadding(15.dp, 17.dp, 6.dp, 17.dp)
-        put(ImageView(this@Main).apply { setImageResource(image) }, width = WRAP_CONTENT)
+        put(ImageView(this@Main).apply { setImageDrawable(image); tag = "face" }, width = WRAP_CONTENT)
         put(box().apply {
             pad(11, 0)
             put(text(title, 17, fg, true).apply { if (!whole) { isSingleLine = true; ellipsize = TextUtils.TruncateAt.MIDDLE } })
-            put(text(status, 14, sub).apply {
+            put(text(status, 14, color).apply {
                 tag = "status"
                 if (!whole) { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END } // Every row has the same height.
-                if (color != null) {
-                    setCompoundDrawablesWithIntrinsicBounds(shape(color,4).apply { setSize(8.dp,8.dp) },null,null,null)
-                    compoundDrawablePadding = 7.dp
-                }
             }, 3)
         }, width = 0, weight = 1f)
     }
@@ -838,20 +835,23 @@ class Main : Activity() {
                 13 -> "Pairing unconfirmed"
                 else -> issue(state).first
             }
-            val color = when (state) {
-                0 -> tone(0x078559, 0x56dbac)
-                3 -> amber
-                4, 13 -> red
-                else -> if (d == device && state !in listOf(1, 17)) red else sub
+            val look = when (state) {
+                0 -> Look.LIT
+                null, 1, 17 -> Look.UNKNOWN
+                3, 11 -> Look.USED
+                4, 13 -> Look.LOST
+                else -> if (d == device) Look.LOST else Look.OFF
             }
+            val color = if (look == Look.USED) amber else if (look == Look.LOST) red else sub
             if (d != devices.first()) rows.addView(View(this).apply { setBackgroundColor(border) },
-                LinearLayout.LayoutParams(MATCH_PARENT, 1.dp).apply { leftMargin = 66.dp })
-            rows.put(identity(d.name, status, color, d).apply row@{
+                LinearLayout.LayoutParams(MATCH_PARENT, 1.dp).apply { leftMargin = 70.dp })
+            rows.put(identity(d.name, status, color, face(d, look)).apply row@{
                 if ((state != null || device != null) && !d.pending && state != 4 && (d != device || takeover == null)) {
                     val check = state == null || state in listOf(1, 3, 11, 12)
                     put(button(if (check) "Check" else "Connect") {}.apply { setOnClickListener {
                         // The row answers at once. The page for it comes only if this takes a while.
                         this@row.findViewWithTag<TextView>("status").text = if (check) "Checking…" else "Connecting…"
+                        if (!check) this@row.findViewWithTag<ImageView>("face").setImageDrawable(face(d, Look.WAITING))
                         isEnabled = false; alpha = .45f
                         start(if (check) 2 else 3, d.name, d, checking = check)
                     } }, width = WRAP_CONTENT)
@@ -893,8 +893,9 @@ class Main : Activity() {
             background = shape(panel, 19).apply { setStroke(1.dp, border) }
             val title = share?.viewer ?: "Sharing" // One line in every state, so that the card keeps its height.
             val status = if (share?.viewer != null) "Connected" else if (share != null) "On" else Share.trouble ?: "Off"
-            val color = if (share != null) tone(0x078559, 0x56dbac) else if (Share.trouble != null) red else sub
-            put(identity(title, status, color, image = R.drawable.phone, whole = share == null && Share.trouble != null).apply {
+            val color = if (share?.viewer != null) amber else if (share == null && Share.trouble != null) red else sub
+            val look = if (share?.viewer != null) Look.USED else if (share != null) Look.LIT else if (Share.trouble != null) Look.LOST else Look.OFF
+            put(identity(title, status, color, Face(this@Main, Kind.PHONE, look, null, here = true, night), whole = share == null && Share.trouble != null).apply {
                 put(when {
                     share != null -> button("Stop", danger) { share.end() }
                     Share.trouble == Share.UNREADABLE -> button("Reset…", neutral) { reset() }

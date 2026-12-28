@@ -67,6 +67,7 @@ void *lumen_check(const char *address, const uint8_t *, size_t n, LumenEvent eve
     call->send(12, QByteArray(address).startsWith("workstation/") ? 12 : status);
     return call;
 }
+int32_t lumen_face(const uint8_t *, size_t) { return -1; }
 void lumen_stop(void *p)
 {
     if (pending == p) pending = nullptr;

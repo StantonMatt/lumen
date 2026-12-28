@@ -1,54 +1,10 @@
 import AppKit
 
-enum DeviceIcon: UInt8 { case generic = 0, desktop = 1, laptop = 2, phone = 3 }
-
-func mark(_ device: DeviceIcon = .desktop) -> NSImage {
-    NSImage(size: CGSize(width: 48, height: 36), flipped: true) { _ in
-        let rect: CGRect
-        switch device {
-        case .generic: rect = CGRect(x: 8, y: 2, width: 32, height: 32)
-        case .desktop: rect = CGRect(x: 1, y: 1, width: 46, height: 28)
-        case .laptop: rect = CGRect(x: 6, y: 2, width: 36, height: 25)
-        case .phone: rect = CGRect(x: 15, y: 1, width: 18, height: 34)
-        }
-        let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
-        NSGradient(colors: [NSColor(srgbRed: 0.10, green: 0.35, blue: 0.78, alpha: 1),
-                            NSColor(srgbRed: 0.09, green: 0.52, blue: 0.84, alpha: 1),
-                            NSColor(srgbRed: 0.38, green: 0.84, blue: 0.81, alpha: 1)])?.draw(in: path, angle: 45)
-        func shape(_ points: [(Int, Int)], _ color: NSColor, stroke: Bool = false) {
-            let line = NSBezierPath()
-            for (x,y) in points {
-                let point = NSPoint(x: x, y: y)
-                if line.isEmpty { line.move(to: point) } else { line.line(to: point) }
-            }
-            color.set()
-            line.lineWidth = 2.5
-            line.lineCapStyle = .round
-            line.lineJoinStyle = .round
-            if stroke { line.stroke() } else { line.fill() }
-        }
-        switch device {
-        case .generic:
-            shape([(13,25),(20,16),(25,21),(30,17),(35,25)], .white, stroke: true)
-        case .desktop:
-            shape([(24,29),(24,34)], .secondaryLabelColor, stroke: true)
-            shape([(16,34),(32,34)], .secondaryLabelColor, stroke: true)
-            shape([(6,23),(18,10),(24,18),(33,12),(42,23)], .white, stroke: true)
-        case .laptop:
-            shape([(1,30),(47,30),(43,34),(5,34)], .secondaryLabelColor)
-            shape([(11,21),(20,12),(25,18),(31,14),(38,21)], .white, stroke: true)
-        case .phone:
-            shape([(22,31),(26,31)], .white, stroke: true)
-        }
-        return true
-    }
-}
-
-/// Two devices and the lock between them, 180 by 41 points.
-func link(_ left: DeviceIcon, _ right: DeviceIcon) -> NSView {
+/// Two devices and the lock between them, 180 by 41 points. This Mac is on the left while it asks, on the right while it is asked.
+func link(_ left: DeviceIcon, _ right: DeviceIcon, viewing: Bool = true) -> NSView {
     let view = Flipped(frame: NSRect(x: 0, y: 0, width: 180, height: 41))
     for (icon, x) in [(left, 0), (right, 126)] {
-        let image = NSImageView(image: mark(icon))
+        let image = NSImageView(image: mark(icon, here: (x == 0) == viewing))
         image.frame = NSRect(x: CGFloat(x), y: 0, width: 54, height: 41)
         image.imageScaling = .scaleProportionallyUpOrDown
         view.addSubview(image)

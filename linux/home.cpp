@@ -4,6 +4,7 @@
 #include <QLabel>
 #include <QMenu>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
 #include <QStyle>
 #include <QVBoxLayout>
@@ -48,37 +49,94 @@ Kind kind(const QString &id)
     return settings.value(id + "/phone").toBool() ? Kind::Phone : settings.value(id + "/laptop").toBool() ? Kind::Laptop : Kind::Desktop;
 }
 
-QPixmap monitor(Kind kind)
+// Lumen's own colours, all in this one place: light, dark.
+QColor tone(Tone which)
+{
+    static const char *const all[][2] = {{"#1b5fda", "#6ba1ff"}, {"#12b3a2", "#2dd4bf"}, {"#c97f12", "#f5b84b"},
+                                         {"#c22f3d", "#ff8088"}, {"#697881", "#8d99a3"}};
+    return QColor(all[int(which)][QApplication::palette().base().color().lightness() < 128]);
+}
+
+static QPainterPath outline(const char *text)
+{
+    QPainterPath path;
+    while (const char command = *text++) {
+        int v[6] = {};
+        const int count = command == 'C' ? 6 : command == 'Z' ? 0 : 2;
+        for (int i = 0; i < count; ++i) v[i] = strtol(text, const_cast<char **>(&text), 10);
+        if (command == 'M') path.moveTo(v[0], v[1]);
+        else if (command == 'L') path.lineTo(v[0], v[1]);
+        else if (command == 'C') path.cubicTo(v[0], v[1], v[2], v[3], v[4], v[5]);
+        else path.closeSubpath();
+    }
+    return path;
+}
+
+// Fills the area, cutting off what is too much but not the sun.
+static void paintFace(QPainter &p, const QRectF &area, int face)
+{
+    const double scale = qMax(area.width() / 320, area.height() / 200), half = area.width() / scale / 2;
+    p.save();
+    p.translate(area.center() - QPointF(qMax(half, qMin(double(lumen_face_sun(face)), 320 - half)), 100) * scale);
+    p.scale(scale, scale);
+    QLinearGradient sky(0, 0, 0, 144);
+    sky.setColorAt(0, QColor::fromRgb(lumen_face_colour(face, 0)));
+    sky.setColorAt(1, QColor::fromRgb(lumen_face_colour(face, 1)));
+    p.fillRect(0, 0, 320, 200, sky);
+    for (int i = 0; auto path = lumen_face_layer(face, i).path; ++i) {
+        const auto layer = lumen_face_layer(face, i);
+        auto color = QColor::fromRgb(lumen_face_colour(face, layer.colour));
+        color.setAlphaF(layer.alpha / 100.f);
+        p.fillPath(outline(path), color);
+    }
+    p.restore();
+}
+
+QPixmap monitor(Kind kind, Look look, bool here, int face)
 {
     const bool phone = kind == Kind::Phone, laptop = kind == Kind::Laptop;
-    QPixmap icon(84, 64);
-    icon.setDevicePixelRatio(2);
+    const QRectF glass = phone ? QRectF(15, 2, 18, 32) : laptop ? QRectF(8.5, 4, 31, 22) : QRectF(4, 3, 40, 24.5);
+    const auto frame = tone(look == Look::Off || look == Look::Unknown ? Tone::Quiet : look == Look::Used ? Tone::Notice
+                            : look == Look::Lost ? Tone::Stop : here ? Tone::Here : Tone::There);
+    QPixmap icon(132, 99);
+    icon.setDevicePixelRatio(3);
     icon.fill(Qt::transparent);
     QPainter p(&icon);
     p.setRenderHint(QPainter::Antialiasing);
-    QLinearGradient blue(5, 0, 37, 25);
-    blue.setColorAt(0, QColor("#1959c7"));
-    blue.setColorAt(.5, QColor("#1785d6"));
-    blue.setColorAt(1, QColor("#61d6cf"));
-    p.setPen(Qt::NoPen);
-    p.setBrush(blue);
-    p.drawRoundedRect(phone ? QRect(12, 0, 18, 32) : laptop ? QRect(5, 2, 32, 23) : QRect(1, 0, 40, 26), 4, 4);
-    p.setPen(QPen(Qt::white, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    if (phone) {
-        p.drawLine(19, 28, 23, 28);
-        return icon;
+    p.scale(44 / 48., 44 / 48.);
+    if (look != Look::Off && look != Look::Lost) {
+        p.save();
+        QPainterPath shape;
+        shape.addRoundedRect(glass, 4.5, 4.5);
+        p.setClipPath(shape);
+        if (look == Look::Waiting) p.setClipRect(glass.adjusted(0, glass.height() / 2, 0, 0), Qt::IntersectClip);
+        QLinearGradient plain(glass.topLeft(), glass.bottomRight()); // Not paired yet, so no face.
+        plain.setColorAt(0, frame.lighter(130));
+        plain.setColorAt(.7, frame);
+        if (face < 0) p.fillRect(glass, plain);
+        else paintFace(p, glass, face);
+        if (look == Look::Unknown) { // The whole landscape is pale, not each layer by itself.
+            p.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+            p.fillRect(glass, QColor(0, 0, 0, 102));
+        }
+        if (look == Look::Used) {
+            if (face >= 0) p.fillRect(glass, QColor(11, 18, 34, 158));
+            p.translate(0, phone ? 4 : 0);
+            p.setPen(Qt::NoPen);
+            p.setBrush(Qt::white);
+            p.drawEllipse(QPointF(24, 12), 4.2, 4.2);
+            p.drawChord(QRectF(16, 16, 16, 16), 0, 180 * 16);
+        }
+        p.restore();
     }
-    if (laptop) {
-        p.drawPolyline(QPolygon{{10, 19}, {17, 10}, {22, 16}, {27, 12}, {33, 19}});
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor("#697881"));
-        p.drawPolygon(QPolygonF{{0.5, 27}, {41.5, 27}, {38, 30.5}, {4, 30.5}});
-        return icon;
-    }
-    p.drawPolyline(QPolygon{{6, 21}, {16, 9}, {21, 16}, {29, 11}, {36, 21}});
-    p.setPen(QPen(QColor("#697881"), 2));
-    p.drawLine(21, 27, 21, 30);
-    p.drawLine(13, 30, 29, 30);
+    p.setBrush(Qt::NoBrush);
+    QPen pen(frame, 2.2, Qt::SolidLine, Qt::RoundCap);
+    if (look == Look::Lost) pen.setDashPattern({3.2, 2.3});
+    p.setPen(pen);
+    p.drawRoundedRect(glass, 4.5, 4.5);
+    p.setPen(QPen(frame, 2.6, Qt::SolidLine, Qt::RoundCap));
+    if (laptop) p.drawLine(QPointF(3.5, 31), QPointF(44.5, 31));
+    else if (!phone) p.drawLine(QPointF(17, 33), QPointF(31, 33));
     return icon;
 }
 
@@ -184,6 +242,7 @@ void Home::open()
         QString id = deviceId(device.token);
         if (id.isEmpty()) { locked = true; break; }
         paired[id] = device;
+        paired[id].face = lumen_face(reinterpret_cast<const uint8_t *>(device.credentials.constData()), device.credentials.size());
     }
     if (locked)
         paired.clear();
@@ -395,32 +454,32 @@ void Home::render()
         auto text = saved ? QString("Checking…") : QString("Online   ·   not paired");
         auto action = !saved ? QString("Pair…") : lost == id ? QString("Reconnect") : QString("Connect");
         bool enabled = (!offline || failedForget.contains(id)) && target.isEmpty();
-        QString color = saved ? "#929ca4" : "#169457";
+        auto look = saved ? Look::Unknown : Look::Lit;
         if (target == id && approval && approval->pending()) {
             qint64 seconds = approval->remaining();
             text = "Needs approval";
             if (seconds) text += QString("   ·   %1:%2 left").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
-            color = "#cf8a08";
+            look = Look::Used;
             if (saved) action = "Pair Again…";
         } else if (target == id && !approval) {
-            text = "Connecting…"; action = "Cancel"; enabled = true; color = "#2489c8";
+            text = "Connecting…"; action = "Cancel"; enabled = true; look = Look::Waiting;
         } else if (refused || errors.contains(id)) {
             text = refused ? "Needs pairing" : issue(errors[id]);
             action = refused ? "Pair Again…" : "Retry";
-            color = "#c53b42";
-            if (!refused && errors[id] == 14) { action = "Take Over…"; color = "#cf8a08"; }
+            look = Look::Lost;
+            if (!refused && errors[id] == 14) { action = "Take Over…"; look = Look::Used; }
         } else if (saved && (offline || statuses.contains(id))) {
             const auto status = statuses.value(id);
             switch (offline || status.expiry.hasExpired() ? 1 : status.code) {
             case 0: text = "Ready"; if (!display.isEmpty()) text += "   ·   " + display;
-                    color = "#169457"; break;
+                    look = Look::Lit; break;
             case 1: text = "Status unknown"; break;
-            case 3: text = "In use"; action = "Take Over…"; color = "#cf8a08"; break;
-            case 11: text = "In use   ·   pairing in progress"; color = "#cf8a08"; break;
-            case 12: text = "Offline"; break;
+            case 3: text = "In use"; action = "Take Over…"; look = Look::Used; break;
+            case 11: text = "In use   ·   pairing in progress"; look = Look::Used; break;
+            case 12: text = "Offline"; look = Look::Off; break;
             default:
-                if (phone) { text = "Not shared"; break; }
-                text = "Not responding"; color = "#cf8a08";
+                text = phone ? "Not shared" : "Not responding";
+                look = Look::Off;
             }
         }
         const QString help = target == id ? QString() : phone && errors.value(id) == 2
@@ -440,7 +499,7 @@ void Home::render()
         line->setContentsMargins(12, 4, 8, 4);
         line->setSpacing(12);
         auto icon = new QLabel;
-        icon->setPixmap(monitor(kind(id)));
+        icon->setPixmap(monitor(kind(id), look, false, paired.value(id).face));
         line->addWidget(icon);
         auto info = new QVBoxLayout;
         info->setSpacing(2);
@@ -449,23 +508,12 @@ void Home::render()
         title->setToolTip(name);
         title->setText(title->fontMetrics().elidedText(name, Qt::ElideRight, 325));
         info->addWidget(title);
-        auto state = new QHBoxLayout;
-        state->setSpacing(6);
-        auto dot = label("●", 11);
-        dot->setForegroundRole(QPalette::WindowText);
-        dot->setStyleSheet("color:" + color);
-        state->addWidget(dot);
         auto status = label(text, 13);
-        if (text.startsWith("In use")) {
+        if (look == Look::Used || look == Look::Lost) {
             status->setForegroundRole(QPalette::WindowText);
-            status->setStyleSheet("color:" + amber);
+            status->setStyleSheet("color:" + (look == Look::Used ? amber : tone(Tone::Stop).name()));
         }
-        if (!help.isEmpty()) {
-            status->setForegroundRole(QPalette::WindowText);
-            status->setStyleSheet("color:#c53b42;");
-        }
-        state->addWidget(status, 1);
-        info->addLayout(state);
+        info->addWidget(status);
         // One of the two, and room for it from the start, so that nothing below moves when it comes or goes.
         if (!help.isEmpty()) info->addWidget(label(help, 12));
         else if (saved && history.isEmpty()) info->addWidget(label(" ", 12));

@@ -19,7 +19,12 @@ QString deviceId(const QString &token);
 QString issue(int code);
 enum class Kind { Desktop, Laptop, Phone };
 Kind kind(const QString &id);
-QPixmap monitor(Kind kind);
+// The state of a computer shows in its little screen: its landscape, half of it while connecting, a person while somebody
+// uses it, nothing if it can't be opened. The frame says whose it is: this device's (here) or another one's.
+enum class Look { Lit, Unknown, Off, Used, Waiting, Lost };
+enum class Tone { Here, There, Notice, Stop, Quiet };
+QColor tone(Tone which);
+QPixmap monitor(Kind kind, Look look = Look::Lit, bool here = false, int face = -1);
 QPushButton *button(const QString &text, bool primary = false);
 
 class Request : public QObject {
