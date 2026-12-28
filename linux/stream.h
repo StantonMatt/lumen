@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QElapsedTimer>
 #include <QMenu>
+#include <QPushButton>
 #include <QSocketNotifier>
 #include <QThread>
 #include <QToolButton>
@@ -74,15 +75,16 @@ private:
     Screen *screen;
     QWidget *bar, *shade, *keys;
     QMenu *menu;
-    QToolButton *launcher;
+    QToolButton *launcher, *wide;
+    QPushButton *end;
     QAction *full;
-    QLabel *status, *watching, *title, *detail, *toast;
+    QLabel *lost, *status, *watching, *title, *detail, *toast;
     QTimer retry, grace, deadline, tick, watchdog, hideMenu, hideToast;
     Pairing device;
     std::unique_ptr<Link> link;
     std::unique_ptr<Input> input;
     QDateTime started, dropped;
-    QElapsedTimer elapsed, pendingBand, sample;
+    QElapsedTimer appeared, elapsed, pendingBand, sample;
     int attempts = 0, drops = 0, failure = 2, frames = 0, band = -1, nextBand = -1;
     bool suspended = false, waking = false;
     QSet<int> disabled;

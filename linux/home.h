@@ -1,9 +1,11 @@
 #pragma once
 
 #include "vault.h"
+#include <QApplication>
 #include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDialog>
+#include <QElapsedTimer>
 #include <QListWidget>
 #include <QProcess>
 #include <QScrollBar>
@@ -23,8 +25,8 @@ Kind kind(const QString &id);
 // uses it, nothing if it can't be opened, a plus if it's not paired yet. The frame says whose it is: this device's (here) or another one's.
 enum class Look { Lit, Unknown, Off, Used, Waiting, Lost, Found };
 enum class Tone { Here, There, Notice, Stop, Quiet };
-QColor tone(Tone which);
-QPixmap monitor(Kind kind, Look look = Look::Lit, bool here = false, int face = -1);
+QColor tone(Tone which, bool dark = QApplication::palette().base().color().lightness() < 128);
+QPixmap monitor(Kind kind, Look look = Look::Lit, bool here = false, int face = -1, bool dark = QApplication::palette().base().color().lightness() < 128);
 QPushButton *button(const QString &text, bool primary = false);
 
 void settle(QDialog *dialog);
@@ -115,6 +117,7 @@ private:
     QString selected, target;
     QMap<QString, Glow> glow;
     QPair<QString, qint64> waiting; // Which computer connects, and since when.
+    QElapsedTimer begun; // This attempt.
     bool asked = false; // Whether this attempt already asks to take over.
     QString typed;
     QDeadlineTimer typedUntil;

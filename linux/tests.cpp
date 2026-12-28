@@ -228,6 +228,57 @@ static void sessionTest(Home &home)
     key(KEY_W, true, Qt::Key_W, chord);
     CHECK(!pending && home.isVisible() && !stream.isVisible());
 
+    // The way out stands in the bar, also with little room. In full screen a click that was meant for the picture doesn't end it.
+    auto bar = stream.findChild<QWidget *>("bar");
+    auto end = bar->findChild<QPushButton *>();
+    const int usual = QApplication::doubleClickInterval();
+    QApplication::setDoubleClickInterval(400);
+    for (bool over : {false, true}) {
+        QTest::keyClick(&home, Qt::Key_Return);
+        picture();
+        if (over) {
+            stream.showFullScreen();
+            stream.windowHandle()->resize(1280, 800); // The widget's own resize() would end full screen.
+        } else stream.resize(stream.minimumSize());
+        pending->send(13, 180 << 16);
+        settle();
+        CHECK(end->isVisible() && end->text() == "Disconnect" && end->width() >= end->sizeHint().width());
+        CHECK(bar->rect().contains(QRect(end->mapTo(bar, QPoint()), end->size())));
+        CHECK((bar->x() > 300) == over); // The corners stay free.
+        if (over) {
+            bar->hide();
+            QMouseEvent edge(QEvent::MouseMove, QPointF(2, 0), QPointF(2, 0), Qt::NoButton, Qt::NoButton, {});
+            QApplication::sendEvent(screen, &edge);
+            CHECK(bar->isVisible());
+            // The first press after 0.4 s is swallowed, so the second one after 0.55 s must be too.
+            QTest::qWait(400);
+            QTest::mousePress(end, Qt::LeftButton);
+            QTest::mouseRelease(end, Qt::LeftButton);
+            QTest::qWait(150);
+            QMouseEvent second(QEvent::MouseButtonDblClick, QPointF(5, 5), end->mapToGlobal(QPointF(5, 5)), Qt::LeftButton, Qt::LeftButton, {});
+            QApplication::sendEvent(end, &second);
+            QTest::mouseRelease(end, Qt::LeftButton);
+            CHECK(pending && stream.isVisible());
+        }
+        QTest::mouseClick(end, Qt::LeftButton);
+        CHECK(!pending && home.isVisible() && !stream.isVisible());
+    }
+    // The next one begins in full screen, with the bar over the picture again.
+    QTest::keyClick(&home, Qt::Key_Return);
+    picture();
+    CHECK(stream.isFullScreen() && bar->isVisible());
+    QTest::mouseClick(end, Qt::LeftButton);
+    CHECK(pending);
+    bar->hide();
+    stream.showNormal(); // As KWin would, by itself.
+    stream.windowHandle()->resize(1000, 700);
+    settle();
+    CHECK(bar->isVisible() && bar->width() == stream.width());
+    QTest::mouseClick(end, Qt::LeftButton);
+    CHECK(!pending && home.isVisible());
+    QApplication::setDoubleClickInterval(usual);
+    QSettings().remove("full");
+
     auto activate = [&] { QTest::keyClick(&home, Qt::Key_Return); settle(); };
     status = 11;
     home.open();
@@ -507,7 +558,7 @@ int main(int argc, char **argv)
     CHECK(click(QEvent::MouseButtonPress) == 0);
     QTest::qWait(300);
     CHECK(click(QEvent::MouseButtonPress) == 1);
-    QApplication::setDoubleClickInterval(usual);
+    QApplication::setDoubleClickInterval(400);
     QTest::keyClick(QApplication::activeModalWidget(), Qt::Key_Escape);
     settle();
     CHECK(!pending && stored.isEmpty());
@@ -605,13 +656,21 @@ int main(int argc, char **argv)
     home.finished(3);
     settle();
     CHECK(streams == before + 2);
-    // Escape between the two leaves in peace.
+    // Escape between the two leaves in peace. A second Return, or click, right after the first doesn't.
     key(Qt::Key_Return);
+    key(Qt::Key_Return);
+    CHECK(streams == before + 3);
     home.finished(3);
     key(Qt::Key_Escape);
     CHECK(streams == before + 4);
     key(Qt::Key_Return);
     CHECK(streams == before + 5 && !takeover);
+    // The question comes by itself. Cancel doesn't wait again.
+    QTest::qWait(600);
+    home.finished(3);
+    key(Qt::Key_Return);
+    key(Qt::Key_Return);
+    CHECK(streams == before + 7 && !takeover);
     key(Qt::Key_Escape);
     // The second click on what was there before must not decide.
     auto question = home.question("Disconnect the other viewer?", "", "Cancel", "Disconnect and Take Over");
@@ -625,6 +684,7 @@ int main(int argc, char **argv)
     QTest::qWait(600);
     QTest::mouseClick(confirm, Qt::LeftButton);
     CHECK(decided == 1);
+    QApplication::setDoubleClickInterval(usual);
     settle();
     home.open();
     settle();

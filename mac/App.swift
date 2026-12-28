@@ -53,6 +53,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var network: NWPathMonitor?, path: NWPath?
     private var confirmation: NSWindow?
     var settled = Settled()
+    private var begun = 0.0 // This attempt to connect.
     private var probes = [String: Link]()
     private var refresh: Timer?, countdown: Timer?, ticker: Timer?
     private var streaming = false, asleep = false
@@ -333,7 +334,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func activate(_ id: String) {
-        if target == id, link != nil, case .connect = link?.request { return cancel() }
+        if target == id, link != nil, case .connect = link?.request {
+            // The second click on Connect must not cancel. Escape does at once.
+            let event = NSApp.currentEvent, escape = event?.type == .keyDown && event?.keyCode == 53
+            if escape || ProcessInfo.processInfo.systemUptime - begun >= max(0.5, NSEvent.doubleClickInterval) { cancel() }
+            return
+        }
         if link == nil, failedForget.contains(id) { return confirmForget(id) }
         guard link == nil, !tailnetOff else { return }
         if let desktop = paired.first(where: { $0.key == id }) {
@@ -475,6 +481,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         failedForget.remove(desktop.key)
         (failures[desktop.key], target, selected) = (nil, desktop.key, desktop.key)
         session = Session(desktop: desktop)
+        begun = ProcessInfo.processInfo.systemUptime
         start(.connect(desktop), takeover: takeover)
         if takeover, link != nil {
             let monitor = NWPathMonitor()
@@ -991,7 +998,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             page(candidate, "Pair with \(candidate.name)", reason == 5 ? "No pairing was saved." : hint, problem: title,
                  "Retry", #selector(retryPair(_:)), key: true)
         case let .connect(desktop):
-            if reason == 3 && !asked { return connect(desktop, takeover: true) } // In use since the last check. Now ask.
+            if reason == 3 && !asked { // In use since the last check. Now ask. Nobody has clicked again.
+                let click = begun
+                connect(desktop, takeover: true)
+                begun = click
+                return
+            }
             failures[desktop.key] = [0, 3, 13].contains(reason) ? nil : reason
             if reason == 4 {
                 infos[desktop.key, default: Info()].refused = true

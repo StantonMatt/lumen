@@ -206,9 +206,10 @@ The viewer tries Intel VA-API first, then NVIDIA NVDEC. Use a driver with
 HEVC Main support and OpenGL 3.3. On hybrid laptops the GPU that displays
 the desktop can differ from the one decoding the stream.
 
-Open the **Lumen** menu to disconnect, enter full screen or quit. In full
-screen, move to the top edge to show it. The shortcuts are Ctrl+Alt+Shift
-with W, F or Q respectively. Plasma global shortcuts stay local. Ctrl+C
+The bar has buttons for full screen and **Disconnect**. The menu on the
+computer’s name also quits Lumen. In full screen, move to the top edge to
+show the bar. The shortcuts are Ctrl+Alt+Shift with W to disconnect, F for
+full screen and Q to quit. Plasma global shortcuts stay local. Ctrl+C
 goes to the remote app. Use Ctrl+Shift+C and Ctrl+Shift+V in a terminal.
 New plain text can sync in both directions even in the background. Disconnect
 before copying sensitive text. **Forget…** removes the local wallet entry.

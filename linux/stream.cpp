@@ -4,7 +4,6 @@
 #include <QDBusConnection>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QPushButton>
 #include <QScreen>
 #include <QVBoxLayout>
 #include <QtEndian>
@@ -20,6 +19,10 @@ static QIcon icon(int code, const QColor &color)
     p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::SquareCap, Qt::RoundJoin));
     if (code == KEY_BACK) p.drawPolygon(QPolygonF{{10.5, 3}, {5, 8}, {10.5, 13}});
     else if (code == KEY_HOMEPAGE) p.drawEllipse(3, 3, 10, 10);
+    else if (code == KEY_FULL_SCREEN || code == KEY_EXIT) for (int i = 0; i < 4; ++i) { // Four corners, open outwards or inwards.
+        p.setWorldTransform(QTransform::fromTranslate(8, 8).rotate(90 * i));
+        p.drawPolyline(code == KEY_EXIT ? QPolygonF{{-5, -2}, {-2, -2}, {-2, -5}} : QPolygonF{{-5, -2}, {-5, -5}, {-2, -5}});
+    }
     else p.drawRoundedRect(QRectF(3.5, 3.5, 9, 9), 1.5, 1.5);
     return image;
 }
@@ -39,9 +42,10 @@ Stream::Stream(Home &home) : home(home)
     };
 
     bar = new QWidget(this);
-    bar->setAutoFillBackground(true);
+    bar->setObjectName("bar");
     auto controls = new QHBoxLayout(bar);
-    controls->setContentsMargins(5, 0, 12, 0);
+    controls->setContentsMargins(4, 0, 6, 0);
+    controls->setSpacing(8);
     launcher = new QToolButton;
     launcher->setFocusPolicy(Qt::NoFocus);
     launcher->setAutoRaise(true);
@@ -50,7 +54,8 @@ Stream::Stream(Home &home) : home(home)
     menu->setMinimumWidth(264);
     launcher->setMenu(menu);
     menu->installEventFilter(this);
-    launcher->setStyleSheet("QToolButton {padding:3px 10px} QToolButton::menu-indicator {image:none}");
+    launcher->setStyleSheet("QToolButton {padding:0 6px} QToolButton::menu-indicator {image:none}");
+    launcher->setIconSize({27, 20});
     menu->addAction("Disconnect\tCtrl+Alt+Shift+W", this, [this] { finish(); });
     full = menu->addAction("Enter Full Screen\tCtrl+Alt+Shift+F", this, &Stream::toggle);
     menu->addSeparator();
@@ -60,13 +65,26 @@ Stream::Stream(Home &home) : home(home)
         if (input) input->release();
     });
     connect(menu, &QMenu::aboutToHide, this, [this] { screen->setFocus(); showBar(); });
-    controls->addWidget(launcher);
-    controls->addStretch();
     watching = new QLabel("View only");
     status = new QLabel;
-    for (QWidget *w : {watching, status}) {
-        controls->addWidget(w);
-        w->hide();
+    wide = new QToolButton;
+    wide->setAutoRaise(true);
+    wide->setFixedSize(28, 24);
+    connect(wide, &QToolButton::clicked, this, &Stream::toggle);
+    end = button("Disconnect");
+    end->setToolTip("Disconnect (Ctrl+Alt+Shift+W)");
+    end->setFixedHeight(22);
+    end->setStyleSheet("QPushButton{padding:0 9px;border:1px solid palette(mid);border-radius:4px;background:palette(button)}"
+                       "QPushButton:hover{border-color:#3189c6} QPushButton:pressed{background:palette(midlight)}");
+    connect(end, &QPushButton::clicked, this, [this] { finish(); });
+    controls->addWidget(launcher);
+    controls->addWidget(watching);
+    controls->addStretch();
+    for (QWidget *w : QList<QWidget *>{status, wide, end}) controls->addWidget(w);
+    for (QWidget *w : {watching, status}) w->hide();
+    for (QWidget *w : QList<QWidget *>{launcher, wide, end}) {
+        w->setFocusPolicy(Qt::NoFocus);
+        w->installEventFilter(this);
     }
     keys = new QWidget(this);
     keys->setAutoFillBackground(true);
@@ -75,7 +93,7 @@ Stream::Stream(Home &home) : home(home)
     for (auto [name, code] : {std::pair("Back", KEY_BACK), {"Home", KEY_HOMEPAGE}, {"Apps", KEY_APPSELECT}}) {
         auto b = new QToolButton;
         b->setText(name);
-        b->setIcon(icon(code, palette().windowText().color()));
+        b->setObjectName(QString::number(code));
         b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         b->setAutoRaise(true);
         b->setFocusPolicy(Qt::NoFocus);
@@ -92,6 +110,7 @@ Stream::Stream(Home &home) : home(home)
     shade->hide();
     auto layout = new QVBoxLayout(shade);
     layout->setAlignment(Qt::AlignCenter);
+    lost = new QLabel;
     title = new QLabel;
     title->setStyleSheet("font-size:20px;font-weight:600");
     title->setWordWrap(true);
@@ -101,7 +120,7 @@ Stream::Stream(Home &home) : home(home)
     auto leave = button("Disconnect");
     leave->installEventFilter(this);
     connect(leave, &QPushButton::clicked, this, [this] { finish(); });
-    for (QWidget *w : QList<QWidget *>{title, detail, leave})
+    for (QWidget *w : QList<QWidget *>{lost, title, detail, leave})
         layout->addWidget(w, 0, Qt::AlignCenter);
     toast = new QLabel(this);
     toast->setStyleSheet("color:white;background:rgba(20,26,32,216);border-radius:9px;padding:10px 16px");
@@ -142,6 +161,9 @@ void Stream::begin(Pairing pairing, bool takeover)
         resize(normalSize());
     }
     setWindowTitle(device.token.section('/', 0, 0));
+    const auto shape = kind(deviceId(device.token));
+    launcher->setIcon(monitor(shape, Look::Lit, false, device.face));
+    lost->setPixmap(monitor(shape, Look::Lost, false, device.face, true));
     showName();
     attempt(takeover);
 }
@@ -372,6 +394,7 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
                 if (full) showFullScreen();
                 else if (!last.isEmpty()) showMaximized();
                 else showNormal();
+                appeared.start();
                 showBar();
             }
         }
@@ -446,19 +469,26 @@ void Stream::quality(uint32_t value)
     showName();
 }
 
-// In the room that the other parts of the bar leave.
+// In the room that the other parts of the bar leave. The menu hangs on the name, so something of it always stays. The
+// latency goes first, until the next one comes.
 void Stream::showName()
 {
-    const auto room = [this] {
-        int left = width() - 50; // Margins, the button's own and the space between.
-        for (auto w : {watching, status}) if (!w->isHidden()) left -= w->sizeHint().width() + 8;
-        return left;
-    };
-    // The menu hangs on the name, so something of it always stays. The latency goes first, until the next one comes.
+    launcher->ensurePolished();
     const auto metrics = launcher->fontMetrics();
     const int least = metrics.averageCharWidth() * 7;
-    if (room() < least) status->setText(status->text().section(QChar::Nbsp, 0, 0));
-    launcher->setText(metrics.elidedText(windowTitle(), Qt::ElideMiddle, qMax(least, room())));
+    int room = 0;
+    wide->show();
+    launcher->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    const auto measure = [&] {
+        room = bar->width() - 34 - (launcher->toolButtonStyle() == Qt::ToolButtonTextOnly ? 0 : 32); // Margins and the picture.
+        for (QWidget *w : QList<QWidget *>{watching, status, wide, end}) if (!w->isHidden()) room -= w->sizeHint().width() + 8;
+        return room >= least;
+    };
+    if (!measure()) status->hide();
+    if (!measure()) wide->hide();
+    if (!measure()) launcher->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    measure();
+    launcher->setText(metrics.elidedText(windowTitle(), Qt::ElideMiddle, qMax(least, room)));
 }
 
 void Stream::toggle()
@@ -471,15 +501,26 @@ void Stream::toggle()
 
 void Stream::resizeEvent(QResizeEvent *)
 {
-    bar->setGeometry(0, 0, width(), 30);
+    // Over a full screen it leaves the corners free. Windows there have their own buttons in them.
+    const bool over = isFullScreen();
+    const int across = over ? qMin(width(), 560) : width();
+    bar->setGeometry((width() - across) / 2, 0, across, 30);
+    const auto look = QString("#bar{background:palette(window);border-bottom-left-radius:%1px;border-bottom-right-radius:%1px}"
+                              "#bar *{font-size:13px}").arg(over ? 9 : 0); // Its height is fixed, and so are its letters.
+    if (bar->styleSheet() != look) bar->setStyleSheet(look);
+    if (!over) bar->show();
+    const auto ink = palette().windowText().color();
+    wide->setIcon(icon(over ? KEY_EXIT : KEY_FULL_SCREEN, ink));
+    for (auto b : keys->findChildren<QToolButton *>()) b->setIcon(icon(b->objectName().toInt(), ink));
+    wide->setToolTip(QString(over ? "Exit Full Screen" : "Full Screen") + " (Ctrl+Alt+Shift+F)");
     showName();
-    int top = isFullScreen() ? 0 : 30, bottom = keys->isHidden() ? 0 : 38;
+    int top = over ? 0 : 30, bottom = keys->isHidden() ? 0 : 38;
     keys->setGeometry(0, height() - bottom, width(), bottom);
     screen->setGeometry(0, top, width(), height() - top - bottom);
     title->setFixedWidth(qMin(740, width() - 44));
     shade->setGeometry(screen->geometry());
     toast->move((width() - toast->width()) / 2, 50);
-    full->setText(isFullScreen() ? "Exit Full Screen\tCtrl+Alt+Shift+F" : "Enter Full Screen\tCtrl+Alt+Shift+F");
+    full->setText(over ? "Exit Full Screen\tCtrl+Alt+Shift+F" : "Enter Full Screen\tCtrl+Alt+Shift+F");
 }
 
 // The window takes the shape of the phone's picture and turns with it. Its long side stays as it was.
@@ -499,16 +540,26 @@ void Stream::changeEvent(QEvent *event)
 {
     if (event->type() == QEvent::WindowStateChange && phone) QTimer::singleShot(200, this, &Stream::fit);
     QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange) { // Style sheets and icons keep the old colours otherwise.
+        bar->setStyleSheet({});
+        resizeEvent(nullptr);
+    }
 }
 
 void Stream::showBar()
 {
+    if (bar->isHidden()) appeared.start();
     bar->show();
     if (isFullScreen()) hideMenu.start(1600);
 }
 
 bool Stream::eventFilter(QObject *sender, QEvent *event)
 {
+    // Whoever clicks at the top edge meant what was there before the bar came, and so with the second click of a double one.
+    if (sender->parent() == bar && isFullScreen()) {
+        if (event->type() == QEvent::MouseButtonPress) return appeared.elapsed() < 500;
+        if (event->type() == QEvent::MouseButtonDblClick) return appeared.elapsed() < 500 + QApplication::doubleClickInterval();
+    }
     if (sender != screen && event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
         return false;
     switch (event->type()) {

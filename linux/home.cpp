@@ -1,5 +1,4 @@
 #include "home.h"
-#include <QApplication>
 #include <QCloseEvent>
 #include <QElapsedTimer>
 #include <QLabel>
@@ -52,11 +51,11 @@ Kind kind(const QString &id)
 }
 
 // Lumen's own colours, all in this one place: light, dark.
-QColor tone(Tone which)
+QColor tone(Tone which, bool dark)
 {
     static const char *const all[][2] = {{"#1b5fda", "#3b82ff"}, {"#0c9a8a", "#1cc8b4"}, {"#bf7810", "#f5b84b"},
                                          {"#c22f3d", "#ff8088"}, {"#697881", "#8d99a3"}};
-    return QColor(all[int(which)][QApplication::palette().base().color().lightness() < 128]);
+    return QColor(all[int(which)][dark]);
 }
 
 static QPainterPath outline(const char *text)
@@ -111,12 +110,12 @@ static void paintFace(QPainter &p, const QRectF &area, int face, Part part = Par
 }
 
 // A device, 48 by 36.
-static void paintMonitor(QPainter &p, Kind kind, Look look, bool here, int face)
+static void paintMonitor(QPainter &p, Kind kind, Look look, bool here, int face, bool dark)
 {
     const bool phone = kind == Kind::Phone, laptop = kind == Kind::Laptop;
     const QRectF glass = phone ? QRectF(15, 2, 18, 32) : laptop ? QRectF(8.5, 4, 31, 22) : QRectF(4, 3, 40, 24.5);
     const auto frame = tone(look == Look::Off || look == Look::Unknown ? Tone::Quiet : look == Look::Used ? Tone::Notice
-                            : look == Look::Lost ? Tone::Stop : here ? Tone::Here : Tone::There);
+                            : look == Look::Lost ? Tone::Stop : here ? Tone::Here : Tone::There, dark);
     if (look != Look::Off && look != Look::Lost) {
         p.save();
         QPainterPath shape;
@@ -156,7 +155,7 @@ static void paintMonitor(QPainter &p, Kind kind, Look look, bool here, int face)
     }
 }
 
-QPixmap monitor(Kind kind, Look look, bool here, int face)
+QPixmap monitor(Kind kind, Look look, bool here, int face, bool dark)
 {
     QPixmap icon(132, 99);
     icon.setDevicePixelRatio(3);
@@ -164,7 +163,7 @@ QPixmap monitor(Kind kind, Look look, bool here, int face)
     QPainter p(&icon);
     p.setRenderHint(QPainter::Antialiasing);
     p.scale(44 / 48., 44 / 48.);
-    paintMonitor(p, kind, look, here, face);
+    paintMonitor(p, kind, look, here, face, dark);
     return icon;
 }
 
@@ -185,13 +184,13 @@ public:
     {
         still = face < 0 || !style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this);
         connect(&timer, &QTimer::timeout, this, [this] {
-            if (painted != glow.to || (since && now() - since > 600)) update();
-            else if (!since) timer.stop();
+            if (visibleRegion().isEmpty() || (painted == glow.to && !since)) timer.stop();
+            else if (painted != glow.to || now() - since > 600) update();
         });
     }
 private:
-    void showEvent(QShowEvent *) override { if (!still) timer.start(16); }
-    void hideEvent(QHideEvent *) override { timer.stop(); } // Nothing moves behind a stream.
+    // Drawing it starts the movement, so nothing moves behind a stream or scrolled out of view.
+    void hideEvent(QHideEvent *) override { timer.stop(); }
     void paintEvent(QPaintEvent *) override
     {
         QPainter p(this);
@@ -213,11 +212,12 @@ private:
             if (look == Look::Used) p.fillRect(rect(), QColor(11, 18, 34, 158));
             else if (palette().base().color().lightness() < 128) p.fillRect(rect(), QColor(0, 0, 0, 41));
             p.setOpacity(1);
+            if (!still && !timer.isActive() && (painted != glow.to || since)) timer.start(16);
         }
         if (face < 0 || look == Look::Off || look == Look::Lost || look == Look::Used) {
             p.translate(width() / 2. - 44, height() / 2. - 33);
             p.scale(88 / 48., 88 / 48.);
-            paintMonitor(p, kind, look, false, face);
+            paintMonitor(p, kind, look, false, face, palette().base().color().lightness() < 128);
         }
     }
     QPixmap picture(Part part) const
@@ -768,7 +768,8 @@ void Home::render()
 void Home::activate(QString id)
 {
     if (!target.isEmpty()) {
-        if (id == target && !approval) cancel();
+        // The second click on Connect must not cancel. Escape does at once.
+        if (id == target && !approval && begun.elapsed() >= qMax(500, QApplication::doubleClickInterval())) cancel();
         return;
     }
     if (locked || id.isEmpty()) return;
@@ -790,6 +791,7 @@ void Home::connectTo(QString id, bool takeover)
     errors.remove(id);
     asked = takeover;
     selected = target = id;
+    begun.start();
     render();
     start(paired[id], takeover);
 }
@@ -908,7 +910,10 @@ void Home::finished(int reason)
     // In use since the last check. Now ask, without a moment in which Cancel would find nothing to cancel.
     if (reason == 3 && !asked) {
         const auto id = std::exchange(target, {});
-        return connectTo(id, true);
+        const auto click = begun;
+        connectTo(id, true);
+        begun = click; // Nobody has clicked again.
+        return;
     }
     if (reason == 3 || reason == 13) statuses[target] = {3, QDeadlineTimer(15000)};
     else if (reason) errors[target] = reason;
