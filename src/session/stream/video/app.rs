@@ -1,8 +1,21 @@
 use super::*;
+use std::collections::VecDeque;
+
+/// So many pictures may be on their way from the capture to the link: one is encoded while the last one leaves.
+const MOST: usize = 2;
+
+/// A picture the app was told to encode.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked {
+	pub bps: u32,
+	pub key: bool,
+}
 
 pub(crate) struct Sender {
 	native: Native,
 	rate: Mutex<AdaptiveRate>,
+	/// In the order in which they come back.
+	asked: Mutex<VecDeque<Asked>>,
 	start: Instant,
 	recovery: AtomicU32,
 	force: AtomicBool,
@@ -17,6 +30,7 @@ impl Sender {
 		Self {
 			native,
 			rate,
+			asked: Mutex::default(),
 			start,
 			recovery: AtomicU32::new(0),
 			force: AtomicBool::new(true),
@@ -42,6 +56,24 @@ impl Sender {
 		rate.peer_fec = fec;
 		rate.report_path(rtt, queue, Instant::now());
 		self.native.telemetry.sync_rate(rate.snapshot());
+	}
+
+	/// The next picture, or none for now. `changed` is 0 for the same screen again.
+	pub fn next(&self, changed: u32) -> Option<Asked> {
+		let mut asked = self.asked.lock().unwrap();
+		let mut rate = lock_rate(&self.rate);
+		let (now, waiting) = (Instant::now(), asked.len());
+		rate.recover(now);
+		// One on its way answers every loss until it's out.
+		let key = self.force.load(Ordering::Relaxed) && !asked.iter().any(|a| a.key);
+		if waiting >= MOST || rate.paced_backlog(waiting, now) || changed == 0 && !key {
+			return None;
+		}
+		let bps = rate.encoder_bps(now);
+		self.native.telemetry.encoder.store(bps.into(), Ordering::Relaxed);
+		let next = Asked { bps, key };
+		asked.push_back(next);
+		Some(next)
 	}
 
 	pub fn loss(&self, first: u32, last: u32) {
@@ -71,7 +103,14 @@ impl Sender {
 		bps | (u32::from(self.force.load(Ordering::Relaxed)) << 31)
 	}
 
+	/// The next picture that was asked for has come back. Without data, the encoder left it out.
 	pub fn send(&self, data: &[u8], key: bool) -> bool {
+		let live = data.is_empty() || self.transmit(data, key);
+		self.asked.lock().unwrap().pop_front();
+		live
+	}
+
+	fn transmit(&self, data: &[u8], key: bool) -> bool {
 		let n = &self.native;
 		let t = &n.telemetry;
 		let id = n.sent.fetch_add(1, Ordering::Relaxed) + 1;

@@ -149,6 +149,32 @@ pub unsafe extern "C" fn lumen_video_budget(media: &Media) -> u32 {
 	media.video.budget()
 }
 
+#[repr(C)]
+pub struct LumenPicture {
+	bits_per_second: u32,
+	key: bool,
+}
+
+/// What `lumen_video_budget` says, for an app that encodes the next picture while the last one leaves. 1: encode it now,
+/// 0: not now, but as soon as `lumen_video_packet` has returned, -1: the session is over. `changed` is 0 for the same
+/// screen again and `u32::MAX` if the system doesn't say.
+/// # Safety
+/// Use one live session on the serial video queue. Every 1 needs one `lumen_video_packet`, in the same order.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_next(media: &Media, changed: u32, picture: &mut LumenPicture) -> i32 {
+	if media.stop.is_shutdown_triggered() {
+		return -1;
+	}
+	let Some(next) = media.video.next(changed) else {
+		return 0;
+	};
+	*picture = LumenPicture {
+		bits_per_second: next.bps,
+		key: next.key,
+	};
+	1
+}
+
 /// # Safety
 /// Submit in display order on the serial sender queue. Bytes must remain readable for this call.
 #[unsafe(no_mangle)]
@@ -156,7 +182,11 @@ pub unsafe extern "C" fn lumen_video_packet(media: &Media, data: *const u8, n: u
 	let Ok(_delay) = media.stop.delay_shutdown_token() else {
 		return false;
 	};
-	let picture = unsafe { std::slice::from_raw_parts(data, n) };
+	let picture = if n > 0 {
+		unsafe { std::slice::from_raw_parts(data, n) }
+	} else {
+		&[]
+	};
 	if !media.video.send(picture, key) {
 		let _ = media.stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 		return false;
@@ -275,6 +305,16 @@ mod tests {
 				move || unsafe { lumen_video_packet(&*(app_side as *const Media), [7; 3000].as_ptr(), 3000, true) };
 			assert!(tokio::task::spawn_blocking(send).await.unwrap());
 		};
+		let ask = |app_side: usize, changed| {
+			let mut next = LumenPicture {
+				bits_per_second: 0,
+				key: false,
+			};
+			let answer = unsafe { lumen_video_next(&*(app_side as *const Media), changed, &mut next) };
+			(answer, next.key)
+		};
+		let left_out =
+			|app_side: usize| unsafe { lumen_video_packet(&*(app_side as *const Media), [].as_ptr(), 0, false) };
 		let play = async {
 			for (menu, reason) in [(true, HOST_DISCONNECTED), (false, DISPLAY)] {
 				app.input.borrow_mut().clear();
@@ -285,12 +325,20 @@ mod tests {
 
 				// The first picture has repair data.
 				let app_side = opened().await;
+				// Two on their way at most, and one key picture answers for both. If the encoder leaves it out, the next is one.
+				assert_eq!([1, 2, 3].map(|n| ask(app_side, n)), [(1, true), (1, false), (0, false)]);
+				assert!(left_out(app_side));
+				assert_eq!(ask(app_side, 4), (1, true));
+				assert!(left_out(app_side) && left_out(app_side));
 				picture(app_side).await;
 				let mut kinds = [0; 3];
 				while kinds[1] + kinds[2] < 5 {
 					kinds[usize::from(conn.read_datagram().await.unwrap()[0])] += 1;
 				}
 				assert_eq!(kinds, [0, 3, 2]);
+				// The same screen again only answers a loss.
+				assert_eq!([0, 1].map(|n| ask(app_side, n)), [(0, false), (1, false)]);
+				assert!(left_out(app_side));
 
 				// A copy arrives before the record it repeats, which then acts only once.
 				let mut keys = conn.open_uni().await.unwrap();
@@ -313,7 +361,9 @@ mod tests {
 				assert_eq!(input[..2], [&press, &character].map(|r| (3, r[6..].to_vec())));
 				assert!(input[2..].iter().all(|i| *i == (5, vec![0; 6])), "{input:?}");
 
-				end(app_side, menu);
+				unsafe { lumen_media_end(&*(app_side as *const Media), menu) };
+				assert_eq!(ask(app_side, 1).0, -1);
+				unsafe { lumen_media_release(app_side as *const Media) };
 				assert_eq!(close_reason(&conn.closed().await), reason);
 			}
 
