@@ -8,6 +8,7 @@ import os
 // on the main actor. Only the video queue touches the encoder or pending image.
 final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
     private let media: HostMedia
+    private let run: HostRun
     private let display: CGDirectDisplayID
     private let size: (width: Int, height: Int)
     private let halved: Bool, perSecond: Int
@@ -18,13 +19,14 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     @MainActor private var stopped = false
     private var encoder: HostEncoder?
     private var latest: CVPixelBuffer?
-    private var underway = 0, pending = false
+    private var underway = 0, pending = false, movement = Movement()
     private var captured = 0, skipped = 0, encoded = Timings(), dropped = 0
     private var checkAck: DispatchTime?
     private var retryAfter = DispatchTime.now()
 
     init(_ media: HostMedia, run: HostRun) {
         self.media = media
+        self.run = run
         display = run.display
         size = run.size
         // Of 120 Hz, take every second. macOS reports 0 for some screens.
@@ -94,6 +96,8 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         captured += 1
         if pending { skipped += 1 }
         latest = image
+        let rects = (info.first?[.dirtyRects] as? [CFDictionary] ?? []).compactMap(CGRect.init(dictionaryRepresentation:))
+        movement.changed(rects, of: CGSize(width: size.width, height: size.height), waiting: pending, at: CACurrentMediaTime())
         pending = true
         submit()
     }
@@ -101,7 +105,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     // Loss can arrive after ScreenCaptureKit has stopped delivering changes.
     private func refresh() {
         // The encoder left the last one out.
-        if underway == 0 && pending { submit() }
+        if underway == 0 && (pending || movement.again(at: CACurrentMediaTime())) { submit() }
         if underway == 0 && latest != nil && DispatchTime.now() >= retryAfter {
             let overdue = checkAck.map { $0 <= .now() } ?? false
             if overdue { checkAck = nil }
@@ -125,16 +129,19 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
                 codec = try HostEncoder(width: size.width, height: size.height, bitrate: bitrate, lowLatency: true, perSecond: perSecond)
                 encoder = codec
             }
+            let start = CACurrentMediaTime()
+            let (finest, moves) = movement.next(new: pending, sinceInput: start - run.moved.load(ordering: .relaxed), bitrate: bitrate, at: start)
+            codec.limit(finest)
             underway += 1
             pending = false
             checkAck = nil
-            let start = CACurrentMediaTime()
             try codec.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: next.key) { [weak self] status, frame in
                 guard let self else { return }
                 guard status == noErr else { return end() }
                 let elapsed = CACurrentMediaTime() - start
                 let picture = frame.flatMap(HostEncoder.picture)
                 if frame != nil && picture == nil { return end() }
+                if moves, let picture { video.async { self.movement.took(Double(picture.data.count * 8) / Double(bitrate), asked: start) } }
                 sender.async {
                     let live = (picture?.data ?? Data()).withUnsafeBytes {
                         lumen_video_packet(self.media.pointer, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, picture?.key ?? false)
