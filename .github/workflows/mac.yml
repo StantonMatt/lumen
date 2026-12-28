@@ -24,4 +24,4 @@ jobs:
       - run: ./mac/build.sh
       - run: ./mac/build.sh test
       # The Mac host's part of the library, which Linux doesn't compile.
-      - run: cargo test --locked -p lumen-client -- host:: native:: session::
+      - run: 'cargo test --locked -p lumen-client -- host:: native:: session::'
