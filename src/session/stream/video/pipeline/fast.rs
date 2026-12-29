@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use lumen_protocol::Carried;
 
 /// Below this, a link gets the usual rates.
-const FAST: u64 = 20_000_000;
+pub(super) const FAST: u64 = 20_000_000;
 /// What sharpening at its usual pace of 13 Mbps shows only on a link with room to spare.
 const HINT: u64 = 11_000_000;
 /// The pace of the first question, so far above `FAST` that bundled ACKs don't hide the answer.
 const FIRST: u64 = 30_000_000;
-/// No question takes longer than this at its own pace, until twice `FAST` is proven. A link of 12 to 14 Mbps then has a
-/// queue of about 20 ms after the first one, and one that has just dropped not much more after the second.
+/// No question with sharpening takes longer than this at its own pace, until twice `FAST` is proven. A link of 12 to 14 Mbps
+/// then has a queue of about 20 ms after the first one, and one that has just dropped not much more after the second. An
+/// app's ordinary pictures ask in the size they have: a page of 200 kB leaves about 70 ms on a link of 13 Mbps.
 const SHORT: Duration = Duration::from_millis(16);
 /// On a fast link, so many bytes of ours may be on their way when the next question goes out before the last one is answered.
 /// Several in a row would overfill a router's buffer. An answer takes a round trip and `BACK`, then it doesn't count any more.
@@ -60,6 +61,8 @@ enum End {
 
 pub(super) struct Fast {
 	ceiling: u64,
+	/// The most that an app sends at. There any large picture may ask what the link carries, not only sharpening.
+	pub(super) app: Option<u64>,
 	/// What the link has carried, and when a row of packets last came through.
 	pub(super) carried: u64,
 	at: Instant,
@@ -110,6 +113,7 @@ impl Fast {
 	pub fn new(ceiling: u64, now: Instant) -> Self {
 		Self {
 			ceiling,
+			app: None,
 			carried: 0,
 			at: now,
 			next: now,
@@ -142,7 +146,8 @@ impl Fast {
 	/// The rate for everything on a fast link. A fifth stays free for others.
 	pub fn rate(&self, now: Instant) -> Option<u64> {
 		let old = now.saturating_duration_since(self.at) > STALE;
-		(self.carried >= FAST).then(|| (self.carried * 4 / 5).min(self.ceiling) / if old { 2 } else { 1 })
+		(self.carried >= FAST)
+			.then(|| (self.carried * 4 / 5).min(self.app.unwrap_or(self.ceiling)) / if old { 2 } else { 1 })
 	}
 
 	/// The same for the size of a picture.
@@ -342,7 +347,9 @@ impl Fast {
 	/// What we send may be a little too much.
 	fn lower(&mut self, now: Instant) {
 		if self.carried >= FAST && now >= self.lowered + LASTS {
-			(self.carried, self.lowered) = ((self.carried * 4 / 5).max(FAST), now);
+			// Less than an app sends at, or it would change nothing the first time.
+			let carried = self.app.map_or(self.carried, |most| self.carried.min(most * 5 / 4));
+			(self.carried, self.lowered) = ((carried * 4 / 5).max(FAST), now);
 			(self.rising, self.behind, self.row, self.next) = (0, 0, None, self.next.max(now + AGAIN));
 		}
 	}
@@ -871,6 +878,12 @@ mod tests {
 			}
 			assert_eq!(rate.fast.carried / 1_000_000, left, "{came:?}");
 		}
+		// The first one already counts in an app, which sends at less than the link has carried.
+		let now = Instant::now();
+		let mut fast = Fast::new(44_000_000, now);
+		(fast.app, fast.carried) = (Some(24_000_000), 44_000_000);
+		assert!(!fast.loses(0, now + LASTS));
+		assert_eq!(fast.rate(now), Some(19_200_000));
 	}
 
 	#[test]

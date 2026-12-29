@@ -3,6 +3,12 @@ use std::collections::VecDeque;
 
 /// So many pictures may be on their way from the capture to the link: one is encoded while the last one leaves.
 const MOST: usize = 2;
+/// The most it asks the link for. With less than this, a link never counts as proven, and after each hiccup of a Wi-Fi the
+/// usual rate stays for minutes.
+const QUESTION: u64 = 2 * fast::FAST * 11 / 10;
+/// The most it sends at. An encoder here can't take a picture back, so when the link drops, the one just made for the fast
+/// link has to go out whole. At 29 Mbps a router then loses several times as many packets.
+const MOST_BPS: u64 = 24_000_000;
 
 /// A picture the app was told to encode.
 #[derive(Clone, Copy)]
@@ -26,10 +32,13 @@ impl Sender {
 	pub fn new(native: Native) -> Self {
 		let wire = 20_000_000 - super::super::audio::NATIVE_WIRE_BPS;
 		let start = Instant::now();
-		let rate = Mutex::new(AdaptiveRate::new(wire, wire * 80 / 100, 60, start));
+		let mut rate = AdaptiveRate::new(wire, wire * 80 / 100, 60, start);
+		rate.fast = fast::Fast::new(QUESTION, start);
+		// Only an app that uses `next` gets the fast rate, so for now the Mac. A phone as a host still uses `budget`.
+		rate.fast.app = Some(MOST_BPS);
 		Self {
 			native,
-			rate,
+			rate: Mutex::new(rate),
 			asked: Mutex::default(),
 			start,
 			recovery: AtomicU32::new(0),
@@ -63,18 +72,28 @@ impl Sender {
 		lock_rate(&self.rate).pictures(fps);
 	}
 
+	fn look(&self, rate: &mut AdaptiveRate, now: Instant) {
+		let connection = &self.native.connection;
+		rate.passed(connection.rtt(), lumen_protocol::carried(connection), now);
+		// The fast rate is four fifths of what the link has carried.
+		lumen_protocol::proven(connection, rate.fast.rate(now).unwrap_or(0) * 5 / 4);
+		rate.recover(now);
+	}
+
 	/// The next picture, or none for now. `changed` is 0 for the same screen again.
 	pub fn next(&self, changed: u32) -> Option<Asked> {
 		let mut asked = self.asked.lock().unwrap();
 		let mut rate = lock_rate(&self.rate);
 		let (now, waiting) = (Instant::now(), asked.len());
-		rate.recover(now);
+		self.look(&mut rate, now);
 		// One on its way answers every loss until it's out.
 		let key = self.force.load(Ordering::Relaxed) && !asked.iter().any(|a| a.key);
 		if waiting >= MOST || rate.paced_backlog(waiting, now) || changed == 0 && !key {
 			return None;
 		}
-		let bps = rate.encoder_bps(now);
+		// Less while earlier pictures still wait to leave, also on a slow link. Scrolling right after a new page would stay
+		// behind it otherwise.
+		let bps = rate.frame_encoder_bps(waiting, now);
 		self.native.telemetry.encoder.store(bps.into(), Ordering::Relaxed);
 		let next = Asked { bps, key };
 		asked.push_back(next);
@@ -87,6 +106,8 @@ impl Sender {
 		let covered = last <= self.native.ack() || last < self.recovery.load(Ordering::Relaxed);
 		rate.note_invalidation(now, covered);
 		if first <= last && !covered && !self.force.swap(true, Ordering::Relaxed) {
+			// The ACKs already show whether the link has just become slow.
+			self.look(&mut rate, now);
 			rate.report_frame_loss(now);
 			self.native.telemetry.invalidations.fetch_add(1, Ordering::Relaxed);
 		}
@@ -110,6 +131,13 @@ impl Sender {
 
 	/// The next picture that was asked for has come back. Without data, the encoder left it out.
 	pub fn send(&self, data: &[u8], key: bool) -> bool {
+		let asked = self.asked.lock().unwrap().front().copied();
+		if let Some(asked) = asked.filter(|_| !data.is_empty()) {
+			let (mut rate, now) = (lock_rate(&self.rate), Instant::now());
+			self.look(&mut rate, now);
+			let share = rate.share(asked.bps);
+			rate.expect(share, now);
+		}
 		let live = data.is_empty() || self.transmit(data, key);
 		self.asked.lock().unwrap().pop_front();
 		live

@@ -112,6 +112,11 @@ impl AdaptiveRate {
 		self.frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
 	}
 
+	#[cfg_attr(target_os = "linux", allow(dead_code))]
+	pub fn share(&self, bps: u32) -> usize {
+		(f64::from(bps) * self.frame_interval.as_secs_f64() / 8.0) as usize
+	}
+
 	pub fn new(max_wire_bps: usize, max_video_bps: usize, fps: u32, now: Instant) -> Self {
 		let max_video_bps = (max_video_bps as u64).clamp(1, u32::MAX as u64) as u32;
 		let max_wire_bps = (max_wire_bps as u64).max(u64::from(max_video_bps));
@@ -425,6 +430,9 @@ impl AdaptiveRate {
 			.fast
 			.size_rate(now)
 			.map_or(0, |bps| (bps as f64 / self.native_wire_floor()) as u32);
+		// An app's encoder uses all it may while something moves. That would fill the pace, and what one large picture holds
+		// up would stay behind for good. So a fifth stays free, as at the usual rate.
+		let fast = if self.fast.app.is_some() { fast / 5 * 4 } else { fast };
 		fast.max(self.usual_encoder_bps())
 	}
 
@@ -577,7 +585,9 @@ impl AdaptiveRate {
 			self.refine_wire_bps(now, 28, optional)
 				.unwrap_or(self.fast.rate(now).unwrap_or(0).max(usual))
 		};
-		let extra = motion.or_else(|| refine.then(sharpen));
+		let large = self.fast.app.is_some() && !recovery && !refine && !optional && data_wire >= lumen_protocol::ROW;
+		let asks = self.question(now).filter(|_| large && self.fresh_qdelay(now) < 12);
+		let extra = motion.or(asks).or_else(|| refine.then(sharpen));
 		let cap_bps = extra.unwrap_or(self.target(now));
 		let cost = |b: usize| Duration::from_secs_f64((b as f64 * 8.0) / cap_bps as f64);
 		let (debt, limit) = (self.wire_at.saturating_duration_since(now), self.frame_interval * 2);
@@ -595,6 +605,9 @@ impl AdaptiveRate {
 				self.fast.asked(now);
 			}
 			return (parity, bytes, (cap_bps, self.drain_until.max(now)));
+		}
+		if asks.is_some() {
+			self.fast.asked(now);
 		}
 		self.wire_at = (self.wire_at.max(now) + cost(bytes)).min(now + limit);
 		self.fec_ratio = self.fec.record_frame(data_wire, bytes, data_shards, parity);
@@ -1003,6 +1016,26 @@ mod tests {
 			r.fec.observe_path([1000, lost, lost], t);
 			assert_eq!(r.refine_wire_bps(t, 28, true) != usual, asks, "{lost}");
 			assert_eq!(r.refine_wire_bps(t, 28, false), usual);
+		}
+	}
+
+	#[test]
+	fn any_large_picture_may_ask_the_link() {
+		let t = Instant::now();
+		for (may, bytes, key, asks) in [
+			(true, 100_000, false, true),
+			(true, 10_000, false, false),
+			(true, 100_000, true, false),
+			(false, 100_000, false, false),
+		] {
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			r.fast = Fast::new(44_000_000, t);
+			(r.fast.app, r.fast.carried) = (may.then_some(24_000_000), 12_000_000);
+			let plan = r.plan_native_frame((bytes / 1200, bytes), |_| bytes, (key, false, false), None, [0; 3], t);
+			assert_eq!(plan.2.0 == 30_000_000, asks, "{may} {bytes} {key}");
+			// The next one can prove twice `FAST`, but the app sends at no more than its own rate.
+			r.fast.carried = 32_000_000;
+			assert!(!may || (r.fast.ask(t), r.fast.rate(t)) == (Some(44_000_000), Some(24_000_000)));
 		}
 	}
 
@@ -1764,13 +1797,14 @@ mod tests {
 	#[test]
 	fn a_fast_link_never_gets_less_than_a_slow_one() {
 		let start = Instant::now();
-		for (carried, later) in [20, 24, 40, 100].into_iter().flat_map(|c| [(c, 0), (c, 61)]) {
+		let cases = [20, 24, 30, 40, 100].into_iter().flat_map(|c| [(c, 0), (c, 61)]);
+		for ((carried, later), app) in cases.flat_map(|c| [(c, None), (c, Some(24_000_000))]) {
 			let now = start + Duration::from_secs(later);
 			// A long movement has raised the usual target to its most.
 			let [usual, fast] = [0, carried].map(|carried| {
 				let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, start);
 				(r.target_wire_bps, r.fast) = (20_000_000, Fast::new(100_000_000, start));
-				r.fast.carried = carried * 1_000_000;
+				(r.fast.carried, r.fast.app) = (carried * 1_000_000, app);
 				assert_eq!(r.fast.rate(now).is_some_and(|bps| bps >= 8_000_000), carried > 0);
 				let (.., (pace, _)) =
 					r.plan_native_frame((28, 33_000), |_| 35_000, (false, false, false), None, [0; 3], now);
@@ -1778,7 +1812,7 @@ mod tests {
 			});
 			assert!(
 				fast.0 >= usual.0 && fast.1 >= usual.1 && fast.2 >= usual.2,
-				"{carried} {later}: {fast:?} {usual:?}"
+				"{carried} {later} {app:?}: {fast:?} {usual:?}"
 			);
 		}
 	}
