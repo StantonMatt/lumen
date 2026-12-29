@@ -499,7 +499,7 @@ class StreamTest {
         val line = maxOf((32*stream.resources.displayMetrics.density).roundToInt(),all.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout() or WindowInsets.Type.statusBars()).top)
         stream.ask()
         val (_, x, y) = commands.single()
-        assertEquals((all.bounds.height()-no.bottom-line).toFloat()/stream.width,y.toFloat()/x,.01f)
+        assertEquals((all.bounds.height()-no.bottom-line).toFloat()/(all.bounds.width()-no.left-no.right),y.toFloat()/x,.01f)
         stream.close()
     }
     private lateinit var app: Main
@@ -512,6 +512,7 @@ class StreamTest {
     private fun inTheApp(test: () -> Unit) {
         app = runner.startActivitySync(Intent(runner.targetContext,Main::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as Main
         try {
+            until("no start page") { field("editing").getBoolean(app) || field("listed").getBoolean(app) }
             main {
                 val call = Class.forName("org.lumen.Main\$Call").declaredConstructors.first { it.parameterCount == 5 }.apply { isAccessible = true }
                     .newInstance(app,3,"studio",Device("00000a","studio",false),false)
@@ -536,11 +537,33 @@ class StreamTest {
         assumeTrue(main { stream.rootWindowInsets.getInsets(WindowInsets.Type.systemGestures()).left } > 0)
         fun question() = field("dialog").get(app) as android.app.Dialog?
         val (w, h) = main { app.window.decorView.run { width to height } }
-        fun swipe() = android.os.ParcelFileDescriptor.AutoCloseInputStream(runner.uiAutomation.executeShellCommand("input swipe 2 ${h/2} ${w/2} ${h/2} 150")).use { it.readBytes() }
+        fun swipe() = shell("input swipe 2 ${h/2} ${w/2} ${h/2} 150")
         main { find("Buttons").performClick() }
         swipe(); until("they stay") { buttons() == "Hidden" }
         Thread.sleep(500); assertNull(main(::question))
         swipe(); until("no question") { question() != null }
+    }
+    private fun shell(command: String) = android.os.ParcelFileDescriptor.AutoCloseInputStream(runner.uiAutomation.executeShellCommand(command)).use { it.readBytes() }
+    /** Real fingers. Android's swipe from the top begins on more than its own line, and the button reaches into that. */
+    @Test fun aTapBelowTheLineIsTheButtonsAndASwipeAndroids() = inTheApp {
+        val button = main { find("Buttons") }; val d = stream.resources.displayMetrics.density
+        val x = main { val at = IntArray(2); button.getLocationOnScreen(at); at[0]+button.width/2 }
+        for (y in listOf(20,32,38,44,47)) {
+            val before = main(::buttons)
+            shell("input tap $x ${(y*d).toInt()}")
+            until("a tap at $y dp") { buttons() != before }
+        }
+        fun line() = runner.uiAutomation.takeScreenshot()!!.let { android.graphics.Bitmap.createBitmap(it,0,0,it.width,button.height) }
+        Thread.sleep(500)
+        val before = main(::buttons); val ours = line()
+        for (y in listOf(2,20,40)) {
+            shell("input swipe $x ${(y*d).toInt()} $x ${(300*d).toInt()} 200")
+            assertEquals("a swipe from $y dp",before,main(::buttons))
+            if (y > 2) continue
+            Thread.sleep(400); assertFalse("Android's line stays away",line().sameAs(ours))
+            val end = SystemClock.uptimeMillis()+15_000
+            while (!line().sameAs(ours)) { assertTrue("Android's line stays",SystemClock.uptimeMillis() < end); Thread.sleep(200) }
+        }
     }
     @Test fun keysInHalfAScreenPutTheButtonsAway() = inTheApp {
         main {
