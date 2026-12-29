@@ -160,10 +160,15 @@ impl AdaptiveRate {
 		}
 	}
 
-	/// A fast link got a queue or lost a picture. Go on like a new session does.
+	/// A fast link got a queue or lost a picture. Go on like a new session does, but after a queue with the cut that the
+	/// usual rate control makes at the first one. Otherwise that comes only with the next queue, and letters wait until then.
 	fn slow_down(&mut self, now: Instant) {
 		self.target_wire_bps = self.initial_wire_bps;
 		(self.last_cut, self.high_delay, self.ceiling, self.clean_probes) = (None, None, None, 0);
+		if self.fast.over_by_queue() {
+			self.target_wire_bps /= 2;
+			self.last_cut = Some((now, self.target_wire_bps));
+		}
 		self.carried = None;
 		self.sharpening.clear();
 		(self.pace_until, self.wire_at) = (now, now);
@@ -256,7 +261,7 @@ impl AdaptiveRate {
 			self.slow_down(now);
 		}
 		if let Some(row) = row
-			&& self.known(now).is_none_or(|c| c.full.is_none())
+			&& (self.fast.rate(now).is_some() || self.known(now).is_none_or(|c| c.full.is_none()))
 			&& self.fast.learn(row, now)
 		{
 			self.slow_down(now);
@@ -412,7 +417,7 @@ impl AdaptiveRate {
 	pub fn encoder_bps(&self, now: Instant) -> u32 {
 		let fast = self
 			.fast
-			.rate(now)
+			.size_rate(now)
 			.map_or(0, |bps| (bps as f64 / self.native_wire_floor()) as u32);
 		fast.max(self.usual_encoder_bps())
 	}

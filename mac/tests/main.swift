@@ -94,6 +94,45 @@ for (w, h, target) in [(3420, 2214, (1920, 1242)), (2214, 3420, (1242, 1920)),
     check(HostEncoder.size(w, h) == target)
 }
 
+// The order of events decides how finely the next picture may be drawn, and how often the last one goes out again.
+// l: a letter or a clock, s: a scrolled picture, m: one that moves without input, M: such a one that is late,
+// x: a repeat that the encoder left out, -: 0.4 s of rest, .: 5 s of rest. Written as limits, and repeats after each rest.
+for (events, bitrate, expected) in [
+    ("llllss.", 15_800_000, "1 1 1 1 30 30 x8"), // Type, then scroll.
+    ("llllss.ss.", 15_800_000, "1 1 1 1 30 30 x8 30 30 x0"), // And scroll again: as without typing.
+    ("ss.lss.", 15_800_000, "30 30 x0 1 30 30 x0"), // One hover or clock tick makes nothing fine.
+    ("ss.mmm.", 15_800_000, "30 30 x0 1 1 1 x0"), // Page Down after a scroll starts as sharp as ever.
+    ("llllMmm.", 15_800_000, "1 1 1 1 1 30 30 x8"), // After typing, it follows once a picture was late.
+    ("M.m.", 15_800_000, "1 x0 1 x0"), // The next page is one of its own.
+    ("llllsxm.", 15_800_000, "1 1 1 1 30 1 1 x7"), // A repeat that was left out is no movement.
+    ("lllls-s.", 15_800_000, "1 1 1 1 30 x8 30 x0"),
+    ("lllls-s.", 4_400_000, "1 1 1 1 30 x0 30 x8"), // A slower link waits for a full second of rest.
+    ("llllMmm.", 4_400_000, "1 1 1 1 1 1 1 x0"),
+] {
+    var movement = Movement(), now = 10.0, seen = [String]()
+    let screen = CGSize(width: 1920, height: 1242), letter = CGRect(x: 9, y: 9, width: 20, height: 30)
+    for event in events {
+        if event == "-" || event == "." {
+            var repeats = 0
+            for _ in 0..<(event == "." ? 150 : 12) {
+                now += 1.0 / 30
+                guard movement.again(at: now) else { continue }
+                _ = movement.next(new: false, sinceInput: 9, bitrate: bitrate, at: now)
+                repeats += 1
+            }
+            seen.append("x\(repeats)")
+            continue
+        }
+        now += 1.0 / 60
+        if event != "x" { movement.changed(event == "l" ? [letter] : [CGRect(x: 0, y: 0, width: 960, height: 1242)], of: screen, waiting: false, at: now) }
+        else { _ = movement.next(new: false, sinceInput: 9, bitrate: bitrate, at: now) }
+        let (finest, moves) = movement.next(new: true, sinceInput: event == "s" || event == "x" ? 0.02 : 9, bitrate: bitrate, at: now)
+        if moves { movement.took(event == "M" ? 0.2 : 0.01, asked: now) }
+        seen.append("\(finest)")
+    }
+    check(seen.joined(separator: " ") == expected)
+}
+
 for interleaved in [false, true] {
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: interleaved)!
     let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 3)!

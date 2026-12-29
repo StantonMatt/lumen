@@ -19,7 +19,7 @@ func sendStereo(_ buffers: UnsafeMutableAudioBufferListPointer, frames n: Int,
 
 final class HostEncoder {
     let session: VTCompressionSession
-    private var bitrate: Int
+    private var bitrate: Int, finest = 1
     static let longSide = 1920
 
     static func size(_ width: Int, _ height: Int) -> (Int, Int) {
@@ -32,6 +32,13 @@ final class HostEncoder {
         guard rate != bitrate else { return }
         try Self.check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: rate)))
         bitrate = rate
+    }
+
+    /// The finest quantizer it may use. An encoder that can't be told goes on without a limit.
+    func limit(_ quantizer: Int) {
+        guard quantizer != finest else { return }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: NSNumber(value: quantizer))
+        finest = quantizer
     }
 
     init(width: Int, height: Int, bitrate: Int, lowLatency: Bool, perSecond: Int = 60) throws {
