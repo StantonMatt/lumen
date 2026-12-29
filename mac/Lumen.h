@@ -113,6 +113,8 @@ typedef struct {
 // 1: encode the next picture now, 0: once lumen_video_packet has returned, -1: the session is over.
 // changed is 0 for the same screen again, UINT32_MAX if unknown. Every 1 needs one packet, with size 0 if the encoder left it out.
 int32_t lumen_video_next(const void *media, uint32_t changed, LumenPicture *picture);
+// The same for the next part of a page. After a 0, ask again a few milliseconds later.
+int32_t lumen_video_part(const void *media, LumenPicture *picture);
 bool lumen_video_packet(const void *media, const uint8_t *data, size_t size, bool key);
 void lumen_audio_packet(const void *media, const float *stereo, size_t frames);
 void lumen_media_end(const void *media, bool by_user);

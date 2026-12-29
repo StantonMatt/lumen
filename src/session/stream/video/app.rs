@@ -9,12 +9,52 @@ const QUESTION: u64 = 2 * fast::FAST * 11 / 10;
 /// The most it sends at. An encoder here can't take a picture back, so when the link drops, the one just made for the fast
 /// link has to go out whole. At 29 Mbps a router then loses several times as many packets.
 const MOST_BPS: u64 = 24_000_000;
+/// The next part of a page may be encoded once the last one has left except for so much. Before that, a letter would have to
+/// wait for both.
+const PART_AHEAD: Duration = Duration::from_millis(20);
 
 /// A picture the app was told to encode.
 #[derive(Clone, Copy)]
 pub(crate) struct Asked {
 	pub bps: u32,
 	pub key: bool,
+	/// Its size is known and in the pace.
+	leaving: bool,
+	/// It goes on with a page.
+	part: bool,
+}
+
+/// From this round trip on, some of a spinner's pictures are always on their way.
+const LONG_WAY: u32 = 80;
+/// Small changes never hold up a page for longer than this.
+const HELD: Duration = Duration::from_secs(1);
+
+/// The last two parts of pages, and since when small changes hold up the next one.
+#[derive(Default)]
+struct Parts {
+	older: u32,
+	newer: u32,
+	held: Option<Instant>,
+}
+
+impl Parts {
+	/// Part `id` leaves. If the viewer has all others, the picture before it counts too: that one began the page.
+	fn sent(&mut self, id: u32, seen: u32) {
+		self.older = if seen >= self.newer { id - 1 } else { self.newer };
+		(self.newer, self.held) = (id, None);
+	}
+
+	/// Whether the viewer has shown all pictures but one, of `sent` so far. Otherwise letters would wait behind the next
+	/// parts once the link has become slower. On a long way only parts count, or a spinner would keep a page from ever
+	/// being complete.
+	fn room(&mut self, sent: u32, seen: u32, way: u32, now: Instant) -> bool {
+		if sent.saturating_sub(seen) <= 1 {
+			self.held = None;
+			return true;
+		}
+		let held = now.saturating_duration_since(*self.held.get_or_insert(now));
+		seen >= self.older && (way >= LONG_WAY || held > HELD)
+	}
 }
 
 pub(crate) struct Sender {
@@ -22,6 +62,7 @@ pub(crate) struct Sender {
 	rate: Mutex<AdaptiveRate>,
 	/// In the order in which they come back.
 	asked: Mutex<VecDeque<Asked>>,
+	parts: Mutex<Parts>,
 	start: Instant,
 	recovery: AtomicU32,
 	force: AtomicBool,
@@ -40,6 +81,7 @@ impl Sender {
 			native,
 			rate: Mutex::new(rate),
 			asked: Mutex::default(),
+			parts: Mutex::default(),
 			start,
 			recovery: AtomicU32::new(0),
 			force: AtomicBool::new(true),
@@ -80,8 +122,9 @@ impl Sender {
 		rate.recover(now);
 	}
 
-	/// The next picture, or none for now. `changed` is 0 for the same screen again.
-	pub fn next(&self, changed: u32) -> Option<Asked> {
+	/// The next picture, or none for now. `changed` is 0 for the same screen again. A `part` of a page also waits until the
+	/// last one is nearly out and the viewer has shown enough, so that it fits what the link carries by then.
+	pub fn next(&self, changed: u32, part: bool) -> Option<Asked> {
 		let mut asked = self.asked.lock().unwrap();
 		let mut rate = lock_rate(&self.rate);
 		let (now, waiting) = (Instant::now(), asked.len());
@@ -91,11 +134,21 @@ impl Sender {
 		if waiting >= MOST || rate.paced_backlog(waiting, now) || changed == 0 && !key {
 			return None;
 		}
+		let nearly_out = || asked.iter().all(|a| a.leaving) && rate.pace_wait(now) <= PART_AHEAD;
+		let (sent, seen) = (self.native.sent.load(Ordering::Relaxed), self.native.ack());
+		if part && (!self.parts.lock().unwrap().room(sent, seen, rate.way(), now) || !nearly_out()) {
+			return None;
+		}
 		// Less while earlier pictures still wait to leave, also on a slow link. Scrolling right after a new page would stay
 		// behind it otherwise.
 		let bps = rate.frame_encoder_bps(waiting, now);
 		self.native.telemetry.encoder.store(bps.into(), Ordering::Relaxed);
-		let next = Asked { bps, key };
+		let next = Asked {
+			bps,
+			key,
+			leaving: false,
+			part,
+		};
 		asked.push_back(next);
 		Some(next)
 	}
@@ -137,6 +190,14 @@ impl Sender {
 			self.look(&mut rate, now);
 			let share = rate.share(asked.bps);
 			rate.expect(share, now);
+			rate.fast.part = asked.part;
+			if asked.part {
+				let id = self.native.sent.load(Ordering::Relaxed) + 1;
+				self.parts.lock().unwrap().sent(id, self.native.ack());
+			}
+		}
+		if let Some(asked) = self.asked.lock().unwrap().front_mut() {
+			asked.leaving = true;
 		}
 		let live = data.is_empty() || self.transmit(data, key);
 		self.asked.lock().unwrap().pop_front();
@@ -177,5 +238,32 @@ impl Sender {
 			_ => return false,
 		}
 		true
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_page_gets_complete_beside_small_changes_and_leaves_a_slower_link_to_letters() {
+		// Every 4 ms the app asks for a part, and one takes 60 ms to leave. Every 100 ms a small picture goes first. The
+		// viewer's word takes `word`, also when only a queue makes it late.
+		for (way, word, within) in [(20, 20, 1_000), (250, 250, 3_000), (600, 600, 5_000), (20, 250, 12_000)] {
+			let (start, mut parts, mut sent, mut left) = (Instant::now(), Parts::default(), Vec::new(), Vec::new());
+			for at in (0..within).step_by(4) {
+				let seen = sent.iter().filter(|&&was| was + word <= at).count() as u32;
+				let now = start + Duration::from_millis(at);
+				if at % 100 == 0 {
+					sent.push(at);
+				} else if left.len() < 8 && parts.room(sent.len() as u32, seen, way, now) && at % 60 == 4 {
+					sent.push(at);
+					parts.sent(sent.len() as u32, seen);
+					left.push(at);
+				}
+			}
+			assert_eq!(left.len(), 8, "{way} ms, {word} until the word");
+			assert!(word == u64::from(way) || left[2] > 1_000, "{left:?}");
+		}
 	}
 }

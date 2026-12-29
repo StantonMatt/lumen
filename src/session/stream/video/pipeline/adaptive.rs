@@ -585,8 +585,8 @@ impl AdaptiveRate {
 			self.refine_wire_bps(now, 28, optional)
 				.unwrap_or(self.fast.rate(now).unwrap_or(0).max(usual))
 		};
-		let large = self.fast.app.is_some() && !recovery && !refine && !optional && data_wire >= lumen_protocol::ROW;
-		let asks = self.question(now).filter(|_| large && self.fresh_qdelay(now) < 12);
+		let may = self.fast.app.is_some() && !recovery && !refine && !optional && self.fresh_qdelay(now) < 12;
+		let asks = self.question(now).filter(|&bps| may && self.fast.fits(bps, data_wire));
 		let extra = motion.or(asks).or_else(|| refine.then(sharpen));
 		let cap_bps = extra.unwrap_or(self.target(now));
 		let cost = |b: usize| Duration::from_secs_f64((b as f64 * 8.0) / cap_bps as f64);
@@ -727,6 +727,16 @@ impl AdaptiveRate {
 	pub fn paced_backlog(&self, in_flight: usize, now: Instant) -> bool {
 		(in_flight >= 1 && now < self.drain_until)
 			|| (in_flight >= 2 && (self.fresh_qdelay(now) >= 35 || self.pace_until > now + self.frame_interval * 2))
+	}
+
+	/// The shortest round trip lately, in ms. 0 before the first one.
+	#[cfg_attr(target_os = "linux", allow(dead_code))]
+	pub fn way(&self) -> u32 {
+		if self.min_rtt_ms == u32::MAX {
+			0
+		} else {
+			self.min_rtt_ms
+		}
 	}
 
 	pub fn congested_burst(&self, now: Instant) -> bool {
