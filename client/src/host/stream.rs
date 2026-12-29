@@ -12,7 +12,7 @@ use crate::session::{
 use async_shutdown::ShutdownManager;
 
 pub(super) type Open = unsafe extern "C" fn(*mut std::ffi::c_void, *const Media, *const u8, usize);
-type Stop = ShutdownManager<SessionShutdownReason>;
+pub(super) type Stop = ShutdownManager<SessionShutdownReason>;
 
 pub struct Media {
 	video: video::Sender,
@@ -121,6 +121,10 @@ impl Drop for Injector {
 impl Media {
 	pub fn report_path(&self, rtt: u32, queue: u32, fec: bool) {
 		self.video.report_path(rtt, queue, fec);
+	}
+	#[cfg(target_os = "macos")]
+	pub fn stop(&self) -> Stop {
+		self.stop.clone()
 	}
 	pub fn wish(&self, size: u32) {
 		self.wish.store(size, Ordering::Relaxed);
@@ -276,6 +280,11 @@ mod tests {
 	struct App {
 		media: Cell<usize>,
 		input: RefCell<Vec<(u32, Vec<u8>)>>,
+		/// What was asked about windows, except for the list.
+		asked: RefCell<Vec<(u32, u16)>>,
+		/// A question the app takes its time for.
+		#[cfg(target_os = "macos")]
+		waits: Cell<Option<*mut crate::host::apps::Reply>>,
 	}
 
 	unsafe extern "C" fn open(app: *mut c_void, media: *const Media, _: *const u8, _: usize) {
@@ -290,6 +299,42 @@ mod tests {
 		let holding = seq == 3 && args[3] != 0;
 		unsafe { &*app.cast::<App>() }.input.borrow_mut().push((seq, args));
 		holding.into()
+	}
+
+	/// The app knows window 7 of program 3.
+	#[cfg(target_os = "macos")]
+	unsafe extern "C" fn ask(app: *mut c_void, reply: *mut crate::host::apps::Reply, kind: u32, id: u16) {
+		use lumen_protocol::apps::{HERE, List, Window, request};
+		let list = List {
+			monitors: 1,
+			programs: vec![(3, "Notes".into())],
+			windows: vec![Window {
+				id: 7,
+				program: 3,
+				title: "To do\n".into(),
+				..Window::default()
+			}],
+			..List::default()
+		};
+		let kind = kind as u8;
+		let answer = match kind {
+			0 => list.encode(),
+			request::BRING => vec![HERE],
+			request::PROGRAMS => lumen_protocol::apps::names(&[(5, "Mail".into())]),
+			_ => b"no picture".to_vec(),
+		};
+		if kind != 0 {
+			unsafe { &*app.cast::<App>() }
+				.asked
+				.borrow_mut()
+				.push((kind.into(), id));
+		}
+		if kind == request::START {
+			return unsafe { &*app.cast::<App>() }.waits.set(Some(reply));
+		}
+		if !reply.is_null() {
+			unsafe { crate::host::apps::lumen_host_reply(Box::from_raw(reply), answer.as_ptr(), answer.len()) };
+		}
 	}
 
 	fn record(seq: u8, kind: u8, a: u16, b: u16, c: u16) -> Vec<u8> {
@@ -314,6 +359,8 @@ mod tests {
 			native_peer: None,
 			sink: Rc::new(sink),
 			open,
+			#[cfg(target_os = "macos")]
+			ask,
 		};
 		let (desktop, shutdown, mut lending) = (Desktop::default(), ShutdownManager::new(), Default::default());
 		let (_grants, mut pins) = tokio::sync::mpsc::channel(1);
@@ -383,7 +430,8 @@ mod tests {
 					.await
 					.unwrap();
 				question.finish().unwrap();
-				assert_eq!(offer.read_to_end(9).await.unwrap(), [features::SIZE, 1, 1]);
+				let offers = [features::SIZE, 1, 1, features::APPS, 1, 7];
+				assert_eq!(offer.read_to_end(9).await.unwrap(), offers);
 				while menu && shown() == 0 {
 					sleep(Duration::from_millis(1)).await;
 				}
@@ -444,6 +492,10 @@ mod tests {
 			let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
 			let (_, width, height, flags) = media::Receiver::start(&conn).await.unwrap();
 			assert_eq!((width, height, flags), (480, 640, 1 | media::FEC | features::ASK));
+			assert_eq!(
+				features::ask(&conn, None).await.unwrap().keys().collect::<Vec<_>>(),
+				[&features::SIZE]
+			);
 			let app_side = opened().await;
 			picture(app_side).await;
 			let mut keys = conn.open_uni().await.unwrap();
@@ -455,6 +507,110 @@ mod tests {
 			conn.closed().await;
 			assert!(app.input.take().is_empty());
 			config.shape.store(shape(640, 480, true), Ordering::Relaxed);
+
+			// The list lives as long as its stream. The windows wait a little for a viewer that comes back.
+			#[cfg(target_os = "macos")]
+			{
+				use lumen_protocol::apps::{self, FAILED, GONE, HERE, message, request};
+				app.asked.take();
+				let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
+				let app_side = opened().await;
+				let (mut requests, mut list) = conn.open_bi().await.unwrap();
+				requests.write_all(&[apps::STREAM]).await.unwrap();
+				let (kind, windows) = apps::read(&mut list).await.unwrap();
+				let windows = apps::List::decode(&windows).unwrap();
+				assert_eq!((kind, windows.windows[0].id), (message::WINDOWS, 7));
+				assert_eq!(windows.windows[0].title, "To do");
+				let result = |request, id, code| (message::RESULT, vec![request, 0, id, code]);
+				// Only what this list has sent counts. Program 5 comes with those that can be started, 6 never.
+				for (request, id, answer) in [
+					(request::BRING, 8, Some(result(request::BRING, 8, GONE))),
+					(request::BRING, 7, Some(result(request::BRING, 7, HERE))),
+					(request::START, 5, Some(result(request::START, 5, FAILED))),
+					(request::ICON, 5, None),
+					(
+						request::PROGRAMS,
+						0,
+						Some((message::PROGRAMS, apps::names(&[(5, "Mail".into())]))),
+					),
+					(request::START, 6, Some(result(request::START, 6, FAILED))),
+					(request::ICON, 6, None),
+					(request::ICON, 5, Some((message::ICON, vec![0, 5]))), // Not a picture.
+					(request::ICON, 3, Some((message::ICON, vec![0, 3]))),
+				] {
+					requests.write_all(&[request, 0, id]).await.unwrap();
+					if let Some(answer) = answer {
+						assert_eq!(apps::read(&mut list).await.unwrap(), answer);
+					}
+				}
+				let asked = async |expected: &[(u8, u16)]| {
+					while app.asked.borrow().len() < expected.len() {
+						sleep(Duration::from_millis(1)).await;
+					}
+					let expected: Vec<_> = expected.iter().map(|&(kind, id)| (u32::from(kind), id)).collect();
+					assert_eq!(app.asked.take(), expected);
+				};
+				let kinds = [
+					(request::BRING, 7),
+					(request::PROGRAMS, 0),
+					(request::ICON, 5),
+					(request::ICON, 3),
+				];
+				asked(&kinds).await;
+
+				// A second list ends the first one, and with it what that one still waits for.
+				let wanted =
+					|reply: *mut crate::host::apps::Reply| unsafe { crate::host::apps::lumen_host_wanted(&*reply) };
+				let late =
+					|reply| unsafe { crate::host::apps::lumen_host_reply(Box::from_raw(reply), [0].as_ptr(), 1) };
+				requests.write_all(&[request::START, 0, 5]).await.unwrap();
+				asked(&[(request::START, 5)]).await;
+				let first = app.waits.take().unwrap();
+				assert!(wanted(first));
+				let (mut requests, mut list) = conn.open_bi().await.unwrap();
+				requests.write_all(&[apps::STREAM]).await.unwrap();
+				assert_eq!(apps::read(&mut list).await.unwrap().0, message::WINDOWS);
+				assert!(!wanted(first));
+				late(first);
+				asked(&[(254, 0)]).await;
+
+				// So does closing it.
+				requests
+					.write_all(&[request::PROGRAMS, 0, 0, request::START, 0, 5])
+					.await
+					.unwrap();
+				asked(&[(request::PROGRAMS, 0), (request::START, 5)]).await;
+				let closed = app.waits.take().unwrap();
+				assert!(wanted(closed));
+				drop((requests, list));
+				let taken_back = async {
+					while wanted(closed) {
+						sleep(Duration::from_millis(1)).await;
+					}
+				};
+				timeout(Duration::from_secs(2), taken_back).await.unwrap(); // A start by itself waits for 10.
+				late(closed);
+				asked(&[(254, 0)]).await;
+				let (mut requests, mut list) = conn.open_bi().await.unwrap();
+				requests.write_all(&[apps::STREAM]).await.unwrap();
+				assert_eq!(apps::read(&mut list).await.unwrap().0, message::WINDOWS);
+
+				// What the first list was told doesn't count here. Disconnect ends a question at once, before the session is over.
+				requests.write_all(&[request::START, 0, 5]).await.unwrap();
+				assert_eq!(apps::read(&mut list).await.unwrap(), result(request::START, 5, FAILED));
+				requests
+					.write_all(&[request::PROGRAMS, 0, 0, request::START, 0, 5])
+					.await
+					.unwrap();
+				asked(&[(request::PROGRAMS, 0), (request::START, 5)]).await;
+				let second = app.waits.take().unwrap();
+				assert!(wanted(second));
+				end(app_side, true);
+				assert!(!wanted(second));
+				late(second);
+				conn.closed().await;
+				asked(&[(254, 0), (253, 0), (255, 0)]).await;
+			}
 
 			// A viewer goes out of reach with a key held, and then Disconnect is pressed. The key ends with its lease,
 			// and once more with the session. When the viewer comes back by itself, it's told.

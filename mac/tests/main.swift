@@ -729,6 +729,120 @@ check(events.count == 1)
 key(.keyDown, 0)
 check(events.last == [3,30,1,0])
 
+// This Mac's own list, read as a viewer reads it. A title that is too long is cut to what one byte can count.
+do {
+    var list = HostApps.List(monitors: 2, seen: 1, names: [4: "Notes", 300: "Photos", 7: "Not open"])
+    list.rows = [.init(id: 9, program: 300, monitor: 0, flags: HostApps.List.active, title: "Coast"),
+                 .init(id: 65535, program: 4, monitor: 1, flags: HostApps.List.elsewhere, title: String(repeating: "ñ", count: 200))]
+    var shown = AppList()
+    shown.read(1, list.data)
+    check(shown.rows.map(\.key) == [-2, 9, -258, 65535] && shown.rows.map(\.active) == [false, true, false, false])
+    check(shown.rows[1].program == .init(id: 300, name: "Photos") && shown.rows[3].title == String(repeating: "ñ", count: 120))
+    list.rows = (0..<300).map { .init(id: $0, program: 4, monitor: 0, flags: 0, title: "") }
+    shown = AppList()
+    shown.read(1, list.data)
+    check(shown.rows.count == 201)
+
+    // Two of one size and one hidden from screen sharing. Titles change between the two questions to macOS, and never may the
+    // hidden one's be taken for another's.
+    let frame = CGRect(x: 10, y: 40, width: 800, height: 600), wide = frame.insetBy(dx: -50, dy: 0)
+    func place(_ name: String, hidden: Bool = false, _ at: CGRect? = nil) -> HostApps.Place {
+        .init(pid: 5, name: name, frame: at ?? frame, hidden: hidden, visible: true)
+    }
+    let own = [place("Old"), place("Codes", hidden: true), place("Other")]
+    for (titles, matches) in [(["Old", "Codes", "Other"], [.place(0), .unsure, .place(2)]), (["New", "Codes", "Other"], [.unsure, .unsure, .place(2)]),
+                              (["Codes", "New", "Other"], [.unsure, .unsure, .place(2)]), (["Old", "Codes 2", "Other"], [.place(0), .unsure, .place(2)]),
+                              (["New", "Codes 2", "Other"], [.unsure, .unsure, .place(2)])] as [([String], [HostApps.Match])] {
+        check(HostApps.pair(titles.map { (frame.offsetBy(dx: 1, dy: 0), $0) }, own) == matches)
+    }
+    // The same title too, or the hidden one has just moved to where another was.
+    check(HostApps.pair([(frame, "a"), (frame, "a")], [place("a"), place("a", hidden: true)]) == [.unsure, .unsure])
+    check(HostApps.pair([(frame, "Codes 2")], [place("Old"), place("Codes", hidden: true, wide)]) == [.unsure])
+    check(HostApps.pair([(frame, "New"), (wide, "b"), (wide, "c")], [place("Old"), place("b", wide)]) == [.place(0), .place(1), .none])
+
+    // What the Window menu adds. Two windows can have one title.
+    let menu = ["a", "a", "Codes", "b", "", "Codes 2"].enumerated().map { (title: $1, element: $0) }
+    check(HostApps.others(menu, besides: ["a", "c"], [place("a")]).map(\.element) == [1, 2, 3, 5])
+    check(HostApps.others(menu, besides: ["a"], [place("a"), place("b"), place("Codes", hidden: true)]).map(\.element) == [1, 3])
+    let pages = ["Trip", "Trip 2", "Mail"].enumerated().map { (title: $1, element: $0) }
+    check(HostApps.others(pages, besides: ["Trip 2", "Trip - Browser"], []).map(\.element) == [2])
+
+    // A large monitor on the left, the shared one on the right.
+    let left = CGRect(x: -2560, y: -200, width: 2560, height: 1440), right = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    check(HostApps.monitor(CGRect(x: -100, y: 100, width: 800, height: 600), [left, right]) == 1)
+    check(HostApps.monitor(CGRect(x: 5000, y: 100, width: 800, height: 600), [left, right]) == nil)
+    for (window, came) in [(CGRect(x: -2500, y: -100, width: 800, height: 600), CGRect(x: 60, y: 100, width: 800, height: 600)),
+                           (CGRect(x: -700, y: 700, width: 700, height: 500), CGRect(x: 812, y: 482, width: 700, height: 500)),
+                           (left, CGRect(x: 0, y: 40, width: 1512, height: 942))] {
+        check(HostApps.fit(window, from: left, into: right) == came)
+    }
+    let icon = HostApps.icon(URL(filePath: "/System/Library/CoreServices/Finder.app"))!
+    check(icon.prefix(4) == Data([0x89, 0x50, 0x4e, 0x47]) && Array(icon[16..<24]) == [0, 0, 0, 96, 0, 0, 0, 96] && icon.count < 65000)
+}
+
+// Requests end with their viewer and its list, and nothing moves after the visit.
+do {
+    let left = CGRect(x: -2560, y: 0, width: 2560, height: 1440), right = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let looks = Atomic(0), holds = Atomic(false), hold = DispatchSemaphore(value: 0), allowed = Atomic(true), wanted = Atomic(true)
+    nonisolated(unsafe) var opened = [URL](), finish: ((pid_t?) -> Void)?
+    let apps = HostApps(1, screens: {
+        looks.add(1, ordering: .relaxed)
+        if holds.load(ordering: .relaxed) { hold.wait() }
+        return [(1, right), (2, left)]
+    },
+                        open: { opened.append($0); finish = $1 }, permitted: { allowed.load(ordering: .relaxed) })
+    func ask(_ kind: UInt32, _ id: UInt16 = 0) -> Data? {
+        nonisolated(unsafe) var answer: Data?
+        apps.ask(kind, id, wanted: { wanted.load(ordering: .relaxed) }) { answer = $0 }
+        apps.finish()
+        return answer
+    }
+    let programs = [UInt8](ask(4)!), first = UInt16(programs[0]) << 8 | UInt16(programs[1])
+    check(programs.count > 3 && ask(2, 9999) == Data([3]) && opened.isEmpty)
+    // Disconnect or a closed list while the request still waits, and a locked Mac.
+    wanted.store(false, ordering: .relaxed)
+    check(ask(2, first) == Data([3]) && ask(1, 1) == Data([3]) && ask(0) == Data([1]) && opened.isEmpty)
+    wanted.store(true, ordering: .relaxed)
+    allowed.store(false, ordering: .relaxed)
+    check(ask(2, first) == Data([3]) && ask(0) == Data([1]) && opened.isEmpty)
+    allowed.store(true, ordering: .relaxed)
+    // The Mac gets locked while the answer is prepared.
+    for kind in [UInt32(3), 4] {
+        let asked = Atomic(0), late = HostApps(1, permitted: { asked.add(1, ordering: .relaxed).newValue < (kind == 3 ? 5 : 2) })
+        if kind == 3 { late.ask(4, 0) } // Asks twice, too.
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var answer = Data([9])
+        late.ask(kind, first) { answer = $0; done.signal() }
+        done.wait()
+        check(answer.isEmpty)
+    }
+    // The end of the session or the visit comes while a program still starts. Nobody looks for its window any more.
+    for (n, end) in [UInt32(255), 253, 254].enumerated() {
+        check(ask(2, first) == nil && opened.count == n + 1)
+        apps.ask(end, 0)
+        apps.finish()
+        let before = looks.load(ordering: .relaxed)
+        finish!(1)
+        usleep(400_000)
+        check((looks.load(ordering: .relaxed) == before) == (end != 254))
+    }
+    // Also in the middle of a search, and at once: every change asks this right before.
+    let may = apps.lasts(apps.sessions.load(ordering: .relaxed)), before = looks.load(ordering: .relaxed)
+    holds.store(true, ordering: .relaxed)
+    let limit = Date() + 5
+    while looks.load(ordering: .relaxed) == before && Date() < limit { usleep(1000) }
+    check(looks.load(ordering: .relaxed) == before + 1)
+    check(may())
+    apps.ask(253, 0)
+    check(!may())
+    holds.store(false, ordering: .relaxed)
+    hold.signal()
+    usleep(400_000)
+    check(looks.load(ordering: .relaxed) == before + 1)
+    apps.ask(255, 0)
+    apps.finish()
+}
+
 /// A message of protocol/src/apps.rs: three monitors, you see the middle one.
 func message(_ names: [String], _ windows: [(id: UInt8, program: UInt8, monitor: UInt8, flags: UInt8, title: String)]? = nil) -> Data {
     var data = Data(windows == nil ? [] : [0, 3, 1, 0, UInt8(names.count)])

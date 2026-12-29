@@ -94,8 +94,17 @@ size_t lumen_audio_summary(void *session, uint8_t *buffer, size_t capacity);
 // 8 disconnected, 9 input (seq kind, three BE u16s, return holding | dragging << 1). Kind 3 with c >= 2
 // is the character (c - 2) << 16 | a.
 typedef void (*LumenConnected)(void *, const void *media, const uint8_t *node, size_t length);
-void *lumen_host_start(uint16_t width, uint16_t height, const uint8_t *key, size_t keyLen,
-                       const uint8_t *pins, size_t pinsLen, LumenEvent event, LumenConnected connected, void *context);
+// A question about windows: kind 0 the list, or a request of a viewer in protocol/src/apps.rs (1 bring window id, 2 start
+// program id, 3 its icon, 4 the programs). Answer once, on any thread and within 5 s, with the content of the message
+// there, for 1 and 2 with the code alone. Without a reply: 253 the session is over,
+// 254 the list was closed, 255 moved windows return.
+// Titles are private. Never log or persist them.
+typedef void (*LumenAsk)(void *, void *reply, uint32_t kind, uint16_t id);
+void lumen_host_reply(void *reply, const uint8_t *data, size_t length);
+// Whether the viewer is still there and has that list open. Ask right before anything it leads to, never after the answer.
+bool lumen_host_wanted(const void *reply);
+void *lumen_host_start(uint16_t width, uint16_t height, const uint8_t *key, size_t keyLen, const uint8_t *pins, size_t pinsLen,
+                       LumenEvent event, LumenConnected connected, LumenAsk ask, void *context);
 void lumen_host_answer(void *host, uint32_t request, bool allow);
 void lumen_host_dismiss(void *host, uint32_t request);
 bool lumen_host_remove(void *host, const char *node);
