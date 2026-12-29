@@ -6,13 +6,20 @@ use std::time::{Duration, Instant};
 use lumen_protocol::Carried;
 
 /// Below this, a link gets the usual rates.
-const FAST: u64 = 20_000_000;
+pub(super) const FAST: u64 = 20_000_000;
 /// What sharpening at its usual pace of 13 Mbps shows only on a link with room to spare.
 const HINT: u64 = 11_000_000;
+/// An app has no sharpening. So the later parts of a page ask for the hint, at that pace and in this size: they leave a queue
+/// of about 45 ms on a link of 5.5 Mbps. Never the first part, as that may be the start of a movement.
+const SMALL: u64 = 13_000_000;
+const SMALL_BYTES: usize = 50_000;
+/// A smaller picture gets no answer: headers and the first and last packets don't count for a row.
+const SMALLEST: usize = lumen_protocol::ROW + 3_500;
 /// The pace of the first question, so far above `FAST` that bundled ACKs don't hide the answer.
 const FIRST: u64 = 30_000_000;
-/// No question takes longer than this at its own pace, until twice `FAST` is proven. A link of 12 to 14 Mbps then has a
-/// queue of about 20 ms after the first one, and one that has just dropped not much more after the second.
+/// No question with sharpening takes longer than this at its own pace, until twice `FAST` is proven. A link of 12 to 14 Mbps
+/// then has a queue of about 20 ms after the first one, and one that has just dropped not much more after the second. An
+/// app's ordinary pictures ask in the size they have: a page of 200 kB leaves about 70 ms on a link of 13 Mbps.
 const SHORT: Duration = Duration::from_millis(16);
 /// On a fast link, so many bytes of ours may be on their way when the next question goes out before the last one is answered.
 /// Several in a row would overfill a router's buffer. An answer takes a round trip and `BACK`, then it doesn't count any more.
@@ -60,6 +67,10 @@ enum End {
 
 pub(super) struct Fast {
 	ceiling: u64,
+	/// The most that an app sends at. There any large picture may ask what the link carries, not only sharpening.
+	pub(super) app: Option<u64>,
+	/// The app's next picture goes on with a page.
+	pub(super) part: bool,
 	/// What the link has carried, and when a row of packets last came through.
 	pub(super) carried: u64,
 	at: Instant,
@@ -110,6 +121,8 @@ impl Fast {
 	pub fn new(ceiling: u64, now: Instant) -> Self {
 		Self {
 			ceiling,
+			app: None,
+			part: false,
 			carried: 0,
 			at: now,
 			next: now,
@@ -142,7 +155,8 @@ impl Fast {
 	/// The rate for everything on a fast link. A fifth stays free for others.
 	pub fn rate(&self, now: Instant) -> Option<u64> {
 		let old = now.saturating_duration_since(self.at) > STALE;
-		(self.carried >= FAST).then(|| (self.carried * 4 / 5).min(self.ceiling) / if old { 2 } else { 1 })
+		(self.carried >= FAST)
+			.then(|| (self.carried * 4 / 5).min(self.app.unwrap_or(self.ceiling)) / if old { 2 } else { 1 })
 	}
 
 	/// The same for the size of a picture.
@@ -167,8 +181,13 @@ impl Fast {
 		if self.carried >= FAST && self.asked.is_some_and(open) && self.loaded(now) > UNANSWERED {
 			return None;
 		}
-		let more = if self.carried < FAST { FIRST } else { self.carried * 2 }.min(self.ceiling);
-		(self.carried >= HINT && now >= self.next && more >= FAST && more >= self.carried * 5 / 4).then_some(more)
+		let more = match self.carried {
+			..HINT => self.app.map(|_| SMALL)?,
+			HINT..FAST => FIRST,
+			_ => self.carried * 2,
+		};
+		let more = more.min(self.ceiling);
+		(self.ceiling >= FAST && now >= self.next && more >= self.carried * 5 / 4).then_some(more)
 	}
 
 	/// The most bytes for a sharpening picture at `bps`. Only a question has a limit.
@@ -178,6 +197,11 @@ impl Fast {
 		} else {
 			u64::MAX
 		}
+	}
+
+	/// Whether an app's picture of `bytes` may ask at `bps`.
+	pub fn fits(&self, bps: u64, bytes: usize) -> bool {
+		bytes >= SMALLEST && (bps > SMALL || self.part && bytes <= SMALL_BYTES)
 	}
 
 	/// A sharpening burst has found the link full at `bps`. One that is full below `FAST` gets no question for a while: it
@@ -205,8 +229,13 @@ impl Fast {
 		self.asked = self.ask(now).map(|bps| (now, bps)).or(self.asked);
 		self.vain += 1;
 		if self.vain >= 4 {
-			(self.next, self.vain) = (now + self.wait, 0);
-			self.wait = (self.wait * 2).min(LONGEST);
+			// Without even the hint it's a slow link, and that isn't asked with every page.
+			let (wait, longer) = if self.carried < HINT {
+				(self.wait.max(LONGER), LONGEST)
+			} else {
+				(self.wait, self.wait * 2)
+			};
+			(self.next, self.vain, self.wait) = (now + wait, 0, longer.min(LONGEST));
 		}
 	}
 
@@ -342,7 +371,9 @@ impl Fast {
 	/// What we send may be a little too much.
 	fn lower(&mut self, now: Instant) {
 		if self.carried >= FAST && now >= self.lowered + LASTS {
-			(self.carried, self.lowered) = ((self.carried * 4 / 5).max(FAST), now);
+			// Less than an app sends at, or it would change nothing the first time.
+			let carried = self.app.map_or(self.carried, |most| self.carried.min(most * 5 / 4));
+			(self.carried, self.lowered) = ((carried * 4 / 5).max(FAST), now);
 			(self.rising, self.behind, self.row, self.next) = (0, 0, None, self.next.max(now + AGAIN));
 		}
 	}
@@ -354,7 +385,10 @@ impl Fast {
 	}
 
 	fn falls(&mut self, why: End, now: Instant) -> bool {
-		if self.carried < HINT {
+		// Only what follows a question soon is an answer to it. Anything else must not make it wait, or wait longer.
+		let answered = ANSWERED.saturating_add(self.way);
+		let answer = |(t, _)| now.saturating_duration_since(t) <= answered;
+		if self.carried < HINT && !self.asked.is_some_and(answer) {
 			return false;
 		}
 		let carried = self.carried;
@@ -362,9 +396,6 @@ impl Fast {
 		// What is still on its way was sent too fast to say anything.
 		(self.carried, self.since, self.row, self.rising, self.waits) = (0, now, None, 0, None);
 		(self.last, self.behind) = (None, 0);
-		// Only what follows a question soon is an answer to it. Anything else must not make it wait, or wait longer.
-		let answered = ANSWERED.saturating_add(self.way);
-		let answer = |(t, _)| now.saturating_duration_since(t) <= answered;
 		if !(self.asked.take().is_some_and(answer) || was) {
 			if matches!(why, End::Route) {
 				(self.next, self.wait_until, self.wait, self.vain) = (now, now, AGAIN, 0);
@@ -485,6 +516,40 @@ mod tests {
 		assert!(
 			session(100_000_000, |s| [12, 3, 6][s as usize / 5 % 3]) == session(0, |s| [12, 3, 6][s as usize / 5 % 3])
 		);
+	}
+
+	#[test]
+	fn an_app_that_only_shows_new_pages_finds_a_fast_link_and_leaves_a_slow_one_alone() {
+		for (mbps, fast) in [(80, true), (30, true), (14, false), (8, false), (5, false), (3, false)] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut rate = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			rate.fast = Fast::new(44_000_000, t);
+			rate.fast.app = Some(24_000_000);
+			let (mut free, mut last, mut asked, mut now) = (t, None, 0, t);
+			// Five pages in ten seconds, each in parts.
+			for n in 0..20 {
+				now = now.max(t + ms(2000 * (n / 4)));
+				rate.passed(ms(12), last, now);
+				rate.report_path(12, free.saturating_duration_since(now).as_millis() as u32, now);
+				let wire = 35_000;
+				rate.fast.part = n % 4 > 0;
+				let (.., (pace, _)) =
+					rate.plan_native_frame((30, wire), |_| wire, (false, false, false), None, [0; 3], now);
+				asked += u32::from(rate.fast.asked.is_some_and(|(at, _)| at == now));
+				let took = |bytes: usize, bps| Duration::from_secs_f64(bytes as f64 * 8.0 / bps as f64);
+				free = free.max(now) + took(wire, mbps * 1_000_000);
+				let left = took(wire - 8_400, pace);
+				last = Some(Carried {
+					start: now,
+					bytes: 26_600,
+					left,
+					came: left.max(free - now),
+				});
+				now += left.max(free.saturating_duration_since(now)) + ms(12);
+			}
+			assert_eq!(rate.fast.most >= FAST, fast, "{mbps} Mbps");
+			assert!(mbps > 8 || asked <= 4, "{mbps} Mbps: {asked} questions");
+		}
 	}
 
 	#[test]
@@ -871,6 +936,12 @@ mod tests {
 			}
 			assert_eq!(rate.fast.carried / 1_000_000, left, "{came:?}");
 		}
+		// The first one already counts in an app, which sends at less than the link has carried.
+		let now = Instant::now();
+		let mut fast = Fast::new(44_000_000, now);
+		(fast.app, fast.carried) = (Some(24_000_000), 44_000_000);
+		assert!(!fast.loses(0, now + LASTS));
+		assert_eq!(fast.rate(now), Some(19_200_000));
 	}
 
 	#[test]

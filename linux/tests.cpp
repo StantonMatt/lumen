@@ -122,7 +122,7 @@ std::shared_ptr<AVFrame> Decoder::decode(const uint8_t *data, size_t size)
     f->format = AV_PIX_FMT_NV12;
     CHECK(av_frame_get_buffer(f.get(), 32) == 0);
     for (int i = 0; i < 2; ++i)
-        memset(f->data[i], i ? 128 : 235, f->linesize[i] * (f->height >> i));
+        memset(f->data[i], i ? 128 : data[0] == 'd' ? 16 : 235, f->linesize[i] * (f->height >> i));
     return f;
 }
 
@@ -279,6 +279,18 @@ static void sessionTest(Home &home)
             if (ms == 170) pending->send(4, 3, "picture");
             CHECK(QTest::qWaitFor([&] { return status->text().contains(QString::number(ms)); }, 400));
         }
+        // Among many pictures it's drawn along with one of them, and the window has to show that one.
+        auto shows = [&](int light) {
+            return QTest::qWaitFor([&] {
+                const auto image = stream.windowHandle()->screen()->grabWindow(stream.winId()).toImage();
+                return qGray(image.pixel(screen->mapTo(&stream, screen->rect().center()))) == light;
+            }, 400);
+        };
+        pending->send(4, 4, "dark");
+        CHECK(shows(0));
+        pending->send(13, 190 << 16);
+        pending->send(4, 5, "picture");
+        CHECK(QTest::qWaitFor([&] { return status->text().contains("190"); }, 400) && shows(255));
         CHECK(end->isVisible() && end->text() == "Disconnect" && end->width() >= end->sizeHint().width());
         CHECK(bar->rect().contains(QRect(end->mapTo(bar, QPoint()), end->size())));
         CHECK((bar->x() > 300) == over); // The corners stay free.

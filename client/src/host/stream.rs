@@ -186,10 +186,23 @@ pub struct LumenPicture {
 /// Use one live session on the serial video queue. Every 1 needs one `lumen_video_packet`, in the same order.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_video_next(media: &Media, changed: u32, picture: &mut LumenPicture) -> i32 {
+	next(media, changed, false, picture)
+}
+
+/// The same for the next part of a page that would take long to leave. After a 0, ask again a few milliseconds later: it
+/// waits for the last part and the viewer. Anything else that changes meanwhile goes through `lumen_video_next`.
+/// # Safety
+/// As for `lumen_video_next`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_part(media: &Media, picture: &mut LumenPicture) -> i32 {
+	next(media, u32::MAX, true, picture)
+}
+
+fn next(media: &Media, changed: u32, part: bool, picture: &mut LumenPicture) -> i32 {
 	if media.stop.is_shutdown_triggered() {
 		return -1;
 	}
-	let Some(next) = media.video.next(changed) else {
+	let Some(next) = media.video.next(changed, part) else {
 		return 0;
 	};
 	*picture = LumenPicture {
@@ -336,6 +349,13 @@ mod tests {
 			let answer = unsafe { lumen_video_next(&*(app_side as *const Media), changed, &mut next) };
 			(answer, next.key)
 		};
+		let part = |app_side: usize| {
+			let mut next = LumenPicture {
+				bits_per_second: 0,
+				key: false,
+			};
+			unsafe { lumen_video_part(&*(app_side as *const Media), &mut next) }
+		};
 		let left_out =
 			|app_side: usize| unsafe { lumen_video_packet(&*(app_side as *const Media), [].as_ptr(), 0, false) };
 		let play = async {
@@ -382,6 +402,12 @@ mod tests {
 				assert_eq!(kinds, [0, 3, 2]);
 				// The same screen again only answers a loss.
 				assert_eq!([0, 1].map(|n| ask(app_side, n)), [(0, false), (1, false)]);
+				// A page's next part waits for the last one, and until the viewer has shown all but one.
+				assert_eq!(part(app_side), 0);
+				assert!(left_out(app_side));
+				assert_eq!([part(app_side), part(app_side)], [1, 0]);
+				picture(app_side).await;
+				assert_eq!([part(app_side), ask(app_side, 1).0], [0, 1]);
 				assert!(left_out(app_side));
 
 				// A copy arrives before the record it repeats, which then acts only once.

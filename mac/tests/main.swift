@@ -146,6 +146,96 @@ for (events, bitrate, expected) in [
     check(seen.joined(separator: " ") == expected)
 }
 
+do { // A page in parts. Lines of 12 rows of noise, 12 rows apart, so a clean cut is one between them.
+    func screen(_ seed: UInt64, up: Int = 0) -> CVPixelBuffer {
+        var made: CVPixelBuffer?, r = seed
+        CVPixelBufferCreate(nil, 320, 640, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &made)
+        CVPixelBufferLockBaseAddress(made!, [])
+        defer { CVPixelBufferUnlockBaseAddress(made!, []) }
+        for plane in 0..<2 {
+            let p = CVPixelBufferGetBaseAddressOfPlane(made!, plane)!, stride = CVPixelBufferGetBytesPerRowOfPlane(made!, plane)
+            for y in 0..<640 >> plane {
+                memset(p + y * stride, plane == 0 ? 200 : 128, 320)
+                if plane == 0 && (y + up) % 24 >= 12 { for x in 0..<320 { r = r &* 6364136223846793005 &+ 1442695040888963407; p.storeBytes(of: UInt8(r >> 57), toByteOffset: y * stride + x, as: UInt8.self) } }
+            }
+        }
+        return made!
+    }
+    func rows(_ image: CVPixelBuffer) -> [Data] {
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        return (0..<640).map { Data(bytes: CVPixelBufferGetBaseAddressOfPlane(image, 0)! + $0 * CVPixelBufferGetBytesPerRowOfPlane(image, 0), count: 320) }
+    }
+    let old = screen(1), new = screen(2), typed = screen(2), was = rows(old), is_ = rows(new), blank = is_[0]
+    CVPixelBufferLockBaseAddress(typed, [])
+    memset(CVPixelBufferGetBaseAddressOfPlane(typed, 0)! + 590 * CVPixelBufferGetBytesPerRowOfPlane(typed, 0) + 40, 20, 8)
+    CVPixelBufferUnlockBaseAddress(typed, [])
+
+    let page = Page(width: 320, height: 640)
+    _ = page.whole(old)
+    check(page.start(new, bitrate: 50_000_000, coarse: false).image === new && !page.open) // It leaves soon enough.
+    _ = page.whole(old)
+    var done = 0, parts = 0, image = page.start(new, bitrate: 400_000, coarse: false).image
+    while page.open {
+        let now = rows(image), top = now.indices.first { now[$0] != is_[$0] } ?? 640
+        // From the top, further each time, and never through a line of either page.
+        check(top > done && zip(now, was).dropFirst(top).allSatisfy { $0 == $1 || $0 == blank } && (now[top - 1] == blank || is_[top] == blank))
+        check((0..<26).allSatisfy { line in Set((0..<12).map { row in let y = line * 24 + 12 + row; return now[y] == is_[y] ? 0 : now[y] == was[y] ? 1 : 2 }).count == 1 })
+        (done, parts) = (top, parts + 1)
+        image = page.part(new, bitrate: 400_000).image
+    }
+    check(image === new && parts > 4)
+
+    _ = page.whole(old)
+    _ = page.start(new, bitrate: 400_000, coarse: false)
+    check(!page.waits(at: 5))
+    page.touch([CGRect(x: 40, y: 590, width: 8, height: 1)])
+    check(page.waits(at: 5))
+    let line = rows(page.small(typed, at: 5)), want = rows(typed) // Its whole line, and nothing else that's still to come.
+    check((588..<600).allSatisfy { line[$0] == want[$0] } && line[540] == was[540] && line[612] == was[612] && page.open)
+    page.touch([CGRect(x: 40, y: 590, width: 8, height: 1)])
+    check(!page.waits(at: 5.05) && page.waits(at: 5.2)) // A spinner leaves room for the page.
+    check(page.whole(typed) === typed && !page.open && !page.waits(at: 9)) // A movement ends it.
+
+    // Lines that went ahead stay, also where a part's end covers the rest of an old line, 6 rows higher here.
+    let ahead = stride(from: 180, to: 600, by: 48)
+    _ = page.whole(screen(1, up: 6))
+    _ = page.start(new, bitrate: 400_000, coarse: false)
+    page.touch([CGRect(x: 40, y: 700, width: 8, height: 9)]) // Below the picture.
+    check(!page.waits(at: 5))
+    page.touch(ahead.map { CGRect(x: 40, y: $0 + 2, width: 8, height: 1) })
+    _ = page.small(new, at: 5)
+    let withPart = ahead.map { $0 + 24 } // Those come too soon after the others, so they go with the next part.
+    page.touch(withPart.map { CGRect(x: 40, y: $0, width: 8, height: 12) })
+    check(!page.waits(at: 5.05))
+    image = page.part(new, bitrate: 400_000).image
+    while page.open {
+        let now = rows(image)
+        check((ahead + withPart).allSatisfy { now[$0..<$0 + 12] == is_[$0..<$0 + 12] })
+        image = page.part(new, bitrate: 400_000).image
+    }
+
+    var movement = Movement()
+    let size = CGSize(width: 320, height: 640), all = [CGRect(origin: .zero, size: size)]
+    movement.changed(all, of: size, waiting: false, at: 1)
+    check(movement.page(sinceInput: 9, at: 1) && !movement.page(sinceInput: 0.1, at: 1))
+    movement.changed(all, of: size, waiting: true, at: 1.02)
+    check(!movement.page(sinceInput: 9, at: 1.02))
+    movement.changed(all, of: size, waiting: false, at: 1.2)
+    check(movement.page(sinceInput: 9, at: 1.2))
+    check(movement.part(bitrate: 15_800_000, at: 1.2) == 1 && !movement.again(at: 9))
+    check(movement.part(bitrate: 4_400_000, at: 1.2) == 30 && !movement.again(at: 1.25) && movement.again(at: 1.35))
+    for sinceInput in [0.1, 9] { // Whatever moves, nothing is owed to that page any more.
+        var moved = movement
+        moved.changed(all, of: size, waiting: false, at: 1.3)
+        moved.interrupts(at: 1.3)
+        check(moved.next(new: true, sinceInput: sinceInput, sinceKey: 9, bitrate: 4_400_000, at: 1.3) == (30, true) && !moved.again(at: 9))
+    }
+    movement.changed(all, of: size, waiting: false, at: 1.3)
+    movement.interrupts(at: 1.2)
+    check(!movement.page(sinceInput: 9, at: 1.3) && movement.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 5_000_000, at: 1.3) == (30, true))
+}
+
 // A stand-in for the encoder on a queue of its own, ten times as fast as the real limits of 5 and 2 s. It takes `create` to be
 // made, and its picture number `hangs` never comes back: neither the call, with all that follow, nor only the answer.
 for (create, hangs, call, noticed, what) in [
@@ -271,9 +361,12 @@ do {
         ("right", [(1, .max, 32768, 0)], 6, (-1, 34.5))
     ] as [(String?, [Input], Int, (Double, Double))] {
         var seen = [CGEvent]()
-        let host = HostInput(CGRect(x: -100, y: 10, width: 100, height: 50)) { seen.append($0) }
+        let came = DispatchSemaphore(value: 0)
+        let host = HostInput(CGRect(x: -100, y: 10, width: 100, height: 50)) { seen.append($0); came.signal() }
         host.dock = { dock }
         for m in moves { _ = host.apply(m.kind, m.x, m.y, m.c) }
+        // A busy Mac pushes later. Wait for what has to come, and then a while for what must not.
+        for _ in 0..<count { _ = came.wait(timeout: .now() + 5) }
         Thread.sleep(forTimeInterval: 0.7)
         _ = host.apply(5, 0, 0, 0)
         seen.removeAll { $0.type == .leftMouseUp }
