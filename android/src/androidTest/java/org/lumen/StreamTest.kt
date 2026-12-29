@@ -159,18 +159,24 @@ class StreamTest {
         runner.runOnMainSync {
             // From the middle of the monitor the pointer went to the window's left edge. Positions count from its corner.
             assertEquals(listOf(2,0,((720-574)*65535f/865).roundToInt(),257),commands[1])
-            assertTrue(stream.back())
-            assertEquals(listOf(12,0,0,0),commands.last())
-            // Two fingers from one distance to the next, in dp. However far they close, a pinch that unzooms the window doesn't leave it.
+            // Two fingers from one distance to the next, in dp. No pinch leaves the window, and Back doesn't either.
             fun pinch(vararg gaps: Int) {
                 touch(ACTION_DOWN,0,100); touch(ACTION_POINTER_DOWN,20,100,second=100+gaps[0])
                 for (gap in gaps) touch(ACTION_MOVE,40,100,second=100+gap)
                 touch(ACTION_POINTER_UP,60,100,second=100+gaps.last()); touch(ACTION_UP,70,100)
             }
             commands.clear()
-            pinch(100,200); pinch(200,80,60)
+            val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
+            fun fit() = ArrayList<View>().also { stream.findViewsWithText(it,"Fit",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION) }.single().performClick()
+            pinch(100,60); pinch(100,140,40); pinch(100,200); pinch(200,80,60)
+            assertFalse(stream.back())
+            val filled = picture.width
+            pinch(100,200)
+            assertTrue(picture.width > filled)
+            fit()
+            assertEquals(filled,picture.width)
             assertTrue(commands.isEmpty())
-            pinch(100,60)
+            fit()
             assertEquals(listOf(listOf(12,0,0,0)),commands)
         }
     }

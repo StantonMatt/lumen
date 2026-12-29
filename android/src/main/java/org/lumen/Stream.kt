@@ -160,7 +160,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val plus = "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6M7 10h6M10 7v6"
     private val fit = "M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4M7 9h10v6H7z"
     private val magnify = tool("Zoom",plus) {
-        if (part) leave() else { zoom = if (zoom > 1) 1f else 3f; viewport(true) }
+        if (part && zoom == 1f) leave() else { zoom = if (zoom > 1) 1f else 3f; viewport(true) }
     }
     /** The shape of the free area, whatever covers it right now. 540 pixels across the narrow side is the smallest text that is still easy to read. */
     private fun free(): Point {
@@ -175,7 +175,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     fun ask() { shape = free(); send(12,shape.x,shape.y,0) }
     /** The phone may have been turned. */
     fun turned() { if (asked && free() != shape) ask() }
-    /** Back to the whole monitor. The window stays where it is. */
+    /** Back to the whole monitor. Only a button leads here, because two fingers or Back did it by accident. The window stays where it is. */
     private fun leave() {
         shape = Point()
         send(12,0,0,0)
@@ -277,7 +277,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     fun back(): Boolean {
         if (keys) windowInsetsController?.hide(ime)
         else if (tools.visibility == GONE) { tools.visibility = VISIBLE; idle() } // Next to the swipe that does the same.
-        else if (part) leave() else return false
+        else return false
         return true
     }
     private val pad = Rect()
@@ -557,7 +557,6 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private var px = 0f
     private var py = 0f
     private var span = 0f
-    private var apart = 0f
     private var rest = 0f
     private var time = 0L
     private var onPad = false
@@ -683,7 +682,6 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 stroke = Stroke.TWO; rest = 0f
                 px = (a+e.getX(1))/2; py = (b+e.getY(1))/2
                 span = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
-                apart = if (zoom == 1f) span else 0f // One pinch unzooms a window, the next one leaves it.
                 onPad = !frame.contains(px.toInt(),py.toInt())
             }
             action == ACTION_POINTER_UP -> {
@@ -723,8 +721,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                     stroke = Stroke.PINCH
                     span = gap
                 }
-                if (part && stroke == Stroke.PINCH && zoom == 1f && gap < apart*.8f) { stroke = Stroke.STOP; leave() }
-                else if (stroke == Stroke.PINCH || stroke == Stroke.PAN) {
+                if (stroke == Stroke.PINCH || stroke == Stroke.PAN) {
                     val next = if (stroke == Stroke.PAN) zoom else (zoom*(gap/span)).coerceIn(1f,4f)
                     val atPointer = onPad && pointerVisible
                     val ax = if (!onPad) px-ox else if (atPointer) rx*scale else frame.exactCenterX()-ox
