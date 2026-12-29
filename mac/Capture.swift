@@ -1,17 +1,19 @@
 import ApplicationServices
 import QuartzCore
 import ScreenCaptureKit
+import Synchronization
 import VideoToolbox
 import os
 
 // A session owns its media reference until its last callback. Stream lifecycle is
 // on the main actor. Only the video queue touches the encoder or pending image.
 final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
-    private let media: HostMedia
+    let media: HostMedia
     private let run: HostRun
     private let display: CGDirectDisplayID
     private let panel: CGDisplayMode?
-    private var size: (width: Int, height: Int) // Fixed once capture starts.
+    private(set) var size: (width: Int, height: Int) // Fixed once capture starts.
+    private let goesOn: Bool
     private let halved: Bool, perSecond: Int
     private let video = DispatchQueue(label: "org.lumen.capture", qos: .userInteractive)
     private let sender = DispatchQueue(label: "org.lumen.send", qos: .userInteractive)
@@ -24,12 +26,22 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     private var captured = 0, skipped = 0, encoded = Timings(), dropped = 0
     private var checkAck: DispatchTime?
     private var retryAfter = DispatchTime.now()
+    /// Both viewers give up 5 s after they've connected, so a stuck encoder has to be noticed well before that.
+    private static let patience = 2.0
+    private let stuck: Stuck, left = Atomic(false)
+    private var granted = 0 // Pictures that Rust still waits for. Only on the sender queue.
 
-    init(_ media: HostMedia, run: HostRun) {
+    /// After another capture that got stuck, with its size: a picture never changes it within a session.
+    init(_ media: HostMedia, run: HostRun, after old: Capture? = nil, stuck: @escaping @Sendable () -> Void = {}) {
+        self.stuck = Stuck {
+            Logger(subsystem: "org.lumen.client", category: "host").error("Encoder stuck: \($0, privacy: .public)")
+            stuck()
+        }
+        goesOn = old != nil
         self.media = media
         self.run = run
         display = run.display
-        size = run.size
+        size = old?.size ?? run.size
         // Of 120 Hz, take every second. macOS reports 0 for some screens.
         panel = CGDisplayCopyDisplayMode(display)
         let hz = panel?.refreshRate ?? 0
@@ -48,7 +60,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             guard active, let screen = content.displays.first(where: { $0.displayID == display }) else { return end() }
             let config = SCStreamConfiguration()
             // The viewer's answer has usually arrived by now. Nothing waits for it.
-            if let panel { size = HostEncoder.size(panel.pixelWidth, panel.pixelHeight, shown: lumen_video_size(media.pointer)) }
+            if let panel, !goesOn { size = HostEncoder.size(panel.pixelWidth, panel.pixelHeight, shown: lumen_video_size(media.pointer)) }
             (config.width, config.height) = size
             // With 1/60 s, macOS leaves out every refresh of a 60 Hz screen that comes a little early.
             config.minimumFrameInterval = halved ? CMTime(value: 9, timescale: 600) : .zero
@@ -76,13 +88,29 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
 
     @MainActor func stop() {
         stopped = true
+        stuck.stop()
         stream?.stopCapture(completionHandler: nil)
         stream = nil
         // Invalidate on the submission queue, never from a VideoToolbox callback.
         video.async { self.encoder = nil; self.latest = nil }
     }
 
-    func end(byUser: Bool = false) { lumen_media_end(media.pointer, byUser) }
+    /// The encoder is stuck, and with it the video queue. Another capture goes on with the session, so Rust gets an empty packet
+    /// for each picture it waits for. Nothing here may send one after that.
+    @MainActor func leave(_ next: @escaping @MainActor () -> Void) {
+        left.store(true, ordering: .relaxed)
+        stop()
+        sender.async { [self] in
+            for _ in 0..<granted { _ = lumen_video_packet(media.pointer, nil, 0, false) }
+            granted = 0
+            DispatchQueue.main.async(execute: next)
+        }
+    }
+
+    /// Not after `leave`, when a late error is only the old encoder's. Disconnect still counts then.
+    func end(byUser: Bool = false) {
+        if byUser || !left.load(ordering: .relaxed) { lumen_media_end(media.pointer, byUser) }
+    }
     func stream(_ stream: SCStream, didStopWithError error: Error) { end() }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -124,15 +152,23 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     // Rust lets two be underway: one is encoded while the last one leaves.
     private func submit(changed: UInt32 = .max, recovery: Bool = false) {
         var next = LumenPicture()
-        guard let image = latest, lumen_video_next(media.pointer, changed, &next) == 1 else { return }
+        guard let image = latest, !left.load(ordering: .relaxed), lumen_video_next(media.pointer, changed, &next) == 1 else { return }
+        sender.async { [self] in
+            if left.load(ordering: .relaxed) { _ = lumen_video_packet(media.pointer, nil, 0, false) } else { granted += 1 }
+        }
         let bitrate = Int(next.bits_per_second)
         do {
             let codec: HostEncoder
-            if let encoder { codec = encoder; try codec.update(bitrate) }
+            if let encoder { codec = encoder }
             else {
+                let made = stuck.out("creation", within: 5) // Now and then this alone takes 2 s.
                 codec = try HostEncoder(width: size.width, height: size.height, bitrate: bitrate, lowLatency: true, perSecond: perSecond)
+                stuck.back("creation", made)
                 encoder = codec
             }
+            let number = stuck.out("call", "answer", within: Self.patience)
+            defer { stuck.back("call", number) }
+            try codec.update(bitrate)
             let start = CACurrentMediaTime()
             let (finest, moves) = movement.next(new: pending, sinceInput: start - run.moved.load(ordering: .relaxed),
                                                 sinceKey: start - run.paged, bitrate: bitrate, at: start)
@@ -142,12 +178,15 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             checkAck = nil
             try codec.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: next.key) { [weak self] status, frame in
                 guard let self else { return }
+                stuck.back("answer", number)
                 guard status == noErr else { return end() }
                 let elapsed = CACurrentMediaTime() - start
                 let picture = frame.flatMap(HostEncoder.picture)
                 if frame != nil && picture == nil { return end() }
                 if moves, let picture { video.async { self.movement.took(Double(picture.data.count * 8) / Double(bitrate), asked: start) } }
                 sender.async {
+                    guard !self.left.load(ordering: .relaxed) else { return }
+                    self.granted -= 1
                     let live = (picture?.data ?? Data()).withUnsafeBytes {
                         lumen_video_packet(self.media.pointer, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, picture?.key ?? false)
                     }

@@ -12,6 +12,7 @@ import ServiceManagement
     private var item: NSStatusItem?, timer: Timer?
     private var suspended = false
     private var controller: String?, activity: NSObjectProtocol?
+    private var stuck = [Date]()
     private var permission: PermissionCard?, request: (UInt32, PairingSheet)?
     private(set) var restarting = false
     var settingUp: Bool { permission != nil || restarting }
@@ -212,9 +213,25 @@ import ServiceManagement
         controller = label(device, in: devices)
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Lumen stream")
         refresh()
-        let source = Capture(media, run: run)
+        begin(media, run)
+    }
+
+    private func begin(_ media: HostMedia, _ run: HostRun, after old: Capture? = nil) {
+        let source = Capture(media, run: run, after: old) { [weak self] in DispatchQueue.main.async { self?.renew(media, run) } }
         capture = source
         Task { await source.start() }
+    }
+
+    /// The encoder is stuck. With a new one the session goes on, and the viewer sees no more than a pause. The third time within
+    /// a minute, the session ends.
+    private func renew(_ media: HostMedia, _ run: HostRun) {
+        guard let old = capture, old.media === media else { return }
+        stuck = stuck.filter { $0 > Date() - 60 } + [Date()]
+        guard stuck.count < 3 else { return old.end() }
+        old.leave { [weak self] in
+            guard let self, capture === old else { return }
+            begin(media, run, after: old)
+        }
     }
 
     func disconnected() {

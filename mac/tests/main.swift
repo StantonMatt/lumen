@@ -146,6 +146,36 @@ for (events, bitrate, expected) in [
     check(seen.joined(separator: " ") == expected)
 }
 
+// A stand-in for the encoder on a queue of its own, ten times as fast as the real limits of 5 and 2 s. It takes `create` to be
+// made, and its picture number `hangs` never comes back: neither the call, with all that follow, nor only the answer.
+for (create, hangs, call, noticed, what) in [
+    (0.01, 1, true, 0.2...0.4, "call and answer, picture 1,"), (0.01, 1, false, 0.2...0.4, "answer, picture 1,"),
+    (0.01, 4, true, 0.3...0.5, "call and answer, picture 4,"),
+    (0.2, 0, true, nil, ""), // It takes 2 s until there is one, but then it works.
+    (9, 0, true, 0.5...0.7, "creation, picture 0,") // There never is one.
+] as [(Double, Int, Bool, ClosedRange<Double>?, String)] {
+    let late = DispatchSemaphore(value: 0), begun = CACurrentMediaTime()
+    nonisolated(unsafe) var said = ""
+    let stuck = Stuck(every: 0.01) { said = $0; late.signal() }
+    DispatchQueue(label: "encoder").async {
+        let made = stuck.out("creation", within: 0.5)
+        Thread.sleep(forTimeInterval: create)
+        stuck.back("creation", made)
+        for i in 1...6 {
+            let number = stuck.out("call", "answer", within: 0.2)
+            if i == hangs && call { Thread.sleep(forTimeInterval: 9) }
+            if i != hangs { DispatchQueue.global().async { stuck.back("answer", number) } }
+            stuck.back("call", number)
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+    }
+    let seen = late.wait(timeout: .now() + 0.9) == .success ? CACurrentMediaTime() - begun : nil
+    check(noticed.map { $0.contains(seen ?? 0) } ?? (seen == nil))
+    check(said.hasPrefix(what) && (create < 9 || said.hasSuffix("made in 0 ms")))
+    check(late.wait(timeout: .now() + 0.05) == .timedOut) // Only once.
+    stuck.stop()
+}
+
 for interleaved in [false, true] {
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: interleaved)!
     let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 3)!
