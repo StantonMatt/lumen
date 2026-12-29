@@ -684,7 +684,7 @@ class Main : Activity() {
     /** Only a tap puts the text on the phone, and the notice shows none of it. */
     private fun copied(clips: Clips, text: String) {
         val tight = stream!!.tight // One short line then.
-        say(buildSpannedString { append(if (tight) "Copied    " else "Copied on the desktop    "); color(blue) { append("Copy to phone") } }, 6000) { clips.take(text) }
+        say(buildSpannedString { append(if (tight) "Copied    " else "Copied on the computer    "); color(blue) { append("Copy to phone") } }, 6000) { clips.take(text) }
         notice!!.pad(16, if (tight) 8 else 14)
     }
 
@@ -701,7 +701,7 @@ class Main : Activity() {
     private val panel get() = tone(0xffffff, 0x19212c)
     private val border get() = tone(0xdde4ec, 0x293440)
     private val triangle = "M12 3L22 21H2ZM12 10V14M12 17v.3"
-    private val lock = "M6 11H18V20H6ZM8.5 11V8A3.5 3.5 0 0 1 15.5 8V11"
+    private val padlock = "M6 11H18V20H6ZM8.5 11V8A3.5 3.5 0 0 1 15.5 8V11"
     private val red get() = tone(0xb32627, 0xffb0ab)
     private val danger = 0xffb3292c.toInt()
     private val amber get() = tone(0x994f02, 0xffd293)
@@ -814,7 +814,7 @@ class Main : Activity() {
         editing = true
         val content = page()
         val field = EditText(this).apply {
-            hint = "Computer name"
+            hint = "Its name in Tailscale"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
@@ -826,7 +826,7 @@ class Main : Activity() {
             setSelection(length())
             pad(15, 16)
         }
-        val caption = text("", 14)
+        val caption = text("Not a name from Tailscale", 14, red)
         val find = button("Find computer") {
             field.windowInsetsController?.hide(WindowInsets.Type.ime())
             start(5, name)
@@ -842,19 +842,17 @@ class Main : Activity() {
             if (!valid) find.background = shape(neutral)
             else find.background = shape(filled)
             find.setTextColor(if (valid) onFilled else sub)
-            caption.text = if (bad) "Use the desktop’s Tailscale name. IP addresses aren’t accepted."
-                else "Use the name shown in Tailscale on your desktop."
-            caption.setTextColor(if (bad) red else sub)
+            caption.visibility = if (bad) View.VISIBLE else View.INVISIBLE // On a line that is there anyway.
         }
         validate()
         field.doAfterTextChanged { validate() }
         field.setOnFocusChangeListener { _, _ -> validate() }
         field.setOnEditorActionListener { _, _, _ -> find.isEnabled && find.performClick() }
-        content.put(text("Pair a computer", 23, fg, true), 21)
-        content.put(text("Tailscale name", 14, sub, true), 26)
-        content.put(field, 10)
-        content.put(caption, 8)
-        content.put(find, 20)
+        content.put(box().apply { devices(phone, Face(this@Main, Kind.DESKTOP, Look.FOUND, null, here = false, night), lock = false) }, 21)
+        content.put(text("Pair a computer", 23, fg, true))
+        content.put(field, 16)
+        content.put(caption, 6)
+        content.put(find, 12)
         if (devices.isNotEmpty()) content.put(button("Cancel", neutral) { home() }, 10) else content.phone()
     }
 
@@ -924,7 +922,7 @@ class Main : Activity() {
             val (title, message) = issue(reason)
             note(if (ended) neutral else if (reason == 3) warning else alarm) {
                 if (reason == 1) put(text(title, 17, red, true))
-                put(text(if (taken) "Taken over by another device." else if (ended) "$title. $message" else message, 15))
+                put(text(if (taken) "Taken over by another device." else if (ended) "$title." else message, 15))
             }
         }
         content.phone()
@@ -1130,19 +1128,16 @@ class Main : Activity() {
     }
 
     /** [step]: the next step of a pairing. The sheet stays where it is and only its content changes. */
-    private fun sheet(title: String, cancel: () -> Unit = { home() }, warningIcon: Boolean = false, tips: Boolean = false, step: Boolean = false,
+    private fun sheet(title: String, cancel: () -> Unit = { home() }, image: Drawable? = null, tips: Boolean = false, step: Boolean = false,
                       build: LinearLayout.() -> Unit) {
         val same = (dialog as? Sheet)?.takeIf { step && it.isShowing }
         if (same == null) dialog?.dismiss()
         val wide = tips && landscape
         val content = box()
-        if (warningIcon) content.put(ImageView(this).apply {
-            setImageDrawable(icon(this@Main,triangle,amber,30))
-            background = shape(warning,18); pad(12,12)
-        }, width = WRAP_CONTENT)
+        if (image != null) content.put(ImageView(this).apply { setImageDrawable(image) }, width = WRAP_CONTENT)
         content.put(if (tips) text(title,22,0xfff3f6fc.toInt(),true).apply {
             typeface = Typeface.DEFAULT_BOLD; includeFontPadding = false; minHeight = 28.dp; gravity = CENTER_VERTICAL
-        } else text(title, 23, fg, true), if (warningIcon) 14 else 0)
+        } else text(title, 23, fg, true), if (image != null) 14 else 0)
         content.build()
         // Two buttons side by side stay in sight when the rest has to scroll, as in half a screen. But never without the title
         // and what follows it: nobody may answer before they could see the digits.
@@ -1189,7 +1184,7 @@ class Main : Activity() {
             if (states[device.id] != 4) put(button("Pair again…", neutral) { start(5, device.name, device) }, 20)
             put(button("Forget…", neutral) {
                 sheet("Forget ${device.name}?") {
-                    put(text("This removes the saved pairing from this $handheld only. To revoke access, remove the pairing on the host."), 14)
+                    put(text("This removes the saved pairing from this $handheld only. To revoke access, remove it on ${device.name} too."), 14)
                     put(button("Forget on this $handheld", danger) { home(device.id) }, 22)
                     put(button("Cancel", neutral) { home() }, 12)
                 }
@@ -1205,10 +1200,10 @@ class Main : Activity() {
             // In the place of the digits, so that the sheet is as high as it will be with them.
             put(digits("", text("", 14, sub)).apply { addView(identity(host, if (found) "Found via VPN" else "Looking for it…", image = null, whole = true).apply { pad(16, 6) },
                 FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, CENTER_VERTICAL)) }, 15)
-            put(text("This $handheld can view and control the desktop, hear audio and share clipboard text.", color = sub), 16)
+            put(text("This $handheld can view and control the computer, hear its sound and share copied text.", color = sub).apply { minLines = 2 }, 16) // As high as the next step.
             put(text(buildSpannedString {
                 bold { append("Other devices stay paired.") }; append(" Only one device can stream at a time.")
-            }, 15, sub), 10)
+            }, 15, sub).apply { minLines = 2 }, 10)
             put(answers(button("Cancel", neutral) { home() }, button("Request pairing") { start(1, host, d) }.apply { ready(found) }), 16)
         }
     }
@@ -1233,13 +1228,13 @@ class Main : Activity() {
     private fun View.ready(on: Boolean) { isEnabled = on; alpha = if (on) 1f else .45f }
 
     /** Above the title the two devices of a pairing, with a lock between them. In a low window the words need the room. */
-    private fun LinearLayout.devices(left: Face, right: Face) {
+    private fun LinearLayout.devices(left: Face, right: Face, lock: Boolean = true) {
         if (resources.configuration.screenHeightDp < 500) return
         addView(box(true).apply {
             setPadding(if (left.kind == Kind.PHONE) -12.dp else -3.dp, 0, 0, 14.dp) // The drawing begins at the title's edge.
             fun dots() = text("···", 17, sub, true).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
             fun image(d: Drawable) = ImageView(this@Main).apply { setImageDrawable(d) }
-            for (v in listOf(image(left), dots(), image(icon(this@Main, lock, sub, 18)), dots(), image(right)))
+            for (v in listOfNotNull(image(left), dots(), if (lock) image(icon(this@Main, padlock, sub, 18)) else null, dots().takeIf { lock }, image(right)))
                 addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = 9.dp })
         }, 0)
     }
@@ -1282,9 +1277,9 @@ class Main : Activity() {
             devices(phone, face(null))
             val time = text("", 14, sub)
             put(digits(code, time), 15)
-            val prompt = text("Check the $handheld name and all six digits on your desktop. Confirm only if they match.")
+            val prompt = text("Check the $handheld’s name and all six digits on ${pending.host}. Confirm only if they match.").apply { minLines = 2 }
             put(prompt, 16)
-            put(text("Cancel if the desktop prompt is missing or the codes differ.", 15, sub).also { if (code == null) it.visibility = View.INVISIBLE }, 10)
+            put(text("Cancel if ${pending.host} doesn’t ask, or the codes differ.", 15, sub).apply { minLines = 2; if (code == null) visibility = View.INVISIBLE }, 10)
             if (code == null) prompt.visibility = View.INVISIBLE
             var decide = {}
             val yes = button("Codes match") { decide() }.apply { filterTouchesWhenObscured = true; ready(code != null) }
@@ -1305,7 +1300,7 @@ class Main : Activity() {
                     match.decide(true)
                     if (match.valid) {
                         prompt.minHeight = prompt.height // Nothing moves.
-                        prompt.text = "Waiting for approval on your desktop…"
+                        prompt.text = "Waiting for approval on ${pending.host}…"
                         yes.ready(false)
                     }
                 }
@@ -1319,7 +1314,7 @@ class Main : Activity() {
     private fun stopped(c: Call, reason: Int) {
         val (title, message) = issue(reason)
         sheet(title, step = true) {
-            put(text(message, color = sub), 14)
+            put(text(if (reason == 2 && c.device == null) message.replace("Check that", "Check the name, and that") else message, color = sub), 14)
             // Unconfirmed, the desktop may have paired this phone. The list then offers "Pair again".
             put(if (reason == 13) button("Back to devices") { home() }
                 else answers(button("Cancel", neutral) { home() }, button("Try again") { start(5, c.host, c.device) }), 22)
@@ -1327,7 +1322,7 @@ class Main : Activity() {
     }
 
     private fun confirm(c: Call) {
-        sheet("Disconnect the other viewer?", warningIcon = true) {
+        sheet("Disconnect the other viewer?", image = face(c.device, Look.USED)) {
             put(text(buildSpannedString {
                 append("Taking over "); bold { append(c.host) }
                 append(" will end its current stream immediately. Both devices stay paired.")
@@ -1415,21 +1410,21 @@ class Main : Activity() {
     private fun issue(reason: Int) = when (reason) {
         1 -> "Turn on Tailscale" to "Connect this $handheld to Tailscale, then try again."
         3 -> "Another session is open" to "End the other stream before connecting."
-        4 -> "Connection blocked" to "The desktop identity no longer matches or access was revoked. Check the desktop directly."
-        5 -> "Pairing declined" to "The desktop declined the request. Existing pairings are unchanged."
-        6 -> "Pairing expired" to "The two-minute request ended. Unlock the desktop before trying again."
-        7 -> "Display unavailable" to "Check the monitor on the desktop before trying again."
+        4 -> "Connection blocked" to "The computer’s identity no longer matches, or access was revoked there. Check on the computer itself."
+        5 -> "Pairing declined" to "It was declined on the computer. Existing pairings are unchanged."
+        6 -> "Pairing expired" to "The two minutes are over. Unlock the computer, then try again."
+        7 -> "Display unavailable" to "Check the monitor there."
         8 -> "Pairing cancelled" to "Compare all six digits and confirm on both devices."
-        9 -> "Pairing wasn’t saved" to "This $handheld couldn’t save the pairing securely. The host kept its existing pairings."
-        10 -> "Pairing stopped" to "The desktop didn’t accept this request. Try again in a minute, or check its version."
+        9 -> "Pairing wasn’t saved" to "This $handheld couldn’t save the pairing securely. The computer kept its existing pairings."
+        10 -> "Pairing stopped" to "The computer didn’t accept this request. Try again in a minute, or update Lumen there."
         11 -> "Pairing in progress" to "Finish or cancel pairing on the other device, then try again."
-        12 -> "Desktop offline" to "Reconnect the desktop to Tailscale."
-        13 -> "Pairing unconfirmed" to "The desktop may have paired this $handheld. Use Pair again to restore access."
-        14 -> "Video unavailable" to "The HEVC decoder stopped or couldn’t start."
+        12 -> "Computer offline" to "Check Tailscale there."
+        13 -> "Pairing unconfirmed" to "The computer may have paired this $handheld. Use “Pair again” to restore access."
+        14 -> "Video stopped" to "This $handheld couldn’t decode the video. Connect again."
         15 -> "Secure storage unavailable" to "Unlock your $handheld and try again."
-        16 -> "Unsupported device" to "Streaming requires a hardware HEVC decoder for this desktop resolution."
-        17 -> "Disconnected on the other computer" to "You can connect again."
-        else -> "Desktop unreachable" to "Check the name, this $handheld’s connection, and that Lumen and Tailscale are running there."
+        16 -> "Unsupported device" to "This $handheld can’t decode HEVC video at the computer’s resolution."
+        17 -> "Disconnected on the other computer" to ""
+        else -> "Computer unreachable" to "Check that Lumen and Tailscale are running there."
     }
 
     /** This phone can't read what it has saved. */

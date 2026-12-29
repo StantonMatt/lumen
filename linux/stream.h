@@ -61,6 +61,7 @@ private:
     void notice(const QString &text);
     void toggle();
     void showBar();
+    void fold(bool on);
     void quality(uint32_t value);
     void tell();
     void disable(int feature);
@@ -79,16 +80,17 @@ private:
     QToolButton *launcher, *wide;
     QPushButton *end;
     QAction *full;
-    QLabel *lost, *status, *watching, *title, *detail, *toast;
-    QTimer retry, grace, deadline, tick, watchdog, hideMenu, hideToast, wait;
+    QLabel *lost, *status, *watching, *title, *toast, *shortcut;
+    QTimer retry, grace, deadline, watchdog, hideMenu, hideToast, wait;
     std::function<void()> news; // The latency value that waits for a good moment.
     Pairing device;
     std::unique_ptr<Link> link;
     std::unique_ptr<Input> input;
     QDateTime started, dropped;
     QElapsedTimer appeared, elapsed, pendingBand, sample, flow;
-    int attempts = 0, drops = 0, failure = 2, frames = 0, band = -1, nextBand = -1;
+    int drops = 0, failure = 2, frames = 0, band = -1, nextBand = -1;
     bool suspended = false, waking = false;
+    bool folded = false; // The bar shows nothing but the name.
     QSet<int> disabled;
     int offered = 0;
     bool phone = false;

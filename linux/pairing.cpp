@@ -57,29 +57,6 @@ int32_t Request::receiveEvent(void *context, uint32_t kind, uint32_t seq, const 
     return 0;
 }
 
-// This desktop, a lock and the other device.
-static QPixmap link(Kind other)
-{
-    QPixmap image(540, 99);
-    image.setDevicePixelRatio(3);
-    image.fill(Qt::transparent);
-    QPainter p(&image);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.drawPixmap(0, 0, monitor(Kind::Desktop, Look::Lit, true));
-    p.drawPixmap(136, 0, monitor(other));
-    const QColor grey("#8a949c");
-    p.setPen(Qt::NoPen);
-    p.setBrush(grey);
-    for (int x : {59, 66, 73, 107, 114, 121}) p.drawEllipse(QPointF(x, 15), 1.2, 1.2);
-    p.drawRoundedRect(QRectF(84, 13, 12, 9), 2, 2);
-    p.setBrush(Qt::NoBrush);
-    p.setPen(QPen(grey, 1.8));
-    p.drawArc(QRectF(86.5, 7, 7, 9), 0, 180 * 16);
-    p.drawLine(QPointF(86.5, 11.5), QPointF(86.5, 13));
-    p.drawLine(QPointF(93.5, 11.5), QPointF(93.5, 13));
-    return image;
-}
-
 Approval::Approval(QWidget *parent, Vault &store, const QString &target)
     : QDialog(parent), vault(store), token(target), name(target.section('/', 0, 0))
 {
@@ -206,7 +183,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         while (l->heightForWidth(width() - 32) > height && --size > 9);
         return l;
     };
-    label({}, 13, 44)->setPixmap(link(kind(deviceId(token))));
+    static_cast<QVBoxLayout *>(layout())->addWidget(devices(kind(deviceId(token)), Look::Lit, true, action.isEmpty()), 0, Qt::AlignHCenter);
     label(title, 16, 46);
     label(comparing ? scope : detail, 13, 40, warning && proof.isEmpty());
     auto digits = label(comparing ? detail : scope, comparing ? 36 : 13, 52, warning && !proof.isEmpty());

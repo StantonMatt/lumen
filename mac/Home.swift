@@ -264,12 +264,12 @@ final class Home: Flipped {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.spacing = 8
-        if spin {
-            let spinner = NSProgressIndicator()
-            spinner.style = .spinning
-            spinner.startAnimation(nil)
-            stack.addArrangedSubview(spinner)
+        let devices = link(.laptop, .desktop, other: spin ? .found : .off)
+        for (side, length) in [(devices.widthAnchor, 180), (devices.heightAnchor, 41)] as [(NSLayoutDimension, CGFloat)] {
+            side.constraint(equalToConstant: length).isActive = true
         }
+        stack.addArrangedSubview(devices)
+        stack.setCustomSpacing(16, after: devices)
         stack.addArrangedSubview(text([(title, .systemFont(ofSize: 17, weight: .semibold), .labelColor)]))
         if !detail.isEmpty { stack.addArrangedSubview(text([(detail, .systemFont(ofSize: 12), .secondaryLabelColor)])) }
         if let button {
@@ -343,7 +343,8 @@ final class Home: Flipped {
         view.frame.size = NSSize(width: width, height: height)
         view.autoresizingMask = .width
         let action = action(row, in: view)
-        action.setFrameOrigin(NSPoint(x: width - 44 - action.frame.width, y: (height - action.frame.height) / 2))
+        let right: CGFloat = row.paired || app!.paired.count > 2 ? 44 : 14 // Below the buttons of other rows.
+        action.setFrameOrigin(NSPoint(x: width - right - action.frame.width, y: (height - action.frame.height) / 2))
         let icons = NSImageView(image: mark(local ? .laptop : row.icon, row.look, here: local, face: row.face))
         icons.frame = NSRect(x: 8, y: (height - 33) / 2, width: 44, height: 33)
         icons.imageScaling = .scaleProportionallyDown
@@ -378,7 +379,7 @@ final class Home: Flipped {
     }
 
     private func action(_ row: Row, in view: RowView) -> NSControl {
-        view.setAccessibilityLabel(row.name)
+        view.setAccessibilityLabel(row.paired ? row.name : row.name + ", not paired")
         let action: NSControl
         if row.id.isEmpty {
             view.app = nil
@@ -411,22 +412,31 @@ final class Home: Flipped {
     private func lines(_ row: Row, in view: RowView, x: CGFloat, y: CGFloat, width: CGFloat, beside: NSView? = nil) {
         let name = text([(row.name, .systemFont(ofSize: beside == nil ? 13.5 : 14, weight: .semibold), .labelColor)], truncate: .byTruncatingMiddle)
         let state = text([(row.status, .systemFont(ofSize: 12), row.tone),
-                          (row.detail.isEmpty ? "" : " · " + row.detail, .systemFont(ofSize: 12), row.tone == .inUse ? .inUse : .secondaryLabelColor)])
+                          (row.detail.isEmpty ? "" : " · " + row.detail, .systemFont(ofSize: 12), row.tone == .inUse ? .inUse : .secondaryLabelColor)],
+                         truncate: beside == nil ? .byTruncatingTail : .byWordWrapping)
         name.frame = NSRect(x: x, y: y, width: width - (beside == nil ? 0 : 28), height: 18)
         state.frame = NSRect(x: x, y: beside.map { $0.frame.midY - 8 } ?? y + 19.5, width: beside.map { $0.frame.minX - x - 6 } ?? width, height: 16)
+        if beside != nil { // The longest reasons take two lines.
+            state.maximumNumberOfLines = 2
+            state.cell?.wraps = true
+            let need = state.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: state.frame.width, height: 100)).height
+            state.frame = state.frame.insetBy(dx: 0, dy: (16 - max(16, need)) / 2)
+        }
         let below = beside.map { $0.frame.maxY + 5 } ?? y + 37
         var last = [NSView]()
         if let hint = row.hint { // One of the two. What to do now matters more.
             last = [text([(hint, .systemFont(ofSize: 12), .secondaryLabelColor)])]
             last[0].frame = NSRect(x: x, y: below, width: width, height: 16)
         } else if let end = row.last {
-            let (icon, tint): (String, NSColor) = switch end.kind {
+            let (icon, color): (String, NSColor) = switch end.kind {
             case .you: ("checkmark.circle", .secondaryLabelColor)
             case .failed: ("exclamationmark.triangle.fill", .systemRed)
             case .stopped: ("exclamationmark.triangle.fill", .systemOrange)
             case .ended: ("xmark.circle.fill", .systemRed)
             case .inUse: ("circle.fill", .inUse)
             }
+            // Only what went wrong, and only today.
+            let tint = Calendar.current.isDateInToday(end.at) && end.reason != ending(17) ? color : .secondaryLabelColor
             // What doesn't fit whole is left out, from the end. The tooltip has it all.
             var parts = end.detail().components(separatedBy: " · ")
             func line() -> NSTextField {

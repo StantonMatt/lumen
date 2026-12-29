@@ -32,6 +32,7 @@ enum class Tone { Here, There, Notice, Stop, Quiet };
 QColor tone(Tone which, bool dark = QApplication::palette().base().color().lightness() < 128);
 QPixmap monitor(Kind kind, Look look = Look::Lit, bool here = false, int face = -1, bool dark = QApplication::palette().base().color().lightness() < 128);
 QPushButton *button(const QString &text, bool primary = false);
+QWidget *devices(Kind other, Look look, bool lock, bool waits);
 
 void settle(QDialog *dialog);
 bool settled(const QDialog *dialog);
@@ -85,12 +86,13 @@ public:
     Home();
     ~Home() override;
     std::function<void(Pairing, bool)> start;
-    std::function<void()> cancel;
+    std::function<void()> cancel, changed; // Changed: somebody has begun or ended controlling this desktop.
+    bool visited() const { return !guest.isEmpty(); }
     void open();
     void finished(int reason = 0);
     void connected(const QSize &size);
     void outcome(QString summary, QDateTime end);
-    QDialog *question(QString title, QString message, QString cancel, QString action);
+    QDialog *question(QString title, QString message, QString cancel, QString action, const QPixmap &picture);
 protected:
     void closeEvent(QCloseEvent *) override;
     void resizeEvent(QResizeEvent *) override;

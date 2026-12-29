@@ -14,9 +14,9 @@ import kotlin.math.min
 
 /**
  * The state of a computer shows in its little screen: its landscape, half of it while connecting, a person while somebody
- * uses it, nothing if it can't be opened.
+ * uses it, nothing if it can't be opened, a plus if it's not paired yet.
  */
-internal enum class Look { LIT, UNKNOWN, OFF, USED, WAITING, LOST }
+internal enum class Look { LIT, UNKNOWN, OFF, USED, WAITING, LOST, FOUND }
 internal enum class Kind { DESKTOP, LAPTOP, PHONE }
 
 /** Lumen's own colours, all in this one place: light, dark. Here is this phone, there the computer it controls. LINK is HERE as text. */
@@ -108,7 +108,7 @@ internal class Face(context: Context, val kind: Kind, private val look: Look, id
         translate(bounds.left.toFloat(), bounds.top.toFloat())
         scale(bounds.width() / 48f, bounds.height() / 36f)
         paint.style = Paint.Style.FILL
-        if (look != Look.OFF && look != Look.LOST) withSave {
+        if (look != Look.OFF && look != Look.LOST && look != Look.FOUND) withSave {
             clipPath(shape)
             if (look == Look.WAITING) clipRect(glass.left, glass.centerY(), glass.right, glass.bottom)
             if (look == Look.UNKNOWN) saveLayerAlpha(glass, 102)
@@ -129,6 +129,10 @@ internal class Face(context: Context, val kind: Kind, private val look: Look, id
         drawPath(shape, paint)
         paint.pathEffect = null
         paint.strokeWidth = 2.6f
+        if (look == Look.FOUND) {
+            drawLine(glass.centerX() - 4.5f, glass.centerY(), glass.centerX() + 4.5f, glass.centerY(), paint)
+            drawLine(glass.centerX(), glass.centerY() - 4.5f, glass.centerX(), glass.centerY() + 4.5f, paint)
+        }
         if (kind == Kind.LAPTOP) drawLine(3.5f, 31f, 44.5f, 31f, paint)
         if (kind == Kind.DESKTOP) drawLine(17f, 33f, 31f, 33f, paint)
     }

@@ -257,6 +257,10 @@ static void sessionTest(Home &home)
     auto end = bar->findChild<QPushButton *>();
     const int usual = QApplication::doubleClickInterval();
     QApplication::setDoubleClickInterval(400);
+    auto touchEdge = [&] {
+        QMouseEvent edge(QEvent::MouseMove, QPointF(2, 0), QPointF(2, 0), Qt::NoButton, Qt::NoButton, {});
+        QApplication::sendEvent(screen, &edge);
+    };
     for (bool over : {false, true}) {
         QTest::keyClick(&home, Qt::Key_Return);
         picture();
@@ -265,7 +269,7 @@ static void sessionTest(Home &home)
             stream.windowHandle()->resize(1280, 800); // The widget's own resize() would end full screen.
         } else stream.resize(stream.minimumSize());
         // A new latency value waits for the next picture, but not for long.
-        auto status = bar->findChildren<QLabel *>().last();
+        auto status = bar->findChild<QLabel *>("latency");
         for (int ms : {170, 180}) {
             pending->send(13, ms << 16);
             settle();
@@ -278,8 +282,7 @@ static void sessionTest(Home &home)
         CHECK((bar->x() > 300) == over); // The corners stay free.
         if (over) {
             bar->hide();
-            QMouseEvent edge(QEvent::MouseMove, QPointF(2, 0), QPointF(2, 0), Qt::NoButton, Qt::NoButton, {});
-            QApplication::sendEvent(screen, &edge);
+            touchEdge();
             CHECK(bar->isVisible());
             // The first press after 0.4 s is swallowed, so the second one after 0.55 s must be too.
             QTest::qWait(400);
@@ -293,6 +296,53 @@ static void sessionTest(Home &home)
         }
         QTest::mouseClick(end, Qt::LeftButton);
         CHECK(!pending && home.isVisible() && !stream.isVisible());
+    }
+    // Quitting opens no other window, also while it reconnects. Closing the window then leads to the start window.
+    for (bool lost : {false, true}) for (bool quit : {true, false}) {
+        QTest::keyClick(&home, Qt::Key_Return);
+        picture();
+        if (lost) { pending->send(7, 2); QTest::qWait(400); }
+        if (quit) key(KEY_Q, true, Qt::Key_Q, chord); else stream.close();
+        settle();
+        CHECK(!pending && !stream.isVisible() && home.isVisible() == !quit);
+        if (quit) home.finished(); // Here nothing really ends.
+        settle();
+    }
+    // Somebody controls this desktop meanwhile: in full screen the name stays, by itself, until they have gone.
+    {
+        QLocalServer server;
+        CHECK(server.listen(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/lumen-native.sock"));
+        home.open();
+        CHECK(server.waitForNewConnection(1000));
+        auto host = server.nextPendingConnection();
+        auto says = [&](const QByteArray &name) { host->write(QByteArray(1, char(name.size())) + name); host->flush(); };
+        auto name = bar->findChild<QToolButton *>();
+        QTest::keyClick(&home, Qt::Key_Return);
+        picture();
+        says("galaxy");
+        CHECK(QTest::qWaitFor([&] { return home.visited(); }) && stream.isFullScreen() && end->isVisible());
+        CHECK(QTest::qWaitFor([&] { return !end->isVisible(); }) && bar->isVisible() && name->text() == "studio" && bar->width() < 200);
+        CHECK(stream.childAt(bar->geometry().center()) == screen); // What lies beneath it can be clicked.
+        touchEdge();
+        CHECK(end->isVisible() && bar->width() > 300 && stream.childAt(bar->geometry().center()) != screen);
+        CHECK(QTest::qWaitFor([&] { return !end->isVisible(); }) && bar->isVisible());
+        says("");
+        CHECK(QTest::qWaitFor([&] { return !bar->isVisible(); }));
+        says("attic");
+        CHECK(QTest::qWaitFor([&] { return bar->isVisible(); }) && !end->isVisible());
+        delete host; // It restarts.
+        CHECK(QTest::qWaitFor([&] { return !bar->isVisible(); }));
+        CHECK(server.waitForNewConnection(0) || QTest::qWaitFor([&] { return server.hasPendingConnections(); }, 6000));
+        host = server.nextPendingConnection();
+        says("attic");
+        CHECK(QTest::qWaitFor([&] { return bar->isVisible(); }) && !end->isVisible());
+        server.close();
+        delete host;
+        CHECK(QTest::qWaitFor([&] { return !bar->isVisible(); }));
+        touchEdge();
+        QTest::qWait(550);
+        QTest::mouseClick(end, Qt::LeftButton);
+        CHECK(!pending && home.isVisible());
     }
     // The next one begins in full screen, with the bar over the picture again.
     QTest::keyClick(&home, Qt::Key_Return);
@@ -714,12 +764,12 @@ int main(int argc, char **argv)
     // The question comes by itself. Cancel doesn't wait again.
     QTest::qWait(600);
     home.finished(3);
-    key(Qt::Key_Return);
+    list->itemWidget(list->currentItem())->findChild<QPushButton *>("act")->click();
     key(Qt::Key_Return);
     CHECK(streams == before + 7 && !takeover);
     key(Qt::Key_Escape);
     // The second click on what was there before must not decide.
-    auto question = home.question("Disconnect the other viewer?", "", "Cancel", "Disconnect and Take Over");
+    auto question = home.question("Disconnect the other viewer?", "", "Cancel", "Disconnect and Take Over", {});
     int decided = 0;
     QObject::connect(question, &QDialog::accepted, [&] { ++decided; });
     question->open();

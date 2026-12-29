@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QElapsedTimer>
+#include <QGridLayout>
 #include <QLabel>
 #include <QMenu>
 #include <QPainter>
@@ -26,9 +27,9 @@ QString issue(int code)
     case 6: return "Pairing expired";
     case 7: return "Display unavailable";
     case 17: return "Disconnected on the other device";
-    case 8: return "HEVC video decoder unavailable";
+    case 8: return "Can’t decode the video";
     case 9: return "KDE Wallet unavailable";
-    case 10: return "Video display unavailable";
+    case 10: return "Can’t show the video";
     case 11: return "Pairing in progress";
     default: return "Device unreachable";
     }
@@ -38,10 +39,11 @@ QString hint(int code)
 {
     switch (code) {
     case 1: return "Connect to Tailscale, then retry.";
-    case 2: return "Check that both devices are on Tailscale.";
+    case 2: return "Check Lumen and Tailscale there.";
     case 4: return "Pair again only if you expected this change.";
     case 5: return "No pairing was saved.";
     case 6: return "Make sure the other device is unlocked, then retry.";
+    case 7: return "Check the monitor there.";
     case 9: return "Unlock your wallet and allow Lumen access.";
     case 11: return "Finish or cancel pairing on the other device.";
     default: return {};
@@ -187,6 +189,53 @@ static qint64 now()
     static const auto clock = [] { QElapsedTimer t; t.start(); return t; }();
     return clock.elapsed();
 }
+
+// This desktop and the other device, with a lock between them if they are being paired. While something is awaited, the dots
+// between them light up one after the other.
+class Devices : public QWidget {
+public:
+    Devices(Kind kind, Look state, bool locks, bool waits) : other(kind), look(state), lock(locks)
+    {
+        setFixedSize(180, 44);
+        moving = waits && style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this);
+        connect(&timer, &QTimer::timeout, this, [this] { if (visibleRegion().isEmpty()) timer.stop(); else update(48, 0, 84, 44); });
+    }
+private:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.translate(0, 5);
+        p.drawPixmap(0, 0, monitor(Kind::Desktop, Look::Lit, true));
+        p.drawPixmap(136, 0, monitor(other, look));
+        const QColor grey("#8a949c");
+        p.setPen(Qt::NoPen);
+        const auto places = lock ? QList<int>{59, 66, 73, 107, 114, 121} : QList<int>{66, 78, 90, 102, 114};
+        for (int i = 0; i < places.size(); ++i) {
+            auto color = grey;
+            const double wave = (now() % 1500 / 1500. - .15 - i * .1) / .12;
+            if (moving) color.setAlphaF(.3 + .7 * exp(-wave * wave));
+            p.setBrush(color);
+            p.drawEllipse(QPointF(places[i], 15), lock ? 1.2 : 1.6, lock ? 1.2 : 1.6);
+        }
+        if (moving && !timer.isActive()) timer.start(32);
+        if (!lock) return;
+        p.setBrush(grey);
+        p.drawRoundedRect(QRectF(84, 13, 12, 9), 2, 2);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(grey, 1.8));
+        p.drawArc(QRectF(86.5, 7, 7, 9), 0, 180 * 16);
+        p.drawLine(QPointF(86.5, 11.5), QPointF(86.5, 13));
+        p.drawLine(QPointF(93.5, 11.5), QPointF(93.5, 13));
+    }
+    const Kind other;
+    const Look look;
+    const bool lock;
+    bool moving;
+    QTimer timer;
+};
+
+QWidget *devices(Kind other, Look look, bool lock, bool waits) { return new Devices(other, look, lock, waits); }
 
 double Glow::at() const { return from + (to - from) * qBound(0., (now() - since) / 200., 1.); }
 
@@ -390,6 +439,7 @@ Home::Home()
     connect(&host, &QLocalSocket::disconnected, this, [this] { // It has ended, or is too old to say it.
         heard.clear();
         guest.clear();
+        if (changed) changed();
         if (std::exchange(shared, false) && isVisible()) render();
     });
     connect(list, &QListWidget::itemDoubleClicked, this, [this](auto *) { activate(selected); });
@@ -430,9 +480,9 @@ void Home::open()
 void Home::refresh()
 {
     ask();
-    if (!target.isEmpty())
-        return;
     timer.start(5000);
+    if (!target.isEmpty()) // Then only the host here is asked again, in case it has restarted.
+        return;
     if (locked || isMinimized() || !isVisible())
         return;
     inspect({});
@@ -456,6 +506,7 @@ void Home::hear()
         guest = QString::fromUtf8(heard.mid(1, uchar(heard[0])));
         heard.remove(0, 1 + uchar(heard[0]));
     }
+    if (changed) changed();
     if (isVisible()) render();
 }
 
@@ -538,7 +589,7 @@ void Home::select()
             row->style()->polish(row);
             row->update();
         }
-        row->findChild<QPushButton *>("act")->setDefault(current && !offline);
+        row->findChild<QPushButton *>("act")->setDefault(current && !offline && target.isEmpty()); // "Cancel" isn't what one is here for.
     }
 }
 
@@ -575,6 +626,9 @@ void Home::render()
         banner = new QWidget;
         auto box = new QVBoxLayout(banner);
         box->setAlignment(Qt::AlignCenter);
+        const bool searches = !locked && !offline;
+        box->addWidget(::devices(Kind::Desktop, searches ? Look::Found : Look::Off, false, searches), 0, Qt::AlignCenter);
+        box->addSpacing(8);
         box->addWidget(label(locked ? issue(9) : offline ? "Tailscale is off" : "Start Lumen on the other device", 17, true),
                        0, Qt::AlignCenter);
         if (locked || !offline)
@@ -669,16 +723,17 @@ void Home::render()
         }
         auto name = (saved ? paired[id].token : available[id]).section('/', 0, 0);
         QString history = settings.value(id + "/last").toString();
+        qint64 days = 0;
         if (!history.isEmpty()) {
             auto ended = settings.value(id + "/ended").toDateTime().toLocalTime();
-            auto days = ended.date().daysTo(QDate::currentDate());
+            days = ended.date().daysTo(QDate::currentDate());
             auto time = locale().toString(ended, days >= 7 ? "d MMM" : days >= 2 ? "ddd HH:mm" : "HH:mm");
             history = history.arg(days == 1 ? "Yesterday " + time : time);
         }
         auto display = settings.value(id + "/display").toString();
         const bool phone = settings.value(id + "/phone").toBool();
         bool refused = !failedForget.contains(id) && settings.value(id + "/refused").toBool();
-        auto text = saved ? QString("Checking…") : QString("Online   ·   not paired");
+        auto text = saved ? QString("Checking…") : QString("Online");
         auto action = !saved ? QString("Pair…") : failedForget.contains(id) ? QString("Forget…") : QString("Connect");
         bool enabled = (!offline || failedForget.contains(id)) && target.isEmpty();
         auto look = saved ? Look::Unknown : Look::Found;
@@ -706,7 +761,7 @@ void Home::render()
             case 11: text = "In use   ·   pairing in progress"; look = Look::Used; break;
             case 12: text = "Offline"; look = Look::Off; break;
             default:
-                text = phone ? "Not shared" : "Not responding";
+                text = phone ? "Not shared" : "No answer";
                 look = Look::Off;
             }
         }
@@ -742,7 +797,7 @@ void Home::render()
         else if (saved && history.isEmpty()) last->addWidget(label(" ", 12));
         else if (saved) {
             auto detail = history;
-            if (!history.startsWith("Disconnected by you")) {
+            if (!days && !history.startsWith("Disconnected")) { // Only what went wrong, and only today.
                 const QString tint = history.endsWith("stopped by you") ? (dark ? "#efa828" : "#905300")
                                                                          : (dark ? "#ff858c" : "#ae2531");
                 bool busy = history.startsWith(issue(3)) || history.startsWith(issue(13));
@@ -833,14 +888,14 @@ void Home::render()
             line->addLayout(side, 1);
             line->addWidget(act);
             if (saved) line->addWidget(more);
-            else { delete more; line->addSpacing(42); }
+            else { delete more; line->addSpacing(paired.size() > 2 ? 42 : 6); } // Below the buttons of other rows.
             item = add(row, saved ? 79 : 62, id);
         }
         if (saved) connect(more, &QPushButton::clicked, this, [this, more, id, item] {
             list->setCurrentItem(item);
             menu(id, more->mapToGlobal(QPoint(0, 30)));
         });
-        item->setData(Qt::AccessibleTextRole, name + ", " + text);
+        item->setData(Qt::AccessibleTextRole, name + ", " + text + (saved ? "" : ", not paired"));
         if (id == selected) choice = item;
     }
     list->setCurrentItem(choice);
@@ -872,6 +927,7 @@ void Home::connectTo(QString id, bool takeover)
         return;
     failedForget.remove(id);
     halt();
+    timer.start(5000);
     errors.remove(id);
     asked = takeover;
     selected = target = id;
@@ -930,19 +986,26 @@ void Home::menu(const QString &id, QPoint position)
     options->popup(position);
 }
 
-QDialog *Home::question(QString title, QString message, QString cancel, QString action)
+QDialog *Home::question(QString title, QString message, QString cancel, QString action, const QPixmap &picture)
 {
     auto dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle("Lumen");
-    auto box = new QVBoxLayout(dialog);
-    box->addWidget(label(title, 16, true));
+    auto box = new QGridLayout(dialog);
+    box->setContentsMargins(20, 20, 20, 16);
+    box->setHorizontalSpacing(16);
+    auto image = new QLabel;
+    image->setPixmap(picture);
+    box->addWidget(image, 0, 0, 2, 1, Qt::AlignTop);
+    box->addWidget(label(title, 16, true), 0, 1);
     auto info = label(message, 13);
     info->setForegroundRole(QPalette::WindowText);
     info->setWordWrap(true);
-    info->setFixedWidth(568);
-    box->addWidget(info);
+    info->setFixedWidth(410);
+    box->addWidget(info, 1, 1);
     auto buttons = new QHBoxLayout;
+    buttons->setContentsMargins(0, 12, 0, 0);
+    buttons->setSpacing(8);
     buttons->addStretch();
     auto back = button(cancel, true);
     buttons->addWidget(back);
@@ -950,7 +1013,7 @@ QDialog *Home::question(QString title, QString message, QString cancel, QString 
     auto confirm = button(action);
     buttons->addWidget(confirm);
     connect(confirm, &QPushButton::clicked, dialog, &QDialog::accept);
-    box->addLayout(buttons);
+    box->addLayout(buttons, 2, 0, 1, 2);
     settle(dialog);
     return dialog;
 }
@@ -958,7 +1021,8 @@ QDialog *Home::question(QString title, QString message, QString cancel, QString 
 void Home::forget(const QString &id)
 {
     auto dialog = question("Forget " + paired[id].token.section('/', 0, 0) + "?",
-        "This removes the saved pairing on this device. Revoke access on the other device separately.", "Cancel", "Forget");
+        "This removes the saved pairing on this device. Revoke access on the other device separately.", "Cancel", "Forget",
+        monitor(kind(id), Look::Lit, false, paired[id].face));
     connect(dialog, &QDialog::accepted, this, [this, id] {
         delete checks.take(id);
         QList<Pairing> fresh;
@@ -1032,7 +1096,8 @@ void Home::keyPressEvent(QKeyEvent *event)
     switch (event->key()) {
     case Qt::Key_Return: case Qt::Key_Enter:
         if (locked || offline) return open();
-        return activate(selected);
+        if (target.isEmpty()) activate(selected);
+        return;
     case Qt::Key_Menu: case Qt::Key_F10:
         if (list->currentItem() && (event->key() == Qt::Key_Menu || event->modifiers() == Qt::ShiftModifier))
             menu(selected, list->viewport()->mapToGlobal(list->visualItemRect(list->currentItem()).center()));

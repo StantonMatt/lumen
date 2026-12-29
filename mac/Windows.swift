@@ -1,10 +1,11 @@
 import AppKit
 
 /// Two devices and the lock between them, 180 by 41 points. This Mac is on the left while it asks, on the right while it is asked.
-func link(_ left: DeviceIcon, _ right: DeviceIcon, viewing: Bool = true) -> NSView {
+/// Before there is one to pair with, [other] says how it looks. While this Mac searches, the dots light up one after the other.
+func link(_ left: DeviceIcon, _ right: DeviceIcon, viewing: Bool = true, other: Look? = nil) -> NSView {
     let view = Flipped(frame: NSRect(x: 0, y: 0, width: 180, height: 41))
     for (icon, x) in [(left, 0), (right, 126)] {
-        let image = NSImageView(image: mark(icon, here: (x == 0) == viewing))
+        let image = NSImageView(image: mark(icon, x == 0 ? .lit : other ?? .lit, here: (x == 0) == viewing))
         image.frame = NSRect(x: CGFloat(x), y: 0, width: 54, height: 41)
         image.imageScaling = .scaleProportionallyUpOrDown
         view.addSubview(image)
@@ -12,11 +13,19 @@ func link(_ left: DeviceIcon, _ right: DeviceIcon, viewing: Bool = true) -> NSVi
     let lock = NSImageView(image: NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)!)
     lock.contentTintColor = .secondaryLabelColor
     lock.frame = NSRect(x: 82, y: 13, width: 16, height: 16)
-    view.addSubview(lock)
-    for x in [63, 69, 75, 103, 109, 115] {
+    if other == nil { view.addSubview(lock) }
+    let now = CACurrentMediaTime()
+    for (i, x) in (other == nil ? [63, 69, 75, 103, 109, 115] : [65, 77, 89, 101, 113]).enumerated() {
         let dot = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)!.withSymbolConfiguration(.init(pointSize: 2, weight: .regular))!)
         dot.contentTintColor = .secondaryLabelColor
         dot.frame = NSRect(x: CGFloat(x), y: 19, width: 3, height: 3)
+        if other == .found, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            dot.wantsLayer = true
+            let wave = CAKeyframeAnimation(keyPath: "opacity")
+            (wave.values, wave.keyTimes, wave.duration, wave.repeatCount) = ([0.3, 1, 0.3, 0.3], [0, 0.15, 0.4, 1], 1.5, .infinity)
+            wave.beginTime = now - now.truncatingRemainder(dividingBy: 1.5) - 1.5 + Double(i) * 0.15 // Goes on in a new list.
+            dot.layer?.add(wave, forKey: nil)
+        }
         view.addSubview(dot)
     }
     return view
@@ -274,7 +283,7 @@ extension App {
     }
 
     /// A dimmed, greyed overlay with Disconnect, or a passing notice at the top of the stream.
-    func banner(_ text: String, detail: NSTextField? = nil, picture: NSImage? = nil, dim: Bool) -> NSView {
+    func banner(_ text: String, picture: NSImage? = nil, dim: Bool) -> NSView {
         let backdrop = dim ? NSView(frame: screen.bounds) : Notice(frame: screen.bounds)
         backdrop.autoresizingMask = [.width, .height]
         backdrop.wantsLayer = true
@@ -299,14 +308,8 @@ extension App {
         let title = NSTextField(labelWithString: text)
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let lines = NSStackView(views: [title] + (detail.map { [$0] } ?? []))
-        lines.orientation = .vertical
-        lines.alignment = .leading
-        lines.spacing = 2
-        detail?.font = .systemFont(ofSize: 12)
-        detail?.textColor = .secondaryLabelColor
         title.font = .systemFont(ofSize: 14, weight: .medium)
-        bar.addArrangedSubview(lines)
+        bar.addArrangedSubview(title)
         if dim { bar.addArrangedSubview(NSButton(title: "Disconnect", target: self, action: #selector(cancel))) }
         screen.addSubview(backdrop)
         backdrop.addSubview(bar)
@@ -314,7 +317,29 @@ extension App {
         bar.centerXAnchor.constraint(equalTo: backdrop.centerXAnchor).isActive = true
         bar.widthAnchor.constraint(lessThanOrEqualTo: backdrop.widthAnchor, constant: -24).isActive = true
         if dim { bar.centerYAnchor.constraint(equalTo: backdrop.centerYAnchor).isActive = true }
-        else { bar.topAnchor.constraint(equalTo: backdrop.topAnchor, constant: 20).isActive = true }
+        else { bar.topAnchor.constraint(equalTo: backdrop.topAnchor, constant: tab == nil ? 20 : 40).isActive = true }
         return backdrop
+    }
+
+    /// Its name at the top edge of a full screen, without a title bar.
+    func nameplate(_ picture: NSImage) -> NSView {
+        let face = NSImageView(image: picture), name = NSTextField(labelWithString: stream.title), plate = NSStackView(views: [face, name])
+        face.imageScaling = .scaleProportionallyDown
+        (name.font, name.lineBreakMode) = (.systemFont(ofSize: 13, weight: .semibold), .byTruncatingMiddle)
+        plate.appearance = NSAppearance(named: .darkAqua)
+        plate.wantsLayer = true
+        plate.layer?.backgroundColor = NSColor(white: 0.12, alpha: 1).cgColor
+        plate.layer?.cornerRadius = 9
+        plate.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        (plate.spacing, plate.edgeInsets) = (7, NSEdgeInsets(top: 3, left: 10, bottom: 4, right: 12))
+        let sheet = Notice(frame: screen.bounds) // Clicks go through it.
+        sheet.autoresizingMask = [.width, .height]
+        screen.addSubview(sheet)
+        sheet.addSubview(plate)
+        plate.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([face.widthAnchor.constraint(equalToConstant: 26), face.heightAnchor.constraint(equalToConstant: 20),
+                                     name.widthAnchor.constraint(lessThanOrEqualToConstant: 240),
+                                     plate.topAnchor.constraint(equalTo: sheet.topAnchor), plate.centerXAnchor.constraint(equalTo: sheet.centerXAnchor)])
+        return sheet
     }
 }

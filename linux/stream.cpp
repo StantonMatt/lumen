@@ -31,6 +31,7 @@ Stream::Stream(Home &home) : home(home)
 {
     home.start = [this](Pairing pairing, bool takeover) { begin(std::move(pairing), takeover); };
     home.cancel = [this] { finish(); };
+    home.changed = [this] { if (isFullScreen() && (folded || bar->isHidden())) fold(true); };
     setMinimumSize(480, 300);
     resize(settings.value("size", QSize(1280, 750)).toSize());
     screen = new Screen(this);
@@ -67,6 +68,7 @@ Stream::Stream(Home &home) : home(home)
     connect(menu, &QMenu::aboutToHide, this, [this] { screen->setFocus(); showBar(); });
     watching = new QLabel("View only");
     status = new QLabel;
+    status->setObjectName("latency");
     wide = new QToolButton;
     wide->setAutoRaise(true);
     wide->setFixedSize(28, 24);
@@ -80,8 +82,10 @@ Stream::Stream(Home &home) : home(home)
     controls->addWidget(launcher);
     controls->addWidget(watching);
     controls->addStretch();
-    for (QWidget *w : QList<QWidget *>{status, wide, end}) controls->addWidget(w);
-    for (QWidget *w : {watching, status}) w->hide();
+    shortcut = new QLabel("Ctrl+Alt+Shift+W");
+    shortcut->setForegroundRole(QPalette::PlaceholderText);
+    for (QWidget *w : QList<QWidget *>{status, wide, end, shortcut}) controls->addWidget(w);
+    for (QWidget *w : {watching, status, shortcut}) w->hide();
     for (QWidget *w : QList<QWidget *>{launcher, wide, end}) {
         w->setFocusPolicy(Qt::NoFocus);
         w->installEventFilter(this);
@@ -106,21 +110,24 @@ Stream::Stream(Home &home) : home(home)
     keys->hide();
     shade = new QWidget(this);
     shade->setObjectName("shade");
-    shade->setStyleSheet("#shade{background:rgba(12,16,20,145)} #shade QLabel{color:white}");
+    shade->setStyleSheet("#shade{background:rgba(12,16,20,145)} #panel{background:#1a2027;border-radius:12px} #shade QLabel{color:white}");
     shade->hide();
-    auto layout = new QVBoxLayout(shade);
-    layout->setAlignment(Qt::AlignCenter);
+    auto panel = new QWidget(shade);
+    panel->setObjectName("panel");
+    (new QVBoxLayout(shade))->addWidget(panel, 0, Qt::AlignCenter);
+    auto layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(24, 20, 24, 20);
+    layout->setSpacing(12);
     lost = new QLabel;
     title = new QLabel;
-    title->setStyleSheet("font-size:20px;font-weight:600");
+    title->setStyleSheet("font-size:16px;font-weight:600");
     title->setWordWrap(true);
     title->setTextFormat(Qt::PlainText);
     title->setAlignment(Qt::AlignCenter);
-    detail = new QLabel;
     auto leave = button("Disconnect");
     leave->installEventFilter(this);
     connect(leave, &QPushButton::clicked, this, [this] { finish(); });
-    for (QWidget *w : QList<QWidget *>{lost, title, detail, leave})
+    for (QWidget *w : QList<QWidget *>{lost, title, leave})
         layout->addWidget(w, 0, Qt::AlignCenter);
     toast = new QLabel(this);
     toast->setStyleSheet("color:white;background:rgba(20,26,32,216);border-radius:9px;padding:10px 16px");
@@ -131,7 +138,6 @@ Stream::Stream(Home &home) : home(home)
     deadline.setTimerType(Qt::PreciseTimer);
     connect(&watchdog, &QTimer::timeout, this, [this] { finish(8); });
     connect(&grace, &QTimer::timeout, this, &Stream::overlay);
-    connect(&tick, &QTimer::timeout, this, &Stream::overlay);
     connect(&deadline, &QTimer::timeout, this, [this] { finish(failure); });
     connect(&retry, &QTimer::timeout, this, [this] { attempt(); });
     connect(&hideToast, &QTimer::timeout, toast, &QWidget::hide);
@@ -139,7 +145,7 @@ Stream::Stream(Home &home) : home(home)
     connect(&hideMenu, &QTimer::timeout, this, [this] {
         if (isFullScreen() && !menu->isVisible()) {
             if (bar->underMouse()) showBar();
-            else bar->hide();
+            else fold(true);
         }
     });
     QDBusConnection::systemBus().connect("org.freedesktop.login1", "/org/freedesktop/login1",
@@ -151,7 +157,7 @@ Stream::~Stream() { stop(); }
 void Stream::begin(Pairing pairing, bool takeover)
 {
     device = std::move(pairing);
-    drops = attempts = 0;
+    drops = 0;
     picture = {};
     const bool was = std::exchange(phone, settings.value(deviceId(device.token) + "/phone").toBool());
     screen->setAttribute(Qt::WA_InputMethodEnabled, phone); // Composes dead keys.
@@ -162,6 +168,7 @@ void Stream::begin(Pairing pairing, bool takeover)
         resize(normalSize());
     }
     setWindowTitle(device.token.section('/', 0, 0));
+    title->setText("Reconnecting to " + windowTitle() + "…");
     const auto shape = kind(deviceId(device.token));
     launcher->setIcon(monitor(shape, Look::Lit, false, device.face));
     lost->setPixmap(monitor(shape, Look::Lost, false, device.face, true));
@@ -171,13 +178,11 @@ void Stream::begin(Pairing pairing, bool takeover)
 
 void Stream::attempt(bool takeover)
 {
-    ++attempts;
     // A window opens only with its first picture, so its last size has to do.
     const auto shown = phone ? QSize() : isVisible() ? screen->area() : sameScreen() ? settings.value("shown").toSize() : QSize();
     link = std::make_unique<Link>(device, takeover, shown, [this](auto kind, auto seq, auto data, auto image) {
         receive(kind, seq, data, image);
     });
-    if (shade->isVisible()) overlay();
 }
 
 void Stream::stop()
@@ -249,16 +254,19 @@ void Stream::finish(int reason, bool quit)
         }
     }
     stop();
-    for (auto timer : {&grace, &deadline, &tick, &hideMenu, &hideToast}) timer->stop();
+    for (auto timer : {&grace, &deadline, &hideMenu, &hideToast}) timer->stop();
     started = dropped = {};
     suspended = waking = false;
     device = {};
     shade->hide();
     screen->dim(false);
     screen->clear();
-    hide();
-    if (quit) return QApplication::quit();
+    if (quit) {
+        hide(); // First, or Qt asks this window to close, and that would open the start window.
+        return QApplication::quit();
+    }
     home.finished(reason);
+    hide(); // Not before the other one is there, or the desktop would flash up between them.
 }
 
 void Stream::closeEvent(QCloseEvent *e)
@@ -278,7 +286,6 @@ void Stream::sleep(bool preparing)
         stop();
         grace.stop();
         deadline.stop();
-        tick.stop();
         shade->hide();
     } else {
         failure = 2;
@@ -295,7 +302,6 @@ void Stream::recover()
         return;
     }
     elapsed.start();
-    attempts = 0;
     grace.start(300);
     deadline.start(10000);
     attempt();
@@ -304,12 +310,10 @@ void Stream::recover()
 void Stream::overlay()
 {
     screen->dim(true);
-    title->setText("Reconnecting to " + windowTitle() + "…");
-    detail->setText(QString("Attempt %1   ·   %2 s").arg(attempts).arg(elapsed.elapsed() / 1000));
+    resizeEvent(nullptr); // For the name.
     shade->show();
     shade->raise();
     bar->raise();
-    if (!tick.isActive()) tick.start(1000);
 }
 
 void Stream::notice(const QString &text)
@@ -325,7 +329,6 @@ void Stream::notice(const QString &text)
 void Stream::resume()
 {
     screen->painted = {};
-    tick.stop();
     const bool shown = shade->isVisible();
     screen->dim(false);
     shade->hide();
@@ -424,7 +427,8 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
         if (data.size() != 32) return finish(2);
         auto dialog = home.question("Disconnect the other viewer?",
             "Taking over " + windowTitle() + " will end its current stream immediately. Both devices stay paired.",
-            "Cancel", "Disconnect and Take Over");
+            "Cancel", "Disconnect and Take Over",
+            monitor(::kind(deviceId(device.token)), Look::Used, false, device.face));
         connect(link.get(), &QObject::destroyed, dialog, &QObject::deleteLater);
         connect(dialog, &QDialog::finished, link.get(), [this, data](int result) {
             if (result == QDialog::Accepted) link->send(10, 0, 0, 0, data);
@@ -499,11 +503,16 @@ void Stream::showName()
     const auto metrics = launcher->fontMetrics();
     const int least = metrics.averageCharWidth() * 7;
     int room = 0;
-    wide->show();
+    for (QWidget *w : QList<QWidget *>{wide, end}) w->setVisible(!folded);
+    shortcut->setVisible(!folded && isFullScreen() && bar->width() > 480);
     launcher->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    if (folded) {
+        status->hide();
+        return launcher->setText(metrics.elidedText(windowTitle(), Qt::ElideMiddle, 240));
+    }
     const auto measure = [&] {
         room = bar->width() - 34 - (launcher->toolButtonStyle() == Qt::ToolButtonTextOnly ? 0 : 32); // Margins and the picture.
-        for (QWidget *w : QList<QWidget *>{watching, status, wide, end}) if (!w->isHidden()) room -= w->sizeHint().width() + 8;
+        for (QWidget *w : QList<QWidget *>{watching, status, wide, end, shortcut}) if (!w->isHidden()) room -= w->sizeHint().width() + 8;
         return room >= least;
     };
     if (!measure()) status->hide();
@@ -525,7 +534,12 @@ void Stream::resizeEvent(QResizeEvent *)
 {
     // Over a full screen it leaves the corners free. Windows there have their own buttons in them.
     const bool over = isFullScreen();
-    const int across = over ? qMin(width(), 560) : width();
+    if (!over && folded) {
+        folded = false;
+        bar->setAttribute(Qt::WA_TransparentForMouseEvents, false);
+    }
+    if (folded) showName();
+    const int across = folded ? bar->sizeHint().width() : over ? qMin(width(), 560) : width();
     bar->setGeometry((width() - across) / 2, 0, across, 30);
     const auto look = QString("#bar{background:palette(window);border-bottom-left-radius:%1px;border-bottom-right-radius:%1px}"
                               "#bar *{font-size:13px}").arg(over ? 9 : 0); // Its height is fixed, and so are its letters.
@@ -539,7 +553,8 @@ void Stream::resizeEvent(QResizeEvent *)
     int top = over ? 0 : 30, bottom = keys->isHidden() ? 0 : 38;
     keys->setGeometry(0, height() - bottom, width(), bottom);
     screen->setGeometry(0, top, width(), height() - top - bottom);
-    title->setFixedWidth(qMin(740, width() - 44));
+    title->ensurePolished();
+    title->setFixedWidth(qMin(title->fontMetrics().horizontalAdvance(title->text()) + 4, qMin(560, width() - 72)));
     shade->setGeometry(screen->geometry());
     toast->move((width() - toast->width()) / 2, 50);
     full->setText(over ? "Exit Full Screen\tCtrl+Alt+Shift+F" : "Enter Full Screen\tCtrl+Alt+Shift+F");
@@ -571,9 +586,20 @@ void Stream::changeEvent(QEvent *event)
 
 void Stream::showBar()
 {
-    if (bar->isHidden()) appeared.start();
+    if (bar->isHidden() || folded) appeared.start();
+    if (folded) fold(false);
     bar->show();
     if (isFullScreen()) hideMenu.start(1600);
+}
+
+// In full screen the bar goes. If somebody controls this desktop meanwhile, its name stays: they see the other computer
+// fill this one's screen, and nothing else would tell the two apart.
+void Stream::fold(bool on)
+{
+    folded = on && home.visited();
+    bar->setAttribute(Qt::WA_TransparentForMouseEvents, folded); // What lies beneath the name can be clicked.
+    bar->setVisible(!on || folded);
+    resizeEvent(nullptr);
 }
 
 bool Stream::eventFilter(QObject *sender, QEvent *event)

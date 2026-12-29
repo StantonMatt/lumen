@@ -8,7 +8,6 @@ struct Session {
     var started: Date?
     var drops = 0
     var dropped: Date?, retrying: Date?
-    var attempts = 0
     var shown = false
     var waking = false
 }
@@ -55,7 +54,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var settled = Settled()
     private var begun = 0.0 // This attempt to connect.
     private var probes = [String: Link]()
-    private var refresh: Timer?, countdown: Timer?, ticker: Timer?
+    private var refresh: Timer?, countdown: Timer?
     private var streaming = false, asleep = false
     private var dimensions: UInt32 = 0
     private var lastFrame: UInt32?
@@ -74,7 +73,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var proof: Data?
     private var ssh: Process?
     private var apps: Apps? { didSet { offer(apps: apps != nil) } }
-    private var overlay: NSView?, notice: NSView?, attempt: NSTextField?
+    private var overlay: NSView?, notice: NSView?
+    private(set) var tab: NSView?
     private var level = Quality(), frames = 0, sampleStart = 0.0
 
     init(vault: Vault = Keychain(), defaults: UserDefaults = .standard, pasteboard: NSPasteboard = .general,
@@ -177,6 +177,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stream.removeChildWindow(behind)
             behind.orderOut(nil)
         }
+        // A full screen has no title bar. If somebody controls this Mac meanwhile, the name stays: they see the other computer
+        // fill this one's screen, and nothing else would tell the two apart.
+        let needed = streaming && stream.styleMask.contains(.fullScreen) && MainActor.assumeIsolated { hosting.capture != nil }
+        if needed, tab == nil, let session { tab = nameplate(picture(session.desktop.key)) }
+        else if !needed { tab?.removeFromSuperview(); tab = nil }
     }
     func applicationDidChangeScreenParameters(_ notification: Notification) { placeBehind() }
     func windowDidMove(_ notification: Notification) { placeBehind() }
@@ -190,8 +195,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillEnterFullScreen(_ notification: Notification) { placeBehind(entering: true) }
     func windowDidEnterFullScreen(_ notification: Notification) {
         if !phone { defaults.set(true, forKey: "FullScreen") }
-        if screen.input != nil { toast(stream.title + (unavailable.isEmpty ? "" : " · " + warning)) } // The title bar is gone.
         placeBehind()
+        if screen.input != nil, tab == nil { toast(stream.title + (unavailable.isEmpty ? "" : " · " + warning)) } // The title bar is gone.
     }
     func windowDidExitFullScreen(_ notification: Notification) {
         if phone { fit() } else if streaming { defaults.set(false, forKey: "FullScreen") }
@@ -311,7 +316,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case let .busy(pairing):
                 (row.look, row.status, row.tone) = (.used, "In use", .inUse)
                 if pairing { row.detail = "pairing in progress" }
-            case .silent: (row.look, row.status) = (.off, "Not shared right now")
+            case .silent: (row.look, row.status) = (.off, info.phone == true ? "Not shared" : "No answer")
             case .offline, .refused, .unknown: (row.look, row.status) = (.off, "Offline")
             }
         }
@@ -319,7 +324,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func row(_ candidate: Candidate) -> Row {
-        var row = Row(id: String(candidate.id), name: candidate.name, look: .found, status: "Online", detail: "not paired",
+        var row = Row(id: String(candidate.id), name: candidate.name, look: .found, status: "Online",
                       button: "Pair…", enabled: link == nil && !tailnetOff, paired: false)
         if candidate.phone { row.icon = .phone }
         if target == row.id, case .pair = link?.request { waiting(&row) }
@@ -752,7 +757,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if session.shown { recovered = "Reconnected after \(Int(Date().timeIntervalSince(start).rounded())) s" }
         }
         session.waking = false
-        (session.dropped, session.retrying, session.attempts, session.shown) = (nil, nil, 0, false)
+        (session.dropped, session.retrying, session.shown) = (nil, nil, false)
         self.session = session
         var info = infos[session.desktop.key] ?? Info()
         (info.used, info.refused, info.display) = (Date(), false, "\(dimensions >> 16) × \(dimensions & 65535)")
@@ -845,7 +850,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func toast(_ text: String) {
         notice?.removeFromSuperview()
-        let view = banner(text, picture: text.hasPrefix("Reconnected") ? session.map { picture($0.desktop.key) } : nil, dim: false)
+        let view = banner(text, picture: text.hasPrefix("Reconnected") || text.hasPrefix(stream.title) ? session.map { picture($0.desktop.key) } : nil, dim: false)
         notice = view
         _ = after(3) { view.removeFromSuperview() }
     }
@@ -899,15 +904,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if deadline == nil {
             if session?.dropped == nil { session?.dropped = Date() }
             session?.retrying = Date()
-            session?.attempts = 0
             deadline = after(10) { self.failure(self.interruption) }
             grace = after(0.3) {
-                let detail = NSTextField(labelWithString: "")
-                self.overlay = self.banner("Reconnecting to \(self.session?.desktop.address ?? "")…", detail: detail, picture: self.session.map { self.picture($0.desktop.key, .lost) }, dim: true)
-                self.attempt = detail
+                self.overlay = self.banner("Reconnecting to \(self.session?.desktop.address ?? "")…", picture: self.session.map { self.picture($0.desktop.key, .lost) }, dim: true)
                 self.session?.shown = true
-                self.tick()
-                self.ticker = self.after(1, repeats: true) { self.tick() }
             }
             reconnectOnce()
         } else {
@@ -917,21 +917,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func reconnectOnce() {
         guard let desktop = session?.desktop else { return }
-        session?.attempts += 1
         start(.connect(desktop))
-        tick()
-    }
-
-    private func tick() {
-        guard let session, let start = session.retrying else { return }
-        attempt?.stringValue = "Attempt \(max(1, session.attempts)) · \(Int(Date().timeIntervalSince(start))) s"
     }
 
     private func endRecovery() {
-        for timer in [deadline, grace, retry, ticker] { timer?.invalidate() }
-        (deadline, grace, retry, ticker) = (nil, nil, nil, nil)
+        for timer in [deadline, grace, retry] { timer?.invalidate() }
+        (deadline, grace, retry) = (nil, nil, nil)
         overlay?.removeFromSuperview()
-        (overlay, attempt) = (nil, nil)
+        overlay = nil
     }
 
     // Sleep suspends the session and its retries. Waking starts a fresh retry window.
@@ -1035,11 +1028,11 @@ func issue(_ reason: UInt32) -> (String, String) {
     case 4: ("Device identity changed", "Pair again only if you expected this change.")
     case 5: ("Pairing declined", "")
     case 6: ("Pairing expired", "Make sure the other device is unlocked, then retry.")
-    case 7: ("Display unavailable", "")
+    case 7: ("Display unavailable", "Check the monitor there.")
     case 17: ("Disconnected on the other device", "")
-    case 8: ("HEVC video decoder unavailable", "")
+    case 8: ("Can’t decode the video", "")
     case 9: ("Keychain unavailable", "Check access to your login keychain.")
-    case 10: ("Metal display unavailable", "")
+    case 10: ("Can’t show the video", "")
     default: ("Device unreachable", "Check Lumen and Tailscale there.")
     }
 }
@@ -1049,5 +1042,5 @@ func ending(_ reason: UInt32) -> String {
     if reason == 3 || reason == 13 { return issue(reason).0 }
     if reason == 4 { return "pairing removed or changed" }
     let title = issue(reason).0
-    return title.hasPrefix("HEVC") ? title : title.prefix(1).lowercased() + title.dropFirst()
+    return title.prefix(1).lowercased() + title.dropFirst()
 }
