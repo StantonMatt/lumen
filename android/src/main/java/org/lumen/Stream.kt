@@ -1,6 +1,7 @@
 package org.lumen
 
 import android.animation.ValueAnimator
+import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.*
@@ -45,7 +46,7 @@ private const val REACH = 48 // From the edge of the screen, for a finger on its
 private const val PANEL = 76 // The buttons over the picture.
 private val LIVE = 0xff56dbac.toInt()
 private val WAITS = 0xfff5b84b.toInt()
-private enum class Stroke { STOP, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PAN, PINCH, H, V, EDGE }
+private enum class Stroke { STOP, BUTTON, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PAN, PINCH, H, V, EDGE }
 class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, private val input: () -> Unit,
              disconnect: () -> Unit, lostSurface: () -> Unit, help: () -> Unit,
              private val paste: (String) -> Boolean = { false }) : FrameLayout(context) {
@@ -221,11 +222,11 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     /** The shape of the free area, whatever covers it right now. 540 pixels across the narrow side is the smallest text that is still easy to read. */
     private fun free(): Point {
         val all = context.getSystemService(WindowManager::class.java)!!.currentWindowMetrics
-        val cutout = WindowInsets.Type.displayCutout()
         // On its side Android's bars go, except in half a screen.
-        val no = all.windowInsets.getInsetsIgnoringVisibility(if (land && above == 0) cutout else cutout or WindowInsets.Type.systemBars())
+        val bars = if (land && (context as? Activity)?.isInMultiWindowMode != true) 0 else WindowInsets.Type.systemBars()
+        val no = all.windowInsets.getInsetsIgnoringVisibility(if (side) bars else bars or WindowInsets.Type.displayCutout())
         val line = line(all.windowInsets)
-        val w = pad.width()
+        val w = all.bounds.width()-no.left-no.right-if (side) line else 0
         val h = all.bounds.height()-no.bottom-above-if (side) 0 else line
         val s = 540f/min(w,h)
         return Point((w*s).roundToInt() and -2,(h*s).roundToInt() and -2)
@@ -421,13 +422,13 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             mark.place(x+(line-dp(25))/2,from+dp(20),dp(25),dp(19)) // Clear of the screen's round corner.
             up(host,x,from+dp(47),line,before-from-dp(55),Gravity.END)
             toggle.place(x,button,line,wide)
-            up(quality,x,button+wide,line,to-dp(14)-button-wide,Gravity.START)
+            up(quality,x,button+wide,line,to-dp(20)-button-wide,Gravity.START)
             reach.set(if (mirrored) width-dp(REACH) else 0,button,if (mirrored) width else dp(REACH),button+wide)
         } else {
-            mark.place(from+dp(18),(line-dp(19))/2,dp(25),dp(19))
+            mark.place(from+dp(20),(line-dp(19))/2,dp(25),dp(19))
             host.rotation = 0f; quality.rotation = 0f
             host.gravity = Gravity.CENTER_VERTICAL or Gravity.START; quality.gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            host.place(from+dp(51),0,max(1,before-from-dp(57)),line)
+            host.place(from+dp(53),0,max(1,before-from-dp(59)),line)
             toggle.place(button,0,wide,line)
             quality.place(button+wide,0,max(1,to-dp(20)-button-wide),line)
             reach.set(button,0,button+wide,dp(REACH))
@@ -752,7 +753,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             requestUnbufferedDispatch(e); movie.requestUnbufferedDispatch(e)
             stroke = when {
                 side && !out && !mirrored && a > width - edges.right - dp(28) -> Stroke.EDGE
-                edge -> Stroke.STOP
+                edge -> if (reach.contains(a.toInt(),b.toInt())) Stroke.BUTTON else Stroke.STOP // A swipe there is Android's, a tap is not.
                 else -> Stroke.TAP
             }
             px = a; py = b; time = e.eventTime
@@ -797,7 +798,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             action == ACTION_UP -> {
                 val click = if (stroke == Stroke.RIGHT) 3 else 1
                 if (stroke == Stroke.DRAG) send(2,nx,ny,1)
-                else if (stroke == Stroke.TAP && !heldLong && reach.contains(px.toInt(),py.toInt())) toggle.performClick() // Only a tap. Everything else there belongs to the picture.
+                else if ((stroke == Stroke.TAP || stroke == Stroke.BUTTON) && !heldLong && reach.contains(px.toInt(),py.toInt())) toggle.performClick() // Only a tap. Everything else there belongs to the picture.
                 else if (!heldLong && (stroke == Stroke.RIGHT || stroke == Stroke.TAP) && !bringPointer()) {
                     send(2,nx,ny,click or 256); send(2,nx,ny,click)
                     if (click == 1) {
@@ -809,6 +810,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 stroke = Stroke.STOP; invalidate()
             }
             action != ACTION_MOVE -> return true
+            stroke == Stroke.BUTTON -> if (hypot(a-px,b-py) > slop) stroke = Stroke.STOP
             stroke == Stroke.EDGE -> if (px-a > dp(24)) { show(true); stroke = Stroke.STOP }
             e.pointerCount == 2 && stroke != Stroke.DRAG -> {
                 val cx = (a+e.getX(1))/2; val cy = (b+e.getY(1))/2
