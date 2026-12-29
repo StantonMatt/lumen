@@ -597,7 +597,7 @@ static void appsTest(Home &home)
     pending->send(20, 3, png + buffer.data());
     settle();
     sent.clear();
-    CHECK(!apps->icon(0, "Mail").isNull() && sent.isEmpty());
+    CHECK(apps->icon(0, "Mail").size() == QSize(96, 96) && sent.isEmpty()); // Not the letter that stands in for one.
     button->click();
     button->click();
     pending->send(20, 1, list({"<b>Mail</b>"}, QList<Opened>{{1, 0, 0, 0, "<i>Hi</i>"}}));
@@ -632,7 +632,8 @@ static void appsTest(Home &home)
     mouse(below);
     screen->removeEventFilter(&counter);
     CHECK(doubled == 1 && apps->open() && QApplication::focusWidget() == apps->field);
-    QTest::keyClicks(QApplication::focusWidget(), "h");
+    QKeyEvent letter(QEvent::KeyPress, Qt::Key_H, {}, KEY_H + 8, 0, 0, "h"); // As from a real keyboard. The picture would send it on.
+    QApplication::sendEvent(QApplication::focusWidget(), &letter);
     CHECK(apps->list.query == "h" && count(2) == 0 && count(3) == 0);
     QTest::keyClick(apps->field, Qt::Key_Return);
     pending->send(20, 4, QByteArray("\1\0\1\0", 4));
