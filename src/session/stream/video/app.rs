@@ -109,6 +109,11 @@ impl Sender {
 		self.native.telemetry.sync_rate(rate.snapshot());
 	}
 
+	/// The viewer is in the same local network.
+	pub fn near(&self) {
+		lock_rate(&self.rate).fast.near();
+	}
+
 	/// So many pictures a second at most come from the screen.
 	pub fn pictures(&self, fps: u32) {
 		lock_rate(&self.rate).pictures(fps);
@@ -117,6 +122,7 @@ impl Sender {
 	fn look(&self, rate: &mut AdaptiveRate, now: Instant) {
 		let connection = &self.native.connection;
 		rate.passed(connection.rtt(), lumen_protocol::carried(connection), now);
+		rate.filled(lumen_protocol::filled(connection));
 		// The fast rate is four fifths of what the link has carried.
 		lumen_protocol::proven(connection, rate.fast.rate(now).unwrap_or(0) * 5 / 4);
 		rate.recover(now);
@@ -191,6 +197,7 @@ impl Sender {
 			let share = rate.share(asked.bps);
 			rate.expect(share, now);
 			rate.fast.part = asked.part;
+			rate.fast.useless = !key && self.force.load(Ordering::Relaxed);
 			if asked.part {
 				let id = self.native.sent.load(Ordering::Relaxed) + 1;
 				self.parts.lock().unwrap().sent(id, self.native.ack());
@@ -227,7 +234,8 @@ impl Sender {
 			data,
 			sent_ms: self.start.elapsed().as_millis() as u32,
 		};
-		match n.transmit(picture, (false, false, false), None, &self.rate) {
+		let pace = key.then(|| lock_rate(&self.rate).key_pace(Instant::now())).flatten();
+		match n.transmit(picture, (false, false, false), pace, &self.rate) {
 			Ok(true) => {
 				t.sent.fetch_add(1, Ordering::Relaxed);
 			},

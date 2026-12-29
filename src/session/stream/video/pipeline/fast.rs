@@ -69,8 +69,13 @@ pub(super) struct Fast {
 	ceiling: u64,
 	/// The most that an app sends at. There any large picture may ask what the link carries, not only sharpening.
 	pub(super) app: Option<u64>,
+	/// A key picture is due, so the viewer can't show a Mac's next one any more. It mustn't hold the key picture up. A phone
+	/// as host doesn't say which picture it was asked for, so there it's never set.
+	pub(super) useless: bool,
 	/// The app's next picture goes on with a page.
 	pub(super) part: bool,
+	/// Whether the viewer is in the same local network. No after a bad answer, whoever says so later.
+	near: Option<bool>,
 	/// What the link has carried, and when a row of packets last came through.
 	pub(super) carried: u64,
 	at: Instant,
@@ -122,7 +127,9 @@ impl Fast {
 		Self {
 			ceiling,
 			app: None,
+			useless: false,
 			part: false,
+			near: None,
 			carried: 0,
 			at: now,
 			next: now,
@@ -149,6 +156,14 @@ impl Fast {
 			waits: None,
 			lowered: now,
 			lost: None,
+		}
+	}
+
+	/// The viewer is in the same local network. So the next large picture asks at once, unless one has had a bad answer.
+	#[cfg_attr(target_os = "linux", allow(dead_code))] // Only an app asks for it.
+	pub fn near(&mut self) {
+		if self.near.is_none() && self.carried == 0 && self.asked.is_none() {
+			(self.near, self.carried) = (Some(true), HINT);
 		}
 	}
 
@@ -264,6 +279,14 @@ impl Fast {
 			return self.falls(End::Slow, now);
 		}
 		self.at = self.at.max(row.start);
+		// A slow local network. The viewer reports a queue only with the next picture, as it measures at the first packet.
+		if self.near == Some(true)
+			&& self.carried == HINT
+			&& self.asked.is_some_and(|(at, _)| row.start >= at)
+			&& row.bps(row.left.max(row.came)) < HINT
+		{
+			return self.falls(End::Slow, now);
+		}
 		// Row after row came back slower than it left: the link carries less than was proven, and the next pictures would wait.
 		// ACKs that come bundled can make a link look faster than it is.
 		if let Some(last) = self.last.replace(row).filter(|last| last.start != row.start) {
@@ -385,6 +408,9 @@ impl Fast {
 	}
 
 	fn falls(&mut self, why: End, now: Instant) -> bool {
+		if !matches!(why, End::Route) {
+			self.near = Some(false);
+		}
 		// Only what follows a question soon is an answer to it. Anything else must not make it wait, or wait longer.
 		let answered = ANSWERED.saturating_add(self.way);
 		let answer = |(t, _)| now.saturating_duration_since(t) <= answered;
@@ -549,6 +575,54 @@ mod tests {
 			}
 			assert_eq!(rate.fast.most >= FAST, fast, "{mbps} Mbps");
 			assert!(mbps > 8 || asked <= 4, "{mbps} Mbps: {asked} questions");
+		}
+	}
+
+	#[test]
+	fn a_near_viewer_gets_a_question_with_the_first_large_picture_and_only_one_if_that_was_too_much() {
+		for (mbps, near, asks) in [
+			(80, true, vec![0, 1]),
+			(5, true, vec![0]),
+			(80, false, vec![]),
+			(5, false, vec![]),
+		] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut rate = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			rate.fast = Fast::new(44_000_000, t);
+			rate.fast.app = Some(24_000_000);
+			if near {
+				rate.fast.near();
+			}
+			let (mut free, mut last, mut asked) = (t, None, vec![]);
+			// The first pictures of a movement. The viewer measures at the first packet of each.
+			for n in 0..8 {
+				let now = t + ms(100 * n + 100);
+				let queue = free.saturating_duration_since(now).as_millis() as u32;
+				rate.passed(ms(12), last, now);
+				let wire = 70_000;
+				let (.., (pace, _)) =
+					rate.plan_native_frame((60, wire), |_| wire, (false, false, false), None, [0; 3], now);
+				if rate.fast.asked.is_some_and(|(at, _)| at == now) && rate.fast.carried < FAST {
+					asked.push(n);
+				}
+				free = free.max(now) + Duration::from_secs_f64(wire as f64 * 8e-6 / mbps as f64);
+				rate.report_path(12, queue, now + ms(20));
+				let left = Duration::from_secs_f64((wire - 8_400) as f64 * 8.0 / pace as f64);
+				last = Some(Carried {
+					start: now,
+					bytes: wire as u64 - 8_400,
+					left,
+					came: left.max(free - now),
+				});
+			}
+			assert_eq!(
+				(asked, rate.fast.most >= FAST),
+				(asks, near && mbps == 80),
+				"{mbps} Mbps, near: {near}"
+			);
+			// Tailscale's answer may come only now. It counts if the link has had no bad one.
+			rate.fast.near();
+			assert_eq!(rate.fast.carried == HINT, !near && mbps == 80);
 		}
 	}
 
