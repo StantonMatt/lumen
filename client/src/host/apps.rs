@@ -47,8 +47,8 @@ impl Follow {
 
 	/// These two are only for the way windows follow in KWin.
 	pub fn record(&self, _: u8, _: u16, _: u16, _: u16) {}
-	pub async fn uncover(&self) -> bool {
-		false
+	pub async fn uncover(&self) -> Option<bool> {
+		Some(false)
 	}
 }
 

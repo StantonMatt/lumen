@@ -592,10 +592,11 @@ async fn stream(
 			step = async { steps.as_mut().unwrap().recv().await }, if steps.is_some() => match step {
 				Some(Step::Paste(pressed)) => {
 					// By now something may lie over the window a phone shows, or it may show another.
+					let mut there = true;
 					if let Some(windows) = windows {
-						windows.uncover().await;
+						there = windows.uncover().await.is_some();
 					}
-					let _ = pressed.send(injector.as_mut().and_then(Injector::paste));
+					let _ = pressed.send(injector.as_mut().filter(|_| there).and_then(Injector::paste));
 				},
 				// The character is still needed, and the paste that waits would repeat it or take its place. Drop that.
 				Some(Step::Done(false)) if given_back => {
@@ -707,16 +708,22 @@ async fn stream(
 						telemetry.acted();
 					}
 					// Something may lie over the window a phone shows. Then a tap or scroll only brings that window back,
-					// and keys go there.
+					// and keys go there. `None`: nobody knows whether it's back, and a password must not land in another window.
+					// Letting go never waits.
 					let touch = record[4] == 4 || record[4] == 2 && arg(10) & 0x100 != 0;
+					let key = matches!((record[4], arg(8), arg(10)), (6, ..) | (3, 1, _) | (3, _, 2..));
 					let covered = match windows {
-						Some(windows) if touch || matches!(record[4], 3 | 6) => windows.uncover().await,
-						_ => false,
+						Some(windows) if touch || key => windows.uncover().await,
+						_ => Some(false),
 					};
-					if record[4] == 4 && !covered {
+					if key && covered.is_none() {
+						refuse();
+					} else if touch && covered != Some(false) {
+						// Nothing under the finger gets this one.
+					} else if record[4] == 4 {
 						handler.native(1, arg(10), arg(12), 0);
 						handler.native(4, arg(6), arg(8), 0);
-					} else if !(touch && covered) {
+					} else {
 						handler.native(record[4], arg(6), arg(8), arg(10));
 						if handler.refused() && let Some(c) = character {
 							ignored = (c.into(), Some(Instant::now() + RUN));

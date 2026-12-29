@@ -7,8 +7,9 @@ let started = { names: [], since: 0 };
 let last = workspace.activeWindow, desktop = workspace.currentDesktop;
 // A phone can look at a part of the streamed monitor in its own shape: that shape, the part, and the window it shows.
 let shape = null, part = null, shown = null;
-// What Lumen was told last: whether keys go to a window the phone sees.
-let told = true;
+// What Lumen was told last: the window of ours that has the keyboard, 0 for any while the phone sees the whole monitor, and
+// -1 for one it doesn't see.
+let told = 0;
 const here = w => !!w && w.output.name == TARGET;
 const shell = w => !!w && !w.desktopWindow && (w.dock || /plasmashell|krunner/.test(w.resourceClass));
 const ago = time => Math.min(Date.now() - time, 1e6) | 0;
@@ -27,7 +28,7 @@ const tells = act => (...args) => {
 	try {
 		return act(...args);
 	} finally {
-		const front = !part || ours(workspace.activeWindow);
+		const active = workspace.activeWindow, front = !part ? 0 : ours(active) ? know(main(active)).number : -1;
 		if (front != told && !leaving) callDBus(HOST, "/", "org.lumen.Follow", "Front", told = front);
 	}
 };
@@ -251,13 +252,13 @@ function turn(width, height) {
 // The viewer touched the phone while another window was active. Only then does its own come to the front again.
 function front() {
 	const own = latest(), stack = workspace.stackingOrder;
-	if (!part || !own) return "clear";
+	if (!part || !own) return "gone";
 	const over = w => !ours(w) && (w.normalWindow || w.dialog) && here(w) && onDesktop(w) && !w.minimized
 		&& w.x < part.x + part.width && w.x + w.width > part.x && w.y < part.y + part.height && w.y + w.height > part.y;
 	// Someone at the desk may have changed the desktop, too.
 	const covered = !onDesktop(own.w) || stack.slice(stack.indexOf(own.w) + 1).some(over);
 	fetch(own.number);
-	return covered ? "covered" : "clear";
+	return [covered ? "covered" : "clear", know(main(own.w)).number].join(" ");
 }
 
 // Its first window that opens or wants to come to the front belongs here, wherever KWin puts it.

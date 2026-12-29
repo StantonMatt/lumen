@@ -31,5 +31,8 @@ wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
 wayland-scanner = "0.31.11"
 zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 
+[dev-dependencies]
+tokio = { version = "1.52.3", features = ["test-util"] }
+
 [workspace]
 members = ["protocol", "client"]
