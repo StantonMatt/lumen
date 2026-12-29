@@ -10,7 +10,7 @@ android {
         minSdk = 35
         targetSdk = 35
         versionCode = 3 // Leave it. Android takes an older app back only with the same code, or the pairings are lost.
-        versionName = "0.6"
+        versionName = "0.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild.cmake {
