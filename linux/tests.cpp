@@ -152,10 +152,32 @@ static void sessionTest(Home &home)
     pointer.leave({21, 328}, video); // Wayland may have no newer position.
     pointer.leave({0, 328}, video);
     CHECK((sent.size() == 3 && sent.last() == Packet{1, 0, 32768, 0}));
+    // The way of a fast mouse out of the picture, and where it ends for the host.
+    for (auto [from, to, x, y] : {
+             std::tuple{QPointF(412, 551), QPointF(412, 591), 32768, 65535}, // 40 in one step
+             {QPointF(732, 328), QPointF(772, 328), 65535, 32768},
+             {QPointF(92, 328), QPointF(52, 328), 0, 32768},
+             {QPointF(412, 104), QPointF(412, 64), 32768, 0},
+             {QPointF(22, 541), QPointF(22, 581), 819, 65535}, // Down along the left edge
+             {QPointF(412, 607), QPointF(412, 591), 32768, 61494}, // Away from the edge
+             {QPointF(412, 590), QPointF(412, 591), 32768, 61494}, // Slow, so something covered it.
+             {QPointF(412, 246), QPointF(412, 546), 32768, 56579}}) { // Fast, but 80 is the most.
+        move(from);
+        move(to);
+        pointer.leave(to.toPoint(), video);
+        CHECK((sent.last() == Packet{1, x, y, 0}));
+    }
+    // What came before it left, or before another window had the keyboard, doesn't count when it comes back.
+    move({412, 100});
+    pointer.release();
+    move({412, 591});
+    pointer.leave({412, 591}, video);
+    CHECK((sent.last() == Packet{1, 32768, 61494, 0}));
+    sent.clear();
     QMouseEvent down(QEvent::MouseButtonPress, {100, 100}, {}, Qt::LeftButton, Qt::LeftButton, {});
     pointer.pointer(&down, video);
     pointer.leave({900, 100}, video);
-    CHECK(sent.size() == 4 && sent.last()[0] == 2);
+    CHECK(sent.size() == 1 && sent.last()[0] == 2);
     pointer.release();
     pointer.leave({100, 0}, video);
     CHECK(sent.last() == Packet{5});

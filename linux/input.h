@@ -35,5 +35,7 @@ private:
     std::set<int> held;
     Qt::MouseButtons buttons;
     bool inPicture = false;
+    std::optional<QPointF> last; // Where the mouse was, and its latest step.
+    QPointF step;
     std::optional<bool> caps;
 };
