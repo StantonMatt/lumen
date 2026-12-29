@@ -12,6 +12,7 @@ import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Insets
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -30,6 +31,7 @@ import android.util.Size
 import android.view.*
 import android.view.Gravity.*
 import android.view.ViewGroup.LayoutParams.*
+import android.view.animation.PathInterpolator
 import android.view.inspector.WindowInspector
 import android.view.inputmethod.EditorInfo
 import android.widget.*
@@ -150,7 +152,7 @@ class Main : Activity() {
         if (sign != null) return@Runnable
         signAt = SystemClock.elapsedRealtime()
         sign = pill("Reconnecting to ${call?.host}…") { signY }
-        stream?.state?.visibility = View.INVISIBLE
+        stream?.connected(false)
     }
     private val hide = Runnable { root.removeView(sign); sign = null; stream?.dim(false); stream?.connected() }
     private val expire = Runnable { call?.failed(cause) }
@@ -169,7 +171,10 @@ class Main : Activity() {
             val bars = if (stream?.typing != false || !insets.isVisible(WindowInsets.Type.ime())) WindowInsets.Type.systemBars() or WindowInsets.Type.ime()
                 else if (landscape) 0 else WindowInsets.Type.systemBars()
             val safe = insets.getInsets(bars or WindowInsets.Type.displayCutout())
-            v.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            // A session has its own line beside the camera. In half a screen Android's bars stay, whatever we ask for.
+            val seen = if (isInMultiWindowMode) insets.getInsets(bars) else Insets.NONE
+            val beside = stream != null && phoneOnItsSide
+            v.setPadding(if (beside) seen.left else safe.left, if (stream != null) seen.top else safe.top, if (beside) seen.right else safe.right, safe.bottom)
             insets
         }
         setContentView(root)
@@ -444,7 +449,7 @@ class Main : Activity() {
                 stream!!.ask() // As it was before the connection broke. If the window is gone by now, no part comes.
                 main.postDelayed({ if (current && places.size == 1) stream?.show(places.values.single()) }, 1500)
             } else if (parts) stream!!.show(Rect(0, 0, size ushr 16, size and 65535)) // "Fit" may have got lost with the connection.
-            apps = Apps(this@Main, what, stream!!.tools, { a, b -> if (parts && a in 1..2) stream!!.ask(); send(11, a, b, 0) }) { message, before, after ->
+            apps = Apps(this@Main, what, stream!!, { a, b -> if (parts && a in 1..2) stream!!.ask(); send(11, a, b, 0) }) { message, before, after ->
                 if (parts && before != null) return@Apps // The window fills the phone. That says enough.
                 say(message)
                 notice!!.apply { gravity = CENTER_VERTICAL; compoundDrawablePadding = 10.dp; setCompoundDrawablesWithIntrinsicBounds(before, null, after, null) }
@@ -622,6 +627,9 @@ class Main : Activity() {
             screen.mark.setImageDrawable(face(device, night = true))
             // As large as last time, so that the landscape goes to the right place.
             laptops.getInt("$id size", 2560 shl 16 or 1440).let { screen.size(it ushr 16, it and 65535) }
+            screen.rearranged = { for ((one, y) in listOf(notice to screen.noticeY, sign to screen.signY)) one?.run {
+                animate().translationY(rest(y)).setDuration(200).setInterpolator(PathInterpolator(.2f, .8f, .2f, 1f))
+            } }
             root.addView(screen, 0)
             bars()
             opening = Opening(this@Main, id, from, corners, cover, dim, color, root::setBackgroundColor, button("Cancel", neutral) { home() }).also {
@@ -666,10 +674,12 @@ class Main : Activity() {
         }
     }
 
+    /** Never over the keys or the buttons. */
+    private fun View.rest(y: Float) = minOf(y, (stream!!.floor - height - 4.dp).toFloat()).coerceAtLeast(0f)
     private fun pill(message: CharSequence, y: Stream.() -> Float) = text(message, 14, Color.WHITE).apply {
         background = shape(0xe6202b3a.toInt())
         pad(14, 10)
-        addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> translationY = stream?.run { minOf(y(), (row.top - this@apply.height - 4.dp).toFloat()).coerceAtLeast(0f) } ?: 0f } // Never over the keys.
+        addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> animate().cancel(); translationY = stream?.let { rest(it.y()) } ?: 0f }
         root.addView(this, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, TOP or CENTER_HORIZONTAL))
     }
 
@@ -689,6 +699,7 @@ class Main : Activity() {
     }
 
     private val landscape get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    private val phoneOnItsSide get() = landscape && resources.configuration.smallestScreenWidthDp < 600
     private val night get() = stream != null || resources.configuration.isNightModeActive
     private fun tone(light: Int, dark: Int) = (if (night) dark else light) or Color.BLACK
     private val ground get() = tone(0xf2f5f9, 0x0d121a)
@@ -743,14 +754,16 @@ class Main : Activity() {
 
     private fun bars() {
         val video = stream != null
+        window.setBackgroundDrawable((if (video) Opening.AROUND else ground).toDrawable()) // Behind Android's bars in half a screen.
         window.insetsController?.apply {
             val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             setSystemBarsAppearance(if (night || video) 0 else mask, mask)
             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (video && landscape)
-                hide(WindowInsets.Type.systemBars())
+            if (video && !landscape) show(WindowInsets.Type.navigationBars())
+            if (video) hide(if (landscape) WindowInsets.Type.systemBars() else WindowInsets.Type.statusBars())
             else show(WindowInsets.Type.systemBars())
         }
+        root.requestApplyInsets() // In half a screen Android changes nothing, but a session has other margins.
     }
     override fun onConfigurationChanged(config: Configuration) {
         super.onConfigurationChanged(config)
@@ -1337,7 +1350,7 @@ class Main : Activity() {
         val wide = landscape
         val labels = listOf("Move" to "One-finger drag", "Click" to "Tap once or twice", "Right-click" to "Two-finger tap",
             "Select text" to "Double-tap & drag", "Drag" to "Hold, then move", "Scroll" to "Two-finger slide",
-            "Zoom" to "Pinch or spread", "Pan" to "Slide when zoomed", "Controls" to "Swipe from right")
+            "Zoom" to "Pinch or spread", "Pan" to "Slide when zoomed", "Controls" to if (phoneOnItsSide) "Tap the side button" else "Tap the top button")
         sheet("Touch gestures", { dialog = null }, tips = true) {
             val tiles = List(9) { Gesture(this@Main,it).apply {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO

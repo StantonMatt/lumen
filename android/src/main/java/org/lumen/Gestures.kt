@@ -164,13 +164,14 @@ internal class Gesture(context: Context, val index: Int) : View(context) {
                     hand(56+d,32f,3,k=.72f,dx=if (t<.5f) d+10 else d-14,trail=rest)
                 }
                 8 -> {
-                    val k = at(.16f,.5f)
+                    val k = at(.34f,.52f)
                     box(8f,8f,88f,52f,8f,0x23486f); box(8f,8f,88f,52f,8f,DIM,1.8f)
+                    box(61f,12.5f,17f,9f,4.5f,if (k>0) HOT else CARD)
                     crop(9f,9f,86f,50f,7f) {
-                        translate(20*(1-k),0f); box(76f,8f,20f,52f,0f,HOT)
-                        repeat(4) { drawCircle(86f,18+it*10.5f,2.8f,ink(TILE)) }
+                        translate(0f,20*(1-k)); box(13f,41f,50f,14f,5f,HOT)
+                        repeat(4) { drawCircle(20.5f+it*11.7f,48f,2.6f,ink(TILE)) }
                     }
-                    hand(90-34*k,34f,down=at(.08f,.14f)*(1-at(.6f,.68f)),dx=-34*k)
+                    hand(70f,19f,down=tap,taps=floatArrayOf(.3f))
                 }
             }
         }

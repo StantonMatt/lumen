@@ -1,16 +1,21 @@
 package org.lumen
 
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.MotionEvent.*
 import android.view.SurfaceControl
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlin.math.roundToInt
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class StreamTest {
@@ -22,9 +27,10 @@ class StreamTest {
     private var touched = false
     private var downTime = 0L
 
-    private fun start(land: Boolean = false, width: Int = 2560, height: Int = 1440, paste: (String) -> Boolean = { false }) {
+    private fun start(land: Boolean = false, width: Int = 2560, height: Int = 1440, narrow: Int = 0, paste: (String) -> Boolean = { false }) {
         val context = runner.targetContext.createConfigurationContext(Configuration().apply {
             orientation = if (land) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+            if (narrow > 0) smallestScreenWidthDp = narrow
         })
         stream = Stream(context,{ k,a,b,c ->
             assertTrue(touched)
@@ -38,6 +44,7 @@ class StreamTest {
         stream.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY))
         stream.layout(0,0,w,h)
     }
+    private fun find(name: String) = ArrayList<View>().also { stream.findViewsWithText(it,name,View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION) }.first { it.contentDescription == name }
     private fun touch(action: Int, time: Long, x: Int, y: Int = 200, second: Int? = null, offsetPx: Float = 0f, lifted: Int = 1, id: Int = 0) {
         val points = listOfNotNull(x, second)
         val scale = stream.resources.displayMetrics.density
@@ -156,6 +163,7 @@ class StreamTest {
             stream.cover(part,SurfaceControl.Transaction())
         }
         for (i in 0..100) { if (kinds.size > 1) break; android.os.SystemClock.sleep(20); runner.runOnMainSync { tap(100) } }
+        android.os.SystemClock.sleep(400) // The zoom.
         runner.runOnMainSync {
             // From the middle of the monitor the pointer went to the window's left edge. Positions count from its corner.
             assertEquals(listOf(2,0,((720-574)*65535f/865).roundToInt(),257),commands[1])
@@ -167,18 +175,51 @@ class StreamTest {
             }
             commands.clear()
             val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
-            fun fit() = ArrayList<View>().also { stream.findViewsWithText(it,"Fit",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION) }.single().performClick()
+            val filled = picture.width
             pinch(100,60); pinch(100,140,40); pinch(100,200); pinch(200,80,60)
             assertFalse(stream.back())
-            val filled = picture.width
             pinch(100,200)
             assertTrue(picture.width > filled)
-            fit()
+            find("Fit").performClick()
             assertEquals(filled,picture.width)
             assertTrue(commands.isEmpty())
-            fit()
+            assertTrue(find("Zoom").isEnabled) // It leaves nothing.
+            find("Whole desktop").performClick()
             assertEquals(listOf(listOf(12,0,0,0)),commands)
         }
+    }
+    @Test fun aWindowThatFillsThePhoneGivesWayALittle() {
+        val part = Rect(2020,574,2560,1440)
+        lateinit var picture: SurfaceView
+        val seen = Rect()
+        fun wait(done: () -> Boolean) { for (i in 0..100) { var ok = false; runner.runOnMainSync { ok = done() }; if (ok) return; android.os.SystemClock.sleep(20) }; fail() }
+        fun clip() = Rect(picture.clipBounds).apply { offset(picture.left,picture.top) }
+        runner.runOnMainSync {
+            start(); stream.live(); stream.show(part); stream.cover(part,SurfaceControl.Transaction())
+            picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
+        }
+        wait { tap(100); kinds.isNotEmpty() }
+        android.os.SystemClock.sleep(400) // The zoom.
+        runner.runOnMainSync {
+            seen.set(clip()); commands.clear()
+            touch(ACTION_DOWN,0,100); touch(ACTION_POINTER_DOWN,20,100,second=300)
+            var last = seen.width()
+            for (gap in listOf(180,140,80,20,2)) {
+                touch(ACTION_MOVE,40,100,second=100+gap)
+                val now = clip()
+                // With animations switched off it just stops.
+                if (!android.animation.ValueAnimator.areAnimatorsEnabled()) assertEquals(seen,now)
+                else assertTrue("$gap: $now of $seen",now.width() < last && now.width() >= seen.width()*.94f-1)
+                assertEquals(seen.exactCenterX(),now.exactCenterX(),1f); assertEquals(seen.exactCenterY(),now.exactCenterY(),1f)
+                last = now.width()
+            }
+            touch(ACTION_MOVE,50,100,second=300) // The same way back, before anything grows.
+            assertEquals(seen.width(),clip().width())
+            touch(ACTION_MOVE,55,100,second=150); touch(ACTION_POINTER_UP,60,100,second=150); touch(ACTION_UP,70,100)
+        }
+        wait { clip() == seen }
+        assertTrue(commands.isEmpty())
+        runner.runOnMainSync { stream.close() }
     }
     @Test fun aPartOnePixelHighDoesNoHarm() {
         runner.runOnMainSync { start(width=5120,height=2880); stream.live() }
@@ -383,26 +424,134 @@ class StreamTest {
     @Test fun revealStaysLocal() = runner.runOnMainSync {
         start(true); stream.live()
         touch(ACTION_DOWN,0,100)
-        touch(ACTION_POINTER_DOWN,20,100,second=810)
-        touch(ACTION_POINTER_UP,40,100,second=810)
+        touch(ACTION_POINTER_DOWN,20,100,second=845)
+        touch(ACTION_POINTER_UP,40,100,second=845)
         touch(ACTION_UP,60,100)
         assertTrue(commands.isEmpty())
-        val rail = ArrayList<View>().also { stream.findViewsWithText(it,"Keyboard",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION) }.single().parent as View
-        val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
-        touch(ACTION_DOWN,100,200); touch(ACTION_POINTER_DOWN,120,200,second=300)
-        touch(ACTION_MOVE,140,150,second=450)
-        touch(ACTION_POINTER_UP,160,150,second=450); touch(ACTION_UP,180,150)
-        val left = picture.left
-        rail.visibility = View.GONE
-        stream.measure(View.MeasureSpec.makeMeasureSpec(stream.width,View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(stream.height,View.MeasureSpec.EXACTLY))
-        stream.layout(0,0,stream.width,stream.height)
-        assertEquals(left,picture.left)
-        tap(850)
-        assertEquals(View.GONE,rail.visibility)
         touch(ACTION_DOWN,0,850); touch(ACTION_MOVE,40,755); touch(ACTION_UP,50,755)
         assertTrue(commands.isEmpty())
-        assertEquals(View.VISIBLE,rail.visibility)
+        assertEquals("Shown",find("Buttons").stateDescription)
+        assertTrue(stream.back())
+        assertEquals("Hidden",find("Buttons").stateDescription)
+        assertFalse(stream.back())
         stream.close()
+    }
+    @Test fun buttonsLieOverThePictureAndMoveNothing() {
+        val once = runner.targetContext.getSharedPreferences("once",android.content.Context.MODE_PRIVATE)
+        runner.runOnMainSync {
+            start(true); stream.live()
+            val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
+            fun place() = listOf(picture.left,picture.top,picture.right,picture.bottom)
+            val before = place()
+            val toggle = find("Buttons")
+            assertEquals("Hidden",toggle.stateDescription)
+            // Beside the line a tap still means the button. Anything else there belongs to the picture.
+            val y = (toggle.top+toggle.height/2)/stream.resources.displayMetrics.density
+            touch(ACTION_DOWN,0,40,y.toInt()); touch(ACTION_UP,70,40,y.toInt())
+            assertEquals("Shown",toggle.stateDescription)
+            assertTrue(commands.isEmpty())
+            assertEquals(before,place())
+            // A finger on the picture puts them away and does there what it always does.
+            touch(ACTION_DOWN,100,300,100)
+            assertEquals("Hidden",toggle.stateDescription)
+            touch(ACTION_UP,170,300,100)
+            assertEquals(listOf(257,1),commands.map { it.last() })
+            commands.clear()
+            touch(ACTION_DOWN,1000,40,y.toInt()); touch(ACTION_MOVE,1020,90,y.toInt()); touch(ACTION_UP,1040,90,y.toInt())
+            assertTrue(kinds.isNotEmpty() && kinds.all { it == 1 })
+            assertEquals("Hidden",toggle.stateDescription)
+            stream.close(); commands.clear()
+            // Below the whole monitor they stay as they were left, also the next time.
+            once.edit().remove("buttons").commit()
+            start(); stream.live()
+            assertEquals("Shown",find("Buttons").stateDescription)
+            tap(100)
+            assertEquals("Shown",find("Buttons").stateDescription)
+            find("Buttons").performClick()
+            stream.close()
+            start(); stream.live()
+            assertEquals("Hidden",find("Buttons").stateDescription)
+            find("Buttons").performClick()
+            stream.close()
+        }
+    }
+    @Test fun aNewValueLaysOutNothingBesideTheKeysOnItsSide() = runner.runOnMainSync {
+        start(true); stream.header("studio",8)
+        val d = stream.resources.displayMetrics.density
+        stream.measure(View.MeasureSpec.makeMeasureSpec(stream.width,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec((150*d).toInt(),View.MeasureSpec.EXACTLY))
+        stream.layout(0,0,stream.width,(150*d).toInt())
+        assertFalse(stream.isLayoutRequested)
+        for (ms in listOf(9,18,128)) stream.header("studio",ms)
+        assertFalse(stream.isLayoutRequested)
+        // Wherever the camera is, the button stays on what is left of the line.
+        val title = Stream::class.java.getDeclaredMethod("title",Int::class.java,Int::class.java,Rect::class.java).apply { isAccessible = true }
+        for (hole in listOf(20..50,60..90,183..201,350..380)) {
+            title.invoke(stream,(32*d).toInt(),(150*d).toInt(),Rect(0,(hole.first*d).toInt(),(32*d).toInt(),(hole.last*d).toInt()))
+            val button = find("Buttons")
+            assertTrue("$hole",button.top >= 0 && button.bottom <= 150*d)
+        }
+        stream.close()
+    }
+    @Test fun aTabletOnItsSideAsksForItsWholeScreen() = runner.runOnMainSync {
+        start(true,narrow = 800); stream.live(); touched = true
+        val all = stream.context.getSystemService(android.view.WindowManager::class.java)!!.currentWindowMetrics
+        val no = all.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
+        val line = maxOf((32*stream.resources.displayMetrics.density).roundToInt(),all.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout() or WindowInsets.Type.statusBars()).top)
+        stream.ask()
+        val (_, x, y) = commands.single()
+        assertEquals((all.bounds.height()-no.bottom-line).toFloat()/stream.width,y.toFloat()/x,.01f)
+        stream.close()
+    }
+    private lateinit var app: Main
+    private fun field(name: String) = Main::class.java.getDeclaredField(name).apply { isAccessible = true }
+    private fun <T> main(block: () -> T): T { var out: T? = null; runner.runOnMainSync { out = block() }; @Suppress("UNCHECKED_CAST") return out as T }
+    private fun until(what: String, ready: () -> Boolean) { val end = SystemClock.uptimeMillis()+10_000; while (!main(ready)) { assertTrue(what,SystemClock.uptimeMillis() < end); Thread.sleep(20) } }
+    private fun buttons() = find("Buttons").stateDescription
+    private fun see(part: Rect) { stream.show(part); stream.cover(part,SurfaceControl.Transaction()) }
+    /** A session in the app's real window, for what Android itself adds: Back, notices, the keyboard. It shows a picked window. */
+    private fun inTheApp(test: () -> Unit) {
+        app = runner.startActivitySync(Intent(runner.targetContext,Main::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as Main
+        try {
+            main {
+                val call = Class.forName("org.lumen.Main\$Call").declaredConstructors.first { it.parameterCount == 5 }.apply { isAccessible = true }
+                    .newInstance(app,3,"studio",Device("00000a","studio",false),false)
+                field("call").set(app,call)
+                call.javaClass.getMethod("open").invoke(call)
+                stream = field("stream").get(app) as Stream
+            }
+            until("no page") { stream.width > 0 && stream.surface != null }
+            main { stream.live(); (field("root").get(app) as ViewGroup).removeView(field("opening").get(app) as View); see(Rect(400,0,900,1000)) }
+            until("no window") { stream.part && buttons() == "Hidden" && app.hasWindowFocus() }
+            test()
+        } finally { app.finish() }
+    }
+    @Test fun aNoticeMakesRoomForTheButtons() = inTheApp {
+        main { Main::class.java.declaredMethods.first { it.name == "say" && it.parameterCount == 3 }.apply { isAccessible = true }.invoke(app,"Copied",60_000L,{}) }
+        val notice = main { field("notice").get(app) as View }
+        until("no notice") { notice.height > 0 }
+        main { find("Buttons").performClick() }
+        until("it covers them") { stream.tools.translationY == 0f && notice.translationY+notice.height <= stream.tools.top }
+    }
+    @Test fun backPutsTheButtonsAwayBeforeItAsks() = inTheApp {
+        assumeTrue(main { stream.rootWindowInsets.getInsets(WindowInsets.Type.systemGestures()).left } > 0)
+        fun question() = field("dialog").get(app) as android.app.Dialog?
+        val (w, h) = main { app.window.decorView.run { width to height } }
+        fun swipe() = android.os.ParcelFileDescriptor.AutoCloseInputStream(runner.uiAutomation.executeShellCommand("input swipe 2 ${h/2} ${w/2} ${h/2} 150")).use { it.readBytes() }
+        main { find("Buttons").performClick() }
+        swipe(); until("they stay") { buttons() == "Hidden" }
+        Thread.sleep(500); assertNull(main(::question))
+        swipe(); until("no question") { question() != null }
+    }
+    @Test fun keysInHalfAScreenPutTheButtonsAway() = inTheApp {
+        main {
+            see(Rect(0,0,2560,1440))
+            stream.layoutParams = android.widget.FrameLayout.LayoutParams(-1,(230*stream.resources.displayMetrics.density).toInt())
+        }
+        until("no whole monitor") { !stream.part }
+        if (main(::buttons) == "Hidden") main { find("Buttons").performClick() }
+        main { find("Keyboard").performClick() }
+        until("they cover the picture") { stream.rootWindowInsets.isVisible(WindowInsets.Type.ime()) && buttons() == "Hidden" }
+        main { stream.back() }
+        until("they don't come back") { buttons() == "Shown" }
     }
 }

@@ -59,11 +59,11 @@ internal fun stays(old: List<Long>, first: Int, count: Int, next: List<Long>): B
  * "Open apps": the desktop's windows by where they are. A tap brings one to the screen the phone shows.
  * Titles are private. Only the open [Sheet] holds them, and nothing here may log, save or pass them on.
  */
-class Apps(private val context: Context, private val offer: Int, private val tools: View, private val send: (Int, Int) -> Unit,
+class Apps(private val context: Context, private val offer: Int, private val stream: View, private val send: (Int, Int) -> Unit,
            private val say: (String, Drawable?, Drawable?) -> Unit) {
     private val unit = context.resources.displayMetrics.density
     private val Int.dp get() = (this * unit + .5f).toInt()
-    private val icons = HashMap<Int, Bitmap?>() // By program, for the whole session. Null while on its way.
+    private val icons = HashMap<Int, Bitmap?>() // By program, as long as the list is open. Null while on its way.
     private var wanted = false
     private var sheet: Sheet? = null
 
@@ -75,7 +75,7 @@ class Apps(private val context: Context, private val offer: Int, private val too
         wanted = false
         sheet?.dismiss()
         sheet = null
-        icons.values.removeAll { it == null }
+        icons.clear()
     }
 
     fun receive(kind: Int, bytes: ByteArray) {
@@ -236,19 +236,19 @@ class Apps(private val context: Context, private val offer: Int, private val too
         override fun onStart() {
             super.onStart()
             onBackInvokedDispatcher.registerOnBackInvokedCallback(0) { back() }
-            tools.addOnLayoutChangeListener(turned)
+            stream.addOnLayoutChangeListener(turned)
         }
-        override fun onStop() { tools.removeOnLayoutChangeListener(turned); query = null; field.text = null; super.onStop() }
+        override fun onStop() { stream.removeOnLayoutChangeListener(turned); query = null; field.text = null; super.onStop() }
 
         private fun place(insets: WindowInsets) {
             val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             val keys = insets.getInsets(WindowInsets.Type.ime()).bottom
             window!!.insetsController!!.apply {
                 systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (land) hide(WindowInsets.Type.systemBars()) else show(WindowInsets.Type.systemBars())
+                hide(if (land) WindowInsets.Type.systemBars() else WindowInsets.Type.statusBars())
             }
-            body.layoutParams = if (land) FrameLayout.LayoutParams(412.dp, MATCH_PARENT, RIGHT).apply { rightMargin = safe.right + tools.width }
-                else FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, BOTTOM).apply { topMargin = safe.top + 72.dp }
+            body.layoutParams = if (land) FrameLayout.LayoutParams(412.dp, MATCH_PARENT, RIGHT).apply { rightMargin = safe.right }
+                else FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, BOTTOM).apply { topMargin = max(safe.top, 32.dp) + 8.dp }
             body.setPadding(0, 0, 0, max(safe.bottom, keys))
             body.background = tile(PANEL, 0).apply { cornerRadii = FloatArray(8) { if (if (land) it !in 2..5 else it < 4) 27 * unit else 0f } }
             body.getChildAt(0).isVisible = !land
@@ -316,9 +316,10 @@ class Apps(private val context: Context, private val offer: Int, private val too
             if (tapped != request to id) return
             val program = if (request == 1) windows.find { it.id == id }?.program else programs?.find { it.id == id }
             if (code < 2) {
+                val picture = program?.let { icons[it.id] ?: letter(it) }
                 close()
-                if (code == 0 && program != null) say("${program.name} ${if (request == 1) "moved here" else "started"}",
-                    Bitmap.createScaledBitmap(icons[program.id] ?: letter(program), 25.dp, 25.dp, true).toDrawable(context.resources),
+                if (code == 0 && picture != null) say("${program.name} ${if (request == 1) "moved here" else "started"}",
+                    Bitmap.createScaledBitmap(picture, 25.dp, 25.dp, true).toDrawable(context.resources),
                     icon(context, "M3 13L9 19L21 5.5", GREEN, 18))
             } else {
                 problem = if (request == 2) "Couldn’t start" else if (code == 2) "Already closed" else "Couldn’t move"

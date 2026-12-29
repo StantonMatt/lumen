@@ -17,10 +17,13 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.*
 import android.view.MotionEvent.*
-import android.view.accessibility.AccessibilityManager
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.*
 import android.widget.*
 import androidx.core.graphics.PathParser
+import androidx.core.graphics.withSave
+import androidx.core.text.buildSpannedString
+import androidx.core.text.color
 import java.nio.ByteBuffer
 import kotlin.math.*
 
@@ -37,8 +40,11 @@ internal inline fun dots(width: Int, height: Int, unitPx: Float, draw: (Float, F
     for (x in (14*unitPx).roundToInt() until width step step) for (y in step until height-(8*unitPx).roundToInt() step step) draw(x.toFloat(),y.toFloat())
 }
 
-private const val HEAD = 72 // The title above the picture and the tools below it, in dp.
-private const val BAR = 84
+private const val LINE = 32 // The line with the name beside the camera, at least, in dp.
+private const val REACH = 48 // From the edge of the screen, for a finger on its button.
+private const val PANEL = 76 // The buttons over the picture.
+private val LIVE = 0xff56dbac.toInt()
+private val WAITS = 0xfff5b84b.toInt()
 private enum class Stroke { STOP, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PAN, PINCH, H, V, EDGE }
 class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, private val input: () -> Unit,
              disconnect: () -> Unit, lostSurface: () -> Unit, help: () -> Unit,
@@ -46,6 +52,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val unitPx = resources.displayMetrics.density
     private fun dp(n: Int) = (n * unitPx).roundToInt()
     private val land get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    /** A phone on its side: the line runs up the camera's edge. On a tablet it is always at the top. */
+    private val side get() = land && resources.configuration.smallestScreenWidthDp < 600
     // The zoomed surface extends past the viewport. Punch through only the clipped area.
     private val movie = SurfaceView(context).apply { setWillNotDraw(false) }
     private var closed = false
@@ -76,7 +84,11 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     val signY get() = (frame.top+dp(12)).toFloat()
     /** Little picture is left above the keys. */
     val tight get() = keys && pad.height() < dp(72)
-    val noticeY get() = if (land || low) frame.top.toFloat() else if (part) (pad.bottom-dp(60)).toFloat() else (frame.bottom+dp(if (keys) 3 else 12)).toFloat()
+    val noticeY get() = if (land || low) frame.top.toFloat() else if (part) (pad.bottom-dp(if (out) 60+PANEL+8 else 60)).toFloat() else (frame.bottom+dp(if (keys) 3 else 12)).toFloat()
+    /** Where the buttons or the keys begin. */
+    val floor get() = if (out && tools.orientation == LinearLayout.HORIZONTAL) tools.top else row.top
+    /** The buttons come or go, and a notice above them has another place. */
+    var rearranged = {}
     private var scale = 1f
     private var zoom = 1f
     private var savedZoom = 1f
@@ -94,53 +106,92 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     // The header has a fixed height, so its texts don't grow with the font size either.
     private fun TextView.fixed(dp: Float) = setTextSize(TypedValue.COMPLEX_UNIT_DIP,dp)
     private val host = label("").apply {
-        isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; setTextColor(0xfff2f6fc.toInt())
+        fixed(14f); isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; setTextColor(0xfff2f6fc.toInt())
         typeface = Typeface.create(Typeface.DEFAULT,620,false); setShadowLayer(3*unitPx,0f,0f,Color.BLACK)
     }
     val mark = ImageView(context)
-    /** Shown while the picture is live. */
-    val state = label("Connected").apply {
-        gravity = Gravity.CENTER_VERTICAL; visibility = INVISIBLE; setTextColor(0xff56dbac.toInt()); compoundDrawablePadding = dp(7); fixed(13f)
-        setCompoundDrawablesWithIntrinsicBounds(android.graphics.drawable.GradientDrawable().apply {
-            setColor(currentTextColor); cornerRadius = dp(4).toFloat(); setSize(dp(8),dp(8)) },null,null,null)
-    }
-    private val waits = label("Connecting…").apply { gravity = Gravity.CENTER_VERTICAL; visibility = INVISIBLE; fixed(13f) }
-    private val quality = label("").apply { fixed(14f); setCompoundDrawablesWithIntrinsicBounds(icon(context,"M4 19v-2M9 19v-6M14 19V9M19 19V5",currentTextColor,16),null,null,null) }
+    private val quality = label("").apply { fixed(14f); isSingleLine = true }
     fun header(name: String, milliseconds: Int?) {
         host.text = name
-        quality.visibility = if (milliseconds == null) INVISIBLE else VISIBLE
-        quality.text = milliseconds?.let { " $it ms" } ?: ""
+        ping = milliseconds
+        tell()
     }
-    val tools = LinearLayout(context).apply { setBackgroundColor(0) } // A first background later on would ask for another layout.
+    private var ping: Int? = null
+    /** The dot is green while the picture is live. */
+    private fun tell() {
+        val waits = spot != null
+        val text = if (waits) "Connecting…" else ping?.let { "$it ms" } ?: ""
+        quality.text = buildSpannedString {
+            if (!waits) color(if (live) LIVE else WAITS) { append("●  ") }
+            append(text)
+        }
+        quality.contentDescription = if (waits) text else listOf(if (live) "Connected" else "Reconnecting",text).filter { it.isNotEmpty() }.joinToString()
+    }
+    private var live = false
+    /** The buttons. They lie over the picture, so nothing moves when they come and go. */
+    val tools = LinearLayout(context).apply {
+        background = GradientDrawable().apply { setColor(0xff121a24.toInt()); cornerRadius = dp(18).toFloat(); setStroke(dp(1),0xff2b3848.toInt()) }
+        visibility = INVISIBLE; isClickable = true
+    }
+    private val once = context.getSharedPreferences("once",Context.MODE_PRIVATE)
+    private var out = false
+    /** Below the whole monitor upright they cover nothing, and stay there as the user left them. In half a screen the keys leave no room for that. */
+    private val covers get() = part || side || keys && !land && pad.height() < dp(2*(PANEL+8))
+    private val toggle = ImageView(context).apply {
+        contentDescription = "Buttons"; scaleType = ImageView.ScaleType.CENTER; isFocusable = true
+        setOnClickListener { if (spot == null) { input(); release(); show(!out); if (!covers) once.edit().putBoolean("buttons",out).apply() } }
+    }
+    private fun face(on: Boolean) {
+        val pill = GradientDrawable().apply { setColor(if (on) 0xff265285.toInt() else 0xff1a2532.toInt()); cornerRadius = dp(13).toFloat(); if (side) setSize(dp(26),dp(44)) else setSize(dp(44),dp(26)) }
+        toggle.setImageDrawable(LayerDrawable(arrayOf(pill,icon(context,"M5 3.5H19Q21 3.5 21 5.5V18.5Q21 20.5 19 20.5H5Q3 20.5 3 18.5V5.5Q3 3.5 5 3.5M7 16.5H17",if (on) Color.WHITE else 0xffd9e3f2.toInt(),18))).apply {
+            setLayerGravity(1,Gravity.CENTER)
+        })
+        toggle.stateDescription = if (on) "Shown" else "Hidden"
+    }
+    private fun show(on: Boolean) {
+        if (out == on) return
+        out = on
+        face(on); teach(); rearranged()
+        val away = dp(PANEL+16).toFloat()
+        val x = if (tools.orientation == LinearLayout.VERTICAL) (if (mirrored) -away else away) else 0f; val y = if (x == 0f) away else 0f
+        tools.animate().cancel()
+        if (on) { tools.visibility = VISIBLE; tools.translationX = x; tools.translationY = y; tools.alpha = 0f }
+        tools.animate().translationX(if (on) 0f else x).translationY(if (on) 0f else y).alpha(if (on) 1f else 0f).setDuration(200)
+            .setInterpolator(PathInterpolator(.2f,.8f,.2f,1f)).withEndAction { if (!out) tools.visibility = INVISIBLE }
+    }
+    /** What they cover has changed: another view, or the phone was turned. */
+    private fun settleTools() {
+        val now = covers
+        if (spot != null || !shown || now == covering) return
+        covering = now
+        show(!now && once.getBoolean("buttons",true))
+    }
+    private var covering: Boolean? = null
     val row = LinearLayout(context).apply { setBackgroundColor(0xff161e28.toInt()) }
     private val mods = mutableSetOf<Int>()
     private val ime = WindowInsets.Type.ime()
-    private val hide = Runnable {
-        if (land && focused && !keys && !tools.hasFocus() && !context.getSystemService(AccessibilityManager::class.java)!!.isTouchExplorationEnabled)
-            tools.visibility = GONE
-    }
-    private fun idle() { removeCallbacks(hide); if (!closed && land && spot == null) postDelayed(hide, 3500) }
-    private fun tool(name: String, path: String, action: () -> Unit) = label(name, 13f).apply {
+    private fun tool(name: String, path: String, action: () -> Unit) = label(name, 11.5f).apply {
         includeFontPadding = false
         contentDescription = name
         isFocusable = true
         if (name == "Disconnect") setTextColor(0xffffafaa.toInt())
         setCompoundDrawablesWithIntrinsicBounds(null,icon(context,path,currentTextColor),null,null)
         compoundDrawablePadding = dp(6)
-        setOnClickListener { input(); release(); action(); idle() }
+        gravity = Gravity.CENTER_HORIZONTAL; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setLineSpacing(0f,.92f)
+        setOnClickListener { input(); release(); action(); if (covers && this !== magnify) show(false) }
         tools.addView(this, LinearLayout.LayoutParams(-1,-1,1f))
     }
     private var apps: (() -> Unit)? = null
     /** The desktop can list its windows. Older ones can't, and then there is no such tool. Null: it may, but hasn't said so yet. */
     fun offer(open: (() -> Unit)?) {
         apps = open
-        if (tools.childCount == 4) addApps()
-        tools.getChildAt(2).apply { isEnabled = open != null; alpha = if (isEnabled) 1f else .45f }
+        list.visibility = VISIBLE
+        list.isEnabled = open != null; list.alpha = if (list.isEnabled) 1f else .45f
     }
-    private fun addApps() {
+    private val list by lazy {
         val path = "M4 3.5H15.3Q17.5 3.5 17.5 5.7V13.8Q17.5 16 15.3 16H4.2Q2 16 2 13.8V5.7Q2 3.5 4.2 3.5M2 7.5H17.5M6.5 19Q6.5 20.5 8.2 20.5H19.8Q22 20.5 22 18V9.8Q22 8.1 20.5 8.1"
         tool("Open apps",path) { windowInsetsController?.hide(ime); apps?.invoke() }.apply {
-            tools.removeView(this); tools.addView(this,2)
+            visibility = GONE
             setTextColor(Tone.LINK.of(true)); typeface = Typeface.create(Typeface.DEFAULT,600,false)
             val tile = GradientDrawable().apply { setColor(0xff1e3d63.toInt()); cornerRadius = dp(13).toFloat() }
             setCompoundDrawablesWithIntrinsicBounds(null,LayerDrawable(arrayOf(tile,icon(context,path,currentTextColor))).apply {
@@ -153,21 +204,29 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     }
     private var hint: Hint? = Hint(context,{ ms, paint -> pulse(ms,paint,1f) }) { removeView(it); hint = null }.takeUnless { it.done }
     private fun teach() {
-        val free = pad.bottom-frame.bottom
+        val free = pad.bottom-frame.bottom-if (out) dp(PANEL+16) else 0
         hint?.visibility = if (active && !land && !keys && zoom == 1f && free > dp(270)) VISIBLE else GONE
         hint?.place(0,frame.bottom,width,free)
     }
     private val plus = "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6M7 10h6M10 7v6"
     private val fit = "M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4M7 9h10v6H7z"
-    private val magnify = tool("Zoom",plus) {
-        if (part && zoom == 1f) leave() else { zoom = if (zoom > 1) 1f else 3f; viewport(true) }
+    private val magnify: TextView = tool("Zoom",plus) {
+        zoom = if (zoom > 1) 1f else 3f
+        if (keys) savedZoom = zoom // It lasts, also when the keyboard goes.
+        viewport(true)
+    }
+    private val whole by lazy {
+        tool("Whole desktop","M4 4.5H20Q22 4.5 22 6.5V14.5Q22 16.5 20 16.5H4Q2 16.5 2 14.5V6.5Q2 4.5 4 4.5M8.5 20.5H15.5") { leave() }.apply { visibility = GONE; setTextColor(0xff5fe0cf.toInt()) }
     }
     /** The shape of the free area, whatever covers it right now. 540 pixels across the narrow side is the smallest text that is still easy to read. */
     private fun free(): Point {
         val all = context.getSystemService(WindowManager::class.java)!!.currentWindowMetrics
         val cutout = WindowInsets.Type.displayCutout()
-        val no = all.windowInsets.getInsetsIgnoringVisibility(if (land) cutout else cutout or WindowInsets.Type.systemBars())
-        val w = all.bounds.width()-no.left-no.right; val h = all.bounds.height()-no.top-no.bottom-if (land) 0 else dp(HEAD)+dp(BAR)
+        // On its side Android's bars go, except in half a screen.
+        val no = all.windowInsets.getInsetsIgnoringVisibility(if (land && above == 0) cutout else cutout or WindowInsets.Type.systemBars())
+        val line = line(all.windowInsets)
+        val w = pad.width()
+        val h = all.bounds.height()-no.bottom-above-if (side) 0 else line
         val s = 540f/min(w,h)
         return Point((w*s).roundToInt() and -2,(h*s).roundToInt() and -2)
     }
@@ -199,6 +258,14 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             if (root == null) it.apply() else { root.applyTransactionOnDraw(it); invalidate() }
         } }
     }
+    /** Android's own line, where it stays above us whatever we ask for: in half a screen. */
+    private val above get() = IntArray(2).also(::getLocationInWindow)[1]
+    /** How high the line with the name is, or how wide. Android's own line makes room for it. */
+    private fun line(insets: WindowInsets?): Int {
+        if (above > 0 && !side) return dp(LINE)
+        val camera = insets?.getInsetsIgnoringVisibility(if (side) WindowInsets.Type.displayCutout() else WindowInsets.Type.displayCutout() or WindowInsets.Type.statusBars())
+        return max(dp(LINE),if (camera == null) 0 else if (side) max(camera.left,camera.right) else camera.top)
+    }
     private fun steer(x: Float, y: Float) {
         rx = x.coerceIn(wanted.left.toFloat(),wanted.right-1f); ry = y.coerceIn(wanted.top.toFloat(),wanted.bottom-1f)
     }
@@ -207,7 +274,9 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private fun settle() {
         if (closed || goal == wanted || !covered.contains(wanted)) return
         goal = wanted
-        glide?.cancel()
+        whole.visibility = if (part) VISIBLE else GONE
+        settleTools()
+        glide?.cancel(); spring?.cancel(); spring = null; strain = 1f
         val from = RectF((frame.left-ox)/scale,(frame.top-oy)/scale,(frame.right-ox)/scale,(frame.bottom-oy)/scale); val to = RectF(wanted)
         zoom = 1f; savedZoom = 1f
         // The same factor in every step, so that the zoom looks even. The edges that stay the same don't move.
@@ -226,7 +295,9 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     init {
         isFocusableInTouchMode = true; isMotionEventSplittingEnabled = false
         setBackgroundColor(0xff0a0f15.toInt())
-        addView(movie); hint?.let(::addView); addView(host); addView(mark); addView(state); addView(waits); addView(quality); addView(tools); addView(row)
+        addView(movie); hint?.let(::addView); addView(host); addView(mark); addView(quality); addView(toggle); addView(tools); addView(row)
+        face(false)
+        for (button in listOf(list,whole)) button.visibility = GONE // In this order.
         tool("Gestures","M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0M9 9a3 3 0 1 1 4 3q-1 .4-1 2m0 3v.1") { windowInsetsController?.hide(ime); help() }
         tool("Disconnect","M12 2v10m-6-6a9 9 0 1 0 12 0",disconnect)
         // Ten keys, each as wide as a letter key on the phone's own keyboard. The labels don't grow with the font size.
@@ -256,27 +327,27 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     }
     /** Says where the picture will be, until there is one. */
     private var spot: ((Rect) -> Unit)? = null
-    fun await(spot: (Rect) -> Unit) { this.spot = spot; waits.visibility = VISIBLE; tools.visibility = INVISIBLE }
+    fun await(spot: (Rect) -> Unit) { this.spot = spot; tell() }
     fun size(w: Int, h: Int) {
         if (width > 0 && w == this.w && h == this.h) return
         this.w = w; this.h = h; rx = w / 2f; ry = h / 2f
         covered = Rect(0,0,w,h); wanted = covered; goal = covered; view.set(covered)
         movie.holder.setFixedSize(w,h); requestLayout()
     }
-    fun live() { if (!closed) { if (spot != null) { spot = null; waits.visibility = INVISIBLE; tools.visibility = VISIBLE }; active = true; shown = true; connected(); keepScreenOn = true; idle(); teach(); invalidate(); point() } }
+    fun live() { if (!closed) { spot = null; active = true; shown = true; connected(); keepScreenOn = true; settleTools(); teach(); invalidate(); point() } }
     private var dimmed = false
     /** Whether the picture is old, because nothing arrives. */
     fun dim(on: Boolean) { if (dimmed != on) { dimmed = on; invalidate() } }
-    fun connected() { state.visibility = if (active) VISIBLE else INVISIBLE }
+    fun connected(on: Boolean = active) { live = on; tell() }
     /** Keep the last picture without control while the connection comes back. */
-    fun hold() { release(); active = false; settled = true; state.visibility = INVISIBLE; teach(); point() }
+    fun hold() { release(); active = false; settled = true; connected(); teach(); point() }
     fun close() {
         release(); active = false; point(); closed = true; keepScreenOn = false; pending = null
-        removeCallbacks(hide); glide?.cancel(); windowInsetsController?.hide(ime)
+        glide?.cancel(); spring?.cancel(); windowInsetsController?.hide(ime)
     }
     fun back(): Boolean {
         if (keys) windowInsetsController?.hide(ime)
-        else if (tools.visibility == GONE) { tools.visibility = VISIBLE; idle() } // Next to the swipe that does the same.
+        else if (out && covers) show(false)
         else return false
         return true
     }
@@ -298,74 +369,105 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                     zoom = savedZoom; ox = savedOrigin.x; oy = savedOrigin.y
                 }
                 keys = open; keyboard.contentDescription = if (open) "Hide keys" else "Keyboard"
-                keyboard.background = if (!open) null else android.graphics.drawable.GradientDrawable().apply {
+                keyboard.background = if (!open) null else GradientDrawable().apply {
                     setColor(0xff22436a.toInt()); cornerRadius = dp(14).toFloat()
                 }
             }
-            tools.visibility = if (spot == null) VISIBLE else INVISIBLE; idle()
         }
-        rail = if (!land) 0 else if (keys) dp(64) else ((width - height * w / h) / 2).coerceIn(dp(74),dp(97))
-        val side = if (tools.visibility == GONE) 0 else rail
-        // Half a screen with a keyboard: the tools go, so that some of the picture stays.
-        low = keys && !land && height < dp(HEAD+68+48+96)
-        val bar = if (land || low) 0 else dp(if (keys) 68 else BAR)
-        val head = if (land) 0 else dp(if (low) 24 else HEAD)
+        val line = line(rootWindowInsets)
+        // Half a screen with a keyboard: as much of the picture as there is room for.
+        low = keys && !land && height < dp(LINE+48+96)
+        val head = if (side) 0 else line
         val extra = if (!keys) 0 else dp(if (low) 36 else 48)
-        val area = max(1,height - extra - bar - head)
+        val area = max(1,height - extra - head)
+        val camera = rootWindowInsets?.displayCutout
+        mirrored = side && (camera?.safeInsetRight ?: 0) > (camera?.safeInsetLeft ?: 0)
         row.place(0,height-extra,width,extra)
-        mark.place(dp(18),dp(17),dp(40),if (land || low) 0 else dp(30)); for (v in listOf(state,waits)) v.place(dp(69),dp(37),dp(120),if (land || low) 0 else dp(19))
-        quality.place(width-dp(90),0,dp(74),head)
-        tools.orientation = if (land) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        val count = if (land && keys) 4 else tools.childCount
-        if (tools.childCount > 4) tools.getChildAt(2).visibility = if (count == 4) GONE else VISIBLE // No room beside the keyboard.
+        pad.set(if (side && !mirrored) line else 0,head,max(1,if (mirrored) width-line else width),head+area)
+        title(line,if (side) area else width,if (!side) camera?.boundingRectTop?.takeIf { above == 0 } else (if (mirrored) camera?.boundingRectRight else camera?.boundingRectLeft)?.let { Rect(it).apply { offset(0,-above) } })
+        // Below each other on a phone on its side, unless a keyboard leaves no room for that.
+        val flat = !side || area < dp(300)
+        tools.orientation = if (flat) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        val across = if (flat) min(pad.width()-dp(16),dp(480)) else dp(86); val high = if (flat) min(dp(PANEL),area-dp(16)) else area-dp(16)
+        val count = (0 until tools.childCount).count { tools.getChildAt(it).visibility != GONE }
         for (i in 0 until tools.childCount) (tools.getChildAt(i) as TextView).apply {
-            (layoutParams as LinearLayout.LayoutParams).apply { width = if (land) -1 else 0; height = if (land) 0 else -1 }
-            val title = if (land && area < dp(260)) "" else contentDescription
-            textSize = if (land) 12f else 13f
-            if (!land && textSize > 72.5f/count*unitPx) setTextSize(TypedValue.COMPLEX_UNIT_DIP,72.5f/count) // So that the names fit side by side.
-            if (text != title) text = title
-            val content = dp(24) + if (title.isNullOrEmpty()) 0 else compoundDrawablePadding + lineHeight
-            val inset = max(0, ((if (land) area / count else bar) - content) / 2)
-            setPadding(0,inset,0,inset)
+            (layoutParams as LinearLayout.LayoutParams).apply { width = if (flat) 0 else -1; height = if (flat) -1 else 0 }
+            textSize = 11.5f
+            if (textSize > (if (flat) across/count else across)/5.3f) setTextSize(TypedValue.COMPLEX_UNIT_PX,(if (flat) across/count else across)/5.3f) // So that the names fit side by side.
+            setPadding(0,if (flat) dp(14) else max(0,(high/count-dp(24)-compoundDrawablePadding-lineHeight)/2),0,0)
         }
-        tools.place(if (land) width-side else 0,head+if (land) 0 else area,if (land) side else width,if (land) area else bar)
-        pad.set(0,head,max(1,width-side),head+area)
+        tools.place(if (flat) pad.left+(pad.width()-across)/2 else if (mirrored) dp(8) else width-dp(8)-across,if (flat) pad.bottom-dp(8)-high else pad.top+dp(8),across,high)
+        settleTools()
         if (changed) turned()
         viewport(center && !restoring)
         teach()
     }
-    private var rail = 0 // The width of the tools on the right, also while they are away. The picture would change its size otherwise.
     private var low = false
+    private var mirrored = false // The camera is on the right.
+    private val reach = Rect() // Where a tap is meant for the button in the line.
+    /** Picture and name before the camera, behind it the button for the others, and the state at the end. [length]: of the line, [hole]: the camera. */
+    private fun title(line: Int, length: Int, hole: Rect?) {
+        if ((toggle.drawable.intrinsicHeight > toggle.drawable.intrinsicWidth) != side) face(out)
+        val tight = length < dp(220) // Above a keyboard on a phone on its side only the button has room.
+        val at = if (hole == null || hole.isEmpty) IntRange(length/2,length/2) else if (side) hole.top..hole.bottom else hole.left..hole.right
+        val middle = (at.first+at.last)/2 in length/3..length*2/3 // Other phones have it in a corner.
+        val from = if (middle || at.last > length/2) 0 else at.last; val to = if (middle || at.first < length/2) length else min(length,at.first)
+        val wide = dp(60)
+        val button = min(length-wide,if (!middle) to-dp(if (tight) 8 else 92)-wide else if (at.first == at.last) (from+to-wide)/2 else at.last) // The name gets the room.
+        val before = if (middle) min(at.first,button) else button
+        val x = if (mirrored) width-line else 0
+        for (v in listOf(mark,host,quality)) v.visibility = if (tight) INVISIBLE else VISIBLE
+        if (side) {
+            mark.place(x+(line-dp(25))/2,from+dp(20),dp(25),dp(19)) // Clear of the screen's round corner.
+            up(host,x,from+dp(47),line,before-from-dp(55),Gravity.END)
+            toggle.place(x,button,line,wide)
+            up(quality,x,button+wide,line,to-dp(14)-button-wide,Gravity.START)
+            reach.set(if (mirrored) width-dp(REACH) else 0,button,if (mirrored) width else dp(REACH),button+wide)
+        } else {
+            mark.place(from+dp(18),(line-dp(19))/2,dp(25),dp(19))
+            host.rotation = 0f; quality.rotation = 0f
+            host.gravity = Gravity.CENTER_VERTICAL or Gravity.START; quality.gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            host.place(from+dp(51),0,max(1,before-from-dp(57)),line)
+            toggle.place(button,0,wide,line)
+            quality.place(button+wide,0,max(1,to-dp(20)-button-wide),line)
+            reach.set(button,0,button+wide,dp(REACH))
+        }
+    }
+    /** Text that runs upwards. Without any width each new value would lay out the whole screen. */
+    private fun up(v: TextView, x: Int, y: Int, w: Int, length: Int, gravity: Int) {
+        val h = max(1,length)
+        v.rotation = -90f; v.gravity = Gravity.CENTER_VERTICAL or gravity
+        v.place(x+(w-h)/2,y+(h-w)/2,h,w)
+    }
+    /** How far two fingers have closed beyond "fills the phone", 1 if not at all. A picked window gives way by 6 % at most, and springs back. */
+    private var strain = 1f
+    private val give get() = 1f-.06f*(1f-exp(4f*(strain-1f)))
+    private var spring: ValueAnimator? = null
+    private fun relax() {
+        if (strain == 1f || spring != null) return
+        spring = ValueAnimator.ofFloat(strain,1f).apply {
+            duration = 180; interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { strain = it.animatedValue as Float; if (strain == 1f) spring = null; viewport() }; start()
+        }
+    }
     private fun viewport(center: Boolean = false) {
-        val wide = max(1,width - if (part) 0 else rail) // The tools lie over a picked window.
+        val wide = max(1,pad.width())
         val fits = wide/view.width()
-        scale = (if (part && keys || low) fits else min(fits,pad.height()/view.height())) * zoom
+        scale = (if (part && keys || low) fits else min(fits,pad.height()/view.height())) * zoom * give
         // Never empty, whatever part a desktop sends. The next zoom starts from here and divides by it.
         val fw = min(wide,max(1,(view.width()*scale).roundToInt()))
-        val fh = max(1,min((view.height()*scale).roundToInt(),if (land || part || low || zoom == 1f) pad.height() else (pad.height() * .84f).toInt()))
-        val top = if (land) pad.centerY()-fh/2 else pad.top
-        val cutout = rootWindowInsets?.getInsets(WindowInsets.Type.displayCutout()) ?: Insets.NONE
-        val left = ((width-fw+cutout.right-cutout.left)/2).coerceIn(0,wide-fw)
+        val fh = max(1,min((view.height()*scale).roundToInt(),if (land || part || low || zoom == 1f) pad.height() else max(pad.height()/2,(pad.height()*.84f).toInt()-dp(PANEL+16))))
+        val top = if (land) pad.centerY()-fh/2 else pad.top+(fh/give-fh).roundToInt()/2
+        val left = pad.left+(wide-fw)/2
         frame.set(left,top,left+fw,top+fh)
-        // On its side the name runs up the free margin, and stays on the edge of a zoomed picture.
-        val above = land && top >= dp(28) // On a tablet there is room for it over the picture.
-        host.rotation = if (land && !above) -90f else 0f
-        host.gravity = if (land) Gravity.CENTER else Gravity.CENTER_VERTICAL
-        host.fixed(if (above) 16f else if (land) 12f else if (low) 14f else 20f)
-        host.visibility = if (land && part) INVISIBLE else VISIBLE // It would lie over the window's text.
-        tools.setBackgroundColor(if (part) 0xe60a0f15.toInt() else 0)
-        if (above) host.place(left,(top-dp(24))/2,fw,dp(24))
-        else if (land) host.place(max(left/2,dp(10))-pad.height()/2,pad.centerY()-dp(9),pad.height(),dp(18))
-        else if (low) host.place(dp(18),0,max(0,width-dp(120)),dp(24))
-        else host.place(dp(69),dp(10),max(0,width-dp(165)),dp(28))
         if (center) { ox = frame.centerX()-rx*scale; oy = frame.centerY()-ry*scale }
         inside()
         val l = ox.roundToInt(); val t = oy.roundToInt()
         movie.place(l,t,(w*scale).roundToInt(),(h*scale).roundToInt())
         movie.clipBounds = Rect(frame.left-l,frame.top-t,frame.right-l,frame.bottom-t)
-        val title = if (zoom > 1 || part) "Fit" else "Zoom"
+        val title = if (zoom > 1) "Fit" else "Zoom"
         if (magnify.contentDescription != title) {
-            magnify.contentDescription = title
+            magnify.contentDescription = title; magnify.text = title
             magnify.setCompoundDrawablesWithIntrinsicBounds(null,icon(context,if (title == "Fit") fit else plus,magnify.currentTextColor),null,null)
             teach()
         }
@@ -470,7 +572,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         }
         super.dispatchDraw(canvas)
         // The empty surface would be a black hole beside the background.
-        if (dimmed || spot != null) { paint.color = if (dimmed) 0x910c1014.toInt() else Opening.AROUND; paint.style = Paint.Style.FILL; canvas.drawRect(frame,paint) }
+        if (dimmed || spot != null) { paint.color = if (dimmed) 0x910c1014.toInt() else Opening.AROUND; paint.style = Paint.Style.FILL
+            canvas.withSave { if (out) clipOutRect(tools.left,tools.top,tools.right,tools.bottom); drawRect(frame,paint) } } // "Disconnect" still works.
         if (!active) return
         val drag = stroke == Stroke.DRAG
         if (drag && !land && !part) {
@@ -535,7 +638,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     }
     private val held = mutableSetOf<Int>()
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (!allowed || event.isSystem || tools.hasFocus()) return super.dispatchKeyEvent(event)
+        if (!allowed || event.isSystem || tools.hasFocus() || toggle.hasFocus()) return super.dispatchKeyEvent(event)
         input()
         if (event.scanCode in 1..127) {
             val down = event.action == KeyEvent.ACTION_DOWN
@@ -582,12 +685,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         override fun run() {
             if (stroke != Stroke.DRAG) return
             fun step(p: Float, end: Int) = when { p < dp(18) -> -2f; p > end-dp(18) -> 2f; else -> 0f }
-            val dx = step(px,pad.right); val dy = step(py-pad.top,pad.height())
+            val dx = step(px-pad.left,pad.width()); val dy = step(py-pad.top,pad.height())
             if (dx != 0f || dy != 0f) { input(); move(dx,dy); postDelayed(this,20) }
         }
     }
     fun release() {
-        tapAt = -301L; delayed.removeCallbacks(select)
+        relax(); tapAt = -301L; delayed.removeCallbacks(select)
         removeCallbacks(buzz); removeCallbacks(travel)
         val down = stroke == Stroke.DRAG || held.isNotEmpty() || waiting.isNotEmpty()
         waiting.clear(); delayed.removeCallbacks(drain)
@@ -598,7 +701,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         super.onWindowFocusChanged(focus)
         focused = focus
         if (!focus) own = windowVisibility != VISIBLE else if (rootWindowInsets?.isVisible(ime) != true) own = true
-        if (focus) idle() else release()
+        if (!focus) release()
     }
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
         if (focused && !insets.isVisible(ime)) own = true
@@ -637,18 +740,19 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         val a = e.getX(i); val b = e.getY(i)
         if (action == ACTION_DOWN) {
             finger = e.getPointerId(0)
-            removeCallbacks(hide)
             val nearby = e.eventTime-tapAt in 0L..300L && hypot(a-px,b-py) <= slop
             tapAt = -301L
             if (!nearby) selectAt = 0L
             if (active) input()
-            if (!pad.contains(a.toInt(),b.toInt())) return super.dispatchTouchEvent(e)
+            if (!pad.contains(a.toInt(),b.toInt()) || out && a.toInt() in tools.left until tools.right && b.toInt() in tools.top until tools.bottom) return super.dispatchTouchEvent(e)
+            val edges = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
+            val edge = a < edges.left || a > width-edges.right || b < edges.top || b > height-edges.bottom // Android's, and its Back puts them away itself.
+            if (out && covers && !edge && !reach.contains(a.toInt(),b.toInt())) show(false) // They lay in the way. The finger means what is below.
             if (!allowed || !settled || !covered.contains(wanted)) return true
             requestUnbufferedDispatch(e); movie.requestUnbufferedDispatch(e)
-            val edges = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
             stroke = when {
-                land && tools.visibility == GONE && a > width - edges.right - dp(28) -> Stroke.EDGE
-                a < edges.left || a > width-edges.right || b < edges.top || b > height-edges.bottom -> Stroke.STOP
+                side && !out && !mirrored && a > width - edges.right - dp(28) -> Stroke.EDGE
+                edge -> Stroke.STOP
                 else -> Stroke.TAP
             }
             px = a; py = b; time = e.eventTime
@@ -657,7 +761,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             if (stroke == Stroke.TAP && !nearby) postDelayed(buzz,400)
         }
         if (action == ACTION_UP || action == ACTION_CANCEL) {
-            delayed.removeCallbacks(select); removeCallbacks(buzz); removeCallbacks(travel); idle()
+            delayed.removeCallbacks(select); removeCallbacks(buzz); removeCallbacks(travel)
         }
         if (action == ACTION_CANCEL) release()
         if (stroke == Stroke.STOP) return super.dispatchTouchEvent(e)
@@ -677,20 +781,23 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 val edges = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
                 if (stroke != Stroke.TAP || heldLong || !pad.contains(x.toInt(),y.toInt()) ||
                     x < edges.left || x > width-edges.right || y < edges.top || y > height-edges.bottom ||
-                    land && tools.visibility == GONE && x > width-edges.right-dp(28)) { release(); return true }
+                    side && !out && !mirrored && x > width-edges.right-dp(28)) { release(); return true }
                 pan = pan && frame.contains(x.toInt(),y.toInt())
                 stroke = Stroke.TWO; rest = 0f
+                spring?.end() // Each gesture starts at "fills the phone".
                 px = (a+e.getX(1))/2; py = (b+e.getY(1))/2
                 span = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
                 onPad = !frame.contains(px.toInt(),py.toInt())
             }
             action == ACTION_POINTER_UP -> {
+                relax()
                 px = e.getX(1-e.actionIndex); py = e.getY(1-e.actionIndex)
                 stroke = if (stroke == Stroke.TWO) Stroke.RIGHT else Stroke.STOP
             }
             action == ACTION_UP -> {
                 val click = if (stroke == Stroke.RIGHT) 3 else 1
                 if (stroke == Stroke.DRAG) send(2,nx,ny,1)
+                else if (stroke == Stroke.TAP && !heldLong && reach.contains(px.toInt(),py.toInt())) toggle.performClick() // Only a tap. Everything else there belongs to the picture.
                 else if (!heldLong && (stroke == Stroke.RIGHT || stroke == Stroke.TAP) && !bringPointer()) {
                     send(2,nx,ny,click or 256); send(2,nx,ny,click)
                     if (click == 1) {
@@ -702,7 +809,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 stroke = Stroke.STOP; invalidate()
             }
             action != ACTION_MOVE -> return true
-            stroke == Stroke.EDGE -> if (px-a > dp(24)) { tools.visibility = VISIBLE; stroke = Stroke.STOP }
+            stroke == Stroke.EDGE -> if (px-a > dp(24)) { show(true); stroke = Stroke.STOP }
             e.pointerCount == 2 && stroke != Stroke.DRAG -> {
                 val cx = (a+e.getX(1))/2; val cy = (b+e.getY(1))/2
                 val gap = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
@@ -722,7 +829,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                     span = gap
                 }
                 if (stroke == Stroke.PINCH || stroke == Stroke.PAN) {
-                    val next = if (stroke == Stroke.PAN) zoom else (zoom*(gap/span)).coerceIn(1f,4f)
+                    val all = zoom*strain*(gap/span)
+                    val next = if (stroke == Stroke.PAN) zoom else all.coerceIn(1f,4f)
+                    if (part && stroke == Stroke.PINCH && ValueAnimator.areAnimatorsEnabled()) {
+                        if (strain > .9f && all <= .9f) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        strain = min(all,1f)
+                    }
                     val atPointer = onPad && pointerVisible
                     val ax = if (!onPad) px-ox else if (atPointer) rx*scale else frame.exactCenterX()-ox
                     val ay = if (!onPad) py-oy else if (atPointer) ry*scale else frame.exactCenterY()-oy
