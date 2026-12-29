@@ -23,9 +23,13 @@ use tokio::sync::{mpsc, watch};
 #[cfg(target_os = "linux")]
 use {
 	crate::{ShutdownReason, capture, config::Config, follow, input::Injector, session::stream::audio, tray},
-	futures_util::{StreamExt, stream::FuturesUnordered},
-	lumen_protocol::{apps, clipboard::wayland, part},
+	lumen_protocol::{clipboard::wayland, part},
 	tokio::sync::oneshot,
+};
+#[cfg(not(target_os = "android"))]
+use {
+	futures_util::{StreamExt, stream::FuturesUnordered},
+	lumen_protocol::apps,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -207,6 +211,12 @@ pub(crate) async fn sessions(
 		if config.input {
 			let (_, windows) = windows.get_or_insert_with(|| (ip, follow::Follow::new(config.output.clone())));
 			windows.record(5, 0, 0, 0);
+		}
+		#[cfg(target_os = "macos")]
+		if config.shape().2 {
+			windows.get_or_insert_with(|| (ip, config.windows()));
+		} else {
+			windows = None;
 		}
 		let telemetry = Arc::new(video::NativeTelemetry::default());
 		let stop = ShutdownManager::new();
@@ -531,7 +541,7 @@ async fn stream(
 		drop(applied);
 		(
 			std::future::pending::<()>(),
-			answer(connection, &video),
+			answer(connection, &video, windows),
 			std::future::pending::<io::Result<()>>(),
 			false,
 		)
@@ -786,23 +796,64 @@ async fn stream(
 	}
 }
 
-/// An app offers only pictures in the viewer's size, and so far only a Mac does.
-#[cfg(not(target_os = "linux"))]
-async fn answer(connection: &Connection, video: &Media) {
-	let offer: &[u8] = if cfg!(target_os = "macos") {
-		&[features::SIZE, 1, 1]
-	} else {
-		&[]
-	};
+/// A phone as host offers nothing here.
+#[cfg(target_os = "android")]
+async fn answer(connection: &Connection, video: &Media, _: Option<&follow::Follow>) {
 	while let Ok((output, mut input)) = connection.accept_bi().await {
 		if input.read_u8().await.ok() == Some(features::QUESTION)
-			&& let Ok(question) = features::answer(output, input, offer).await
+			&& let Ok(question) = features::answer(output, input, &[]).await
 			&& let Some([width, height]) = features::size(&question)
 		{
 			video.wish(u32::from(width) << 16 | u32::from(height));
 		}
 	}
 	std::future::pending().await
+}
+
+/// Pictures in the viewer's size and the list of open windows. Each stream is read by itself.
+#[cfg(target_os = "macos")]
+async fn answer(connection: &Connection, video: &Media, windows: Option<&follow::Follow>) {
+	const LIST: u8 = apps::WINDOWS | apps::STARTS | apps::ICONS;
+	let offer: &[u8] = match windows {
+		Some(_) => &[features::SIZE, 1, 1, features::APPS, 1, LIST],
+		None => &[features::SIZE, 1, 1],
+	};
+	let read = async |(output, mut input): (_, quinn::RecvStream)| match input.read_u8().await.ok()? {
+		features::QUESTION => {
+			if let Ok(question) = features::answer(output, input, offer).await
+				&& let Some([width, height]) = features::size(&question)
+			{
+				video.wish(u32::from(width) << 16 | u32::from(height));
+			}
+			None
+		},
+		apps::STREAM => Some((output, input)),
+		_ => None,
+	};
+	let mut open = FuturesUnordered::new();
+	let mut session = windows.map(crate::host::apps::Session);
+	let stop = video.stop();
+	// One at a time: a new one ends the one before. They can arrive in another order.
+	let (mut list, mut newest) = (None, 0);
+	loop {
+		tokio::select! {
+			streams = connection.accept_bi() => match streams {
+				Ok(streams) => open.push(read(streams)),
+				Err(_) => std::future::pending().await, // The session is ending.
+			},
+			Some(opened) = open.next() => {
+				if let (Some((output, input)), Some(windows)) = (opened, windows)
+					&& output.id().index() >= newest
+				{
+					newest = output.id().index();
+					list = Some(Box::pin(crate::host::apps::open(windows, video.stop(), output, input)));
+				}
+			},
+			() = async { list.as_mut().unwrap().await }, if list.is_some() => list = None,
+			// Somebody pressed Disconnect. The rest of the session can still take a second.
+			_ = stop.wait_shutdown_triggered(), if session.is_some() => (list, session) = (None, None),
+		}
+	}
 }
 
 /// The viewer's two-way streams, told apart by their first byte. Each is read by itself, so a lost packet in one never

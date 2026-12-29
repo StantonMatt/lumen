@@ -20,7 +20,17 @@ use crate::session::manager::{Activity, Desktop};
 mod stream;
 pub(crate) use stream::{Injector, Media, Streams};
 
-/// Windows come to a viewer only in KWin.
+#[cfg(target_os = "macos")]
+pub(crate) mod apps;
+#[cfg(target_os = "macos")]
+pub(crate) mod follow {
+	/// How long moved windows wait for a lost viewer to come back.
+	pub(crate) const GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+	pub(crate) use super::apps::Follow;
+}
+
+/// A phone shows only itself.
+#[cfg(target_os = "android")]
 pub(crate) mod follow {
 	pub(crate) const GRACE: std::time::Duration = std::time::Duration::ZERO;
 	pub(crate) enum Follow {}
@@ -40,6 +50,8 @@ pub(crate) struct Config {
 	pub native_peer: Option<IpAddr>,
 	sink: std::rc::Rc<Sink>,
 	open: stream::Open,
+	#[cfg(target_os = "macos")]
+	ask: apps::Ask,
 	#[cfg(target_os = "android")]
 	local: IpAddr,
 }
@@ -49,6 +61,11 @@ impl Config {
 	pub fn shape(&self) -> (u16, u16, bool) {
 		let n = self.shape.load(Ordering::Relaxed);
 		((n >> 32) as u16, (n >> 16) as u16, n & 1 != 0)
+	}
+
+	#[cfg(target_os = "macos")]
+	pub fn windows(&self) -> follow::Follow {
+		follow::Follow::new(self.sink.clone(), self.ask)
 	}
 }
 
@@ -359,6 +376,7 @@ unsafe fn start(
 	(table, len): (*const u8, usize),
 	sink: Sink,
 	open: stream::Open,
+	#[cfg(target_os = "macos")] ask: apps::Ask,
 	#[cfg(target_os = "android")] phone: Phone,
 ) -> *mut Host {
 	if width == 0 || height == 0 || (n > 0 && key.is_null()) || (len > 0 && (table.is_null() || n == 0)) {
@@ -396,6 +414,8 @@ unsafe fn start(
 			native_peer: None,
 			sink: std::rc::Rc::new(sink),
 			open,
+			#[cfg(target_os = "macos")]
+			ask,
 			#[cfg(target_os = "android")]
 			local: phone.local.into(),
 		};
@@ -442,10 +462,11 @@ pub unsafe extern "C" fn lumen_host_start(
 	len: usize,
 	callback: Callback,
 	open: stream::Open,
+	ask: apps::Ask,
 	context: *mut c_void,
 ) -> *mut Host {
 	let sink = Sink { callback, context };
-	unsafe { start((width, height, true, true), (key, n), (table, len), sink, open) }
+	unsafe { start((width, height, true, true), (key, n), (table, len), sink, open, ask) }
 }
 
 /// The fields of LumenAndroidHost.

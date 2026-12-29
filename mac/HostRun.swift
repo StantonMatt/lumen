@@ -16,6 +16,20 @@ final class HostMedia {
     deinit { lumen_media_release(pointer) }
 }
 
+/// What a viewer asks about windows. The library takes it back with the answer, so there is always exactly one.
+final class HostQuestion {
+    private var reply: UnsafeMutableRawPointer?
+    init(_ reply: UnsafeMutableRawPointer?) { self.reply = reply }
+    /// Whether that viewer is still connected and has the list open.
+    var wanted: Bool { reply.map { lumen_host_wanted($0) } ?? false }
+    func answer(_ data: Data) {
+        guard let reply else { return }
+        self.reply = nil
+        data.withUnsafeBytes { lumen_host_reply(reply, $0.bindMemory(to: UInt8.self).baseAddress, data.count) }
+    }
+    deinit { answer(Data()) }
+}
+
 /// One generation of the listener. Join before discarding this callback context.
 final class HostRun {
     private let vault: Vault
@@ -24,6 +38,7 @@ final class HostRun {
     let display = CGMainDisplayID()
     let size: (width: Int, height: Int)
     private weak var owner: Hosting?
+    private lazy var apps = HostApps(display) { [weak self, display] in availableDisplay(display) && self?.canControl() == true }
     private(set) var handle: UnsafeMutableRawPointer?
     private(set) var face: Int?
     /// When the viewer last scrolled or dragged. A click whose mouse slips by a pixel counts as a drag.
@@ -59,6 +74,10 @@ final class HostRun {
                 let media = HostMedia(packet!)
                 let node = String(decoding: UnsafeBufferPointer(start: id, count: size), as: UTF8.self)
                 run.post { $0.connected(media, node: node) }
+            }, { context, reply, kind, id in
+                let run = Unmanaged<HostRun>.fromOpaque(context!).takeUnretainedValue()
+                let question = HostQuestion(reply)
+                run.apps.ask(kind, id, wanted: { question.wanted }, answer: question.answer)
             }, Unmanaged.passUnretained(self).toOpaque())
         }}
         guard handle != nil else { throw CocoaError(.fileReadCorruptFile) }
@@ -73,7 +92,10 @@ final class HostRun {
     }
 
     func stop() {
-        if let handle { lumen_host_stop(handle); self.handle = nil }
+        guard let handle else { return }
+        lumen_host_stop(handle)
+        self.handle = nil
+        apps.finish()
     }
 
     static func permitted() -> Bool { CGPreflightScreenCaptureAccess() && AXIsProcessTrusted() }

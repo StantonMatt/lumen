@@ -91,7 +91,7 @@ impl List {
 		out
 	}
 
-	fn decode(mut data: &[u8]) -> Option<Self> {
+	pub fn decode(mut data: &[u8]) -> Option<Self> {
 		let mut list = Self {
 			locked: data.try_get_u8().ok()? & 1 != 0,
 			..Self::default()
@@ -130,6 +130,15 @@ pub fn names(programs: &[(u16, String)]) -> Vec<u8> {
 		put_text(&mut out, name, NAME);
 	}
 	out
+}
+
+/// What `names` has written.
+pub fn read_names(mut data: &[u8]) -> Option<Vec<(u16, String)>> {
+	let mut names = Vec::new();
+	while !data.is_empty() {
+		get_name(&mut data, &mut names, MOST_PROGRAMS)?;
+	}
+	Some(names)
 }
 
 /// An app uses ids as keys, so none may come twice.
@@ -172,11 +181,7 @@ pub fn check(kind: u8, mut data: Vec<u8>, order: &mut Vec<u16>) -> Option<Vec<u8
 			return Some(list.encode());
 		},
 		message::PROGRAMS => {
-			let (mut rest, mut programs) = (&data[..], Vec::new());
-			while !rest.is_empty() {
-				get_name(&mut rest, &mut programs, MOST_PROGRAMS)?;
-			}
-			return Some(names(&programs));
+			return Some(names(&read_names(&data)?));
 		},
 		message::ICON if data.len() >= 2 => {
 			if !data[2..].starts_with(PNG) {

@@ -1,21 +1,20 @@
 //! "Open apps": a viewer sees the desktop's windows while it shows the list, brings one over, or starts a program.
 //! Titles go to that viewer only. Never log them.
-use std::collections::HashSet;
-use std::io::{self, Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
-use lumen_protocol::apps::{self, List, Window, message, request};
-use quinn::{RecvStream, SendStream};
+use lumen_protocol::apps::{self, List, Window};
 use resvg::{tiny_skia, usvg};
 use tokio::process::Command;
 use tokio::sync::{OnceCell, Semaphore};
-use tokio::time::{MissedTickBehavior, timeout};
+use tokio::time::timeout;
 
 use crate::follow::Follow;
+
+mod serve;
+pub(crate) use serve::show;
 
 /// Programs that ask for passwords and permissions. No such list is complete, so the script also leaves out windows
 /// hidden from screen sharing and modal dialogs without a parent.
@@ -59,8 +58,35 @@ impl Programs {
 		self.all.get_or_init(read).await
 	}
 
+	async fn windows(&self, desktop: &Follow) -> Option<List> {
+		let rows = desktop.order("list").await?;
+		if rows == "locked" {
+			return Some(List {
+				locked: true,
+				..List::default()
+			});
+		}
+		Some(list(&mut self.all().await.lock().unwrap(), &rows))
+	}
+
+	async fn bring(&self, desktop: &Follow, id: u16) -> u8 {
+		match desktop.order(id.to_string()).await.as_deref() {
+			Some("moved") => apps::DONE,
+			Some("here") => apps::HERE,
+			Some("gone") => apps::GONE,
+			_ => apps::FAILED,
+		}
+	}
+
+	/// Once a part is shown, only the stream `S` changes the shape. This one can be older by now.
+	async fn shape(&self, desktop: &Follow, shape: [u16; 2]) {
+		if desktop.part.borrow().is_none() {
+			desktop.shape(shape).await;
+		}
+	}
+
 	/// Those the launcher shows, by name.
-	async fn to_start(&self) -> Vec<(u16, String)> {
+	async fn to_start(&self, _: &Follow) -> Vec<(u16, String)> {
 		let all = self.all().await.lock().unwrap();
 		let shown = all.iter().enumerate().filter(|(_, p)| p.file.is_some());
 		let mut shown: Vec<_> = shown.map(|(id, p)| (id as u16, p.name.clone())).collect();
@@ -98,7 +124,7 @@ impl Programs {
 	}
 
 	/// The id and a PNG of 96 by 96 pixels, or nothing after the id.
-	async fn icon(&self, id: u16) -> Vec<u8> {
+	async fn icon(&self, _: &Follow, id: u16) -> Vec<u8> {
 		let program = usize::from(id);
 		let name = self.all().await.lock().unwrap().get(program).map(|p| p.icon.clone());
 		let _turn = self.icons.acquire().await;
@@ -263,96 +289,6 @@ fn list(programs: &mut Vec<Program>, rows: &str) -> List {
 	list
 }
 
-async fn read_request(mut input: RecvStream) -> io::Result<(RecvStream, u8, u16)> {
-	let mut request = [0; 3];
-	input.read_exact(&mut request).await.map_err(Error::other)?;
-	Ok((input, request[0], u16::from_be_bytes([request[1], request[2]])))
-}
-
-/// Runs until the viewer closes the list.
-pub(crate) async fn show(
-	desktop: &Follow,
-	programs: &Programs,
-	mut output: SendStream,
-	input: RecvStream,
-) -> io::Result<()> {
-	let (opened, mut windows, mut brought, mut started) = (Instant::now(), 0, 0, 0);
-	let (mut sent, mut listed, mut width) = (Vec::new(), Vec::new(), 0);
-	let (mut icons, mut asked) = (FuturesUnordered::new(), HashSet::new());
-	let mut tick = tokio::time::interval(Duration::from_millis(500));
-	tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-	let mut next = std::pin::pin!(read_request(input));
-	let result = loop {
-		let (kind, id) = tokio::select! {
-			_ = tick.tick() => {
-				let Some(rows) = desktop.order("list").await else { break Err(ErrorKind::TimedOut.into()) };
-				let list = if rows == "locked" {
-					List { locked: true, ..List::default() }
-				} else {
-					list(&mut programs.all().await.lock().unwrap(), &rows)
-				};
-				windows = windows.max(list.windows.len());
-				listed = list.windows.iter().map(|w| w.id).collect();
-				let list = list.encode();
-				if list != sent {
-					apps::write(&mut output, message::WINDOWS, &list).await?;
-					sent = list;
-				}
-				continue;
-			},
-			Some(icon) = icons.next() => {
-				let icon: Vec<u8> = icon;
-				apps::write(&mut output, message::ICON, &icon).await?;
-				continue;
-			},
-			request = &mut next => {
-				let Ok((input, kind, id)) = request else { break Ok(()) };
-				next.set(read_request(input));
-				(kind, id)
-			},
-		};
-		let end = match kind {
-			// Never one that was left out, whatever number a viewer guesses.
-			request::BRING if !listed.contains(&id) => apps::GONE,
-			request::BRING => match desktop.order(id.to_string()).await.as_deref() {
-				Some("moved") => apps::DONE,
-				Some("here") => apps::HERE,
-				Some("gone") => apps::GONE,
-				_ => apps::FAILED,
-			},
-			request::START => programs.start(desktop, id).await.map_or(apps::FAILED, |()| apps::DONE),
-			request::ICON => {
-				if asked.insert(id) {
-					icons.push(programs.icon(id));
-				}
-				continue;
-			},
-			request::WIDTH => {
-				width = id;
-				continue;
-			},
-			// Once a part is shown, only the stream `S` changes the shape. This one can be older by now.
-			request::HEIGHT if desktop.part.borrow().is_none() => {
-				desktop.shape([width, id]).await;
-				continue;
-			},
-			request::PROGRAMS => {
-				let names = apps::names(&programs.to_start().await);
-				apps::write(&mut output, message::PROGRAMS, &names).await?;
-				continue;
-			},
-			_ => continue,
-		};
-		brought += u32::from(kind == request::BRING && end == apps::DONE);
-		started += u32::from(kind == request::START && end == apps::DONE);
-		let id = id.to_be_bytes();
-		apps::write(&mut output, message::RESULT, &[kind, id[0], id[1], end]).await?;
-	};
-	let (seconds, icons) = (opened.elapsed().as_secs(), asked.len());
-	tracing::info!("Open apps: open_s={seconds} windows={windows} brought={brought} started={started} icons={icons}");
-	result
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -439,7 +375,7 @@ mod tests {
 		] {
 			std::fs::write(&file, data).unwrap();
 			let content = [&[0, 7][..], &draw(&file).unwrap_or_default()].concat();
-			let shown = apps::check(message::ICON, content, &mut vec![]).unwrap();
+			let shown = apps::check(apps::message::ICON, content, &mut vec![]).unwrap();
 			assert_eq!(shown.len() > 2, drawn);
 		}
 		std::fs::write(&file, link).unwrap();

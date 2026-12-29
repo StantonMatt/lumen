@@ -183,9 +183,9 @@ disconnects. Allow a new device only if both screens show the same six digits.
 
 Picture, mouse and keyboard work on both. A phone also needs the Accessibility
 permission for Lumen, or you can only watch. A Mac sends its sound, a phone doesn't.
-Neither syncs the clipboard or lists its open windows, and Lumen never wakes or
-unlocks them. While a password field is on the phone's screen, Android makes the
-picture black.
+**Open apps** lists a Mac's windows and programs as on the desktop, also those on
+other Spaces. Neither syncs the clipboard, and Lumen never wakes or unlocks them.
+While a password field is on the phone's screen, Android makes the picture black.
 
 ## Kubuntu viewer
 
