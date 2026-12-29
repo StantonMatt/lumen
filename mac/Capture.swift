@@ -23,6 +23,8 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     private var encoder: HostEncoder?
     private var latest: CVPixelBuffer?
     private var underway = 0, pending = false, movement = Movement()
+    private lazy var page = Page(width: size.width, height: size.height)
+    private var asking = false
     private var captured = 0, skipped = 0, encoded = Timings(), dropped = 0
     private var checkAck: DispatchTime?
     private var retryAfter = DispatchTime.now()
@@ -92,7 +94,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         stream?.stopCapture(completionHandler: nil)
         stream = nil
         // Invalidate on the submission queue, never from a VideoToolbox callback.
-        video.async { self.encoder = nil; self.latest = nil }
+        video.async { self.encoder = nil; self.latest = nil; self.page.close() }
     }
 
     /// The encoder is stuck, and with it the video queue. Another capture goes on with the session, so Rust gets an empty packet
@@ -130,6 +132,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         latest = image
         let rects = (info.first?[.dirtyRects] as? [CFDictionary] ?? []).compactMap(CGRect.init(dictionaryRepresentation:))
         movement.changed(rects, of: CGSize(width: size.width, height: size.height), waiting: pending, at: CACurrentMediaTime())
+        if !movement.large { page.touch(rects) }
         pending = true
         submit()
     }
@@ -137,7 +140,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     // Loss can arrive after ScreenCaptureKit has stopped delivering changes.
     private func refresh() {
         // The encoder left the last one out.
-        if underway == 0 && (pending || movement.again(at: CACurrentMediaTime())) { submit() }
+        if underway == 0 && !page.open && (pending || movement.again(at: CACurrentMediaTime())) { submit() }
         if underway == 0 && latest != nil && DispatchTime.now() >= retryAfter {
             let overdue = checkAck.map { $0 <= .now() } ?? false
             if overdue { checkAck = nil }
@@ -149,14 +152,44 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         video.asyncAfter(deadline: .now() + .milliseconds(33)) { [weak self] in self?.refresh() }
     }
 
+    /// Rust has to be asked for each part of a page, and says no until the last one is nearly out.
+    private func ask() {
+        guard page.open, !asking else { return }
+        asking = true
+        video.asyncAfter(deadline: .now() + .milliseconds(4)) { [weak self] in
+            guard let self else { return }
+            asking = false
+            submit()
+            ask()
+        }
+    }
+
     // Rust lets two be underway: one is encoded while the last one leaves.
     private func submit(changed: UInt32 = .max, recovery: Bool = false) {
         var next = LumenPicture()
-        guard let image = latest, !left.load(ordering: .relaxed), lumen_video_next(media.pointer, changed, &next) == 1 else { return }
+        let start = CACurrentMediaTime(), sinceInput = start - run.moved.load(ordering: .relaxed), sinceKey = start - run.paged
+        let large = pending && movement.large, repair = changed == 0 && page.open
+        let part = page.open && !repair && !large && !page.waits(at: start)
+        guard let latest, !left.load(ordering: .relaxed),
+              (part ? lumen_video_part(media.pointer, &next) : lumen_video_next(media.pointer, changed, &next)) == 1 else { return }
         sender.async { [self] in
             if left.load(ordering: .relaxed) { _ = lumen_video_packet(media.pointer, nil, 0, false) } else { granted += 1 }
         }
         let bitrate = Int(next.bits_per_second)
+        let fresh = !repair && large && movement.page(sinceInput: min(sinceInput, sinceKey), at: start)
+        var image = latest, expected = 0.0
+        if repair {
+            image = page.composed(latest)
+        } else if fresh {
+            (image, expected) = page.start(latest, bitrate: bitrate, coarse: movement.coarse || bitrate <= 8_000_000)
+        } else if part {
+            (image, expected) = page.part(latest, bitrate: bitrate)
+        } else if page.open && !large {
+            image = page.small(latest, at: start)
+        } else {
+            if page.open { movement.interrupts(at: start) }
+            image = page.whole(latest)
+        }
         do {
             let codec: HostEncoder
             if let encoder { codec = encoder }
@@ -169,13 +202,16 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             let number = stuck.out("call", "answer", within: Self.patience)
             defer { stuck.back("call", number) }
             try codec.update(bitrate)
-            let start = CACurrentMediaTime()
-            let (finest, moves) = movement.next(new: pending, sinceInput: start - run.moved.load(ordering: .relaxed),
-                                                sinceKey: start - run.paged, bitrate: bitrate, at: start)
-            codec.limit(finest)
+            let finest: Int, moves: Bool
+            if part || page.open || fresh && bitrate <= 8_000_000 {
+                (finest, moves) = (repair ? 1 : movement.part(bitrate: bitrate, at: start), false)
+            } else { (finest, moves) = movement.next(new: pending, sinceInput: sinceInput, sinceKey: sinceKey, bitrate: bitrate, at: start) }
+            // No limit on a new encoder until its first picture has come back. One once got stuck there.
+            if encoded.count > 0 { codec.limit(finest) }
             underway += 1
-            pending = false
+            pending = pending && repair
             checkAck = nil
+            defer { ask() }
             try codec.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: next.key) { [weak self] status, frame in
                 guard let self else { return }
                 stuck.back("answer", number)
@@ -184,6 +220,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
                 let picture = frame.flatMap(HostEncoder.picture)
                 if frame != nil && picture == nil { return end() }
                 if moves, let picture { video.async { self.movement.took(Double(picture.data.count * 8) / Double(bitrate), asked: start) } }
+                if let picture, !picture.key { video.async { self.page.took(picture.data.count, expected: expected) } }
                 sender.async {
                     guard !self.left.load(ordering: .relaxed) else { return }
                     self.granted -= 1
@@ -200,13 +237,13 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         underway -= 1
         guard let elapsed else {
             dropped += 1
-            if underway == 0 { pending = true } // Otherwise a newer one is leaving.
+            if underway == 0 && !page.open { pending = true } // Otherwise a newer one is leaving, or the next part brings it.
             return
         }
         encoded.record(elapsed)
         // One probe for a lost final picture. Never loop on a missing ACK.
         if !recovery && underway == 0 { checkAck = .now() + .milliseconds(500) }
-        if pending { submit() }
+        if pending || page.open { submit() }
     }
 
     private func sound(_ sample: CMSampleBuffer) throws {
