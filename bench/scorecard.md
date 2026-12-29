@@ -6,7 +6,10 @@ hardware comparison on a trusted machine for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-See [the current card](#a-fast-home-network),
+See [the current card](#sooner-back-from-a-fast-link),
+[the card for a Mac as a smoother host](#a-mac-as-a-smoother-host),
+[the card for shared host code](#shared-host-code-and-slow-links),
+[the card for a fast home network](#a-fast-home-network),
 [the card for answers first and typed characters](#answers-first-and-typed-characters),
 [the card for connecting and windows](#connecting-windows-and-real-time-priority),
 [the card for every redraw](#every-redraw-in-sessions-with-input),
@@ -369,9 +372,224 @@ to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
 
+## Sooner back from a fast link
+
+The [current card](media.json) compares source `ce960ca2` with `bbdf9d94`, the
+candidate of the card below. All required checks passed without exceptions.
+Audio remains the only qualification, and the synthetic audio results match the
+base.
+
+For the Linux host this update changes what happens when a fast link becomes
+slow: a queue that ends the fast rate halves the usual one at once, a picture
+made for the fast link and too large for the slow one is encoded again, the
+first large picture after a rest is smaller, and a link is asked for more again
+after other waits. The same update keeps scrolling after typing smooth on a Mac
+host. No row here covers a Mac as a host.
+
+The rows, their order, the limits they are judged by and the least number of
+pairs are those of the last two measured cards. The 18 workloads took 79 pairs,
+and none dropped a picture from its queue. The table shows medians from base to
+candidate, including scheduled outages.
+
+| Workload | Pairs | Pictures/s | Frozen (%) | p50 latency (ms) | p95 latency (ms) | VMAF |
+|---|---:|---:|---:|---:|---:|---:|
+| LAN motion | 2 | 59.96 → 59.98 | 0 → 0 | 20.76 → 20.51 | 23.11 → 22.57 | 63.96 → 63.91 |
+| WAN25 motion | 2 | 59.98 → 59.92 | 0 → 0 | 39.53 → 40.23 | 42.51 → 43.48 | 63.76 → 63.79 |
+| 0.2% loss, motion | 4 | 58.65 → 58.77 | 1.71 → 1.48 | 35.19 → 34.93 | 62.37 → 62.75 | 51.61 → 51.41 |
+| 1.2% loss, motion | 4 | 58.62 → 58.13 | 1.52 → 1.63 | 35.99 → 35.26 | 64.30 → 63.83 | 51.59 → 51.58 |
+| 3% loss, motion | 8 | 56.94 → 57.02 | 2.36 → 2.24 | 33.96 → 34.47 | 62.46 → 62.31 | 50.17 → 50.61 |
+| Steady scrolling | 2 | 59.98 → 59.98 | 0 → 0 | 27.74 → 27.58 | 30.05 → 29.72 | 95.47 → 95.47 |
+| Starlink scrolling | 2 | 59.52 → 59.55 | 0.99 → 0.91 | 28.27 → 28.48 | 31.03 → 31.37 | 94.89 → 95.47 |
+| Slow scrolling | 8 | 59.50 → 59.50 | 0.95 → 0.95 | 28.68 → 28.49 | 34.38 → 35.08 | 88.87 → 88.77 |
+
+The aim here is no damage. Still pages and text over LAN and WAN25 ran at the
+fast rate almost all the time, with either host. On the lossy links the
+candidate reached it in 3 of 47 runs, for a second or less, the base in none. In
+motion and scrolling neither did.
+
+Some rows lean the wrong way. The table shows every metric whose median paired
+difference is worse by more than a fifth of what counts, and how many single
+pairs were beyond that:
+
+| Workload | Metric | Worse in | By | Counts from | Pairs beyond |
+|---|---|---:|---:|---:|---:|
+| WAN25 motion | p50 latency (ms) | 2 of 2 | 0.70 | 2 | 0 |
+| WAN25 motion | p95 latency (ms) | 2 of 2 | 0.97 | 2 | 0 |
+| WAN25 text | Settling (ms) | 5 of 6 | 5.2 | 10 | 2 |
+| 0.2% loss, motion | p95 latency (ms) | 3 of 4 | 1.75 | 2 | 2 |
+| 0.2% loss, motion | VMAF | 2 of 4 | 0.31 | 1.10 | 1 |
+| 0.2% loss, motion | p99 jitter (ms) | 2 of 4 | 1.46 | 5 | 1 |
+| 0.2% loss, still pages | VMAF | 2 of 3 | 0.14 | 0.5 | 1 |
+| 0.2% loss, text | Settling (ms) | 2 of 3 | 7.0 | 29.7 | 1 |
+| 1.2% loss, motion | Pictures/s | 3 of 4 | 0.43 | 0.76 | 0 |
+| 1.2% loss, motion | Frozen (points) | 3 of 4 | 0.23 | 0.55 | 1 |
+| 1.2% loss, motion | p99 jitter (ms) | 3 of 4 | 1.86 | 5 | 0 |
+| 1.2% loss, text | Worst page (VMAF) | 6 of 10 | 0.39 | 1.66 | 1 |
+| 3% loss, motion | p50 latency (ms) | 5 of 8 | 0.84 | 2 | 0 |
+| 3% loss, motion | p99 jitter (ms) | 5 of 8 | 1.47 | 6.18 | 2 |
+| 3% loss, text | Settling (ms) | 7 of 10 | 11.2 | 31.6 | 3 |
+| Slow scrolling | p99 latency (ms) | 5 of 8 | 3.5 | 16.6 | 0 |
+
+p95 latency in motion at 0.2% loss comes closest to its limit. It passed after
+the first of its four pairs, and the other three were worse. All four together
+would have left it undecided, at -2.2. At 1.2% and 3% loss together, 2 of 1,320
+pages of text weren't sharp after 500 ms in the base, and none in the candidate.
+In motion, pictures more than 110 ms late were 91 against 89 in the base at 0.2%
+loss, 51 against 44 at 1.2%, and 133 against 161 at 3%.
+
+22% of the differences within the base and 19% within the candidate exceed the
+noise table's 80th percentile. Unchanged code gives 20% on a normal night. The
+base's own scatter, in rows with fewer than four pairs that of both sides, is
+more than 1.5 times the noise table in 26 of 83 values. In 18 of them it is also
+more than half of what the rule counts. Judged again with the wider scatter, 24
+of the 26 pass. Two stay undecided with the card's few pairs: p95 latency in
+WAN25 motion and VMAF of still pages at 0.2% loss.
+
+**So these two rows and motion at 0.2% loss were measured further after the
+card,** as a diagnostic that can't change its result. The number of pairs and
+the way to judge them were fixed before: evidence from every pair, without
+stopping at the first pass, with the wider scatter, and for motion at 0.2% loss
+also with the noise table. All pass, no picture was dropped from the queue, and
+no run was repeated:
+
+| Workload | Metric | Pairs, with the card's | Worse by, median | Evidence |
+|---|---|---:|---:|---:|
+| WAN25 motion | p95 latency (ms) | 6 | 0.03 | -13.2 |
+| 0.2% loss, still pages | VMAF | 6 | 0.05 | -7.1 |
+| 0.2% loss, motion | p95 latency (ms) | 8 | 0.63 | -11.5, with the table -9.2 |
+
+**Load.** Every run started below a load of 8 and counted only if it ended below
+12. In the last two measured cards, text and still pages could go higher. The
+limit for CPU pressure is the same. A pair now started only while nobody was at
+the desk. The card ran on December 28 from before noon until three the next
+morning. The runs that count had a load between 3 and 12, the repeated ones up
+to 30. Four times a pair was repeated because the CPU pressure of its two runs
+differed by more than 1.5 points: three different pairs, one of them twice. Five
+single runs were repeated because the load had risen too high. No run was
+repeated for its result, and no host stopped. Two programs of other projects had
+the graphics card open for computing during every run that counts. The collector
+notes that they were there, not how much they computed.
+
+Text and FEC remain unqualified, open targets. Frozen time missed the FEC target
+in every run at 0.2% loss on both sides, in two of four runs at 1.2% loss on
+both sides, and in two of eight at 3% in the base only. The 500 ms deadline for
+text was missed in two of ten runs at 1.2% loss in the base only.
+
+The card can't see what this update is for, because every link is limited from
+the first packet and none of them slows down from a fast rate. That was measured
+separately with the real encoder, as was scrolling on a Mac.
+
+## A Mac as a smoother host
+
+The second December 28 card compared source `bbdf9d94` with `e7baeb35`, the
+candidate of the card below. It measured no video. **The update changes only
+the Mac:** what it runs as a host, and which clicks and keys its sheets take.
+Built for Linux in the same way, both sources give the same host and the same
+receiver, byte for byte. So the video rows of the card below are kept. The
+sound rows were measured again and match.
+
+The programs have other checksums than in the card below, although `e7baeb35`
+is the same source. They contain the path of the folder they were built in, and
+that had another name.
+
+No row covers a Mac as a host. Its picture was measured separately.
+
+## Shared host code and slow links
+
+The first December 28 card compared source `e7baeb35` with `9006fa25`,
+the candidate of the card before. All required checks passed without
+exceptions. Audio remains the only qualification, and the synthetic audio
+results match the base.
+
+For the Linux host this update does two things that every row runs through:
+
+- **Its sending code moved,** so that a Mac and a phone can be opened with the
+  same code.
+- **It is more careful with sharpening.** Unless a link has proven fast, what
+  it has lately carried can only slow sharpening down, never speed it up. On a
+  link that filled up at a low rate within the last minute, only as much
+  sharpening is on its way at a time as that rate carries in a round trip and
+  50 ms. Changes right after sharpening and short window animations keep to
+  that rate too. Now and then several pictures go out at full pace, to notice
+  when the link carries more.
+
+Other changes to the host have no row here. It renews the graphics device
+after 250 views instead of 100, lets the desktop's players wait for the sound
+at the viewer, and lets go of held keys sooner on Disconnect. The apps
+aren't measured by the card either.
+
+The rows, their order, their limits and the least number of pairs are those of
+the card before. The 18 workloads took 81 pairs. The table shows medians from
+base to candidate, including scheduled outages.
+
+| Workload | Pairs | Pictures/s | Frozen (%) | p50 latency (ms) | p95 latency (ms) | VMAF |
+|---|---:|---:|---:|---:|---:|---:|
+| LAN motion | 2 | 59.98 → 59.96 | 0 → 0 | 21.41 → 20.99 | 23.33 → 23.11 | 63.89 → 63.91 |
+| WAN25 motion | 3 | 59.95 → 59.92 | 0 → 0 | 39.85 → 39.35 | 42.98 → 42.83 | 63.79 → 63.79 |
+| 0.2% loss, motion | 5 | 58.85 → 58.68 | 1.40 → 1.57 | 35.55 → 35.57 | 64.30 → 63.00 | 51.64 → 51.49 |
+| 1.2% loss, motion | 6 | 58.18 → 58.04 | 1.81 → 1.79 | 35.15 → 33.87 | 62.48 → 61.94 | 50.75 → 49.98 |
+| 3% loss, motion | 8 | 56.80 → 57.00 | 2.36 → 2.52 | 34.53 → 34.58 | 63.85 → 63.20 | 50.33 → 50.24 |
+| Steady scrolling | 2 | 59.97 → 59.98 | 0 → 0 | 27.58 → 27.42 | 29.72 → 29.57 | 95.46 → 95.46 |
+| Starlink scrolling | 2 | 59.49 → 59.53 | 0.94 → 0.94 | 28.21 → 28.21 | 31.17 → 31.03 | 95.47 → 95.47 |
+| Slow scrolling | 8 | 59.50 → 59.50 | 0.96 → 0.94 | 28.53 → 28.81 | 34.94 → 35.98 | 89.43 → 89.21 |
+
+The aim here is no damage, and all rows pass. Text at 1.2% and 3% loss had been
+the weak spot of an earlier version of the rule for slow links. Now one page in
+660 wasn't sharp after 500 ms at each loss rate, on either side.
+
+Some rows lean the wrong way. The table shows every metric whose median paired
+difference is worse by more than a fifth of what counts, and how many single
+pairs were beyond that:
+
+| Workload | Metric | Worse in | By | Counts from | Pairs beyond |
+|---|---|---:|---:|---:|---:|
+| 0.2% loss, motion | Frozen (points) | 3 of 5 | 0.30 | 0.35 | 2 |
+| 0.2% loss, motion | VMAF | 3 of 5 | 0.43 | 1.10 | 0 |
+| 0.2% loss, motion | p99 jitter (ms) | 4 of 5 | 1.05 | 5 | 0 |
+| 1.2% loss, motion | VMAF | 5 of 6 | 0.77 | 1.19 | 2 |
+| 1.2% loss, motion | Frozen (points) | 4 of 6 | 0.12 | 0.55 | 2 |
+| 1.2% loss, motion | p95 jitter (ms) | 4 of 6 | 0.54 | 2 | 0 |
+| 1.2% loss, motion | p99 jitter (ms) | 4 of 6 | 1.03 | 5 | 2 |
+| 3% loss, motion | VMAF | 5 of 8 | 0.35 | 1.36 | 2 |
+| 3% loss, motion | Frozen (points) | 5 of 8 | 0.16 | 0.69 | 3 |
+| 3% loss, motion | p95 jitter (ms) | 5 of 8 | 0.52 | 2 | 1 |
+| 0.2% loss, text | Settling (ms) | 2 of 3 | 6.6 | 29.7 | 0 |
+| Slow scrolling | p95 latency (ms) | 6 of 8 | 0.80 | 2.10 | 3 |
+| Slow scrolling | VMAF | 5 of 8 | 0.81 | 1.89 | 2 |
+
+Frozen time at 0.2% loss comes closest to its limit. The evidence for a metric
+stops where it passes, at -3 or just beyond. VMAF at 0.2% loss passed after
+three of the five pairs, with -3.1.
+
+22% of the differences within the base and 23% within the candidate exceed the
+noise table's 80th percentile. Unchanged code gives 20% on a normal night. The
+base's own scatter, in rows with fewer than four pairs that of both sides, is
+more than 1.5 times the noise table in 20 of 83 values. In eleven of them it is
+also more than half of what the rule counts. Judged again with the wider
+scatter, all 20 pass.
+
+**Load.** The limits for load and CPU pressure are those of the card before.
+This card ran from the evening of December 27 to the next morning on a busy
+desktop, with one break of almost two hours. Pairs were repeated 32 times
+because the CPU pressure of their two runs differed by more than 1.5 points: 20
+different pairs, one of them six times. Eight single runs were repeated because
+the load was too high or had risen. No run was repeated for its result, and no
+host stopped. Two or more programs of other projects had the graphics card open
+for computing during every run that counts. The collector notes that they were
+there, not how much they computed.
+
+Text and FEC remain unqualified, open targets. Frozen time missed the FEC
+target in every run at 0.2% loss on both sides, in six of six runs of the
+candidate at 1.2% loss against five of the base, and in two of eight at 3%
+against one. The 500 ms deadline for text was missed in one of ten runs at 1.2%
+and at 3% loss, in the base as well.
+
+The card can't see what the rule for slow links is for, because it types no
+letters. That was measured separately.
+
 ## A fast home network
 
-The [December 27 card](media.json) compares source `9006fa25` with `af4d16ba`,
+The December 27 card compared source `9006fa25` with `af4d16ba`,
 the candidate of the card before. All required checks passed without
 exceptions. Audio remains the only qualification, and the synthetic audio
 results match the base.
