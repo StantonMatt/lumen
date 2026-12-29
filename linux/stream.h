@@ -1,5 +1,6 @@
 #pragma once
 
+#include "apps.h"
 #include "audio.h"
 #include "decoder.h"
 #include "home.h"
@@ -62,6 +63,8 @@ private:
     void toggle();
     void showBar();
     void fold(bool on);
+    void showApps();
+    void offerApps(bool place, int what = 0);
     void quality(uint32_t value);
     void tell();
     void disable(int feature);
@@ -78,8 +81,9 @@ private:
     QWidget *bar, *shade, *keys;
     QMenu *menu;
     QToolButton *launcher, *wide;
-    QPushButton *end;
-    QAction *full;
+    QPushButton *end, *appsButton;
+    QAction *full, *appsAction;
+    Apps *apps;
     QLabel *lost, *status, *watching, *title, *toast, *shortcut;
     QTimer retry, grace, deadline, watchdog, hideMenu, hideToast, wait;
     std::function<void()> news; // The latency value that waits for a good moment.

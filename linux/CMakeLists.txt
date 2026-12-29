@@ -15,7 +15,7 @@ add_custom_target(client-build
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
     BYPRODUCTS "${client}"
     VERBATIM)
-add_library(session STATIC link.cpp stream.cpp stream.h screen.cpp input.cpp)
+add_library(session STATIC apps.cpp link.cpp stream.cpp stream.h screen.cpp input.cpp)
 set_target_properties(session PROPERTIES AUTOMOC ON)
 target_link_libraries(session PUBLIC home Qt6::OpenGLWidgets PkgConfig::Media)
 add_executable(lumen-viewer main.cpp decoder.cpp audio.cpp)

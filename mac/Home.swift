@@ -379,7 +379,7 @@ final class Home: Flipped {
     }
 
     private func action(_ row: Row, in view: RowView) -> NSControl {
-        view.setAccessibilityLabel(row.paired ? row.name : row.name + ", not paired")
+        view.setAccessibilityLabel(row.name)
         let action: NSControl
         if row.id.isEmpty {
             view.app = nil
@@ -400,6 +400,7 @@ final class Home: Flipped {
         } else {
             let press = button(row.button, #selector(App.press(_:)), id: row.id)
             press.isEnabled = row.enabled
+            if !row.paired { press.setAccessibilityLabel("\(row.button) \(row.name), not paired") }
             press.keyEquivalent = row.button == "Cancel" ? "\u{1b}" : row.primary ? "\r" : ""
             action = press
         }

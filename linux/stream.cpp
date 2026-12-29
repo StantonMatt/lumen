@@ -23,6 +23,10 @@ static QIcon icon(int code, const QColor &color)
         p.setWorldTransform(QTransform::fromTranslate(8, 8).rotate(90 * i));
         p.drawPolyline(code == KEY_EXIT ? QPolygonF{{-5, -2}, {-2, -2}, {-2, -5}} : QPolygonF{{-5, -2}, {-5, -5}, {-2, -5}});
     }
+    else if (code == KEY_CYCLEWINDOWS) { // One window behind another.
+        p.drawRoundedRect(QRectF(2.5, 5.5, 8.5, 8), 1, 1);
+        p.drawPolyline(QPolygonF{{5, 3}, {13.3, 3}, {13.3, 10.5}});
+    }
     else p.drawRoundedRect(QRectF(3.5, 3.5, 9, 9), 1.5, 1.5);
     return image;
 }
@@ -59,10 +63,12 @@ Stream::Stream(Home &home) : home(home)
     launcher->setIconSize({27, 20});
     menu->addAction("Disconnect\tCtrl+Alt+Shift+W", this, [this] { finish(); });
     full = menu->addAction("Enter Full Screen\tCtrl+Alt+Shift+F", this, &Stream::toggle);
+    appsAction = menu->addAction("Open Apps\tCtrl+Alt+Shift+O", this, [this] { showApps(); });
     menu->addSeparator();
     menu->addAction("Quit Lumen\tCtrl+Alt+Shift+Q", this, [this] { finish(0, true); });
     connect(menu, &QMenu::aboutToShow, this, [this] {
         hideMenu.stop();
+        apps->dismiss();
         if (input) input->release();
     });
     connect(menu, &QMenu::aboutToHide, this, [this] { screen->setFocus(); showBar(); });
@@ -74,19 +80,27 @@ Stream::Stream(Home &home) : home(home)
     wide->setFixedSize(28, 24);
     connect(wide, &QToolButton::clicked, this, &Stream::toggle);
     end = button("Disconnect");
+    end->setObjectName("end");
     end->setToolTip("Disconnect (Ctrl+Alt+Shift+W)");
     end->setFixedHeight(22);
-    end->setStyleSheet("QPushButton{padding:0 9px;border:1px solid palette(mid);border-radius:4px;background:palette(button)}"
-                       "QPushButton:hover{border-color:#3189c6} QPushButton:pressed{background:palette(midlight)}");
+    appsButton = new QPushButton("Open apps");
+    appsButton->setToolTip("Open Apps (Ctrl+Alt+Shift+O)");
+    appsButton->setCheckable(true);
+    appsButton->setFixedHeight(22);
+    appsButton->setIconSize({16, 16});
+    connect(appsButton, &QPushButton::clicked, this, [this] { showApps(); });
+    for (auto b : {end, appsButton}) b->setStyleSheet("QPushButton{padding:0 9px;border:1px solid palette(mid);border-radius:4px;background:palette(button)}"
+                       "QPushButton:hover{border-color:#3189c6} QPushButton:pressed{background:palette(midlight)}"
+                       "QPushButton:checked{border-color:palette(highlight)} QPushButton:disabled{color:palette(placeholder-text)}");
     connect(end, &QPushButton::clicked, this, [this] { finish(); });
     controls->addWidget(launcher);
     controls->addWidget(watching);
     controls->addStretch();
     shortcut = new QLabel("Ctrl+Alt+Shift+W");
     shortcut->setForegroundRole(QPalette::PlaceholderText);
-    for (QWidget *w : QList<QWidget *>{status, wide, end, shortcut}) controls->addWidget(w);
+    for (QWidget *w : QList<QWidget *>{status, appsButton, wide, end, shortcut}) controls->addWidget(w);
     for (QWidget *w : {watching, status, shortcut}) w->hide();
-    for (QWidget *w : QList<QWidget *>{launcher, wide, end}) {
+    for (QWidget *w : QList<QWidget *>{launcher, appsButton, wide, end}) {
         w->setFocusPolicy(Qt::NoFocus);
         w->installEventFilter(this);
     }
@@ -129,8 +143,18 @@ Stream::Stream(Home &home) : home(home)
     connect(leave, &QPushButton::clicked, this, [this] { finish(); });
     for (QWidget *w : QList<QWidget *>{lost, title, leave})
         layout->addWidget(w, 0, Qt::AlignCenter);
+    apps = new Apps(this, appsButton);
+    apps->field->installEventFilter(this);
+    apps->send = [this](int request, int id) { if (link) link->send(11, request, id); };
+    apps->say = [this](const QString &text) { notice(text); };
+    apps->closed = [this] {
+        screen->setFocusPolicy(Qt::StrongFocus);
+        screen->setFocus();
+        showBar();
+    };
     toast = new QLabel(this);
     toast->setStyleSheet("color:white;background:rgba(20,26,32,216);border-radius:9px;padding:10px 16px");
+    toast->setTextFormat(Qt::PlainText); // It can name a program of the other computer.
     toast->setAttribute(Qt::WA_TransparentForMouseEvents);
     toast->hide();
     for (auto timer : {&retry, &deadline, &grace, &watchdog, &hideMenu, &hideToast, &wait})
@@ -143,7 +167,7 @@ Stream::Stream(Home &home) : home(home)
     connect(&hideToast, &QTimer::timeout, toast, &QWidget::hide);
     connect(&wait, &QTimer::timeout, this, &Stream::tell);
     connect(&hideMenu, &QTimer::timeout, this, [this] {
-        if (isFullScreen() && !menu->isVisible()) {
+        if (isFullScreen() && !menu->isVisible() && !apps->open()) {
             if (bar->underMouse()) showBar();
             else fold(true);
         }
@@ -172,7 +196,7 @@ void Stream::begin(Pairing pairing, bool takeover)
     const auto shape = kind(deviceId(device.token));
     launcher->setIcon(monitor(shape, Look::Lit, false, device.face));
     lost->setPixmap(monitor(shape, Look::Lost, false, device.face, true));
-    showName();
+    offerApps(settings.value(deviceId(device.token) + "/apps").toBool());
     attempt(takeover);
 }
 
@@ -187,6 +211,8 @@ void Stream::attempt(bool takeover)
 
 void Stream::stop()
 {
+    apps->offer(0);
+    appsAction->setEnabled(false);
     if (input) input->release();
     input.reset();
     screen->painted = {};
@@ -423,6 +449,11 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
     case 8: disable(int(seq)); break;
     case 9: cursor(data); break;
     case 13: if (input) quality(seq); break;
+    case 19:
+        settings.setValue(deviceId(device.token) + "/apps", bool(seq & 1));
+        offerApps(seq & 1, seq & 7);
+        break;
+    case 20: apps->receive(int(seq), data); break;
     case 15: {
         if (data.size() != 32) return finish(2);
         auto dialog = home.question("Disconnect the other viewer?",
@@ -504,6 +535,8 @@ void Stream::showName()
     const int least = metrics.averageCharWidth() * 7;
     int room = 0;
     for (QWidget *w : QList<QWidget *>{wide, end}) w->setVisible(!folded);
+    appsButton->setVisible(!folded && appsAction->isVisible());
+    appsButton->setText("Open apps");
     shortcut->setVisible(!folded && isFullScreen() && bar->width() > 480);
     launcher->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     if (folded) {
@@ -512,10 +545,11 @@ void Stream::showName()
     }
     const auto measure = [&] {
         room = bar->width() - 34 - (launcher->toolButtonStyle() == Qt::ToolButtonTextOnly ? 0 : 32); // Margins and the picture.
-        for (QWidget *w : QList<QWidget *>{watching, status, wide, end, shortcut}) if (!w->isHidden()) room -= w->sizeHint().width() + 8;
+        for (QWidget *w : QList<QWidget *>{watching, status, appsButton, wide, end, shortcut}) if (!w->isHidden()) room -= w->sizeHint().width() + 8;
         return room >= least;
     };
     if (!measure()) status->hide();
+    if (!measure()) appsButton->setText({}); // Its picture is enough.
     if (!measure()) wide->hide();
     if (!measure()) launcher->setToolButtonStyle(Qt::ToolButtonTextOnly);
     measure();
@@ -530,8 +564,9 @@ void Stream::toggle()
     showBar();
 }
 
-void Stream::resizeEvent(QResizeEvent *)
+void Stream::resizeEvent(QResizeEvent *event)
 {
+    if (event) apps->dismiss(); // The list has lost its place.
     // Over a full screen it leaves the corners free. Windows there have their own buttons in them.
     const bool over = isFullScreen();
     if (!over && folded) {
@@ -547,6 +582,7 @@ void Stream::resizeEvent(QResizeEvent *)
     if (!over) bar->show();
     const auto ink = palette().windowText().color();
     wide->setIcon(icon(over ? KEY_EXIT : KEY_FULL_SCREEN, ink));
+    appsButton->setIcon(icon(KEY_CYCLEWINDOWS, ink));
     for (auto b : keys->findChildren<QToolButton *>()) b->setIcon(icon(b->objectName().toInt(), ink));
     wide->setToolTip(QString(over ? "Exit Full Screen" : "Full Screen") + " (Ctrl+Alt+Shift+F)");
     showName();
@@ -577,11 +613,30 @@ void Stream::changeEvent(QEvent *event)
 {
     if (event->type() == QEvent::WindowStateChange && phone) QTimer::singleShot(200, this, &Stream::fit);
     QWidget::changeEvent(event);
+    if (event->type() == QEvent::ActivationChange && !isActiveWindow()) apps->dismiss(); // With another app in front the titles must be gone.
     if (event->type() == QEvent::PaletteChange) { // Style sheets and icons keep the old colours otherwise.
         bar->setStyleSheet({});
         launcher->setIcon(monitor(kind(deviceId(device.token)), Look::Lit, false, device.face));
         resizeEvent(nullptr);
     }
+}
+
+// place: the button has one as soon as the computer had the list last time, or everything beside it would move a moment later.
+void Stream::offerApps(bool place, int what)
+{
+    appsAction->setVisible(place);
+    appsAction->setEnabled(what);
+    apps->offer(what);
+    showName();
+}
+
+void Stream::showApps()
+{
+    if (!input) return appsButton->setChecked(false);
+    showBar();
+    input->release(); // Nothing reaches the computer while the list is open.
+    apps->toggle();
+    if (apps->open()) screen->setFocusPolicy(Qt::NoFocus); // Qt gives it the keyboard with a click, before any filter sees that.
 }
 
 void Stream::showBar()
@@ -611,6 +666,15 @@ bool Stream::eventFilter(QObject *sender, QEvent *event)
     }
     if (sender != screen && event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
         return false;
+    if (sender == screen && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick)
+        && (apps->open() || apps->quiet())) {
+        // This click only closes the list, and so does the rest of a double one. A second click whose first was not here began
+        // on the list, which has become smaller since.
+        if (event->type() == QEvent::MouseButtonPress) apps->dismiss(true);
+        return true;
+    }
+    if (sender == screen && apps->open() && (event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonRelease
+        || event->type() == QEvent::Wheel || event->type() == QEvent::Leave)) return true;
     switch (event->type()) {
     case QEvent::FocusOut:
         if (input) input->release();
@@ -628,10 +692,12 @@ bool Stream::eventFilter(QObject *sender, QEvent *event)
     case QEvent::KeyPress: case QEvent::KeyRelease: {
         auto key = static_cast<QKeyEvent *>(event);
         if (event->type() == QEvent::KeyPress && key->modifiers() == (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier)
-            && (key->key() == Qt::Key_W || key->key() == Qt::Key_Q || key->key() == Qt::Key_F)) {
+            && (key->key() == Qt::Key_W || key->key() == Qt::Key_Q || key->key() == Qt::Key_F
+                || (key->key() == Qt::Key_O && appsAction->isEnabled()))) {
             if (!key->isAutoRepeat()) {
                 menu->close();
                 if (key->key() == Qt::Key_F) toggle();
+                else if (key->key() == Qt::Key_O) showApps();
                 else finish(0, key->key() == Qt::Key_Q);
             }
             return true;

@@ -1,8 +1,10 @@
+#include "apps.h"
 #include "screen.h"
 #include "stream.h"
 #include <linux/input-event-codes.h>
 #include <QAccessible>
 #include <QApplication>
+#include <QBuffer>
 #include <QHostAddress>
 #include <QLocalServer>
 #include <QMenu>
@@ -254,7 +256,7 @@ static void sessionTest(Home &home)
 
     // The way out stands in the bar, also with little room. In full screen a click that was meant for the picture doesn't end it.
     auto bar = stream.findChild<QWidget *>("bar");
-    auto end = bar->findChild<QPushButton *>();
+    auto end = bar->findChild<QPushButton *>("end");
     const int usual = QApplication::doubleClickInterval();
     QApplication::setDoubleClickInterval(400);
     auto touchEdge = [&] {
@@ -414,6 +416,280 @@ static void sessionTest(Home &home)
         CHECK(home.isVisible() && !stream.isVisible());
         CHECK(QSettings().value("A/last").toString().startsWith(issue(reason)));
     }
+}
+
+// A message of protocol/src/apps.rs: three monitors, you see the middle one.
+struct Opened { int id, program, monitor, flags; const char *title; };
+static QByteArray list(const QList<QByteArray> &names, std::optional<QList<Opened>> windows = {})
+{
+    QByteArray data;
+    auto put = [&](std::initializer_list<int> bytes, const QByteArray &text) {
+        for (int b : bytes) data += char(b);
+        data += char(text.size());
+        data += text;
+    };
+    if (windows) for (int b : {0, 3, 1, 0, int(names.size())}) data += char(b);
+    for (int i = 0; i < names.size(); ++i) put({0, i}, names[i]);
+    for (const auto &w : windows.value_or(QList<Opened>{})) put({0, w.id, 0, w.program, w.monitor, w.flags}, w.title);
+    return data;
+}
+
+// The same as the Mac's, in mac/tests/main.swift.
+static void appsTest(Home &home)
+{
+    const QList<QByteArray> names{"Text Editor", "Photos", "Music", "Mail"};
+    const auto open = list(names, QList<Opened>{{10, 0, 1, 4, "Trip notes.txt"}, {13, 2, 2, 1, "Coast radio"}, {11, 1, 0, 0, "North coast.jpg"},
+                                               {12, 3, 0, 8, "Canción"}, {14, 3, 2, 3, ""}, {15, 0, 1, 0, "To do"}});
+    auto titles = [](const AppList &list) { QStringList all; for (auto &row : list.rows) all << row.title; return all; };
+    using Pick = std::optional<std::pair<int, int>>;
+    using Answer = std::pair<bool, QString>;
+    {
+        AppList list;
+        list.starts = true;
+        CHECK(list.chosen == -1 && list.nothing().isEmpty());
+        list.search("coast"); // Before the computer has answered.
+        list.read(1, open);
+        CHECK((titles(list) == QStringList{"Coast radio", "North coast.jpg"}) && list.rows[0].beside == "Right" && list.rows[1].beside == "Left" && list.chosen == 0);
+        CHECK(list.rows[0].below == "Music · Minimized");
+        for (auto [text, found] : {std::pair<QString, QStringList>{"CANCION", {"Canción"}}, {"ＣＯＡＳＴ photos", {"North coast.jpg"}}, {"coast mail", {}}, {"mail", {"Canción", "Mail"}}}) {
+            list.search(text);
+            CHECK(titles(list) == found);
+        }
+        CHECK(list.rows[1].below == "Minimized" && list.rows[1].beside == "Other desktop" && list.marks("Mail").size() == 1);
+        list.search("cio");
+        CHECK((list.marks("Canción") == QList<std::pair<qsizetype, qsizetype>>{{3, 3}}));
+        list.search(" ");
+        CHECK((titles(list) == QStringList{"Here", "Trip notes.txt", "To do", "Left monitor", "North coast.jpg", "Canción", "Right monitor", "Coast radio", "Other desktop", "Mail"}));
+        CHECK(list.rows[0].monitors == std::set{1} && list.rows[3].monitors == std::set{0} && list.rows[8].monitors == std::set{2} && list.rows[5].alert);
+        // Return alone brings what was used last somewhere else. If everything is here, not the window in use.
+        CHECK(list.chosen == 7);
+        for (auto [windows, chosen] : {std::pair<QList<Opened>, QString>{{{1, 0, 1, 4, "a"}, {2, 0, 1, 0, "b"}, {3, 0, 0, 2, "c"}}, "c"}, {{{1, 0, 1, 4, "a"}, {2, 0, 1, 0, "b"}}, "b"},
+                                       {{{1, 0, 1, 0, "a"}, {2, 0, 1, 4, "b"}}, "a"}, {{{1, 0, 1, 4, "a"}}, "a"}}) {
+            AppList fresh;
+            fresh.read(1, ::list(names, windows));
+            CHECK(fresh.rows[fresh.chosen].title == chosen);
+        }
+        // Arrow keys go over the headings, and through the button below back to the top.
+        QList<int> way;
+        for (int step : {1, 1, 1, 1, 1, 1, 1, -1, -1, -1}) { list.move(step); way << list.chosen; }
+        CHECK((way == QList<int>{9, 10, 1, 2, 4, 5, 7, 5, 4, 2}) && list.pick() == Pick({1, 15}));
+        // Nothing moves by itself, but a row follows its window. The next letter shows the rest.
+        const auto later = ::list(names, QList<Opened>{{16, 1, 1, 0, "New"}, {11, 1, 1, 1, "South coast.jpg"}, {14, 3, 2, 3, ""}});
+        list.read(1, later);
+        CHECK(list.rows.size() == 10 && list.rows[4].title == "South coast.jpg" && list.rows[1].title == "Trip notes.txt");
+        list.search("");
+        CHECK((titles(list) == QStringList{"Here", "New", "South coast.jpg", "Other desktop", "Mail"}));
+        // A row waits for its own answer, says why it failed and can be tried again. Others don't have to wait.
+        list.choose(1);
+        list.choose(0); // A heading.
+        CHECK(list.chosen == 1 && list.pick() == Pick({1, 16}) && !list.pick());
+        CHECK(list.answer(1, 11, 0) == Answer(false, {}) && list.answer(1, 16, 2) == Answer(false, "Already closed"));
+        list.read(1, later);
+        CHECK(list.rows[1].beside == "Already closed" && list.rows[1].failed && list.pick() == Pick({1, 16}));
+        list.choose(2);
+        CHECK(list.pick() == Pick({1, 11}) && list.answer(1, 16, 0) == Answer(false, {}) && list.answer(1, 11, 3) == Answer(false, "Couldn’t move"));
+        CHECK(list.pick() && list.answer(1, 11, 1) == Answer(true, {}) && list.answer(1, 11, 0) == Answer(true, "Photos moved here"));
+        // Typing on doesn't undo a request, even if the row is no longer there. But the row can be picked again.
+        list.search("coast");
+        CHECK(list.pick() == Pick({1, 11}) && !list.pick());
+        list.search("zz");
+        CHECK(list.answer(1, 11, 0) == Answer(true, "Photos moved here"));
+        list.search("coast");
+        CHECK(list.pick() == Pick({1, 11}));
+        // What isn't open can be started under the same name.
+        list.search("calc");
+        CHECK(list.nothing() == "No matches" && list.chosen == list.rows.size());
+        list.turn();
+        CHECK(list.starting && list.query == "calc" && list.chosen == -1 && list.nothing().isEmpty());
+        list.read(2, ::list({"Calculator", "Files"}));
+        CHECK(titles(list) == QStringList{"Calculator"} && list.pick() == Pick({2, 0}) && !list.pick() && list.rows[0].beside == "Starting…");
+        CHECK(list.answer(2, 0, 3) == Answer(false, "Couldn’t start") && list.pick() == Pick({2, 0}) && list.answer(2, 0, 0) == Answer(true, "Calculator started"));
+        list.turn();
+        CHECK(!list.starting && list.query.isEmpty() && list.rows.size() == 5);
+        list.read(1, QByteArray(1, 1));
+        CHECK(list.nothing() == "The desktop is locked" && list.rows.isEmpty() && !list.turns() && list.chosen == -1);
+        list.read(1, ::list(names, QList<Opened>{}));
+        CHECK(list.nothing() == "No open apps" && list.turns());
+    }
+    // The real list in a session.
+    Stream stream(home);
+    auto screen = stream.findChild<QOpenGLWidget *>();
+    auto apps = static_cast<Apps *>(stream.findChild<QWidget *>("apps"));
+    QPushButton *button = nullptr;
+    for (auto b : stream.findChild<QWidget *>("bar")->findChildren<QPushButton *>()) if (b->isCheckable()) button = b;
+    QTest::keyClick(&home, Qt::Key_Return);
+    CHECK(pending && button->isHidden());
+    pending->send(3, (64 << 16) | 48, QByteArray(1, 3));
+    pending->send(4, 2, "picture");
+    CHECK(QTest::qWaitFor([&] { return !home.isVisible(); }));
+    stream.resize(900, 760);
+    stream.activateWindow();
+    QTest::qWait(50);
+    // The shortcut is the other computer's until it offers its windows.
+    auto shortcut = [](QWidget *on) {
+        QKeyEvent key(QEvent::KeyPress, Qt::Key_O, Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier, KEY_O + 8, 0, 0);
+        QApplication::sendEvent(on, &key);
+    };
+    shortcut(screen);
+    CHECK(!apps->open() && sent.contains({3, KEY_O, 1, 0}));
+    pending->send(19, 7);
+    settle();
+    CHECK(button->isVisible() && button->isEnabled() && QSettings().value("A/apps").toBool());
+    auto click = [&](QEvent::Type type, QWidget *on, QPoint at) {
+        QMouseEvent event(type, at, on->mapToGlobal(at), Qt::LeftButton, type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, {});
+        QApplication::sendEvent(on, &event);
+    };
+    auto count = [&](int kind) { return std::ranges::count_if(sent, [kind](auto &p) { return p[0] == kind; }); };
+    sent.clear();
+    button->click();
+    CHECK(apps->open() && button->isChecked() && sent.contains({5, 0, 0, 0}) && sent.contains({11, 5, 0, 0}));
+    pending->send(20, 1, open);
+    settle();
+    QTest::qWait(50); // It draws itself, and asks for the icons on screen, once each.
+    CHECK(count(11) == 5 && sent.contains({11, 3, 3, 0}) && apps->list.chosen == 7);
+    // Nothing reaches the computer meanwhile: no key, no mouse.
+    sent.clear();
+    CHECK(QApplication::focusWidget() == apps->field);
+    QTest::keyClicks(apps->field, "no");
+    QMouseEvent moved(QEvent::MouseMove, QPointF(9, 300), QPointF(9, 300), Qt::NoButton, Qt::NoButton, {});
+    QApplication::sendEvent(screen, &moved);
+    CHECK(sent.isEmpty() && apps->list.query == "no");
+    QTest::keyClicks(apps->field, "\b\b");
+    QTest::keyClick(apps->field, Qt::Key_Up);
+    QTest::keyClick(apps->field, Qt::Key_Up);
+    CHECK(apps->list.chosen == 4);
+    QTest::keyClick(apps->field, Qt::Key_Return);
+    CHECK(sent.last() == Packet({11, 1, 11, 0}) && apps->open());
+    pending->send(20, 4, QByteArray("\1\0\13\0", 4));
+    settle();
+    CHECK(!apps->open() && !button->isChecked() && sent.last() == Packet({11, 0, 0, 0}) && apps->list.rows.isEmpty() && screen->hasFocus());
+    pending->send(20, 1, open); // Too late.
+    settle();
+    CHECK(!apps->open() && apps->list.rows.isEmpty());
+    // Nothing of it is left, also not for Ctrl+Z or the next opening. What comes from there is shown as it is.
+    button->click();
+    QTest::keyClicks(apps->field, "budget");
+    QTest::keyClick(apps->field, Qt::Key_Escape);
+    button->click();
+    QTest::keyClick(apps->field, Qt::Key_Z, Qt::ControlModifier);
+    CHECK(apps->open() && apps->field->text().isEmpty());
+    sent.clear();
+    pending->send(20, 1, list({"<b>Mail</b>"}, QList<Opened>{{1, 0, 0, 0, "<i>Hi</i>"}}));
+    settle();
+    QTest::qWait(50);
+    CHECK(sent.contains({11, 3, 0, 0}) && apps->view->item(1)->toolTip().contains("&lt;i&gt;"));
+    // Icons go with the list: one that has arrived is asked for again.
+    QByteArray png(2, 0);
+    QBuffer buffer;
+    CHECK(buffer.open(QBuffer::WriteOnly) && QPixmap(96, 96).save(&buffer, "PNG"));
+    pending->send(20, 3, png + buffer.data());
+    settle();
+    sent.clear();
+    CHECK(!apps->icon(0, "Mail").isNull() && sent.isEmpty());
+    button->click();
+    button->click();
+    pending->send(20, 1, list({"<b>Mail</b>"}, QList<Opened>{{1, 0, 0, 0, "<i>Hi</i>"}}));
+    settle();
+    QTest::qWait(50);
+    CHECK(sent.contains({11, 3, 0, 0}));
+    // A double click on the button below a long page of programs: the first click makes the list smaller, the second one lands on
+    // the picture. It closes nothing, and the keyboard stays with the search. Through all of Qt, as a real mouse.
+    auto mouse = [&, time = 1000](QPoint at) mutable {
+        for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            const Qt::MouseButtons down = type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton;
+            qt_handleMouseEvent(stream.windowHandle(), at, stream.mapToGlobal(at), down, Qt::LeftButton, type, {}, time += 20);
+            QCoreApplication::processEvents();
+        }
+    };
+    auto other = apps->findChildren<QPushButton *>().last();
+    other->click();
+    QList<QByteArray> programs;
+    for (int i = 0; i < 30; ++i) programs << "Program " + QByteArray::number(i);
+    pending->send(20, 2, list(programs));
+    settle();
+    CHECK(apps->list.starting && apps->list.rows.size() == 30);
+    const auto below = other->mapTo(&stream, other->rect().center());
+    CHECK(stream.childAt(below) == other);
+    int doubled = 0;
+    struct Count : QObject { int *n; bool eventFilter(QObject *, QEvent *e) override { *n += e->type() == QEvent::MouseButtonDblClick; return false; } } counter;
+    counter.n = &doubled;
+    screen->installEventFilter(&counter);
+    sent.clear();
+    mouse(below);
+    CHECK(!apps->list.starting && stream.childAt(below) == screen);
+    mouse(below);
+    screen->removeEventFilter(&counter);
+    CHECK(doubled == 1 && apps->open() && QApplication::focusWidget() == apps->field);
+    QTest::keyClicks(QApplication::focusWidget(), "h");
+    CHECK(apps->list.query == "h" && count(2) == 0 && count(3) == 0);
+    QTest::keyClick(apps->field, Qt::Key_Return);
+    pending->send(20, 4, QByteArray("\1\0\1\0", 4));
+    settle();
+    CHECK(std::ranges::any_of(stream.findChildren<QLabel *>(), [](auto l) { return l->isVisible() && l->text() == "<b>Mail</b> moved here" && l->textFormat() == Qt::PlainText; }));
+    // A double click on a row: the answer comes before its second click, which must not land on the picture.
+    button->click();
+    pending->send(20, 1, open);
+    settle();
+    const auto place = apps->view->visualItemRect(apps->view->item(4)).center();
+    click(QEvent::MouseButtonPress, apps->view->viewport(), place);
+    click(QEvent::MouseButtonRelease, apps->view->viewport(), place);
+    CHECK(sent.last() == Packet({11, 1, 11, 0}));
+    pending->send(20, 4, QByteArray("\1\0\13\0", 4));
+    settle();
+    CHECK(!apps->open());
+    sent.clear();
+    click(QEvent::MouseButtonDblClick, screen, {200, 200});
+    click(QEvent::MouseButtonRelease, screen, {200, 200});
+    CHECK(count(2) == 0);
+    QTest::qWait(QApplication::doubleClickInterval() + 20);
+    click(QEvent::MouseButtonPress, screen, {200, 200});
+    click(QEvent::MouseButtonRelease, screen, {200, 200});
+    CHECK(count(2) == 2);
+    // A click on the picture only closes the list. The shortcut opens and closes it.
+    button->click();
+    sent.clear();
+    click(QEvent::MouseButtonPress, screen, {200, 200});
+    click(QEvent::MouseButtonRelease, screen, {200, 200});
+    CHECK(!apps->open() && count(2) == 0);
+    for (QWidget *on : QList<QWidget *>{screen, apps->field}) {
+        const bool was = apps->open();
+        shortcut(on);
+        CHECK(apps->open() == !was);
+    }
+    // Many windows: the chosen one is on screen from the start, and the list stays inside the window.
+    button->click();
+    QList<Opened> many;
+    for (int i = 0; i < 60; ++i) many.append({i, 0, i < 59 ? 1 : 2, 0, "Window"});
+    pending->send(20, 1, list(names, many));
+    settle();
+    CHECK(apps->list.chosen == 61 && apps->view->viewport()->rect().contains(apps->view->visualItemRect(apps->view->item(61))));
+    CHECK(stream.rect().contains(apps->geometry().adjusted(10, 10, -10, -10)));
+    // Another window comes to the front: the list goes, and its titles with it.
+    {
+        QWidget front;
+        front.show();
+        front.activateWindow();
+        CHECK(QTest::qWaitFor([&] { return !stream.isActiveWindow(); }) && !apps->open() && apps->list.rows.isEmpty());
+    }
+    stream.activateWindow();
+    CHECK(QTest::qWaitFor([&] { return stream.isActiveWindow(); }));
+    button->click();
+    CHECK(apps->open());
+    pending->send(20, 1, open);
+    settle();
+    // The connection breaks: the titles go at once, but the button keeps its place.
+    pending->send(7, 2);
+    settle();
+    CHECK(!apps->open() && apps->list.rows.isEmpty() && button->isVisible() && !button->isEnabled());
+    // It comes back without a list: then the button goes, now and the next time.
+    pending->send(3, (64 << 16) | 48, QByteArray(1, 3));
+    pending->send(4, 3, "picture");
+    pending->send(19, 0);
+    CHECK(QTest::qWaitFor([&] { return button->isHidden(); }) && !QSettings().value("A/apps").toBool());
+    stream.close();
+    settle();
+    CHECK(home.isVisible());
+    QSettings().remove("A/apps");
 }
 
 static void phoneTest(Home &home)
@@ -825,6 +1101,7 @@ int main(int argc, char **argv)
     delete host;
     CHECK(QTest::qWaitFor([&] { return !shows("This desktop"); }));
     sessionTest(home);
+    appsTest(home);
     phoneTest(home);
     return 0;
 }

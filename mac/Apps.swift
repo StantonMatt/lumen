@@ -359,11 +359,11 @@ final class AppsPage: NSViewController, NSSearchFieldDelegate, NSTableViewDataSo
     }
 }
 
-/// "Open apps" for one session: the list in a popover below its button, and the icons it has seen.
+/// "Open apps" for one session: the list in a popover below its button.
 final class Apps: NSObject, NSPopoverDelegate {
     let screen: Screen, send: (Int, Int) -> Void
     private let offer: Int, button: NSButton, popover: NSPopover, say: (String) -> Void
-    private var icons = [Int: NSImage](), coming = [Int: AppList.Program]() // By program. Its number stays the same for the session.
+    private var icons = [Int: NSImage](), coming = [Int: AppList.Program]() // By program.
     private var clicks: Any?
     private(set) var page: AppsPage? { didSet { button.tintProminence = page == nil ? .none : .secondary } }
     var height: CGFloat = 300 // The list opens before the desktop answers, as high as last time.
@@ -410,6 +410,7 @@ final class Apps: NSObject, NSPopoverDelegate {
         clicks = nil // Removing it twice would crash.
         popover.close()
         popover.contentViewController = nil
+        icons.removeAll()
         coming.removeAll()
         screen.input?.paused = false
         screen.input?.syncCaps(ifChanged: true) // Caps Lock was kept here too.

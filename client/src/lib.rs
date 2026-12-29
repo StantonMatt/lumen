@@ -1154,7 +1154,7 @@ async fn stream(
 	}
 }
 
-/// Event 19 says what the desktop offers. An older one offers nothing, and lumen_send then refuses kinds 11 and 12.
+/// Event 19 says what the desktop offers, 0 if nothing, as an older one. lumen_send then refuses kinds 11 and 12.
 async fn extras(
 	conn: &Connection,
 	(flags, size): (u8, &AtomicU32),
@@ -1178,9 +1178,7 @@ async fn extras(
 			.unwrap_or(0)
 	};
 	let (apps, part) = (offered(features::APPS) & 7, offered(features::PART) & 1);
-	if apps | part != 0 {
-		sink.emit(19, u32::from(apps | part << 3), &[]);
-	}
+	sink.emit(19, u32::from(apps | part << 3), &[]);
 	let shape = (part != 0).then(|| shapes.clone());
 	let list = async {
 		if apps != 0 {
