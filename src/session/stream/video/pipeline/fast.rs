@@ -78,8 +78,8 @@ pub(super) struct Fast {
 	pub(super) useless: bool,
 	/// The app's next picture goes on with a page.
 	pub(super) part: bool,
-	/// Whether the viewer is in the same local network. No after a bad answer, whoever says so later.
-	near: Option<bool>,
+	/// Whether the viewer is in the same house, once somebody has said so. No after a bad answer.
+	pub(super) near: Option<bool>,
 	/// What the link has carried, and when a row of packets last came through.
 	pub(super) carried: u64,
 	at: Instant,
@@ -174,12 +174,18 @@ impl Fast {
 		}
 	}
 
-	/// The viewer is in the same local network. So the next large picture asks at once, unless one has had a bad answer.
+	/// The viewer is in the same house. So the next large picture asks at once. What was before that says nothing: a relay may
+	/// have carried it. False if the link has already shown as much, or if it isn't the first time.
 	#[cfg_attr(target_os = "linux", allow(dead_code))] // Only an app asks for it.
-	pub fn near(&mut self) {
-		if self.near.is_none() && self.carried == 0 && self.asked.is_none() {
-			(self.near, self.carried) = (Some(true), HINT);
+	pub fn near(&mut self, now: Instant) -> bool {
+		if self.near.is_some() || self.carried >= HINT {
+			return false;
 		}
+		(self.near, self.carried, self.since) = (Some(true), HINT, now);
+		(self.asked, self.row, self.waits, self.lost) = (None, None, None, None);
+		(self.next, self.wait_until, self.wait, self.vain) = (now, now, AGAIN, 0);
+		self.fell = (None, AGAIN);
+		true
 	}
 
 	/// The rate for everything on a fast link. A fifth stays free for others.
@@ -457,7 +463,11 @@ impl Fast {
 			return false;
 		}
 		self.trial = None;
-		if !matches!(why, End::Route) {
+		if self.near == Some(true) && self.carried == HINT && !matches!(why, End::Route) {
+			// Nothing has been tried yet, so it was no answer.
+			if self.asked.is_none() {
+				return false;
+			}
 			self.near = Some(false);
 		}
 		// Only what follows a question soon is an answer to it. Anything else must not make it wait, or wait longer.
@@ -641,7 +651,7 @@ mod tests {
 			rate.fast = Fast::new(44_000_000, t);
 			rate.fast.app = Some(24_000_000);
 			if near {
-				rate.fast.near();
+				assert!(rate.fast.near(t));
 			}
 			let (mut free, mut last, mut asked) = (t, None, vec![]);
 			// The first pictures of a movement. The viewer measures at the first packet of each.
@@ -670,9 +680,57 @@ mod tests {
 				(asks, near && mbps == 80),
 				"{mbps} Mbps, near: {near}"
 			);
-			// Tailscale's answer may come only now. It counts if the link has had no bad one.
-			rate.fast.near();
-			assert_eq!(rate.fast.carried == HINT, !near && mbps == 80);
+			// Tailscale's answer may come only now. It counts if nothing has been asked for that reason yet.
+			assert_eq!(rate.fast.near(t + ms(900)), !near);
+		}
+	}
+
+	#[test]
+	fn only_an_answer_to_a_question_counts_against_a_near_viewer() {
+		// What happens before and after somebody says that it's near: l: a loss, q: a long queue, s: a small question on the
+		// way, p: a large picture. Whether the first and the second large picture after it ask, and whether it's still near.
+		for (before, after, asks, near) in [
+			("", "pp", [true, true], true),
+			("l", "pp", [true, true], true), // In the very first picture, before the address was known.
+			("lq", "pp", [true, true], true), // On a relay.
+			("s", "pp", [true, true], true),
+			("sl", "pp", [true, true], true), // That was too much there.
+			("sq", "plp", [true, false], false),
+			("", "lpp", [true, true], true), // Nothing has been tried yet.
+			("", "qlpp", [true, true], true),
+			("", "plp", [true, false], false),
+			("", "pqp", [true, false], false),
+			("l", "p-qp", [true, false], false), // The bad answer comes late.
+		] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut rate = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			rate.fast = Fast::new(44_000_000, t);
+			rate.fast.app = Some(24_000_000);
+			let mut now = t + ms(50);
+			let mut asked = vec![];
+			for (way, events) in [(250, before), (8, after)] {
+				if way == 8 {
+					assert!(rate.fast.near(now));
+				}
+				for event in events.chars() {
+					rate.passed(ms(way), None, now);
+					match event {
+						'l' => rate.report_frame_loss(now),
+						'q' => rate.report_path(way as u32, 80, now),
+						's' => rate.fast.asked = Some((now, SMALL)),
+						'p' => {
+							rate.report_path(way as u32, 0, now);
+							let kind = (false, false, false);
+							rate.plan_native_frame((60, 70_000), |_| 70_000, kind, None, [0; 3], now);
+							asked.push(rate.fast.asked.is_some_and(|(at, _)| at == now));
+						},
+						_ => now += ms(700),
+					}
+					now += ms(40);
+				}
+			}
+			assert_eq!(asked, asks, "{before} | {after}");
+			assert_eq!(rate.fast.near, Some(near), "{before} | {after}");
 		}
 	}
 

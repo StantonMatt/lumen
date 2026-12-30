@@ -25,7 +25,8 @@ const STANDSTILL: Duration = Duration::from_millis(60);
 /// everything through at once. A single packet's ACK comes 25 ms late.
 const JAM: Duration = Duration::from_millis(30);
 const LONG_JAM: Duration = Duration::from_millis(400);
-const HOME: Duration = Duration::from_millis(15);
+/// The shortest round trip in a house takes 5 to 9 ms by Wi-Fi, and over the internet hardly ever less than 20.
+pub const HOME: Duration = Duration::from_millis(15);
 
 /// Packets that leave this close together count as one row, also with the pauses of 13 Mbps in between. A timer may make
 /// 3 ms out of 2.
