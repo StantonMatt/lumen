@@ -35,9 +35,10 @@ Decoder::Decoder() : packet(av_packet_alloc()), surface(av_frame_alloc())
         if (!device) device = hardware(target = format);
 }
 
-void Decoder::start(QSize size)
+void Decoder::start(QSize size, QSize shown)
 {
     dimensions = size;
+    asked = shown.isEmpty() ? QSize() : shown + QSize(2, 2); // The host rounds to even numbers.
     if (!dimensions.isEmpty() && packet && surface && !open(target) && target == AV_PIX_FMT_VAAPI)
         open(AV_PIX_FMT_CUDA);
 }
@@ -65,7 +66,8 @@ bool Decoder::open(AVPixelFormat format)
     context->flags |= AV_CODEC_FLAG_LOW_DELAY;
     context->err_recognition = AV_EF_BITSTREAM | AV_EF_EXPLODE;
     // Allow padding to whole HEVC coding units before display cropping.
-    context->max_pixels = FFALIGN(int64_t(dimensions.width()), 64) * FFALIGN(int64_t(dimensions.height()), 64);
+    const auto padded = [](QSize size) { return FFALIGN(int64_t(size.width()), 64) * FFALIGN(int64_t(size.height()), 64); };
+    context->max_pixels = qMax(padded(dimensions), asked.isEmpty() ? 0 : padded(asked));
     context->opaque = this;
     context->get_format = [](AVCodecContext *ctx, const AVPixelFormat *formats) {
         auto &decoder = *static_cast<Decoder *>(ctx->opaque);

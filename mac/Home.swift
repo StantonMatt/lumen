@@ -1,20 +1,10 @@
 import AppKit
 
-extension NSColor {
-    static let inUse = NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(srgbRed: 1, green: 209/255, blue: 115/255, alpha: 1)
-            : NSColor(srgbRed: 114/255, green: 67/255, blue: 0, alpha: 1)
-    }
-}
-
 /// One desktop on Home, as the controller describes it.
 struct Row {
-    enum Mark { case dot, ring, clock, dash, spin }
     let id: String
     let name: String
-    var mark = Mark.dot
-    var tint = NSColor.systemGreen
+    var look = Look.lit
     var status: String
     var tone = NSColor.labelColor
     var detail = ""
@@ -24,7 +14,7 @@ struct Row {
     var enabled = true
     var paired: Bool
     var primary = false
-    var icon = DeviceIcon.desktop
+    var icon = DeviceIcon.desktop, face: Int32 = -1
 }
 
 class Flipped: NSView {
@@ -54,6 +44,7 @@ final class RowView: Flipped {
     let id: String
     weak var app: App?
     var selected = false { didSet { needsDisplay = true } }
+    var card = false // Its blue button says it.
 
     init(_ id: String, app: App) {
         self.id = id
@@ -74,9 +65,98 @@ final class RowView: Flipped {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard selected else { return }
+        guard selected, !card else { return }
         NSColor.controlAccentColor.withAlphaComponent(0.13).setFill()
         bounds.fill()
+    }
+}
+
+/// The landscape of a computer across its card. It fades over when it lights up or goes dark.
+private final class Scene: Flipped {
+    private static var pictures = [String: NSImage]()
+    /// How bright it was, is going to be, and since when.
+    struct Glow {
+        var from: Float = 0.4, to: Float = 0.4, since = 0.0
+        var now: Float { from + (to - from) * Float(min(1, max(0, (CACurrentMediaTime() - since) / 0.2))) }
+    }
+    let glow: Glow
+    private let row: Row, dark: Bool
+
+    init(_ row: Row, _ last: Glow, dark: Bool) {
+        (self.row, self.dark) = (row, dark)
+        let light: Float = switch row.look {
+        case .off, .lost: 0
+        // Until there is an answer it stays as it was.
+        case .unknown: row.status == "Checking…" ? max(last.to, 0.4) : 0.4
+        default: 1
+        }
+        // One that is still going on goes on, also in a new list.
+        glow = last.to == light ? last : Glow(from: last.now, to: light, since: CACurrentMediaTime())
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// [since]: when the computer began to connect, if it does.
+    func build(since: Double?) {
+        effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor }
+        if row.face >= 0 { landscape(since) }
+        guard row.face < 0 || [.off, .lost, .used].contains(row.look) else { return }
+        let device = NSImageView(image: mark(row.icon, row.look, face: row.face))
+        device.imageScaling = .scaleProportionallyUpOrDown
+        device.frame = NSRect(x: bounds.midX - 44, y: bounds.midY - 33, width: 88, height: 66)
+        addSubview(device)
+    }
+
+    private func landscape(_ since: Double?) {
+        let land = Flipped(frame: bounds), still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        land.wantsLayer = true
+        if let since, !still {
+            land.subviews = [picture(.sky), sun(since + 0.6), picture(.front)]
+        } else { land.addSubview(picture(.all)) }
+        let shade = NSView(frame: bounds)
+        shade.wantsLayer = true
+        shade.layer?.backgroundColor = row.look == .used ? NSColor(srgbRed: 0.043, green: 0.07, blue: 0.133, alpha: 0.62).cgColor
+            : NSColor.black.withAlphaComponent(dark ? 0.16 : 0).cgColor
+        land.addSubview(shade)
+        land.alphaValue = CGFloat(glow.to)
+        addSubview(land)
+        if glow.now != glow.to, !still {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            (fade.fromValue, fade.duration, fade.beginTime) = (glow.from, 0.2, glow.since)
+            land.layer?.add(fade, forKey: nil)
+        }
+    }
+
+    private func picture(_ part: FacePart) -> NSView {
+        let face = row.face, key = "\(face) \(bounds.size) \(part)"
+        let image = Self.pictures[key] ?? NSImage(size: bounds.size, flipped: true) { drawFace(face, in: $0, part); return true }
+        Self.pictures[key] = image
+        let view = NSImageView(image: image)
+        view.frame = bounds
+        return view
+    }
+
+    /// While a computer connects its sun rises a little, glows and sinks again. A quick connection stays still.
+    /// Core Animation moves it without this app.
+    private func sun(_ begin: Double) -> NSView {
+        let view = Flipped(frame: bounds), (place, color, scale) = faceSun(row.face, in: bounds)
+        view.wantsLayer = true
+        let glow = CAGradientLayer(), disc = CALayer()
+        glow.type = .radial
+        glow.colors = [color.withAlphaComponent(0.75).cgColor, color.withAlphaComponent(0).cgColor]
+        (glow.startPoint, glow.endPoint) = (CGPoint(x: 0.5, y: 0.5), CGPoint(x: 1, y: 1))
+        glow.frame = place.insetBy(dx: -0.65 * place.width, dy: -0.65 * place.height)
+        glow.opacity = 0
+        (disc.frame, disc.cornerRadius, disc.backgroundColor) = (place, place.width / 2, color.cgColor)
+        for (layer, key, to) in [(glow, "opacity", 1), (glow, "transform.translation.y", -9 * scale), (disc, "transform.translation.y", -9 * scale)] as [(CALayer, String, CGFloat)] {
+            let up = CABasicAnimation(keyPath: key)
+            (up.fromValue, up.toValue, up.duration, up.autoreverses, up.repeatCount) = (0, to, 1.8, true, .infinity)
+            (up.beginTime, up.timingFunction) = (begin, CAMediaTimingFunction(name: .easeInEaseOut))
+            layer.add(up, forKey: key)
+        }
+        view.layer?.sublayers = [glow, disc]
+        return view
     }
 }
 
@@ -88,6 +168,8 @@ final class Home: Flipped {
     private(set) var order = [String]()
     private var names = [String: String]()
     private var typed = ("", Date.distantPast)
+    private var glow = [String: Scene.Glow]()
+    private var waiting: (String, Double)? // Which computer connects, and since when.
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -117,7 +199,7 @@ final class Home: Flipped {
     // Layer colours are resolved when drawn, so draw again in the new appearance.
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        app?.render()
+        if window?.isVisible == true { app?.render() } // Showing it draws it anyway.
     }
 
     override func keyDown(with event: NSEvent) {
@@ -137,6 +219,8 @@ final class Home: Flipped {
     func show(paired: [Row], found: [Row], selected: String?, offline: Bool = false, empty: NSView? = nil) {
         subviews = [scroll]
         list.subviews = []
+        let next = paired.first { $0.look == .waiting }?.id
+        if next != waiting?.0 { waiting = next.map { ($0, CACurrentMediaTime()) } }
         order = (paired + found).map(\.id)
         names = Dictionary((paired + found).map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
         scroll.frame = bounds
@@ -144,13 +228,13 @@ final class Home: Flipped {
         let width = scroll.contentSize.width
         list.frame.size.width = width
         var bottom: CGFloat = 0
-        let sections = [("This Mac", [app!.hosting.row]), ("Paired", paired), ("Found on Tailscale", found)]
+        let sections = [("This Mac", [app!.hosting.row]), ("Devices", paired), ("Found on Tailscale", found)]
         for (title, rows) in sections where !rows.isEmpty {
             let header = text([(title, .systemFont(ofSize: 11.5, weight: .semibold), .secondaryLabelColor)])
             header.frame = NSRect(x: 22, y: bottom + (bottom == 0 ? 6 : 14), width: 200, height: 16)
             list.addSubview(header)
-            if offline && title == "Paired" { list.addSubview(notice(right: width - 22, y: header.frame.minY)) }
-            let box = box(rows, selected: selected, width: width - 32)
+            if offline && title == "Devices" { list.addSubview(notice(right: width - 22, y: header.frame.minY)) }
+            let box = title == "Devices" && rows.count <= 2 ? cards(rows, selected: selected, width: width - 32) : box(rows, selected: selected, width: width - 32)
             box.frame.origin = NSPoint(x: 16, y: header.frame.maxY + 6)
             list.addSubview(box)
             bottom = box.frame.maxY
@@ -180,12 +264,12 @@ final class Home: Flipped {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.spacing = 8
-        if spin {
-            let spinner = NSProgressIndicator()
-            spinner.style = .spinning
-            spinner.startAnimation(nil)
-            stack.addArrangedSubview(spinner)
+        let devices = link(.laptop, .desktop, other: spin ? .found : .off)
+        for (side, length) in [(devices.widthAnchor, 180), (devices.heightAnchor, 41)] as [(NSLayoutDimension, CGFloat)] {
+            side.constraint(equalToConstant: length).isActive = true
         }
+        stack.addArrangedSubview(devices)
+        stack.setCustomSpacing(16, after: devices)
         stack.addArrangedSubview(text([(title, .systemFont(ofSize: 17, weight: .semibold), .labelColor)]))
         if !detail.isEmpty { stack.addArrangedSubview(text([(detail, .systemFont(ofSize: 12), .secondaryLabelColor)])) }
         if let button {
@@ -208,9 +292,7 @@ final class Home: Flipped {
         return button
     }
 
-    private func box(_ rows: [Row], selected: String?, width: CGFloat) -> NSView {
-        let box = Flipped(frame: NSRect(x: 0, y: 0, width: width, height: 0))
-        box.autoresizingMask = .width
+    private func frame(_ box: NSView) {
         box.wantsLayer = true
         box.layer?.cornerRadius = 11
         box.layer?.borderWidth = 1
@@ -219,6 +301,23 @@ final class Home: Flipped {
             box.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
             box.layer?.borderColor = NSColor.separatorColor.cgColor
         }
+    }
+
+    private func cards(_ rows: [Row], selected: String?, width: CGFloat) -> NSView {
+        let each = rows.count == 1 ? width : (width - 12) / 2, box = Flipped()
+        for (index, row) in rows.enumerated() {
+            let view = card(row, x: CGFloat(index) * (each + 12), width: each, alone: rows.count == 1)
+            view.selected = row.id == selected
+            box.addSubview(view)
+            box.frame.size = NSSize(width: width, height: view.frame.height)
+        }
+        return box
+    }
+
+    private func box(_ rows: [Row], selected: String?, width: CGFloat) -> NSView {
+        let box = Flipped(frame: NSRect(x: 0, y: 0, width: width, height: 0))
+        box.autoresizingMask = .width
+        frame(box)
         var y: CGFloat = 0
         for (index, row) in rows.enumerated() {
             let view = self.row(row, width: width)
@@ -238,19 +337,66 @@ final class Home: Flipped {
     }
 
     private func row(_ row: Row, width: CGFloat) -> RowView {
-        let view = RowView(row.id, app: app!)
-        view.setAccessibilityLabel(row.name)
-        let local = row.id.isEmpty
+        let view = RowView(row.id, app: app!), local = row.id.isEmpty
+        // Room for all three lines from the start, so that nothing below moves when one comes or goes.
+        let height: CGFloat = row.paired && !local ? 71 : 58
+        view.frame.size = NSSize(width: width, height: height)
+        view.autoresizingMask = .width
+        let action = action(row, in: view)
+        let right: CGFloat = row.paired || app!.paired.count > 2 ? 44 : 14 // Below the buttons of other rows.
+        action.setFrameOrigin(NSPoint(x: width - right - action.frame.width, y: (height - action.frame.height) / 2))
+        let icons = NSImageView(image: mark(local ? .laptop : row.icon, row.look, here: local, face: row.face))
+        icons.frame = NSRect(x: 8, y: (height - 33) / 2, width: 44, height: 33)
+        icons.imageScaling = .scaleProportionallyDown
+        view.addSubview(icons)
+        lines(row, in: view, x: 60, y: row.paired && !local ? 9 : 11, width: action.frame.minX - 70)
+        if row.paired { more(row, in: view, at: NSPoint(x: width - 38, y: (height - 28) / 2)) }
+        return view
+    }
+
+    /// One or two computers get room for their landscape.
+    private func card(_ row: Row, x: CGFloat, width: CGFloat, alone: Bool) -> RowView {
+        let view = RowView(row.id, app: app!), top: CGFloat = alone ? 220 : 170
+        view.card = true
+        view.frame = NSRect(x: x, y: 0, width: width, height: top + (alone ? 76 : 98))
+        frame(view)
+        let scene = Scene(row, glow[row.id] ?? .init(), dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        glow[row.id] = scene.glow
+        scene.frame = NSRect(x: 0, y: 0, width: width, height: top)
+        scene.build(since: row.look == .waiting ? waiting?.1 : nil)
+        view.addSubview(scene)
+        let action = action(row, in: view)
+        if alone {
+            action.setFrameOrigin(NSPoint(x: width - 48 - action.frame.width, y: top + ((76 - action.frame.height) / 2).rounded()))
+            lines(row, in: view, x: 16, y: top + 11, width: action.frame.minX - 28)
+            more(row, in: view, at: NSPoint(x: width - 40, y: top + 24))
+        } else {
+            action.setFrameOrigin(NSPoint(x: width - 10 - action.frame.width, y: top + 35))
+            lines(row, in: view, x: 14, y: top + 11, width: width - 28, beside: action)
+            more(row, in: view, at: NSPoint(x: width - 38, y: top + 6))
+        }
+        return view
+    }
+
+    private func action(_ row: Row, in view: RowView) -> NSControl {
+        view.setAccessibilityLabel(row.paired ? row.name : row.name + ", not paired")
         let action: NSControl
-        if local {
+        if row.id.isEmpty {
             view.app = nil
             let toggle = NSSwitch()
             toggle.target = app!.hosting
             toggle.action = #selector(Hosting.toggle(_:))
             toggle.state = app!.hosting.enabled || app!.hosting.settingUp ? .on : .off
-            toggle.setAccessibilityLabel(row.name)
+            toggle.setAccessibilityLabel("Control from my devices")
             toggle.sizeToFit()
-            action = toggle
+            if row.button.isEmpty { action = toggle } else { // Somebody is connected.
+                let end = button(row.button, #selector(Hosting.disconnect)), both = NSControl()
+                end.target = app!.hosting
+                both.frame.size = NSSize(width: end.frame.width + 12 + toggle.frame.width, height: end.frame.height)
+                toggle.frame.origin = NSPoint(x: end.frame.width + 12, y: (end.frame.height - toggle.frame.height) / 2)
+                both.subviews = [end, toggle]
+                action = both
+            }
         } else {
             let press = button(row.button, #selector(App.press(_:)), id: row.id)
             press.isEnabled = row.enabled
@@ -258,68 +404,74 @@ final class Home: Flipped {
             action = press
         }
         action.autoresizingMask = .minXMargin
-        action.frame.origin.x = width - 44 - action.frame.width
-        var lines: [NSView] = [text([(row.name, .systemFont(ofSize: 13.5, weight: .semibold), .labelColor)], truncate: .byTruncatingMiddle)]
-        let glyph: NSView = switch row.mark {
-        case .spin: {
-            let spinner = NSProgressIndicator()
-            spinner.style = .spinning
-            spinner.controlSize = .mini
-            spinner.startAnimation(nil)
-            return spinner
-        }()
-        case .dot, .ring: symbol(row.mark == .dot ? "circle.fill" : "circle", row.tint, size: 7)
-        case .clock: symbol("clock.fill", row.tint, size: 12)
-        case .dash: symbol("minus", row.tint, size: 9)
+        view.addSubview(action)
+        return action
+    }
+
+    /// Name, state, and what to do now or how it ended. [beside]: the state shares its line with this button.
+    private func lines(_ row: Row, in view: RowView, x: CGFloat, y: CGFloat, width: CGFloat, beside: NSView? = nil) {
+        let name = text([(row.name, .systemFont(ofSize: beside == nil ? 13.5 : 14, weight: .semibold), .labelColor)], truncate: .byTruncatingMiddle)
+        let state = text([(row.status, .systemFont(ofSize: 12), row.tone),
+                          (row.detail.isEmpty ? "" : " · " + row.detail, .systemFont(ofSize: 12), row.tone == .inUse ? .inUse : .secondaryLabelColor)],
+                         truncate: beside == nil ? .byTruncatingTail : .byWordWrapping)
+        name.frame = NSRect(x: x, y: y, width: width - (beside == nil ? 0 : 28), height: 18)
+        state.frame = NSRect(x: x, y: beside.map { $0.frame.midY - 8 } ?? y + 19.5, width: beside.map { $0.frame.minX - x - 6 } ?? width, height: 16)
+        if beside != nil { // The longest reasons take two lines.
+            state.maximumNumberOfLines = 2
+            state.cell?.wraps = true
+            let need = state.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: state.frame.width, height: 100)).height
+            state.frame = state.frame.insetBy(dx: 0, dy: (16 - max(16, need)) / 2)
         }
-        lines.append(text([(row.status, .systemFont(ofSize: 12), row.tone),
-                           (row.detail.isEmpty ? "" : " · " + row.detail, .systemFont(ofSize: 12), row.tone == .inUse ? .inUse : .secondaryLabelColor)]))
-        if let hint = row.hint { lines.append(text([(hint, .systemFont(ofSize: 12), .secondaryLabelColor)])) }
-        var icon: NSView?
-        if let last = row.last, row.hint == nil { // One of the two. What to do now matters more.
-            let (name, tint): (String, NSColor) = switch last.kind {
+        let below = beside.map { $0.frame.maxY + 5 } ?? y + 37
+        var last = [NSView]()
+        if let hint = row.hint { // One of the two. What to do now matters more.
+            last = [text([(hint, .systemFont(ofSize: 12), .secondaryLabelColor)])]
+            last[0].frame = NSRect(x: x, y: below, width: width, height: 16)
+        } else if let end = row.last {
+            let (icon, color): (String, NSColor) = switch end.kind {
             case .you: ("checkmark.circle", .secondaryLabelColor)
             case .failed: ("exclamationmark.triangle.fill", .systemRed)
             case .stopped: ("exclamationmark.triangle.fill", .systemOrange)
             case .ended: ("xmark.circle.fill", .systemRed)
             case .inUse: ("circle.fill", .inUse)
             }
-            icon = symbol(name, tint, size: 10)
-            lines.append(text([(last.title, .systemFont(ofSize: 12, weight: last.kind == .inUse ? .regular : .semibold), tint),
-                               (last.detail(), .systemFont(ofSize: 12), .secondaryLabelColor)]))
+            // Only what went wrong, and only today.
+            let tint = Calendar.current.isDateInToday(end.at) && end.reason != ending(17) ? color : .secondaryLabelColor
+            // What doesn't fit whole is left out, from the end. The tooltip has it all.
+            var parts = end.detail().components(separatedBy: " · ")
+            func line() -> NSTextField {
+                text([(end.title, .systemFont(ofSize: 12, weight: end.kind == .inUse ? .regular : .semibold), tint),
+                      (parts.joined(separator: " · "), .systemFont(ofSize: 12), .secondaryLabelColor)])
+            }
+            var history = line()
+            let all = history.toolTip
+            while history.intrinsicContentSize.width > width - 16, parts.count > 1 {
+                parts.removeLast()
+                history = line()
+            }
+            history.toolTip = all
+            history.frame = NSRect(x: x + 16, y: below, width: width - 16, height: 16)
+            last = [history, symbol(icon, tint, size: 10)]
+            last[1].frame = NSRect(x: x - 1, y: below + 1.5, width: 13, height: 13)
         }
-        let heights = lines.map { $0 === lines[0] ? 18.0 : 16.0 }
-        // Room for all three lines from the start, so that nothing below moves when one comes or goes.
-        let height: CGFloat = row.paired && !local ? 71 : 58
-        view.frame.size = NSSize(width: width, height: height)
-        view.autoresizingMask = .width
-        let icons = NSImageView(image: mark(local ? .laptop : row.icon))
-        icons.frame = NSRect(x: 12, y: (height - 27) / 2, width: 36, height: 27)
-        var y: CGFloat = row.paired && !local ? 9 : 11
-        let textWidth = action.frame.minX - 70
-        for (index, (line, h)) in zip(lines, heights).enumerated() {
-            let indent: CGFloat = index == 0 || index == 2 && row.hint != nil ? 0 : 16
-            line.frame = NSRect(x: 60 + indent, y: y, width: textWidth - indent, height: h)
+        for line in [name, state] + last {
             line.autoresizingMask = .width
-            y += h + 1.5
+            view.addSubview(line)
         }
-        glyph.frame = NSRect(x: 60, y: lines[1].frame.minY + 2, width: 11, height: 12)
-        icon?.frame = NSRect(x: 59, y: lines.last!.frame.minY + 1.5, width: 13, height: 13)
-        action.frame.origin.y = (height - action.frame.height) / 2
-        view.subviews = [icons, glyph] + lines + [action] + (icon.map { [$0] } ?? [])
-        if row.paired {
-            let more = NSButton(image: NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)!,
-                                target: app, action: #selector(App.more(_:)))
-            if local { more.target = app!.hosting; more.action = #selector(Hosting.more(_:)) }
-            more.identifier = NSUserInterfaceItemIdentifier(row.id)
-            more.title = ""
-            more.setAccessibilityLabel(local ? "This Mac options" : "Device options")
-            more.autoresizingMask = .minXMargin
-            more.isBordered = false
-            more.contentTintColor = .secondaryLabelColor
-            more.frame = NSRect(x: width - 38, y: (height - 28) / 2, width: 28, height: 28)
-            view.addSubview(more)
-        }
-        return view
+    }
+
+    private func more(_ row: Row, in view: RowView, at place: NSPoint) {
+        let more = NSButton(image: NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)!,
+                            target: app, action: #selector(App.more(_:)))
+        let local = row.id.isEmpty
+        if local { more.target = app!.hosting; more.action = #selector(Hosting.more(_:)) }
+        more.identifier = NSUserInterfaceItemIdentifier(row.id)
+        more.title = ""
+        more.setAccessibilityLabel(local ? "This Mac options" : "Device options")
+        more.autoresizingMask = .minXMargin
+        more.isBordered = false
+        more.contentTintColor = .secondaryLabelColor
+        more.frame = NSRect(origin: place, size: NSSize(width: 28, height: 28))
+        view.addSubview(more)
     }
 }

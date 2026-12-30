@@ -18,23 +18,42 @@ pub const QUESTION: u8 = b'?';
 pub const APPS: u8 = 1;
 /// Type: a part of the monitor in the viewer's shape. The host's value is one byte, 1.
 pub const PART: u8 = 2;
+/// Type: how large the viewer draws the whole monitor, in real pixels: width and height, 2 bytes each. It's a wish. The
+/// host's value is one byte, 1, if its pictures follow it.
+pub const SIZE: u8 = 6;
 const LIMIT: usize = 1024;
 /// The host may first wait for a part of itself.
 const WAIT: Duration = Duration::from_secs(10);
 
-pub async fn ask(conn: &Connection) -> io::Result<HashMap<u8, Vec<u8>>> {
+pub async fn ask(conn: &Connection, size: Option<[u16; 2]>) -> io::Result<HashMap<u8, Vec<u8>>> {
 	let (mut output, mut input) = conn.open_bi().await?;
-	// The types this viewer understands. Hosts don't use them yet.
+	// The types this viewer understands. Hosts only use the size.
 	output.write_all(&[QUESTION, APPS, 0, PART, 0]).await?;
+	if let Some([width, height]) = size.map(|size| size.map(u16::to_be_bytes)) {
+		output
+			.write_all(&[SIZE, 4, width[0], width[1], height[0], height[1]])
+			.await?;
+	}
 	output.finish()?;
 	parse(&timeout(WAIT, input.read_to_end(LIMIT)).await?.map_err(Error::other)?)
 }
 
-/// Answer on the question's stream, after its first byte.
-pub async fn answer(mut output: SendStream, mut input: RecvStream, features: &[u8]) -> io::Result<()> {
-	timeout(WAIT, input.read_to_end(LIMIT)).await?.map_err(Error::other)?;
+/// Answer on the question's stream, after its first byte. Returns what the viewer said.
+pub async fn answer(
+	mut output: SendStream,
+	mut input: RecvStream,
+	features: &[u8],
+) -> io::Result<HashMap<u8, Vec<u8>>> {
+	let question = timeout(WAIT, input.read_to_end(LIMIT)).await?.map_err(Error::other)?;
 	output.write_all(features).await?;
-	output.finish().map_err(Error::other)
+	output.finish().map_err(Error::other)?;
+	Ok(parse(&question).unwrap_or_default())
+}
+
+/// The size in a viewer's question. It comes from outside, so the host still has to keep it within its own limits.
+pub fn size(question: &HashMap<u8, Vec<u8>>) -> Option<[u16; 2]> {
+	let [a, b, c, d] = *question.get(&SIZE)?.first_chunk()?;
+	Some([u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])]).filter(|size| size.iter().all(|n| *n >= 200))
 }
 
 fn parse(mut list: &[u8]) -> io::Result<HashMap<u8, Vec<u8>>> {
@@ -64,5 +83,16 @@ mod tests {
 		for broken in [&[APPS][..], &[APPS, 1], &[APPS, 1, 3, 200], &[APPS, 1, 3, 200, 2, 0]] {
 			assert_eq!(apps(broken), None, "{broken:?}");
 		}
+	}
+
+	#[test]
+	fn a_size_is_whole_and_not_tiny() {
+		let size = |value: &[u8]| size(&HashMap::from([(SIZE, value.to_vec())]));
+		assert_eq!(size(&[8, 17, 5, 55]), Some([2065, 1335]));
+		assert_eq!(size(&[8, 17, 5, 55, 9]), Some([2065, 1335])); // From a newer viewer.
+		for wrong in [&[][..], &[8, 17, 5], &[0, 0, 0, 0], &[8, 17, 0, 199]] {
+			assert_eq!(size(wrong), None, "{wrong:?}");
+		}
+		assert_eq!(super::size(&HashMap::new()), None);
 	}
 }

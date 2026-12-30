@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3 -3 70 70">
+	<linearGradient id="tile" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse"><stop stop-color="#23376A"/><stop offset="1" stop-color="#111B3A"/></linearGradient>
+	<path fill="url(#tile)" d="M0 17C0 6 6 0 17 0H47C58 0 64 6 64 17V47C64 58 58 64 47 64H17C6 64 0 58 0 47z"/>
+	<path fill="#3B82FF" d="M19 12H27a5 5 0 0 1 5 5V45a5 5 0 0 1-5 5H19a5 5 0 0 1-5-5V17a5 5 0 0 1 5-5z"/>
+	<path fill="#1CC8B4" d="M19 28H47a5 5 0 0 1 5 5V45a5 5 0 0 1-5 5H19a5 5 0 0 1-5-5V33a5 5 0 0 1 5-5z"/>
+	<path fill="#FFF" d="M19 28H32V45a5 5 0 0 1-5 5H19a5 5 0 0 1-5-5V33a5 5 0 0 1 5-5z"/>
+</svg>

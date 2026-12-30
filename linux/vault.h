@@ -7,6 +7,7 @@
 struct Pairing {
     QString token;
     QByteArray credentials;
+    int face = -1; // Not saved. It follows from the credentials.
 };
 
 class Vault {

@@ -12,6 +12,7 @@ import ServiceManagement
     private var item: NSStatusItem?, timer: Timer?
     private var suspended = false
     private var controller: String?, activity: NSObjectProtocol?
+    private var stuck = [Date]()
     private var permission: PermissionCard?, request: (UInt32, PairingSheet)?
     private(set) var restarting = false
     var settingUp: Bool { permission != nil || restarting }
@@ -19,6 +20,11 @@ import ServiceManagement
     private var removing = Set<String>()
     var devices = [Allowed.Device]() {
         didSet { removing.formIntersection(devices.map(\.node)); refresh() }
+    }
+    /// Remembered, because drawing it must not open the key.
+    var face: Int? {
+        get { app.defaults.object(forKey: "HostFace") as? Int }
+        set { if let newValue { app.defaults.set(newValue, forKey: "HostFace") } }
     }
     var enabled: Bool { app.defaults.bool(forKey: "Hosting") }
 
@@ -49,11 +55,12 @@ import ServiceManagement
     }
 
     var row: Row {
-        var detail = status
+        var detail = controller == nil ? status : "Connected"
         if !removing.isEmpty && run == nil { detail += " · Device not removed" }
         if !removing.isEmpty, !devices.isEmpty { detail += " · " + devices.map(\.name).joined(separator: ", ") }
-        return Row(id: "", name: "Control from my devices", tint: status == "On" ? .systemGreen : enabled ? .systemOrange : .secondaryLabelColor,
-                   status: detail, tone: .secondaryLabelColor, button: "", paired: true)
+        return Row(id: "", name: controller ?? "Control from my devices", look: controller != nil ? .used : status == "On" ? .lit : .off,
+                   status: detail, tone: controller != nil || enabled && status != "On" ? .inUse : .secondaryLabelColor,
+                   button: controller == nil ? "" : "Disconnect", paired: true, face: Int32(face ?? -1))
     }
 
     @objc func toggle(_ sender: NSSwitch) {
@@ -89,9 +96,6 @@ import ServiceManagement
     private func start() {
         retry = .distantPast
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let icon = NSApp.applicationIconImage?.copy() as? NSImage
-        icon?.size = NSSize(width: 17, height: 17)
-        item?.button?.image = icon
         item?.button?.imagePosition = .imageLeading
         let monitor = NWPathMonitor()
         self.monitor = monitor
@@ -124,6 +128,7 @@ import ServiceManagement
         run = worker
         do {
             devices = try worker.start()
+            face = worker.face
         } catch { storageFailure() }
     }
 
@@ -179,7 +184,10 @@ import ServiceManagement
 
     private func refresh() {
         if app.small.isVisible { app.render() }
-        item?.button?.title = controller.map { " " + $0 } ?? ""
+        let icon = NSImage(named: controller == nil ? "MenuBar" : "MenuBarConnected")
+        icon?.isTemplate = true
+        item?.button?.image = icon
+        item?.button?.title = controller.map { " " + $0 } ?? (icon == nil ? "Lumen" : "") // Never an item that nobody can see.
         let menu = NSMenu()
         if let controller {
             menu.addItem(withTitle: "\(controller) is controlling this Mac", action: nil, keyEquivalent: "")
@@ -196,7 +204,7 @@ import ServiceManagement
     }
 
     // The session may wait up to a second for the viewer. The capture and the menu don't.
-    @objc private func disconnect() { capture?.end(byUser: true); disconnected() }
+    @objc func disconnect() { capture?.end(byUser: true); disconnected() }
     func connected(_ media: HostMedia, node: String) {
         guard usable, let run, let device = devices.first(where: { $0.node == node }) else {
             lumen_media_end(media.pointer, false)
@@ -205,9 +213,25 @@ import ServiceManagement
         controller = label(device, in: devices)
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Lumen stream")
         refresh()
-        let source = Capture(media, run: run)
+        begin(media, run)
+    }
+
+    private func begin(_ media: HostMedia, _ run: HostRun, after old: Capture? = nil) {
+        let source = Capture(media, run: run, after: old) { [weak self] in DispatchQueue.main.async { self?.renew(media, run) } }
         capture = source
         Task { await source.start() }
+    }
+
+    /// The encoder is stuck. With a new one the session goes on, and the viewer sees no more than a pause. The third time within
+    /// a minute, the session ends.
+    private func renew(_ media: HostMedia, _ run: HostRun) {
+        guard let old = capture, old.media === media else { return }
+        stuck = stuck.filter { $0 > Date() - 60 } + [Date()]
+        guard stuck.count < 3 else { return old.end() }
+        old.leave { [weak self] in
+            guard let self, capture === old else { return }
+            begin(media, run, after: old)
+        }
     }
 
     func disconnected() {
@@ -319,6 +343,7 @@ import ServiceManagement
 
     @objc private func decide(_ button: NSButton) {
         guard let (id, window) = request, window === button.window, let handle = run?.handle else { return }
+        if button.tag == 1 && !app.settled.now { return }
         if button.tag == 1 && usable {
             lumen_host_answer(handle, id, true)
             window.waitForViewer()
@@ -346,76 +371,31 @@ import ServiceManagement
 }
 
 private final class PairingSheet: NSWindow {
-    private let heading = NSTextField(wrappingLabelWithString: "")
-    private let detail = NSTextField(wrappingLabelWithString: "")
-    private let spinner = NSProgressIndicator()
-    private let confirmed = NSImageView()
     private let deny: NSButton, allow: NSButton
-    private let name: String
+    private let name: String, digits: String, requester: DeviceIcon
 
     init(_ name: String, _ digits: String, _ requester: DeviceIcon, target: Hosting, action: Selector) {
-        self.name = name
+        (self.name, self.digits, self.requester) = (name, digits, requester)
         deny = NSButton(title: "Deny", target: target, action: action)
         allow = NSButton(title: "Allow", target: target, action: action)
-        super.init(contentRect: .zero, styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 380, height: 264), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
         titlebarAppearsTransparent = true
         titleVisibility = .hidden
         isReleasedWhenClosed = false
         isRestorable = false
-        let width: CGFloat = 348
-        let view = NSView()
-        heading.stringValue = "Allow \(name) to control this Mac?"
-        heading.font = .systemFont(ofSize: 16, weight: .semibold)
-        detail.stringValue = "Only if the code matches on \(name)."
-        detail.font = .systemFont(ofSize: 13)
-        detail.textColor = .secondaryLabelColor
-        var y: CGFloat = 121
-        for field in [detail, heading] {
-            field.lineBreakMode = .byCharWrapping
-            field.alignment = .center
-            field.preferredMaxLayoutWidth = width - 36
-            field.frame = NSRect(x: 18, y: y, width: width - 36, height: ceil(field.fittingSize.height))
-            view.addSubview(field)
-            y = field.frame.maxY + 4
-        }
-        let link = link(requester, .laptop)
-        link.frame.origin = NSPoint(x: 84, y: y + 8)
-        view.addSubview(link)
-        spinner.frame = NSRect(x: 116, y: y + 7, width: 16, height: 16)
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
-        confirmed.frame = NSRect(x: 248, y: y + 7, width: 18, height: 18)
-        confirmed.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Confirmed")
-        confirmed.contentTintColor = .systemGreen
-        confirmed.isHidden = true
-        view.addSubview(spinner)
-        view.addSubview(confirmed)
-        let code = NSTextField(labelWithString: "\(digits.prefix(3)) \(digits.suffix(3))")
-        code.font = .monospacedSystemFont(ofSize: 36, weight: .semibold)
-        code.alignment = .center
-        code.frame = NSRect(x: 0, y: 64, width: width, height: 45)
-        view.addSubview(code)
         deny.keyEquivalent = "\u{1b}"
         allow.tag = 1
         allow.bezelColor = .controlAccentColor
-        for (button, x) in [(deny, 65), (allow, 179)] {
-            button.controlSize = .large
-            button.frame = NSRect(x: CGFloat(x), y: 17, width: 104, height: 32)
-            view.addSubview(button)
-        }
-        setContentSize(NSSize(width: width, height: y + 68))
-        contentView = view
+        page("Allow \(name) to control this Mac?", "Only if the code matches on \(name).")
+    }
+
+    private func page(_ title: String, _ detail: String) {
+        contentView = pairingPage(link(requester, .laptop, viewing: false), name, title, detail, digits: digits, deny, allow)
     }
 
     func waitForViewer() {
-        allow.isEnabled = false
-        allow.isHidden = true
         deny.title = "Cancel"
-        deny.frame.origin.x = 122
-        heading.stringValue = "Waiting for \(name)"
-        detail.stringValue = "Confirmed on this Mac."
-        confirmed.isHidden = false
-        spinner.startAnimation(nil)
+        (allow.title, allow.isEnabled, allow.bezelColor) = ("Waiting…", false, nil)
+        page("Waiting for \(name)", "Confirmed on this Mac.")
     }
 }

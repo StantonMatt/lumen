@@ -13,21 +13,23 @@ use async_shutdown::ShutdownManager;
 use lumen_protocol::{
 	HOST_DISCONNECTED, Listener, Request,
 	clipboard::{Order, Step},
+	features,
 	media::{self, Feedback},
 	tailnet,
 };
 use quinn::Connection;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 #[cfg(target_os = "linux")]
 use {
 	crate::{ShutdownReason, capture, config::Config, follow, input::Injector, session::stream::audio, tray},
 	futures_util::{StreamExt, stream::FuturesUnordered},
-	lumen_protocol::{apps, clipboard::wayland, features, part},
-	tokio::{io::AsyncReadExt, sync::oneshot},
+	lumen_protocol::{apps, clipboard::wayland, part},
+	tokio::sync::oneshot,
 };
 
 #[cfg(not(target_os = "linux"))]
-use crate::host::{Config, Injector, ShutdownReason, Streams, follow};
+use crate::host::{Config, Injector, Media, ShutdownReason, Streams, follow};
 use crate::session::{
 	manager::{Activity, Desktop, SessionShutdownReason},
 	stream::video,
@@ -212,6 +214,8 @@ pub(crate) async fn sessions(
 		let mut change = None;
 		let mut message: &[u8] = b"session ended";
 		let reason: u32 = {
+			#[cfg(target_os = "linux")]
+			let _shown = desktop.show(&_name); // In Lumen's own window as long as in the tray.
 			#[cfg(target_os = "linux")]
 			let disconnect = tray::show(_name);
 			// Disconnect in the app's menu. It ends the media too, so this must be looked at before `stop`.
@@ -461,13 +465,13 @@ async fn stream(
 		media::display(connection, width as u16, height as u16, flags).await?;
 		context
 	};
-	// The app has no clipboard, cursor shapes, pause or further features for viewers yet.
+	// The app has no clipboard, cursor shapes or pause for viewers yet.
 	#[cfg(not(target_os = "linux"))]
 	let input = {
 		let (width, height, input) = config.shape();
 		let keys = media::INPUT_LEASE | media::INPUT_COPIES;
 		let flags = u8::from(config.audio) | if input { keys } else { 0 };
-		media::display(connection, width, height, flags | media::FEC).await?;
+		media::display(connection, width, height, flags | media::FEC | features::ASK).await?;
 		input
 	};
 	let decoded = Arc::new(AtomicU32::new(0));
@@ -527,7 +531,7 @@ async fn stream(
 		drop(applied);
 		(
 			std::future::pending::<()>(),
-			std::future::pending::<()>(),
+			answer(connection, &video),
 			std::future::pending::<io::Result<()>>(),
 			false,
 		)
@@ -780,6 +784,25 @@ async fn stream(
 			}
 		}
 	}
+}
+
+/// An app offers only pictures in the viewer's size, and so far only a Mac does.
+#[cfg(not(target_os = "linux"))]
+async fn answer(connection: &Connection, video: &Media) {
+	let offer: &[u8] = if cfg!(target_os = "macos") {
+		&[features::SIZE, 1, 1]
+	} else {
+		&[]
+	};
+	while let Ok((output, mut input)) = connection.accept_bi().await {
+		if input.read_u8().await.ok() == Some(features::QUESTION)
+			&& let Ok(question) = features::answer(output, input, offer).await
+			&& let Some([width, height]) = features::size(&question)
+		{
+			video.wish(u32::from(width) << 16 | u32::from(height));
+		}
+	}
+	std::future::pending().await
 }
 
 /// The viewer's two-way streams, told apart by their first byte. Each is read by itself, so a lost packet in one never

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+	<style id="current-color-scheme" type="text/css">.ColorScheme-Text{color:#232629}.ColorScheme-NeutralText{color:#f67400}</style>
+	<path fill="currentColor" class="ColorScheme-Text" fill-opacity=".5" d="M6 4H9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/>
+	<path fill="currentColor" class="ColorScheme-Text" fill-opacity=".5" d="M6 11H18a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V13a2 2 0 0 1 2-2z"/>
+	<path fill="currentColor" class="ColorScheme-Text" d="M6 11H11V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V13a2 2 0 0 1 2-2z"/>
+	<circle class="ColorScheme-NeutralText" fill="currentColor" cx="17" cy="7" r="3"/>
+</svg>

@@ -52,7 +52,7 @@ class Share : Service() {
         /** What the user has to know: why the last share ended by itself or never began, for example. */
         internal var trouble: String? = null
         internal const val FAILED = "Couldn’t share. Try again"
-        internal const val UNREADABLE = "This phone’s key can’t be read"
+        internal const val UNREADABLE = "Key can’t be read"
 
         /** Android's question, with the whole screen already chosen. */
         fun question(context: Context): Intent = context.getSystemService(MediaProjectionManager::class.java)
@@ -144,8 +144,8 @@ class Share : Service() {
         if (changed() || next == null) return notices.cancel(3)
         notices.createNotificationChannel(NotificationChannel("asks", "Pairing", IMPORTANCE_HIGH))
         // Public, because Android hides the text of other notices while the screen is shared. It ends when the phone is locked.
-        notices.notify(3, Notification.Builder(this, "asks").setSmallIcon(R.drawable.lumen).setContentIntent(open(FLAG_ACTIVITY_SINGLE_TOP))
-            .setVisibility(Notification.VISIBILITY_PUBLIC).setContentTitle("${next.name} wants to control this phone").build())
+        notices.notify(3, Notification.Builder(this, "asks").setSmallIcon(R.drawable.notice).setContentIntent(open(FLAG_ACTIVITY_SINGLE_TOP))
+            .setVisibility(Notification.VISIBILITY_PUBLIC).setContentTitle("${next.name} wants to control this $handheld").build())
     }
 
     /** For the request whose digits were on the screen, and no other. */
@@ -206,7 +206,7 @@ class Share : Service() {
     private fun notice(name: String?): Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("share", "Sharing", IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 1, Intent(this, Share::class.java), FLAG_IMMUTABLE)
-        return Notification.Builder(this, "share").setSmallIcon(R.drawable.lumen).setOngoing(true).setContentIntent(open())
+        return Notification.Builder(this, "share").setSmallIcon(R.drawable.notice).setOngoing(true).setContentIntent(open())
             .setContentTitle(if (name == null) "Sharing your screen" else "$name is connected")
             .addAction(Notification.Action.Builder(null, "Stop", stop).build()).build()
     }

@@ -1,10 +1,17 @@
 #include "home.h"
-#include <QApplication>
 #include <QCloseEvent>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QElapsedTimer>
+#include <QGridLayout>
 #include <QLabel>
 #include <QMenu>
 #include <QPainter>
+#include <QPainterPath>
+#include <QPixmapCache>
 #include <QPushButton>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QVBoxLayout>
 
@@ -20,9 +27,9 @@ QString issue(int code)
     case 6: return "Pairing expired";
     case 7: return "Display unavailable";
     case 17: return "Disconnected on the other device";
-    case 8: return "HEVC video decoder unavailable";
+    case 8: return "Can’t decode the video";
     case 9: return "KDE Wallet unavailable";
-    case 10: return "Video display unavailable";
+    case 10: return "Can’t show the video";
     case 11: return "Pairing in progress";
     default: return "Device unreachable";
     }
@@ -32,10 +39,11 @@ QString hint(int code)
 {
     switch (code) {
     case 1: return "Connect to Tailscale, then retry.";
-    case 2: return "Check that both devices are on Tailscale.";
+    case 2: return "Check Lumen and Tailscale there.";
     case 4: return "Pair again only if you expected this change.";
     case 5: return "No pairing was saved.";
     case 6: return "Make sure the other device is unlocked, then retry.";
+    case 7: return "Check the monitor there.";
     case 9: return "Unlock your wallet and allow Lumen access.";
     case 11: return "Finish or cancel pairing on the other device.";
     default: return {};
@@ -48,39 +56,297 @@ Kind kind(const QString &id)
     return settings.value(id + "/phone").toBool() ? Kind::Phone : settings.value(id + "/laptop").toBool() ? Kind::Laptop : Kind::Desktop;
 }
 
-QPixmap monitor(Kind kind)
+// Lumen's own colours, all in this one place: light, dark.
+QColor tone(Tone which, bool dark)
+{
+    static const char *const all[][2] = {{"#1b5fda", "#3b82ff"}, {"#0c9a8a", "#1cc8b4"}, {"#bf7810", "#f5b84b"},
+                                         {"#c22f3d", "#ff8088"}, {"#697881", "#8d99a3"}};
+    return QColor(all[int(which)][dark]);
+}
+
+static QPainterPath outline(const char *text)
+{
+    QPainterPath path;
+    while (const char command = *text++) {
+        int v[6] = {};
+        const int count = command == 'C' ? 6 : command == 'Z' ? 0 : 2;
+        for (int i = 0; i < count; ++i) v[i] = strtol(text, const_cast<char **>(&text), 10);
+        if (command == 'M') path.moveTo(v[0], v[1]);
+        else if (command == 'L') path.lineTo(v[0], v[1]);
+        else if (command == 'C') path.cubicTo(v[0], v[1], v[2], v[3], v[4], v[5]);
+        else path.closeSubpath();
+    }
+    return path;
+}
+
+// Fills the area, cutting off what is too much but not the sun. That can stand higher (up, 0 to 1) and glow.
+enum class Part { All, Sky, Sun, Front };
+static void paintFace(QPainter &p, const QRectF &area, int face, Part part = Part::All, double up = 0, double glow = 0)
+{
+    const double scale = qMax(area.width() / 320, area.height() / 200), half = area.width() / scale / 2;
+    p.save();
+    p.translate(area.center() - QPointF(qMax(half, qMin(double(lumen_face_sun(face)), 320 - half)), qMax(85., area.height() / scale / 2)) * scale);
+    p.scale(scale, scale);
+    if (part == Part::Sun) {
+        const auto layer = lumen_face_layer(face, 0);
+        const auto color = QColor::fromRgb(lumen_face_colour(face, layer.colour));
+        const auto disc = outline(layer.path).translated(0, -9 * up);
+        const auto round = disc.boundingRect();
+        QRadialGradient halo(round.center(), round.width() * 1.15);
+        auto edge = color;
+        edge.setAlphaF(.75 * glow);
+        halo.setColorAt(0, edge);
+        edge.setAlpha(0);
+        halo.setColorAt(1, edge);
+        p.fillRect(QRectF(0, 0, 320, 200), halo);
+        p.fillPath(disc, color);
+        return p.restore();
+    }
+    QLinearGradient sky(0, 0, 0, 144);
+    sky.setColorAt(0, QColor::fromRgb(lumen_face_colour(face, 0)));
+    sky.setColorAt(1, QColor::fromRgb(lumen_face_colour(face, 1)));
+    if (part != Part::Front) p.fillRect(0, 0, 320, 200, sky);
+    if (part != Part::Sky) for (int i = part == Part::Front; auto path = lumen_face_layer(face, i).path; ++i) {
+        const auto layer = lumen_face_layer(face, i);
+        auto color = QColor::fromRgb(lumen_face_colour(face, layer.colour));
+        color.setAlphaF(layer.alpha / 100.f);
+        p.fillPath(outline(path), color);
+    }
+    p.restore();
+}
+
+// A device, 48 by 36.
+static void paintMonitor(QPainter &p, Kind kind, Look look, bool here, int face, bool dark)
 {
     const bool phone = kind == Kind::Phone, laptop = kind == Kind::Laptop;
-    QPixmap icon(84, 64);
-    icon.setDevicePixelRatio(2);
+    const QRectF glass = phone ? QRectF(15, 2, 18, 32) : laptop ? QRectF(8.5, 4, 31, 22) : QRectF(4, 3, 40, 24.5);
+    const auto frame = tone(look == Look::Off || look == Look::Unknown ? Tone::Quiet : look == Look::Used ? Tone::Notice
+                            : look == Look::Lost ? Tone::Stop : here ? Tone::Here : Tone::There, dark);
+    if (look != Look::Off && look != Look::Lost) {
+        p.save();
+        QPainterPath shape;
+        shape.addRoundedRect(glass, 4.5, 4.5);
+        p.setClipPath(shape);
+        if (look == Look::Waiting) p.setClipRect(glass.adjusted(0, glass.height() / 2, 0, 0), Qt::IntersectClip);
+        auto plain = frame; // This device, or one that is just being paired.
+        plain.setAlphaF(look == Look::Used ? 1 : look == Look::Found ? 0 : .16);
+        if (face < 0) p.fillRect(glass, plain);
+        else paintFace(p, glass, face);
+        if (look == Look::Unknown) { // The whole landscape is pale, not each layer by itself.
+            p.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+            p.fillRect(glass, QColor(0, 0, 0, 102));
+        }
+        if (look == Look::Used) {
+            if (face >= 0) p.fillRect(glass, QColor(11, 18, 34, 158));
+            p.translate(0, phone ? 4 : 0);
+            p.setPen(Qt::NoPen);
+            p.setBrush(Qt::white);
+            p.drawEllipse(QPointF(24, 12), 4.2, 4.2);
+            p.drawChord(QRectF(16, 16, 16, 16), 0, 180 * 16);
+        }
+        p.restore();
+    }
+    p.setBrush(Qt::NoBrush);
+    QPen pen(frame, 2.2, Qt::SolidLine, Qt::RoundCap);
+    if (look == Look::Lost) pen.setDashPattern({3.2, 2.3});
+    p.setPen(pen);
+    p.drawRoundedRect(glass, 4.5, 4.5);
+    p.setPen(QPen(frame, 2.6, Qt::SolidLine, Qt::RoundCap));
+    if (laptop) p.drawLine(QPointF(3.5, 31), QPointF(44.5, 31));
+    else if (!phone) p.drawLine(QPointF(17, 33), QPointF(31, 33));
+    if (look == Look::Found) {
+        const QPointF middle = glass.center(), x(4.5, 0), y(0, 4.5);
+        p.drawLine(middle - x, middle + x);
+        p.drawLine(middle - y, middle + y);
+    }
+}
+
+QPixmap monitor(Kind kind, Look look, bool here, int face, bool dark)
+{
+    QPixmap icon(132, 99);
+    icon.setDevicePixelRatio(3);
     icon.fill(Qt::transparent);
     QPainter p(&icon);
     p.setRenderHint(QPainter::Antialiasing);
-    QLinearGradient blue(5, 0, 37, 25);
-    blue.setColorAt(0, QColor("#1959c7"));
-    blue.setColorAt(.5, QColor("#1785d6"));
-    blue.setColorAt(1, QColor("#61d6cf"));
-    p.setPen(Qt::NoPen);
-    p.setBrush(blue);
-    p.drawRoundedRect(phone ? QRect(12, 0, 18, 32) : laptop ? QRect(5, 2, 32, 23) : QRect(1, 0, 40, 26), 4, 4);
-    p.setPen(QPen(Qt::white, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    if (phone) {
-        p.drawLine(19, 28, 23, 28);
-        return icon;
-    }
-    if (laptop) {
-        p.drawPolyline(QPolygon{{10, 19}, {17, 10}, {22, 16}, {27, 12}, {33, 19}});
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor("#697881"));
-        p.drawPolygon(QPolygonF{{0.5, 27}, {41.5, 27}, {38, 30.5}, {4, 30.5}});
-        return icon;
-    }
-    p.drawPolyline(QPolygon{{6, 21}, {16, 9}, {21, 16}, {29, 11}, {36, 21}});
-    p.setPen(QPen(QColor("#697881"), 2));
-    p.drawLine(21, 27, 21, 30);
-    p.drawLine(13, 30, 29, 30);
+    p.scale(44 / 48., 44 / 48.);
+    paintMonitor(p, kind, look, here, face, dark);
     return icon;
 }
+
+QString clockTime(qint64 seconds) { return QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0')); }
+
+// This desktop's own landscape. Everybody it is paired with sees the same.
+static int own()
+{
+    QFile file(qEnvironmentVariable("XDG_STATE_HOME", QDir::homePath() + "/.local/state") + "/lumen/native/host.der");
+    if (!file.open(QFile::ReadOnly)) return -1;
+    const auto id = QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256);
+    return uchar(id[0]) % 3 << 3 | uchar(id[1]) % 8; // As lumen_face does.
+}
+
+static qint64 now()
+{
+    static const auto clock = [] { QElapsedTimer t; t.start(); return t; }();
+    return clock.elapsed();
+}
+
+// This desktop and the other device, with a lock between them if they are being paired. While something is awaited, the dots
+// between them light up one after the other.
+class Devices : public QWidget {
+public:
+    Devices(Kind kind, Look state, bool locks, bool waits) : other(kind), look(state), lock(locks)
+    {
+        setFixedSize(180, 44);
+        moving = waits && style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this);
+        connect(&timer, &QTimer::timeout, this, [this] { if (visibleRegion().isEmpty()) timer.stop(); else update(48, 0, 84, 44); });
+    }
+private:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.translate(0, 5);
+        p.drawPixmap(0, 0, monitor(Kind::Desktop, Look::Lit, true));
+        p.drawPixmap(136, 0, monitor(other, look));
+        const QColor grey("#8a949c");
+        p.setPen(Qt::NoPen);
+        const auto places = lock ? QList<int>{59, 66, 73, 107, 114, 121} : QList<int>{66, 78, 90, 102, 114};
+        for (int i = 0; i < places.size(); ++i) {
+            auto color = grey;
+            const double wave = (now() % 1500 / 1500. - .15 - i * .1) / .12;
+            if (moving) color.setAlphaF(.3 + .7 * exp(-wave * wave));
+            p.setBrush(color);
+            p.drawEllipse(QPointF(places[i], 15), lock ? 1.2 : 1.6, lock ? 1.2 : 1.6);
+        }
+        if (moving && !timer.isActive()) timer.start(32);
+        if (!lock) return;
+        p.setBrush(grey);
+        p.drawRoundedRect(QRectF(84, 13, 12, 9), 2, 2);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(grey, 1.8));
+        p.drawArc(QRectF(86.5, 7, 7, 9), 0, 180 * 16);
+        p.drawLine(QPointF(86.5, 11.5), QPointF(86.5, 13));
+        p.drawLine(QPointF(93.5, 11.5), QPointF(93.5, 13));
+    }
+    const Kind other;
+    const Look look;
+    const bool lock;
+    bool moving;
+    QTimer timer;
+};
+
+QWidget *devices(Kind other, Look look, bool lock, bool waits) { return new Devices(other, look, lock, waits); }
+
+double Glow::at() const { return from + (to - from) * qBound(0., (now() - since) / 200., 1.); }
+
+// The landscape of a computer across its card. It fades over when it lights up or goes dark. While the computer connects
+// its sun rises a little and sinks again, but a quick connection stays still.
+class Scene : public QWidget {
+public:
+    Scene(QWidget *parent, Kind device, Look state, int which, const Glow &brightness, qint64 begun)
+        : QWidget(parent), kind(device), look(state), face(which), glow(brightness), since(begun)
+    {
+        still = face < 0 || !style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this);
+        connect(&timer, &QTimer::timeout, this, [this] {
+            if (visibleRegion().isEmpty() || (painted == glow.to && !since)) timer.stop();
+            else if (painted != glow.to || now() - since > 600) update();
+        });
+    }
+private:
+    // Drawing it starts the movement, so nothing moves behind a stream or scrolled out of view.
+    void hideEvent(QHideEvent *) override { timer.stop(); }
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+        QPainterPath shape; // Round at the top only.
+        shape.addRoundedRect(QRectF(0, 0, width(), height() + 8), 7, 7);
+        p.setClipPath(shape);
+        p.fillRect(rect(), palette().midlight());
+        if (face >= 0) {
+            const qint64 waited = since ? now() - since - 600 : 0;
+            const bool moving = waited > 0 && !still;
+            const double up = .5 - cos(waited % 3600 / 3600. * 2 * M_PI) / 2;
+            p.setOpacity(painted = still || moving ? glow.to : glow.at());
+            if (moving) {
+                p.drawPixmap(0, 0, picture(Part::Sky));
+                paintFace(p, rect(), face, Part::Sun, up, qMin(1., waited / 700.) * (.35 + .65 * up));
+                p.drawPixmap(0, 0, picture(Part::Front));
+            } else p.drawPixmap(0, 0, picture(Part::All));
+            if (look == Look::Used) p.fillRect(rect(), QColor(11, 18, 34, 158));
+            else if (palette().base().color().lightness() < 128) p.fillRect(rect(), QColor(0, 0, 0, 41));
+            p.setOpacity(1);
+            if (!still && !timer.isActive() && (painted != glow.to || since)) timer.start(16);
+        }
+        if (face < 0 || look == Look::Off || look == Look::Lost || look == Look::Used) {
+            p.translate(width() / 2. - 44, height() / 2. - 33);
+            p.scale(88 / 48., 88 / 48.);
+            paintMonitor(p, kind, look, false, face, palette().base().color().lightness() < 128);
+        }
+    }
+    QPixmap picture(Part part) const
+    {
+        const auto key = QString("face %1 %2 %3 %4 %5").arg(face).arg(int(part)).arg(width()).arg(height()).arg(devicePixelRatioF());
+        QPixmap image;
+        if (QPixmapCache::find(key, &image)) return image;
+        image = QPixmap(size() * devicePixelRatioF());
+        image.setDevicePixelRatio(devicePixelRatioF());
+        image.fill(Qt::transparent);
+        QPainter p(&image);
+        p.setRenderHint(QPainter::Antialiasing);
+        paintFace(p, rect(), face, part);
+        QPixmapCache::insert(key, image);
+        return image;
+    }
+    const Kind kind;
+    const Look look;
+    const int face;
+    const Glow glow;
+    const qint64 since;
+    double painted = -1;
+    bool still;
+    QTimer timer;
+};
+
+// A window with a decision takes only what begins half a second after it came to the front or its page changed (each page
+// calls settle). The second click on what was there before must not decide, not even where a slower double click is set.
+class Settle : public QObject {
+public:
+    using QObject::QObject;
+    static Settle *of(const QDialog *dialog) { return static_cast<Settle *>(dialog->findChild<QObject *>("settle", Qt::FindDirectChildrenOnly)); }
+    // In a window that has just opened Qt doesn't say that a click is the second one.
+    static int slow() { return qMax(500, QApplication::doubleClickInterval()); }
+    bool early(int more = 0) const { return !opened.isValid() || opened.elapsed() < slow() + more || changed.elapsed() < 500 + more; }
+    bool eventFilter(QObject *object, QEvent *event) override
+    {
+        if (object == parent()) {
+            if (event->type() == QEvent::Show || event->type() == QEvent::WindowActivate) opened.start();
+            return false;
+        }
+        if (event->type() == QEvent::MouseButtonPress) return early();
+        if (event->type() == QEvent::MouseButtonDblClick) return early() || changed.elapsed() < slow();
+        if (event->type() != QEvent::KeyPress) return false;
+        const auto key = static_cast<QKeyEvent *>(event);
+        return (early() || key->isAutoRepeat()) // Held down, it never decides.
+            && QList<int>{Qt::Key_Space, Qt::Key_Return, Qt::Key_Enter, Qt::Key_Select}.contains(key->key());
+    }
+    QElapsedTimer opened, changed;
+};
+
+void settle(QDialog *dialog)
+{
+    auto filter = Settle::of(dialog);
+    if (!filter) {
+        filter = new Settle(dialog);
+        filter->setObjectName("settle");
+        dialog->installEventFilter(filter);
+    }
+    filter->changed.start();
+    for (auto b : dialog->findChildren<QPushButton *>()) b->installEventFilter(filter);
+}
+
+// For the action itself: a screen reader presses without a click or a key. Qt passes that on 0.1 s later.
+bool settled(const QDialog *dialog) { return !Settle::of(dialog)->early(100); }
 
 QPushButton *button(const QString &text, bool primary)
 {
@@ -117,7 +383,11 @@ private:
     QString full;
     void resizeEvent(QResizeEvent *) override
     {
-        setText(fontMetrics().elidedText(full, Qt::ElideRight, contentsRect().width()));
+        // What doesn't fit whole is left out, from the end. The tooltip has it all.
+        auto text = full;
+        while (fontMetrics().horizontalAdvance(text) > contentsRect().width() && text.contains(" · "))
+            text.truncate(text.lastIndexOf(" · "));
+        setText(fontMetrics().elidedText(text, Qt::ElideRight, contentsRect().width()));
     }
 };
 
@@ -126,8 +396,8 @@ Home::Home()
     setWindowTitle("Lumen");
     // Only the user changes its height. What comes and goes has its place in the list.
     setFixedWidth(600);
-    setMinimumHeight(240);
-    resize(600, settings.value("height", 420).toInt());
+    setMinimumHeight(360); // A computer with its landscape, name and button.
+    resize(600, settings.value("height", 452).toInt());
     setStyleSheet(R"(
         QPushButton { font-size:13px; padding:0 10px; border:1px solid palette(mid); border-radius:4px; background:palette(button) }
         QPushButton:hover { border-color:#3189c6 }
@@ -155,11 +425,22 @@ Home::Home()
     });
     connect(list->verticalScrollBar(), &QScrollBar::valueChanged, scroller, &QScrollBar::setValue);
     connect(scroller, &QScrollBar::valueChanged, list->verticalScrollBar(), &QScrollBar::setValue);
+    // Two cards stand side by side, everything else fills its line.
+    list->setFlow(QListView::LeftToRight);
+    list->setWrapping(true);
     list->setFocusPolicy(Qt::NoFocus);
     list->setContextMenuPolicy(Qt::CustomContextMenu);
     layout->addWidget(list);
     connect(list, &QListWidget::currentItemChanged, this, [this](auto *item) {
         if (item) { selected = item->data(Qt::UserRole).toString(); select(); }
+    });
+    connect(&host, &QLocalSocket::connected, this, [this] { host.write("S"); });
+    connect(&host, &QLocalSocket::readyRead, this, &Home::hear);
+    connect(&host, &QLocalSocket::disconnected, this, [this] { // It has ended, or is too old to say it.
+        heard.clear();
+        guest.clear();
+        if (changed) changed();
+        if (std::exchange(shared, false) && isVisible()) render();
     });
     connect(list, &QListWidget::itemDoubleClicked, this, [this](auto *) { activate(selected); });
     connect(list, &QListWidget::customContextMenuRequested, this, [this](QPoint pos) {
@@ -172,7 +453,7 @@ Home::Home()
     connect(&timer, &QTimer::timeout, this, &Home::refresh);
 }
 
-Home::~Home() { delete approval; halt(); }
+Home::~Home() { host.disconnect(); delete approval; halt(); }
 
 void Home::open()
 {
@@ -184,9 +465,13 @@ void Home::open()
         QString id = deviceId(device.token);
         if (id.isEmpty()) { locked = true; break; }
         paired[id] = device;
+        paired[id].face = lumen_face(reinterpret_cast<const uint8_t *>(device.credentials.constData()), device.credentials.size());
     }
     if (locked)
         paired.clear();
+    // Its card must not push the others down a moment later. The answer comes at once, if there is a host.
+    ask();
+    if (!shared && host.waitForConnected(100)) host.waitForReadyRead(100);
     render();
     show();
     refresh();
@@ -194,15 +479,35 @@ void Home::open()
 
 void Home::refresh()
 {
-    if (locked || !target.isEmpty())
-        return;
+    ask();
     timer.start(5000);
-    if (isMinimized() || !isVisible())
+    if (!target.isEmpty()) // Then only the host here is asked again, in case it has restarted.
+        return;
+    if (locked || isMinimized() || !isVisible())
         return;
     inspect({});
     for (const auto &[id, device] : paired.asKeyValueRange())
         if (!offline && !settings.value(id + "/refused").toBool())
             inspect(device);
+}
+
+void Home::ask()
+{
+    if (host.state() == QLocalSocket::UnconnectedState)
+        host.connectToServer(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/lumen-native.sock");
+}
+
+// The host answers with the length of a name and the name, now and with every change. 0 is nobody.
+void Home::hear()
+{
+    heard += host.readAll();
+    while (!heard.isEmpty() && heard.size() > uchar(heard[0])) {
+        shared = true;
+        guest = QString::fromUtf8(heard.mid(1, uchar(heard[0])));
+        heard.remove(0, 1 + uchar(heard[0]));
+    }
+    if (changed) changed();
+    if (isVisible()) render();
 }
 
 void Home::halt()
@@ -284,13 +589,12 @@ void Home::select()
             row->style()->polish(row);
             row->update();
         }
-        row->findChild<QPushButton *>()->setDefault(current && !offline);
+        row->findChild<QPushButton *>("act")->setDefault(current && !offline && target.isEmpty()); // "Cancel" isn't what one is here for.
     }
 }
 
 void Home::render()
 {
-    if (failedForget.contains(lost) || settings.value(lost + "/refused").toBool()) lost.clear();
     if (banner) {
         banner->hide();
         banner->deleteLater();
@@ -300,7 +604,7 @@ void Home::render()
     const int scroll = list->verticalScrollBar()->value();
     QStringList previous;
     for (int i = qMax(0, list->currentRow()); i < list->count(); ++i)
-        previous << list->item(i)->data(Qt::UserRole).toString();
+        if (auto id = list->item(i)->data(Qt::UserRole).toString(); !id.isEmpty()) previous << id;
     list->clear();
     QList<QString> devices = paired.keys();
     std::sort(devices.begin(), devices.end(), [this](const auto &a, const auto &b) {
@@ -315,11 +619,16 @@ void Home::render()
             available[id] = token;
         }
     }
-    list->setVisible(!locked && !devices.isEmpty());
-    if (locked || devices.isEmpty()) {
+    if (locked) devices.clear();
+    list->setVisible(shared || !devices.isEmpty());
+    list->setMaximumHeight(devices.isEmpty() ? 89 : QWIDGETSIZE_MAX); // This desktop alone, above what is to be said.
+    if (devices.isEmpty()) {
         banner = new QWidget;
         auto box = new QVBoxLayout(banner);
         box->setAlignment(Qt::AlignCenter);
+        const bool searches = !locked && !offline;
+        box->addWidget(::devices(Kind::Desktop, searches ? Look::Found : Look::Off, false, searches), 0, Qt::AlignCenter);
+        box->addSpacing(8);
         box->addWidget(label(locked ? issue(9) : offline ? "Tailscale is off" : "Start Lumen on the other device", 17, true),
                        0, Qt::AlignCenter);
         if (locked || !offline)
@@ -332,7 +641,7 @@ void Home::render()
             connect(retry, &QPushButton::clicked, this, &Home::open);
         }
         layout()->addWidget(banner);
-        return;
+        if (!shared) return;
     }
     auto tinted = [this](QColor color, int percent) {
         auto base = palette().base().color();
@@ -342,15 +651,46 @@ void Home::render()
     };
     const bool dark = palette().base().color().lightness() < 128;
     const QString amber = dark ? "#ffd173" : "#724300";
-    auto add = [&](QWidget *widget, int h, QString id = {}) {
+    auto add = [&](QWidget *widget, int h, QString id = {}, int w = 567) {
         auto item = new QListWidgetItem(list);
-        item->setSizeHint(QSize(0, h));
+        item->setSizeHint(QSize(w, h));
         item->setData(Qt::UserRole, id);
         if (id.isEmpty()) item->setFlags(Qt::NoItemFlags);
         list->setItemWidget(item, widget);
         return item;
     };
-    if (!devices.contains(selected)) {
+    if (shared) {
+        auto header = new QWidget;
+        auto line = new QHBoxLayout(header);
+        line->setContentsMargins(6, 0, 6, 0);
+        line->addWidget(label("This desktop", 12, true));
+        add(header, 27);
+        auto row = new QWidget;
+        row->setObjectName("device");
+        row->setStyleSheet("#device{background:palette(base);border:1px solid palette(midlight);border-radius:8px}");
+        line = new QHBoxLayout(row);
+        line->setContentsMargins(12, 4, 8, 4);
+        line->setSpacing(12);
+        auto icon = new QLabel;
+        icon->setPixmap(monitor(Kind::Desktop, guest.isEmpty() ? Look::Lit : Look::Used, true, own()));
+        line->addWidget(icon);
+        auto side = new QVBoxLayout;
+        side->setSpacing(2);
+        side->setAlignment(Qt::AlignVCenter);
+        auto title = label({}, 15, true);
+        title->setText(title->fontMetrics().elidedText(guest.isEmpty() ? "Control from my devices" : guest, Qt::ElideMiddle, 440));
+        title->setToolTip(guest);
+        side->addWidget(title);
+        auto status = label(guest.isEmpty() ? "On" : "Connected", 13);
+        if (!guest.isEmpty()) {
+            status->setForegroundRole(QPalette::WindowText);
+            status->setStyleSheet("color:" + amber);
+        }
+        side->addWidget(status);
+        line->addLayout(side, 1);
+        add(row, 62);
+    }
+    if (!devices.isEmpty() && !devices.contains(selected)) {
         if (previous.isEmpty()) selected = devices.first();
         else {
             selected = devices.last();
@@ -367,7 +707,7 @@ void Home::render()
             auto line = new QHBoxLayout(header);
             line->setContentsMargins(6, 0, 6, 0);
             line->setSpacing(10);
-            line->addWidget(label(saved ? "Paired" : "Found on Tailscale", 12, true), 1);
+            line->addWidget(label(saved ? "Devices" : "Found on Tailscale", 12, true), 1);
             if (offline && !i) { // On a line that is there anyway.
                 auto off = label("Tailscale is off", 12, true);
                 off->setForegroundRole(QPalette::WindowText);
@@ -379,101 +719,85 @@ void Home::render()
                 connect(retry, &QPushButton::clicked, this, &Home::open);
                 line->addWidget(retry);
             }
-            add(header, i ? 35 : 27);
+            add(header, i || shared ? 35 : 27);
         }
         auto name = (saved ? paired[id].token : available[id]).section('/', 0, 0);
         QString history = settings.value(id + "/last").toString();
+        qint64 days = 0;
         if (!history.isEmpty()) {
             auto ended = settings.value(id + "/ended").toDateTime().toLocalTime();
-            auto days = ended.date().daysTo(QDate::currentDate());
+            days = ended.date().daysTo(QDate::currentDate());
             auto time = locale().toString(ended, days >= 7 ? "d MMM" : days >= 2 ? "ddd HH:mm" : "HH:mm");
             history = history.arg(days == 1 ? "Yesterday " + time : time);
         }
         auto display = settings.value(id + "/display").toString();
         const bool phone = settings.value(id + "/phone").toBool();
         bool refused = !failedForget.contains(id) && settings.value(id + "/refused").toBool();
-        auto text = saved ? QString("Checking…") : QString("Online   ·   not paired");
-        auto action = !saved ? QString("Pair…") : lost == id ? QString("Reconnect") : QString("Connect");
+        auto text = saved ? QString("Checking…") : QString("Online");
+        auto action = !saved ? QString("Pair…") : failedForget.contains(id) ? QString("Forget…") : QString("Connect");
         bool enabled = (!offline || failedForget.contains(id)) && target.isEmpty();
-        QString color = saved ? "#929ca4" : "#169457";
+        auto look = saved ? Look::Unknown : Look::Found;
         if (target == id && approval && approval->pending()) {
             qint64 seconds = approval->remaining();
-            text = "Needs approval";
-            if (seconds) text += QString("   ·   %1:%2 left").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
-            color = "#cf8a08";
+            text = "Pairing…";
+            if (seconds) { // The other device asks somebody now.
+                text = "Needs approval   ·   " + clockTime(seconds) + " left";
+                look = Look::Used;
+            }
             if (saved) action = "Pair Again…";
         } else if (target == id && !approval) {
-            text = "Connecting…"; action = "Cancel"; enabled = true; color = "#2489c8";
+            text = "Connecting…"; action = "Cancel"; enabled = true; look = Look::Waiting;
         } else if (refused || errors.contains(id)) {
             text = refused ? "Needs pairing" : issue(errors[id]);
-            action = refused ? "Pair Again…" : "Retry";
-            color = "#c53b42";
-            if (!refused && errors[id] == 14) { action = "Take Over…"; color = "#cf8a08"; }
+            if (refused) action = "Pair Again…";
+            look = !refused && errors[id] == 14 ? Look::Used : Look::Lost;
         } else if (saved && (offline || statuses.contains(id))) {
             const auto status = statuses.value(id);
             switch (offline || status.expiry.hasExpired() ? 1 : status.code) {
             case 0: text = "Ready"; if (!display.isEmpty()) text += "   ·   " + display;
-                    color = "#169457"; break;
+                    look = Look::Lit; break;
             case 1: text = "Status unknown"; break;
-            case 3: text = "In use"; action = "Take Over…"; color = "#cf8a08"; break;
-            case 11: text = "In use   ·   pairing in progress"; color = "#cf8a08"; break;
-            case 12: text = "Offline"; break;
+            case 3: text = "In use"; look = Look::Used; break;
+            case 11: text = "In use   ·   pairing in progress"; look = Look::Used; break;
+            case 12: text = "Offline"; look = Look::Off; break;
             default:
-                if (phone) { text = "Not shared"; break; }
-                text = "Not responding"; color = "#cf8a08";
+                text = phone ? "Not shared" : "No answer";
+                look = Look::Off;
             }
         }
         const QString help = target == id ? QString() : phone && errors.value(id) == 2
                 ? "Open Lumen on the phone and tap Share." : hint(errors.value(id));
+        // One or two computers get room for their landscape.
+        const bool card = saved && paired.size() <= 2, alone = card && paired.size() == 1;
         auto row = new QWidget;
         row->setObjectName("device");
-        const bool first = i == 0 || i == paired.size();
-        const bool lastEntry = i + 1 == paired.size() || i + 1 == devices.size();
+        const bool first = card || i == 0 || i == paired.size();
+        const bool lastEntry = card || i + 1 == paired.size() || i + 1 == devices.size();
         row->setStyleSheet(QString("#device{background:palette(base);border:1px solid palette(midlight);"
             "border-top-left-radius:%1px;border-top-right-radius:%1px;border-bottom-left-radius:%2px;"
             "border-bottom-right-radius:%2px;} #device[selected=true]{background:%3;}")
             .arg(first ? 8 : 0).arg(lastEntry ? 8 : 0)
-            .arg(tinted(palette().highlight().color(), 20)));
+            .arg(card ? palette().base().color().name() : tinted(palette().highlight().color(), 20)));
         row->setBackgroundRole(QPalette::Base);
         row->setAttribute(Qt::WA_StyledBackground);
-        auto line = new QHBoxLayout(row);
-        line->setContentsMargins(12, 4, 8, 4);
-        line->setSpacing(12);
-        auto icon = new QLabel;
-        icon->setPixmap(monitor(kind(id)));
-        line->addWidget(icon);
-        auto info = new QVBoxLayout;
-        info->setSpacing(2);
-        info->setAlignment(Qt::AlignVCenter);
+        const auto device = kind(id);
+        const int face = paired.value(id).face;
         auto title = label(name, 15, true);
         title->setToolTip(name);
-        title->setText(title->fontMetrics().elidedText(name, Qt::ElideRight, 325));
-        info->addWidget(title);
-        auto state = new QHBoxLayout;
-        state->setSpacing(6);
-        auto dot = label("●", 11);
-        dot->setForegroundRole(QPalette::WindowText);
-        dot->setStyleSheet("color:" + color);
-        state->addWidget(dot);
+        title->setText(title->fontMetrics().elidedText(name, card ? Qt::ElideMiddle : Qt::ElideRight, card && !alone ? 215 : 325));
         auto status = label(text, 13);
-        if (text.startsWith("In use")) {
+        if (look == Look::Used || look == Look::Lost) {
             status->setForegroundRole(QPalette::WindowText);
-            status->setStyleSheet("color:" + amber);
+            status->setStyleSheet("color:" + (look == Look::Used ? amber : tone(Tone::Stop).name()));
         }
-        if (!help.isEmpty()) {
-            status->setForegroundRole(QPalette::WindowText);
-            status->setStyleSheet("color:#c53b42;");
-        }
-        state->addWidget(status, 1);
-        info->addLayout(state);
         // One of the two, and room for it from the start, so that nothing below moves when it comes or goes.
-        if (!help.isEmpty()) info->addWidget(label(help, 12));
-        else if (saved && history.isEmpty()) info->addWidget(label(" ", 12));
+        QLayout *last = new QHBoxLayout;
+        static_cast<QHBoxLayout *>(last)->setSpacing(0);
+        if (!help.isEmpty()) last->addWidget(label(help, 12));
+        else if (saved && history.isEmpty()) last->addWidget(label(" ", 12));
         else if (saved) {
-            auto record = new QHBoxLayout;
-            record->setSpacing(0);
             auto detail = history;
-            if (!history.startsWith("Disconnected by you")) {
+            if (!days && !history.startsWith("Disconnected")) { // Only what went wrong, and only today.
                 const QString tint = history.endsWith("stopped by you") ? (dark ? "#efa828" : "#905300")
                                                                          : (dark ? "#ff858c" : "#ae2531");
                 bool busy = history.startsWith(issue(3)) || history.startsWith(issue(13));
@@ -481,38 +805,97 @@ void Home::render()
                 title->setForegroundRole(QPalette::WindowText);
                 title->setStyleSheet("color:" + (busy ? amber : tint));
                 title->setToolTip(history);
-                record->addWidget(title);
+                last->addWidget(title);
                 detail.remove(0, title->text().size());
-                // Keep the reason in the tooltip without truncating the outcome.
-                if (detail.contains("reconnect failed"))
-                    detail = detail.section("   ·   ", 0, 2);
             }
-            auto last = new SessionDetail(detail.replace("   ·   ", " · "));
-            last->setToolTip(history);
-            record->addWidget(last, 1);
-            info->addLayout(record);
+            auto record = new SessionDetail(detail.replace("   ·   ", " · "));
+            record->setToolTip(history);
+            static_cast<QHBoxLayout *>(last)->addWidget(record, 1);
         }
-        line->addLayout(info, 1);
         auto act = button(action);
+        act->setParent(row);
+        act->setObjectName("act");
         act->setMinimumWidth(104); // Wide enough for all its names, so that it never moves.
         act->setFocusPolicy(Qt::NoFocus);
         act->setEnabled(enabled);
-        line->addWidget(act);
         connect(act, &QPushButton::clicked, this, [this, id] { selected = id; activate(id); });
-        auto item = add(row, saved ? 79 : 62, id);
-        if (saved) {
-            auto more = new QPushButton("•••");
-            more->setFlat(true);
-            more->setAccessibleName("Options for " + name);
-            more->setFocusPolicy(Qt::NoFocus);
-            more->setFixedSize(30, 30);
-            line->addWidget(more);
-            connect(more, &QPushButton::clicked, this, [this, more, id, item] {
-                list->setCurrentItem(item);
-                menu(id, more->mapToGlobal(QPoint(0, 30)));
-            });
-        } else line->addSpacing(42);
-        item->setData(Qt::AccessibleTextRole, name + ", " + text);
+        auto more = new QPushButton("•••", row);
+        more->setFlat(true);
+        more->setAccessibleName("Options for " + name);
+        more->setFocusPolicy(Qt::NoFocus);
+        more->setFixedSize(30, 30);
+        auto side = new QVBoxLayout; // Name, state and history, one below the other.
+        side->setSpacing(2);
+        side->setAlignment(Qt::AlignVCenter);
+        side->addWidget(title);
+        QListWidgetItem *item;
+        if (card) {
+            auto &shine = glow[id];
+            const double light = face < 0 || look == Look::Off || look == Look::Lost ? 0
+                // Until there is an answer it stays as it was.
+                : look == Look::Unknown ? (text == "Checking…" ? qMax(shine.to, .4) : .4) : 1;
+            if (light != shine.to) shine = {shine.at(), light, now()};
+            if (look != Look::Waiting) { if (waiting.first == id) waiting = {}; }
+            else if (waiting.first != id) waiting = {id, now()};
+            auto stack = new QVBoxLayout(row);
+            stack->setContentsMargins(1, 1, 1, 0);
+            stack->setSpacing(0);
+            auto scene = new Scene(row, device, look, face, shine, waiting.first == id ? waiting.second : 0);
+            scene->setFixedHeight(alone ? 220 : 170);
+            stack->addWidget(scene);
+            auto low = new QHBoxLayout;
+            if (alone) {
+                low->setContentsMargins(15, 7, 7, 8);
+                low->setSpacing(12);
+                side->addWidget(status);
+                side->addLayout(last);
+                low->addLayout(side, 1);
+                low->addWidget(act);
+                low->addWidget(more);
+                stack->addLayout(low);
+                item = add(row, 220 + 79, id);
+            } else {
+                low->setContentsMargins(13, 4, 5, 0);
+                low->addWidget(title, 1);
+                low->addWidget(more);
+                stack->addLayout(low);
+                auto middle = new QHBoxLayout;
+                middle->setContentsMargins(13, 0, 9, 0);
+                middle->addStrut(36); // The longest reasons take two lines.
+                status->setWordWrap(true);
+                middle->addWidget(status, 1);
+                middle->addWidget(act);
+                stack->addLayout(middle);
+                last->setContentsMargins(13, 3, 13, 9);
+                stack->addLayout(last);
+                delete side;
+                auto place = new QWidget; // With the gap between the two.
+                auto gap = new QHBoxLayout(place);
+                gap->setContentsMargins(i ? 6 : 0, 0, i ? 0 : 6, 0);
+                gap->addWidget(row);
+                item = add(place, 170 + 102, id, 283); // Two must fit on a line.
+            }
+        } else {
+            auto line = new QHBoxLayout(row);
+            line->setContentsMargins(12, 4, 8, 4);
+            line->setSpacing(12);
+            auto icon = new QLabel;
+            icon->setPixmap(monitor(device, look, false, face));
+            line->addWidget(icon);
+            side->addWidget(status);
+            if (last->count()) side->addLayout(last);
+            else delete last; // Empty it would hold the names to their width.
+            line->addLayout(side, 1);
+            line->addWidget(act);
+            if (saved) line->addWidget(more);
+            else { delete more; line->addSpacing(paired.size() > 2 ? 42 : 6); } // Below the buttons of other rows.
+            item = add(row, saved ? 79 : 62, id);
+        }
+        if (saved) connect(more, &QPushButton::clicked, this, [this, more, id, item] {
+            list->setCurrentItem(item);
+            menu(id, more->mapToGlobal(QPoint(0, 30)));
+        });
+        item->setData(Qt::AccessibleTextRole, name + ", " + text + (saved ? "" : ", not paired"));
         if (id == selected) choice = item;
     }
     list->setCurrentItem(choice);
@@ -524,7 +907,8 @@ void Home::render()
 void Home::activate(QString id)
 {
     if (!target.isEmpty()) {
-        if (id == target && !approval) cancel();
+        // The second click on Connect must not cancel. Escape does at once.
+        if (id == target && !approval && begun.elapsed() >= qMax(500, QApplication::doubleClickInterval())) cancel();
         return;
     }
     if (locked || id.isEmpty()) return;
@@ -543,9 +927,11 @@ void Home::connectTo(QString id, bool takeover)
         return;
     failedForget.remove(id);
     halt();
+    timer.start(5000);
     errors.remove(id);
-    lost.clear();
+    asked = takeover;
     selected = target = id;
+    begun.start();
     render();
     start(paired[id], takeover);
 }
@@ -563,7 +949,10 @@ void Home::pair(const QString &id)
     errors.remove(id);
     approval = new Approval(this, vault, token);
     auto tick = new QTimer(approval);
-    connect(tick, &QTimer::timeout, this, &Home::render);
+    connect(tick, &QTimer::timeout, this, [this] {
+        if (approval) approval->count();
+        render();
+    });
     tick->start(1000);
     connect(approval, &QDialog::finished, this, [this, id](int result) {
         approval->deleteLater();
@@ -597,19 +986,26 @@ void Home::menu(const QString &id, QPoint position)
     options->popup(position);
 }
 
-QDialog *Home::question(QString title, QString message, QString cancel, QString action)
+QDialog *Home::question(QString title, QString message, QString cancel, QString action, const QPixmap &picture)
 {
     auto dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle("Lumen");
-    auto box = new QVBoxLayout(dialog);
-    box->addWidget(label(title, 16, true));
+    auto box = new QGridLayout(dialog);
+    box->setContentsMargins(20, 20, 20, 16);
+    box->setHorizontalSpacing(16);
+    auto image = new QLabel;
+    image->setPixmap(picture);
+    box->addWidget(image, 0, 0, 2, 1, Qt::AlignTop);
+    box->addWidget(label(title, 16, true), 0, 1);
     auto info = label(message, 13);
     info->setForegroundRole(QPalette::WindowText);
     info->setWordWrap(true);
-    info->setFixedWidth(568);
-    box->addWidget(info);
+    info->setFixedWidth(410);
+    box->addWidget(info, 1, 1);
     auto buttons = new QHBoxLayout;
+    buttons->setContentsMargins(0, 12, 0, 0);
+    buttons->setSpacing(8);
     buttons->addStretch();
     auto back = button(cancel, true);
     buttons->addWidget(back);
@@ -617,14 +1013,16 @@ QDialog *Home::question(QString title, QString message, QString cancel, QString 
     auto confirm = button(action);
     buttons->addWidget(confirm);
     connect(confirm, &QPushButton::clicked, dialog, &QDialog::accept);
-    box->addLayout(buttons);
+    box->addLayout(buttons, 2, 0, 1, 2);
+    settle(dialog);
     return dialog;
 }
 
 void Home::forget(const QString &id)
 {
     auto dialog = question("Forget " + paired[id].token.section('/', 0, 0) + "?",
-        "This removes the saved pairing on this device. Revoke access on the other device separately.", "Cancel", "Forget");
+        "This removes the saved pairing on this device. Revoke access on the other device separately.", "Cancel", "Forget",
+        monitor(kind(id), Look::Lit, false, paired[id].face));
     connect(dialog, &QDialog::accepted, this, [this, id] {
         delete checks.take(id);
         QList<Pairing> fresh;
@@ -634,7 +1032,6 @@ void Home::forget(const QString &id)
             settings.remove(id);
             statuses.remove(id);
             errors.remove(id);
-            if (lost == id) lost.clear();
         } else {
             failedForget.insert(id);
             errors[id] = 9;
@@ -649,18 +1046,26 @@ void Home::connected(const QSize &size)
 {
     settings.setValue(target + "/display", QString("%1 × %2").arg(size.width()).arg(size.height()));
     settings.setValue(target + "/used", QDateTime::currentSecsSinceEpoch());
+    asked = true; // Whoever comes later has taken over.
     hide();
 }
 
-void Home::outcome(QString summary, QDateTime end, bool failed)
+void Home::outcome(QString summary, QDateTime end)
 {
     settings.setValue(target + "/ended", end);
     settings.setValue(target + "/last", summary);
-    if (failed) lost = target;
 }
 
 void Home::finished(int reason)
 {
+    // In use since the last check. Now ask, without a moment in which Cancel would find nothing to cancel.
+    if (reason == 3 && !asked) {
+        const auto id = std::exchange(target, {});
+        const auto click = begun;
+        connectTo(id, true);
+        begun = click; // Nobody has clicked again.
+        return;
+    }
     if (reason == 3 || reason == 13) statuses[target] = {3, QDeadlineTimer(15000)};
     else if (reason) errors[target] = reason;
     if (reason == 4) settings.setValue(target + "/refused", true);
@@ -687,11 +1092,12 @@ void Home::closeEvent(QCloseEvent *event)
 
 void Home::keyPressEvent(QKeyEvent *event)
 {
-    int direction = event->key() == Qt::Key_Up ? -1 : 1;
+    int direction = event->key() == Qt::Key_Up || event->key() == Qt::Key_Left ? -1 : 1;
     switch (event->key()) {
     case Qt::Key_Return: case Qt::Key_Enter:
         if (locked || offline) return open();
-        return activate(selected);
+        if (target.isEmpty()) activate(selected);
+        return;
     case Qt::Key_Menu: case Qt::Key_F10:
         if (list->currentItem() && (event->key() == Qt::Key_Menu || event->modifiers() == Qt::ShiftModifier))
             menu(selected, list->viewport()->mapToGlobal(list->visualItemRect(list->currentItem()).center()));
@@ -699,7 +1105,7 @@ void Home::keyPressEvent(QKeyEvent *event)
     case Qt::Key_Escape:
         if (!target.isEmpty() && !approval) cancel();
         return;
-    case Qt::Key_Up: case Qt::Key_Down:
+    case Qt::Key_Up: case Qt::Key_Down: case Qt::Key_Left: case Qt::Key_Right:
         for (int i = list->currentRow() + direction; i >= 0 && i < list->count(); i += direction) {
             if (list->item(i)->flags().testFlag(Qt::ItemIsSelectable)) {
                 list->setCurrentRow(i);

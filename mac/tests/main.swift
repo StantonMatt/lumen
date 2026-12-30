@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Synchronization
 import VideoToolbox
 
 var checks = 0
@@ -93,10 +94,16 @@ for (w, h, target) in [(3420, 2214, (1920, 1242)), (2214, 3420, (1242, 1920)),
                        (2560, 2560, (1920, 1920)), (1440, 900, (1440, 900))] {
     check(HostEncoder.size(w, h) == target)
 }
+// Maximized, full screen, larger, a small window, nonsense.
+for (shown, target) in [((2065, 1335), (2062, 1334)), ((2560, 1440), (2224, 1440)), ((5120, 2880), (2226, 1442)),
+                        ((1280, 700), (1920, 1242)), ((1, 0), (1920, 1242)), ((65535, 65535), (2226, 1442))] {
+    check(HostEncoder.size(3420, 2214, shown: UInt32(shown.0 << 16 | shown.1)) == target)
+}
+check(HostEncoder.size(1440, 900, shown: 2560 << 16 | 1440) == (1440, 900))
 
 // The order of events decides how finely the next picture may be drawn, and how often the last one goes out again.
-// l: a letter or a clock, s: a scrolled picture, m: one that moves without input, M: such a one that is late,
-// x: a repeat that the encoder left out, -: 0.4 s of rest, .: 5 s of rest. Written as limits, and repeats after each rest.
+// l: a letter or a clock, s: a scrolled picture, k: one after Page Down, m: one that moves without input, M: such a one that is late,
+// x: a repeat that the encoder left out, r: a picture that answers a loss, -: 0.4 s of rest, .: 5 s of rest. Written as limits, and repeats after each rest.
 for (events, bitrate, expected) in [
     ("llllss.", 15_800_000, "1 1 1 1 30 30 x8"), // Type, then scroll.
     ("llllss.ss.", 15_800_000, "1 1 1 1 30 30 x8 30 30 x0"), // And scroll again: as without typing.
@@ -108,6 +115,10 @@ for (events, bitrate, expected) in [
     ("lllls-s.", 15_800_000, "1 1 1 1 30 x8 30 x0"),
     ("lllls-s.", 4_400_000, "1 1 1 1 30 x0 30 x8"), // A slower link waits for a full second of rest.
     ("llllMmm.", 4_400_000, "1 1 1 1 1 1 1 x0"),
+    ("llllkk.", 15_800_000, "1 1 1 1 30 30 x8"), // Page Down after typing, as with the wheel.
+    ("llllkk.kk.ss.kk.", 15_800_000, "1 1 1 1 30 30 x8 30 30 x8 30 30 x0 1 1 x0"), // And the next one, on the page that got fine again.
+    ("kkrkk.", 15_800_000, "1 1 1 1 x0"), // A loss while reading makes nothing fine.
+    ("kk.lkk.", 15_800_000, "1 1 x0 1 1 1 x0"), // While reading, it stays as sharp as ever.
 ] {
     var movement = Movement(), now = 10.0, seen = [String]()
     let screen = CGSize(width: 1920, height: 1242), letter = CGRect(x: 9, y: 9, width: 20, height: 30)
@@ -117,20 +128,144 @@ for (events, bitrate, expected) in [
             for _ in 0..<(event == "." ? 150 : 12) {
                 now += 1.0 / 30
                 guard movement.again(at: now) else { continue }
-                _ = movement.next(new: false, sinceInput: 9, bitrate: bitrate, at: now)
+                _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
                 repeats += 1
             }
             seen.append("x\(repeats)")
             continue
         }
         now += 1.0 / 60
+        if event == "r" { _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now); continue }
         if event != "x" { movement.changed(event == "l" ? [letter] : [CGRect(x: 0, y: 0, width: 960, height: 1242)], of: screen, waiting: false, at: now) }
-        else { _ = movement.next(new: false, sinceInput: 9, bitrate: bitrate, at: now) }
-        let (finest, moves) = movement.next(new: true, sinceInput: event == "s" || event == "x" ? 0.02 : 9, bitrate: bitrate, at: now)
+        else { _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now) }
+        let (finest, moves) = movement.next(new: true, sinceInput: event == "s" || event == "x" ? 0.02 : 9,
+                                            sinceKey: event == "k" ? 0.02 : 9, bitrate: bitrate, at: now)
         if moves { movement.took(event == "M" ? 0.2 : 0.01, asked: now) }
         seen.append("\(finest)")
     }
     check(seen.joined(separator: " ") == expected)
+}
+
+do { // A page in parts. Lines of 12 rows of noise, 12 rows apart, so a clean cut is one between them.
+    func screen(_ seed: UInt64, up: Int = 0) -> CVPixelBuffer {
+        var made: CVPixelBuffer?, r = seed
+        CVPixelBufferCreate(nil, 320, 640, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &made)
+        CVPixelBufferLockBaseAddress(made!, [])
+        defer { CVPixelBufferUnlockBaseAddress(made!, []) }
+        for plane in 0..<2 {
+            let p = CVPixelBufferGetBaseAddressOfPlane(made!, plane)!, stride = CVPixelBufferGetBytesPerRowOfPlane(made!, plane)
+            for y in 0..<640 >> plane {
+                memset(p + y * stride, plane == 0 ? 200 : 128, 320)
+                if plane == 0 && (y + up) % 24 >= 12 { for x in 0..<320 { r = r &* 6364136223846793005 &+ 1442695040888963407; p.storeBytes(of: UInt8(r >> 57), toByteOffset: y * stride + x, as: UInt8.self) } }
+            }
+        }
+        return made!
+    }
+    func rows(_ image: CVPixelBuffer) -> [Data] {
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        return (0..<640).map { Data(bytes: CVPixelBufferGetBaseAddressOfPlane(image, 0)! + $0 * CVPixelBufferGetBytesPerRowOfPlane(image, 0), count: 320) }
+    }
+    let old = screen(1), new = screen(2), typed = screen(2), was = rows(old), is_ = rows(new), blank = is_[0]
+    CVPixelBufferLockBaseAddress(typed, [])
+    memset(CVPixelBufferGetBaseAddressOfPlane(typed, 0)! + 590 * CVPixelBufferGetBytesPerRowOfPlane(typed, 0) + 40, 20, 8)
+    CVPixelBufferUnlockBaseAddress(typed, [])
+
+    let page = Page(width: 320, height: 640)
+    _ = page.whole(old)
+    check(page.start(new, bitrate: 50_000_000, coarse: false).image === new && !page.open) // It leaves soon enough.
+    _ = page.whole(old)
+    var done = 0, parts = 0, image = page.start(new, bitrate: 400_000, coarse: false).image
+    while page.open {
+        let now = rows(image), top = now.indices.first { now[$0] != is_[$0] } ?? 640
+        // From the top, further each time, and never through a line of either page.
+        check(top > done && zip(now, was).dropFirst(top).allSatisfy { $0 == $1 || $0 == blank } && (now[top - 1] == blank || is_[top] == blank))
+        check((0..<26).allSatisfy { line in Set((0..<12).map { row in let y = line * 24 + 12 + row; return now[y] == is_[y] ? 0 : now[y] == was[y] ? 1 : 2 }).count == 1 })
+        (done, parts) = (top, parts + 1)
+        image = page.part(new, bitrate: 400_000).image
+    }
+    check(image === new && parts > 4)
+
+    _ = page.whole(old)
+    _ = page.start(new, bitrate: 400_000, coarse: false)
+    check(!page.waits(at: 5))
+    page.touch([CGRect(x: 40, y: 590, width: 8, height: 1)])
+    check(page.waits(at: 5))
+    let line = rows(page.small(typed, at: 5)), want = rows(typed) // Its whole line, and nothing else that's still to come.
+    check((588..<600).allSatisfy { line[$0] == want[$0] } && line[540] == was[540] && line[612] == was[612] && page.open)
+    page.touch([CGRect(x: 40, y: 590, width: 8, height: 1)])
+    check(!page.waits(at: 5.05) && page.waits(at: 5.2)) // A spinner leaves room for the page.
+    check(page.whole(typed) === typed && !page.open && !page.waits(at: 9)) // A movement ends it.
+
+    // Lines that went ahead stay, also where a part's end covers the rest of an old line, 6 rows higher here.
+    let ahead = stride(from: 180, to: 600, by: 48)
+    _ = page.whole(screen(1, up: 6))
+    _ = page.start(new, bitrate: 400_000, coarse: false)
+    page.touch([CGRect(x: 40, y: 700, width: 8, height: 9)]) // Below the picture.
+    check(!page.waits(at: 5))
+    page.touch(ahead.map { CGRect(x: 40, y: $0 + 2, width: 8, height: 1) })
+    _ = page.small(new, at: 5)
+    let withPart = ahead.map { $0 + 24 } // Those come too soon after the others, so they go with the next part.
+    page.touch(withPart.map { CGRect(x: 40, y: $0, width: 8, height: 12) })
+    check(!page.waits(at: 5.05))
+    image = page.part(new, bitrate: 400_000).image
+    while page.open {
+        let now = rows(image)
+        check((ahead + withPart).allSatisfy { now[$0..<$0 + 12] == is_[$0..<$0 + 12] })
+        image = page.part(new, bitrate: 400_000).image
+    }
+
+    var movement = Movement()
+    let size = CGSize(width: 320, height: 640), all = [CGRect(origin: .zero, size: size)]
+    movement.changed(all, of: size, waiting: false, at: 1)
+    check(movement.page(sinceInput: 9, at: 1) && !movement.page(sinceInput: 0.1, at: 1))
+    movement.changed(all, of: size, waiting: true, at: 1.02)
+    check(!movement.page(sinceInput: 9, at: 1.02))
+    movement.changed(all, of: size, waiting: false, at: 1.2)
+    check(movement.page(sinceInput: 9, at: 1.2))
+    check(movement.part(bitrate: 15_800_000, at: 1.2) == 1 && !movement.again(at: 9))
+    check(movement.part(bitrate: 4_400_000, at: 1.2) == 30 && !movement.again(at: 1.25) && movement.again(at: 1.35))
+    for sinceInput in [0.1, 9] { // Whatever moves, nothing is owed to that page any more.
+        var moved = movement
+        moved.changed(all, of: size, waiting: false, at: 1.3)
+        moved.interrupts(at: 1.3)
+        check(moved.next(new: true, sinceInput: sinceInput, sinceKey: 9, bitrate: 4_400_000, at: 1.3) == (30, true) && !moved.again(at: 9))
+    }
+    movement.changed(all, of: size, waiting: false, at: 1.3)
+    movement.interrupts(at: 1.2)
+    check(!movement.page(sinceInput: 9, at: 1.3) && movement.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 5_000_000, at: 1.3) == (30, true))
+}
+
+// A stand-in for the encoder on a queue of its own, with limits of its own instead of the real 5 and 2 s. It takes `create` to be
+// made, and its picture number `hangs` never comes back: neither the call, with all that follow, nor only the answer. It has to
+// be noticed, and not before `noticed` seconds. How soon after that depends on how busy the machine is, so what does come back
+// has 5 s, and when all of it does, the check watches for longer than that.
+for (create, hangs, call, noticed, what) in [
+    (0.01, 1, true, 1, "call and answer, picture 1,"), (0.01, 1, false, 1, "answer, picture 1,"),
+    (0.01, 4, true, 1.1, "call and answer, picture 4,"),
+    (0.2, 0, true, nil, ""), // It takes a while until there is one, but then it works.
+    (9, 0, true, 0.5, "creation, picture 0,") // There never is one.
+] as [(Double, Int, Bool, Double?, String)] {
+    let late = DispatchSemaphore(value: 0), begun = CACurrentMediaTime()
+    nonisolated(unsafe) var said = ""
+    let stuck = Stuck(every: 0.01) { said = $0; late.signal() }
+    DispatchQueue(label: "encoder").async {
+        let made = stuck.out("creation", within: create < 9 ? 5 : 0.5)
+        Thread.sleep(forTimeInterval: create)
+        stuck.back("creation", made)
+        for i in 1...6 {
+            let number = stuck.out("call", "answer", within: i == hangs ? 1 : 5)
+            if i == hangs && call { Thread.sleep(forTimeInterval: 9) }
+            if i != hangs { DispatchQueue.global().async { stuck.back("answer", number) } }
+            stuck.back("call", number)
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+    }
+    let seen = late.wait(timeout: .now() + (noticed == nil ? 6 : 8)) == .success ? CACurrentMediaTime() - begun : nil
+    check(noticed.map { (seen ?? 0) >= $0 } ?? (seen == nil))
+    check(said.hasPrefix(what) && (create < 9 || said.hasSuffix("made in 0 ms")))
+    check(late.wait(timeout: .now() + 0.05) == .timedOut) // Only once.
+    stuck.stop()
 }
 
 for interleaved in [false, true] {
@@ -176,6 +311,18 @@ do {
     }
     check(host.apply(3, 30, 1, 0) == 1 && posted.last!.flags.contains(.maskControl))
     check(host.apply(5, 0, 0, 0) == 0)
+    // Keys that can scroll announce a movement for as long as they're held. Letters, text and the wheel don't.
+    for (inputs, expected) in [
+        ([(4, 0, 0, 0)], "never"), ([(3, 30, 1, 0), (3, 30, 0, 0), (3, 57, 0, 2)], "never"),
+        ([(3, 109, 1, 0), (3, 30, 1, 0)], "held"), ([(3, 109, 1, 0), (3, 109, 0, 0)], "now"), ([(3, 57, 1, 0), (5, 0, 0, 0)], "now")
+    ] as [([(UInt32, UInt16, UInt16, UInt16)], String)] {
+        let host = HostInput(CGRect(x: 0, y: 0, width: 100, height: 50)) { _ in }
+        for i in inputs { _ = host.apply(i.0, i.1, i.2, i.3) }
+        let last = host.paged.load(ordering: .relaxed)
+        check((last == 0 ? "never" : last == .infinity ? "held" : "now") == expected)
+        _ = host.apply(5, 0, 0, 0)
+        check(host.paged.load(ordering: .relaxed) < .infinity)
+    }
     // Characters arrive as text in one event each, not as a shortcut, and the modifier is held again afterwards.
     for (low, high, text) in [(0xf1, 2, "ñ"), (0xf600, 3, "😀")] as [(UInt16, UInt16, String)] {
         check(host.apply(3, 42, 1, 0) == 1)
@@ -356,7 +503,9 @@ for (after, clicks, ok) in [(0.6, 2, false), (0.6, 1, true), (0.81, 2, true)] {
 check(!sheet.takes(press(101.3, clicks: 2), double: 0.2)) // Set faster, the half second stays.
 check(!sheet.takes(press(105, 36, held: true)) && sheet.takes(press(101.2, 53))) // Escape always cancels.
 sheet.again()
-check(!sheet.takes(press(ProcessInfo.processInfo.systemUptime)))
+check(!sheet.takes(press(ProcessInfo.processInfo.systemUptime)) && !sheet.now)
+sheet.front -= 0.5
+check(sheet.now)
 for (outcome, suffix) in [(Outcome(kind: .you, at: ended, duration: 2520, drops: 1), " · 42 min · 1 drop recovered"),
                           (Outcome(kind: .failed, at: ended, duration: 2520), " · after 42 min"),
                           (Outcome(kind: .stopped, at: ended, duration: 38), " · after 38 s · stopped by you"),
@@ -790,7 +939,8 @@ do {
         titles = apps.page
         apps.toggle()
     }
-    RunLoop.main.run(until: Date() + 0.1)
+    let limit = Date() + 5
+    while titles != nil && Date() < limit { RunLoop.main.run(until: Date() + 0.05) }
     check(titles == nil && !screen.input!.paused && sent.last == [0, 0]) // They're gone with the list.
 }
 
@@ -813,7 +963,8 @@ do {
         var changed = false
         audio.routeChanged = { changed = true }
         NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: audio.engine)
-        RunLoop.main.run(until: Date() + 0.1)
+        let limit = Date() + (stopped ? 0.1 : 5) // Wait for what has to come, and a while for what must not.
+        while !changed && Date() < limit { RunLoop.main.run(until: Date() + 0.05) }
         check(audio.engine.isRunning == !stopped && changed == !stopped)
     }
 }

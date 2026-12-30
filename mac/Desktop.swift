@@ -310,6 +310,8 @@ func follow(_ selected: String?, from old: [String], to new: [String]) -> String
 struct Settled {
     var front = Double.infinity
     mutating func again() { front = ProcessInfo.processInfo.systemUptime }
+    /// For the action itself: VoiceOver presses without an event.
+    var now: Bool { takes(ProcessInfo.processInfo.systemUptime) }
     func takes(_ click: Double, after wait: Double = 0.5) -> Bool { click - wait >= front }
     /// A click, or a key that presses a button. One that is held down never does.
     func takes(_ event: NSEvent, double: Double = NSEvent.doubleClickInterval) -> Bool {

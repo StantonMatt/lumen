@@ -17,9 +17,15 @@ pub(crate) enum Activity {
 #[derive(Clone, Default)]
 pub(crate) struct Desktop {
 	current: watch::Sender<Option<Activity>>,
+	/// The device that is connected, empty if there is none. Elsewhere the app itself knows.
+	#[cfg(target_os = "linux")]
+	viewer: watch::Sender<String>,
 }
 
 pub(crate) struct Reservation(Desktop);
+/// As long as this lives, the desktop says that this device is connected.
+#[cfg(target_os = "linux")]
+pub(crate) struct Shown(Desktop);
 
 impl Desktop {
 	pub fn reserve(&self, activity: Activity) -> Result<Reservation, Activity> {
@@ -37,6 +43,24 @@ impl Desktop {
 
 	pub fn changes(&self) -> watch::Receiver<Option<Activity>> {
 		self.current.subscribe()
+	}
+
+	#[cfg(target_os = "linux")]
+	pub fn show(&self, name: &str) -> Shown {
+		self.viewer.send_replace(name.into());
+		Shown(self.clone())
+	}
+
+	#[cfg(target_os = "linux")]
+	pub fn viewer(&self) -> watch::Receiver<String> {
+		self.viewer.subscribe()
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Shown {
+	fn drop(&mut self) {
+		self.0.viewer.send_replace(String::new());
 	}
 }
 

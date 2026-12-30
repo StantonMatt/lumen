@@ -25,7 +25,7 @@ import kotlin.math.max
 
 private const val FG = 0xfff2f6fc.toInt()
 private const val DIM = 0xffb0bccb.toInt()
-private const val BLUE = 0xff9ac4ff.toInt()
+private val BLUE = Tone.LINK.of(true)
 private const val GREEN = 0xff56dbac.toInt()
 private const val AMBER = 0xffffb84d.toInt()
 private const val RED = 0xffffb0ab.toInt()

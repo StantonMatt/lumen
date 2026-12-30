@@ -1,4 +1,7 @@
-# lumen
+<h1><picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/lumen-dark.svg">
+  <img src=".github/lumen-light.svg" alt="Lumen" height="64">
+</picture></h1>
 
 lumen streams one monitor, desktop audio, keyboard and mouse from a KDE Plasma
 Wayland desktop with an NVIDIA GPU to a Mac or Kubuntu viewer.
@@ -199,13 +202,16 @@ cmake --install build/viewer
 ```
 
 Open **Lumen** from the application launcher. Unlock the wallet if prompted.
+If this desktop can be controlled from your devices, the window says so at the
+top, and which device is connected.
 The viewer tries Intel VA-API first, then NVIDIA NVDEC. Use a driver with
 HEVC Main support and OpenGL 3.3. On hybrid laptops the GPU that displays
 the desktop can differ from the one decoding the stream.
 
-Open the **Lumen** menu to disconnect, enter full screen or quit. In full
-screen, move to the top edge to show it. The shortcuts are Ctrl+Alt+Shift
-with W, F or Q respectively. Plasma global shortcuts stay local. Ctrl+C
+The bar has buttons for full screen and **Disconnect**. The menu on the
+computer’s name also quits Lumen. In full screen, move to the top edge to
+show the bar. The shortcuts are Ctrl+Alt+Shift with W to disconnect, F for
+full screen and Q to quit. Plasma global shortcuts stay local. Ctrl+C
 goes to the remote app. Use Ctrl+Shift+C and Ctrl+Shift+V in a terminal.
 New plain text can sync in both directions even in the background. Disconnect
 before copying sensitive text. **Forget…** removes the local wallet entry.
@@ -237,7 +243,8 @@ Home refreshes every 5 s while it is visible. Paired desktops show **Ready**,
 **Status unknown**. Only a paired desktop answers whether it is in use, and only after
 both sides prove their pinned certificates. The check never starts, replaces
 or interrupts a stream. Older hosts can still connect while their status is
-unknown. Each row also shows how its latest session ended.
+unknown. Each row also shows how its latest session ended. **Connect** also works for a
+desktop that is in use: it asks before it disconnects the other viewer.
 
 To replace a pairing, choose **••• → Pair Again…** on that desktop.
 After approval, the Mac saves the new credentials separately in Keychain
@@ -255,7 +262,7 @@ If the connection drops, Lumen dims the stream and retries for 10 s. It
 resumes only with a newly authenticated connection and a fresh frame, and
 never replays keys held during the drop. When the Mac sleeps, Lumen releases
 input, pauses the session and retries for 10 s after waking. If the retries
-fail, Home shows **Connection lost** with **Reconnect**. The title bar shows
+fail, Home shows **Connection lost**. The title bar shows
 the round-trip time once the desktop reports its packet loss. Hover over
 the indicator for desktop-to-Mac loss and frame rate.
 

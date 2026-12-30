@@ -1,7 +1,9 @@
 #include "LumenAndroid.h"
+#include "faces.h"
 #include <aaudio/AAudio.h>
 #include <jni.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -341,3 +343,14 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_lumen_Host_send(JNIEnv* env, jobj
     return data && size <= env->GetDirectBufferCapacity(picture) && lumen_video_packet(media(m), data, size, key);
 }
 extern "C" JNIEXPORT void JNICALL Java_org_lumen_Host_release(JNIEnv*, jobject, jlong m) { lumen_media_release(media(m)); }
+extern "C" JNIEXPORT jstring JNICALL Java_org_lumen_Native_face(JNIEnv* env, jobject, jint face) {
+    char text[2048];
+    int n = 0;
+    for (int i = 0; i < 6; ++i) n += snprintf(text + n, sizeof text - n, "%06x ", lumen_face_colour(face, i));
+    n += snprintf(text + n, sizeof text - n, "%d", lumen_face_sun(face));
+    for (int i = 0; lumen_face_layer(face, i).path; ++i) {
+        const LumenLayer layer = lumen_face_layer(face, i);
+        n += snprintf(text + n, sizeof text - n, "\n%d %d %s", layer.colour, layer.alpha, layer.path);
+    }
+    return env->NewStringUTF(text);
+}

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CryptoKit
 import Synchronization
 
 func availableDisplay(_ id: CGDirectDisplayID) -> Bool {
@@ -24,8 +25,10 @@ final class HostRun {
     let size: (width: Int, height: Int)
     private weak var owner: Hosting?
     private(set) var handle: UnsafeMutableRawPointer?
-    /// When the viewer last scrolled or dragged.
+    private(set) var face: Int?
+    /// When the viewer last scrolled or dragged. A click whose mouse slips by a pixel counts as a drag.
     let moved = Atomic(0.0)
+    var paged: Double { input.paged.load(ordering: .relaxed) }
 
     init?(_ hosting: Hosting, vault: Vault) {
         guard let mode = CGDisplayCopyDisplayMode(display) else { return nil }
@@ -42,6 +45,7 @@ final class HostRun {
             key = saved
         }
         defer { key.resetBytes(in: 0..<key.count) }
+        face = Self.face(key)
         let grants = try vault.read("host-grants")
         let devices = try Allowed.read(grants)
         let pins = grants ?? Data()
@@ -59,6 +63,13 @@ final class HostRun {
         }}
         guard handle != nil else { throw CocoaError(.fileReadCorruptFile) }
         return devices
+    }
+
+    /// The landscape that the other devices see for this Mac, from its certificate, as lumen_face does.
+    static func face(_ identity: Data) -> Int? {
+        guard identity.count > 4 else { return nil }
+        let size = identity.prefix(4).reduce(0) { $0 << 8 | Int($1) }, id = Array(SHA256.hash(data: identity.dropFirst(4).prefix(size)))
+        return Int(id[0] % 3) << 3 | Int(id[1] % 8)
     }
 
     func stop() {
@@ -83,6 +94,10 @@ final class HostRun {
             do {
                 let data = Data(bytes)
                 try vault.write(kind == 1 ? "host-identity" : "host-grants", data)
+                if kind == 1 {
+                    let face = Self.face(data)
+                    post { $0.face = face }
+                }
                 if kind == 2 {
                     let devices = try Allowed.read(data)
                     post { $0.devices = devices }

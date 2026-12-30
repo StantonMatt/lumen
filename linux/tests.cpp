@@ -1,7 +1,10 @@
+#include "screen.h"
 #include "stream.h"
 #include <linux/input-event-codes.h>
+#include <QAccessible>
 #include <QApplication>
 #include <QHostAddress>
+#include <QLocalServer>
 #include <QMenu>
 #include <QPushButton>
 #include <QTemporaryDir>
@@ -67,6 +70,7 @@ void *lumen_check(const char *address, const uint8_t *, size_t n, LumenEvent eve
     call->send(12, QByteArray(address).startsWith("workstation/") ? 12 : status);
     return call;
 }
+int32_t lumen_face(const uint8_t *, size_t) { return -1; }
 void lumen_stop(void *p)
 {
     if (pending == p) pending = nullptr;
@@ -105,7 +109,7 @@ Audio::Audio(void *, std::function<void()>) { ++audioStarts; }
 Audio::~Audio() = default;
 Decoder::Decoder() {}
 Decoder::~Decoder() = default;
-void Decoder::start(QSize size) { dimensions = size; }
+void Decoder::start(QSize size, QSize) { dimensions = size; }
 std::shared_ptr<AVFrame> Decoder::decode(const uint8_t *data, size_t size)
 {
     if (!size || !data[0]) return {};
@@ -116,7 +120,7 @@ std::shared_ptr<AVFrame> Decoder::decode(const uint8_t *data, size_t size)
     f->format = AV_PIX_FMT_NV12;
     CHECK(av_frame_get_buffer(f.get(), 32) == 0);
     for (int i = 0; i < 2; ++i)
-        memset(f->data[i], i ? 128 : 235, f->linesize[i] * (f->height >> i));
+        memset(f->data[i], i ? 128 : data[0] == 'd' ? 16 : 235, f->linesize[i] * (f->height >> i));
     return f;
 }
 
@@ -148,13 +152,42 @@ static void sessionTest(Home &home)
     pointer.leave({21, 328}, video); // Wayland may have no newer position.
     pointer.leave({0, 328}, video);
     CHECK((sent.size() == 3 && sent.last() == Packet{1, 0, 32768, 0}));
+    // The way of a fast mouse out of the picture, and where it ends for the host.
+    for (auto [from, to, x, y] : {
+             std::tuple{QPointF(412, 551), QPointF(412, 591), 32768, 65535}, // 40 in one step
+             {QPointF(732, 328), QPointF(772, 328), 65535, 32768},
+             {QPointF(92, 328), QPointF(52, 328), 0, 32768},
+             {QPointF(412, 104), QPointF(412, 64), 32768, 0},
+             {QPointF(22, 541), QPointF(22, 581), 819, 65535}, // Down along the left edge
+             {QPointF(412, 607), QPointF(412, 591), 32768, 61494}, // Away from the edge
+             {QPointF(412, 590), QPointF(412, 591), 32768, 61494}, // Slow, so something covered it.
+             {QPointF(412, 246), QPointF(412, 546), 32768, 56579}}) { // Fast, but 80 is the most.
+        move(from);
+        move(to);
+        pointer.leave(to.toPoint(), video);
+        CHECK((sent.last() == Packet{1, x, y, 0}));
+    }
+    // What came before it left, or before another window had the keyboard, doesn't count when it comes back.
+    move({412, 100});
+    pointer.release();
+    move({412, 591});
+    pointer.leave({412, 591}, video);
+    CHECK((sent.last() == Packet{1, 32768, 61494, 0}));
+    sent.clear();
     QMouseEvent down(QEvent::MouseButtonPress, {100, 100}, {}, Qt::LeftButton, Qt::LeftButton, {});
     pointer.pointer(&down, video);
     pointer.leave({900, 100}, video);
-    CHECK(sent.size() == 4 && sent.last()[0] == 2);
+    CHECK(sent.size() == 1 && sent.last()[0] == 2);
     pointer.release();
     pointer.leave({100, 0}, video);
     CHECK(sent.last() == Packet{5});
+    for (auto [area, picture, place] : {
+             std::tuple{QSize(2065, 1335), QSize(2064, 1336), QRect(0, 0, 2064, 1336)}, // Made for this place.
+             {QSize(2226, 1440), QSize(2226, 1442), QRect(0, -1, 2226, 1442)},
+             {QSize(2560, 1336), QSize(2064, 1336), QRect(248, 0, 2064, 1336)}, // Bars at the sides
+             {QSize(2065, 1335), QSize(1920, 1242), QRect(1, 0, 2063, 1335)}, // Any other is scaled.
+             {QSize(2560, 1440), QSize(1920, 1080), QRect(0, 0, 2560, 1440)}})
+        CHECK(Screen::fit(area, picture) == place);
     Stream stream(home);
     auto screen = stream.findChild<QOpenGLWidget *>();
     CHECK(screen);
@@ -180,7 +213,10 @@ static void sessionTest(Home &home)
     pending->send(7, 17);
     settle();
     CHECK(!pending && home.isVisible() && QSettings().value("A/last").toString().startsWith(issue(17)));
+    const Packet shown{14, screen->width(), screen->height()}; // Remembered for the next window, and as it is after a drop
+    sent.clear();
     QTest::keyClick(&home, Qt::Key_Return);
+    CHECK(sent == QList{shown});
     picture();
     sent.clear();
     key(KEY_LEFTMETA, true);
@@ -202,8 +238,10 @@ static void sessionTest(Home &home)
     const auto chord = Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier;
     key(KEY_W, false, Qt::Key_W, chord);
     CHECK(sent.contains({3, KEY_W, 0}));
+    sent.clear();
     pending->send(7, 2);
     settle();
+    CHECK(sent.contains(shown));
     picture();
     CHECK(QMetaObject::invokeMethod(&stream, "sleep", Q_ARG(bool, true)));
     CHECK(!pending);
@@ -213,6 +251,126 @@ static void sessionTest(Home &home)
     settle();
     key(KEY_W, true, Qt::Key_W, chord);
     CHECK(!pending && home.isVisible() && !stream.isVisible());
+
+    // The way out stands in the bar, also with little room. In full screen a click that was meant for the picture doesn't end it.
+    auto bar = stream.findChild<QWidget *>("bar");
+    auto end = bar->findChild<QPushButton *>();
+    const int usual = QApplication::doubleClickInterval();
+    QApplication::setDoubleClickInterval(400);
+    auto touchEdge = [&] {
+        QMouseEvent edge(QEvent::MouseMove, QPointF(2, 0), QPointF(2, 0), Qt::NoButton, Qt::NoButton, {});
+        QApplication::sendEvent(screen, &edge);
+    };
+    for (bool over : {false, true}) {
+        QTest::keyClick(&home, Qt::Key_Return);
+        picture();
+        if (over) {
+            stream.showFullScreen();
+            stream.windowHandle()->resize(1280, 800); // The widget's own resize() would end full screen.
+        } else stream.resize(stream.minimumSize());
+        // A new latency value waits for the next picture, but not for long.
+        auto status = bar->findChild<QLabel *>("latency");
+        for (int ms : {170, 180}) {
+            pending->send(13, ms << 16);
+            settle();
+            CHECK(!status->text().contains(QString::number(ms)));
+            if (ms == 170) pending->send(4, 3, "picture");
+            CHECK(QTest::qWaitFor([&] { return status->text().contains(QString::number(ms)); }, 400));
+        }
+        // Among many pictures it's drawn along with one of them, and the window has to show that one.
+        auto shows = [&](int light) {
+            return QTest::qWaitFor([&] {
+                const auto image = stream.windowHandle()->screen()->grabWindow(stream.winId()).toImage();
+                return qGray(image.pixel(screen->mapTo(&stream, screen->rect().center()))) == light;
+            }, 400);
+        };
+        pending->send(4, 4, "dark");
+        CHECK(shows(0));
+        pending->send(13, 190 << 16);
+        pending->send(4, 5, "picture");
+        CHECK(QTest::qWaitFor([&] { return status->text().contains("190"); }, 400) && shows(255));
+        CHECK(end->isVisible() && end->text() == "Disconnect" && end->width() >= end->sizeHint().width());
+        CHECK(bar->rect().contains(QRect(end->mapTo(bar, QPoint()), end->size())));
+        CHECK((bar->x() > 300) == over); // The corners stay free.
+        if (over) {
+            bar->hide();
+            touchEdge();
+            CHECK(bar->isVisible());
+            // The first press after 0.4 s is swallowed, so the second one after 0.55 s must be too.
+            QTest::qWait(400);
+            QTest::mousePress(end, Qt::LeftButton);
+            QTest::mouseRelease(end, Qt::LeftButton);
+            QTest::qWait(150);
+            QMouseEvent second(QEvent::MouseButtonDblClick, QPointF(5, 5), end->mapToGlobal(QPointF(5, 5)), Qt::LeftButton, Qt::LeftButton, {});
+            QApplication::sendEvent(end, &second);
+            QTest::mouseRelease(end, Qt::LeftButton);
+            CHECK(pending && stream.isVisible());
+        }
+        QTest::mouseClick(end, Qt::LeftButton);
+        CHECK(!pending && home.isVisible() && !stream.isVisible());
+    }
+    // Quitting opens no other window, also while it reconnects. Closing the window then leads to the start window.
+    for (bool lost : {false, true}) for (bool quit : {true, false}) {
+        QTest::keyClick(&home, Qt::Key_Return);
+        picture();
+        if (lost) { pending->send(7, 2); QTest::qWait(400); }
+        if (quit) key(KEY_Q, true, Qt::Key_Q, chord); else stream.close();
+        settle();
+        CHECK(!pending && !stream.isVisible() && home.isVisible() == !quit);
+        if (quit) home.finished(); // Here nothing really ends.
+        settle();
+    }
+    // Somebody controls this desktop meanwhile: in full screen the name stays, by itself, until they have gone.
+    {
+        QLocalServer server;
+        CHECK(server.listen(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/lumen-native.sock"));
+        home.open();
+        CHECK(server.waitForNewConnection(1000));
+        auto host = server.nextPendingConnection();
+        auto says = [&](const QByteArray &name) { host->write(QByteArray(1, char(name.size())) + name); host->flush(); };
+        auto name = bar->findChild<QToolButton *>();
+        QTest::keyClick(&home, Qt::Key_Return);
+        picture();
+        says("galaxy");
+        CHECK(QTest::qWaitFor([&] { return home.visited(); }) && stream.isFullScreen() && end->isVisible());
+        CHECK(QTest::qWaitFor([&] { return !end->isVisible(); }) && bar->isVisible() && name->text() == "studio" && bar->width() < 200);
+        CHECK(stream.childAt(bar->geometry().center()) == screen); // What lies beneath it can be clicked.
+        touchEdge();
+        CHECK(end->isVisible() && bar->width() > 300 && stream.childAt(bar->geometry().center()) != screen);
+        CHECK(QTest::qWaitFor([&] { return !end->isVisible(); }) && bar->isVisible());
+        says("");
+        CHECK(QTest::qWaitFor([&] { return !bar->isVisible(); }));
+        says("attic");
+        CHECK(QTest::qWaitFor([&] { return bar->isVisible(); }) && !end->isVisible());
+        delete host; // It restarts.
+        CHECK(QTest::qWaitFor([&] { return !bar->isVisible(); }));
+        CHECK(server.waitForNewConnection(0) || QTest::qWaitFor([&] { return server.hasPendingConnections(); }, 6000));
+        host = server.nextPendingConnection();
+        says("attic");
+        CHECK(QTest::qWaitFor([&] { return bar->isVisible(); }) && !end->isVisible());
+        server.close();
+        delete host;
+        CHECK(QTest::qWaitFor([&] { return !bar->isVisible(); }));
+        touchEdge();
+        QTest::qWait(550);
+        QTest::mouseClick(end, Qt::LeftButton);
+        CHECK(!pending && home.isVisible());
+    }
+    // The next one begins in full screen, with the bar over the picture again.
+    QTest::keyClick(&home, Qt::Key_Return);
+    picture();
+    CHECK(stream.isFullScreen() && bar->isVisible());
+    QTest::mouseClick(end, Qt::LeftButton);
+    CHECK(pending);
+    bar->hide();
+    stream.showNormal(); // As KWin would, by itself.
+    stream.windowHandle()->resize(1000, 700);
+    settle();
+    CHECK(bar->isVisible() && bar->width() == stream.width());
+    QTest::mouseClick(end, Qt::LeftButton);
+    CHECK(!pending && home.isVisible());
+    QApplication::setDoubleClickInterval(usual);
+    QSettings().remove("full");
 
     auto activate = [&] { QTest::keyClick(&home, Qt::Key_Return); settle(); };
     status = 11;
@@ -371,10 +529,15 @@ static void phoneTest(Home &home)
     end();
     CHECK(opens("studio") == Qt::WindowNoState);
     stream.resize(700, 500);
-    stream.showMaximized(); // So this size isn't stored.
     end();
-    opens("studio");
-    CHECK(stream.size() == QSize(700, 500)); // Between two desktops nothing touches the window.
+    CHECK(opens("studio") == Qt::WindowNoState && stream.size() == QSize(700, 500));
+    qApp->sync();
+    stream.showMaximized();
+    end();
+    CHECK(opens("studio") & Qt::WindowMaximized);
+    end();
+    QSettings().setValue("screen", "unplugged");
+    CHECK(!(opens("studio") & Qt::WindowMaximized) && stream.size() == QSize(700, 500));
     end();
 }
 
@@ -384,6 +547,7 @@ int main(int argc, char **argv)
     QTemporaryDir dir;
     CHECK(dir.isValid());
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, dir.path());
+    qputenv("XDG_RUNTIME_DIR", dir.path().toUtf8()); // Never this desktop's real host.
     app.setOrganizationName("ViewerTests");
     app.setApplicationName("Home");
     const auto token = QString("studio/A/") + QHostAddress(0x64400001).toString();
@@ -409,6 +573,8 @@ int main(int argc, char **argv)
     QTest::keyClick(sheet, Qt::Key_Escape);
     settle();
     CHECK(!pending && stored.isEmpty());
+    const int usual = QApplication::doubleClickInterval();
+    QApplication::setDoubleClickInterval(400);
     for (bool match : {false, true}) {
         key(Qt::Key_Return);
         pending->send(1, 0, "012345");
@@ -416,13 +582,94 @@ int main(int argc, char **argv)
         auto dialog = QApplication::activeModalWidget();
         QTest::keyClick(dialog, Qt::Key_Return); // Looks like the main button, but only a click confirms.
         CHECK(dialog && pending->send(16) == 0);
-        if (match) dialog->findChildren<QPushButton *>().last()->click();
+        if (match) { // As a screen reader presses it, without a mouse or a key: not before somebody could compare.
+            auto press = [&](int after) {
+                QTest::qWait(after);
+                QAccessible::queryAccessibleInterface(dialog->findChildren<QPushButton *>().last())
+                    ->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+                QTest::qWait(200); // Qt clicks a little later.
+                return pending->send(16);
+            };
+            CHECK(press(450) == 0);
+            QEvent front(QEvent::WindowActivate); // The digits came while the window was minimized.
+            QApplication::sendEvent(dialog, &front);
+            CHECK(press(450) == 0);
+            QApplication::sendEvent(dialog, &front);
+            CHECK(press(650) == 1);
+        }
         settle();
         CHECK(pending->send(16) == int(match));
         QTest::keyClick(dialog, Qt::Key_Escape);
         settle();
         CHECK(!pending && stored.isEmpty());
     }
+    // A double click on Retry, and the digits come between its two clicks. Nobody has compared them.
+    key(Qt::Key_Return);
+    pending->send(7, 6);
+    settle();
+    auto last = [] { return QApplication::activeModalWidget()->findChildren<QPushButton *>().last(); };
+    for (bool space : {false, true}) {
+        auto press = [&](bool held = false) {
+            if (space) {
+                last()->setFocus();
+                QKeyEvent down(QEvent::KeyPress, Qt::Key_Space, {}, " ", held);
+                QApplication::sendEvent(last(), &down);
+                QTest::keyRelease(last(), Qt::Key_Space);
+            } else QTest::mouseClick(last(), Qt::LeftButton);
+            settle();
+        };
+        QTest::qWait(700);
+        CHECK(last()->text() == "Retry");
+        press();
+        CHECK(pending);
+        pending->send(1, 0, "012345");
+        settle();
+        CHECK(last()->text() == "Codes match");
+        press();
+        CHECK(pending->send(16) == 0);
+        QTest::qWait(700);
+        if (space) press(true);
+        CHECK(pending->send(16) == 0);
+        press();
+        CHECK(pending->send(16) == 1);
+        pending->send(7, 6);
+        settle();
+    }
+    // The same where double clicks may take 0.8 s. A click 0.6 s after the digits came decides, unless it is a second one.
+    QApplication::setDoubleClickInterval(800);
+    auto click = [&](QEvent::Type type) {
+        const QPointF at = last()->rect().center();
+        QMouseEvent down(type, at, last()->mapToGlobal(at), Qt::LeftButton, Qt::LeftButton, {});
+        QApplication::sendEvent(last(), &down);
+        QTest::mouseRelease(last(), Qt::LeftButton);
+        settle();
+        return pending->send(16);
+    };
+    for (auto [type, wait, decides] : {std::tuple{QEvent::MouseButtonDblClick, 600, 0}, {QEvent::MouseButtonDblClick, 850, 1},
+                                       {QEvent::MouseButtonPress, 700, 1}}) {
+        last()->click(); // Retry
+        pending->send(1, 0, "012345");
+        settle();
+        QTest::qWait(wait);
+        CHECK(click(type) == decides);
+        pending->send(7, 6);
+        settle();
+    }
+    QTest::keyClick(QApplication::activeModalWidget(), Qt::Key_Escape);
+    settle();
+    CHECK(!pending && stored.isEmpty());
+    // Qt calls the second click in a new window a first one.
+    key(Qt::Key_Return);
+    pending->send(1, 0, "012345");
+    settle();
+    QTest::qWait(600);
+    CHECK(click(QEvent::MouseButtonPress) == 0);
+    QTest::qWait(400);
+    CHECK(click(QEvent::MouseButtonPress) == 1);
+    QApplication::setDoubleClickInterval(400);
+    QTest::keyClick(QApplication::activeModalWidget(), Qt::Key_Escape);
+    settle();
+    CHECK(!pending && stored.isEmpty());
     key(Qt::Key_Return);
     std::thread writer([] { CHECK(!pending->send(11, 0, "old")); });
     writer.join();
@@ -434,7 +681,7 @@ int main(int argc, char **argv)
     CHECK(streams == 1 && used == "old" && stored.size() == 1);
     QSettings history;
     const auto ended = QDateTime::currentDateTime();
-    home.outcome("Connection lost   ·   %1", ended, false);
+    home.outcome("Connection lost   ·   %1", ended);
     home.finished();
     settle();
     CHECK(history.value("A/ended").toDateTime() == ended && !history.contains("B/ended"));
@@ -505,9 +752,90 @@ int main(int argc, char **argv)
         settle();
         CHECK(list->currentItem()->data(Qt::AccessibleTextRole).toString().contains(text));
     }
+    // In use since the last check: it asks at once, but only once.
+    bool takeover = false;
+    before = streams;
+    home.start = [&](Pairing, bool ask) { ++streams; takeover = ask; };
     status = 0;
+    key(Qt::Key_Return);
+    CHECK(streams == before + 1 && !takeover);
+    home.finished(3);
+    CHECK(streams == before + 2 && takeover);
+    home.finished(3);
+    settle();
+    CHECK(streams == before + 2);
+    // Escape between the two leaves in peace. A second Return, or click, right after the first doesn't.
+    key(Qt::Key_Return);
+    key(Qt::Key_Return);
+    CHECK(streams == before + 3);
+    home.finished(3);
+    key(Qt::Key_Escape);
+    CHECK(streams == before + 4);
+    key(Qt::Key_Return);
+    CHECK(streams == before + 5 && !takeover);
+    // The question comes by itself. Cancel doesn't wait again.
+    QTest::qWait(600);
+    home.finished(3);
+    list->itemWidget(list->currentItem())->findChild<QPushButton *>("act")->click();
+    key(Qt::Key_Return);
+    CHECK(streams == before + 7 && !takeover);
+    key(Qt::Key_Escape);
+    // The second click on what was there before must not decide.
+    auto question = home.question("Disconnect the other viewer?", "", "Cancel", "Disconnect and Take Over", {});
+    int decided = 0;
+    QObject::connect(question, &QDialog::accepted, [&] { ++decided; });
+    question->open();
+    settle();
+    auto confirm = question->findChildren<QPushButton *>().last();
+    QTest::mouseClick(confirm, Qt::LeftButton);
+    CHECK(!decided && question->isVisible());
+    QTest::qWait(600);
+    QTest::mouseClick(confirm, Qt::LeftButton);
+    CHECK(decided == 1);
+    QApplication::setDoubleClickInterval(usual);
+    settle();
     home.open();
     settle();
+    // The card of this desktop says at once what its host says, and goes with it.
+    auto shows = [&](const QString &text) {
+        settle();
+        const auto labels = home.findChild<QListWidget *>()->findChildren<QLabel *>();
+        return std::ranges::any_of(labels, [&](auto l) { return l->isVisible() && l->text() == text; });
+    };
+    auto says = [&](const QString &text) { return QTest::qWaitFor([&] { return shows(text); }); };
+    CHECK(home.isVisible() && !shows("This desktop"));
+    QLocalServer server;
+    CHECK(server.listen(dir.path() + "/lumen-native.sock"));
+    home.open();
+    CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }));
+    auto host = server.nextPendingConnection();
+    CHECK(QTest::qWaitFor([&] { return host->bytesAvailable() || host->waitForReadyRead(10); }) && host->readAll() == "S");
+    host->write(QByteArray(1, 0));
+    CHECK(says("This desktop") && says("On") && !shows("Connected"));
+    host->write("\6gal");
+    host->flush();
+    settle();
+    host->write("axy");
+    CHECK(says("galaxy") && says("Connected"));
+    host->write(QByteArray(1, 0));
+    CHECK(says("On"));
+    // The card is no computer: when the first ones are found, the first of them is selected.
+    const auto kept = std::exchange(stored, {});
+    const auto ip = [](int last) { return QHostAddress(0x64400000 + last).toString(); };
+    for (const QByteArray &found : {QByteArray(""), QByteArray(""), QByteArray(""), ("den/X/" + ip(11) + "\nloft/Y/" + ip(12)).toUtf8()}) {
+        snapshot = found;
+        home.open();
+        settle();
+    }
+    CHECK(home.findChild<QListWidget *>()->currentItem()->data(Qt::UserRole) == "X");
+    stored = kept;
+    snapshot = token.toUtf8();
+    for (int i = 0; i < 3; ++i) { home.open(); settle(); }
+    host->write("\5attic");
+    CHECK(says("attic"));
+    server.close();
+    delete host;
+    CHECK(QTest::qWaitFor([&] { return !shows("This desktop"); }));
     sessionTest(home);
     phoneTest(home);
     return 0;

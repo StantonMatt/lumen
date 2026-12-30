@@ -38,6 +38,8 @@ void Input::release()
     modifiers.clear();
     buttons = {};
     inPicture = false;
+    last.reset();
+    step = {};
     caps.reset();
 }
 
@@ -159,13 +161,17 @@ static int normalize(double value, int size)
 
 void Input::leave(QPoint position, const QRect &video)
 {
+    const QPointF way = std::exchange(step, {});
+    last.reset();
     if (!std::exchange(inPicture, false) || buttons || video.isEmpty()) return;
-    // Wayland can only report the last point inside the window on Leave.
+    // Wayland can only report the last point inside the window on Leave. A fast mouse is far from the edge there, but on
+    // its way to it. An overlay can cause Leave in the middle of the picture.
     if (video.contains(position)) {
-        const int left = position.x() - video.left(), right = video.right() - position.x();
-        const int top = position.y() - video.top(), bottom = video.bottom() - position.y();
-        const int nearest = std::min({left, right, top, bottom});
-        if (nearest > 12) return; // An overlay can cause Leave in the middle of the picture.
+        const auto missing = [](int distance, double toward) { return distance / std::clamp(2 * toward, 12., 80.); };
+        const double left = missing(position.x() - video.left(), -way.x()), right = missing(video.right() - position.x(), way.x());
+        const double top = missing(position.y() - video.top(), -way.y()), bottom = missing(video.bottom() - position.y(), way.y());
+        const double nearest = std::min({left, right, top, bottom});
+        if (nearest > 1) return;
         if (nearest == left) position.setX(video.left());
         else if (nearest == right) position.setX(video.right());
         else if (nearest == top) position.setY(video.top());
@@ -195,6 +201,10 @@ bool Input::pointer(QEvent *event, const QRect &video)
     }
 
     const auto *point = static_cast<QSinglePointEvent *>(event);
+    if (event->type() == QEvent::MouseMove) {
+        step = point->position() - last.value_or(point->position());
+        last = point->position();
+    }
     const QPointF pos = point->position() - video.topLeft();
     const bool inside = pos.x() >= 0 && pos.y() >= 0
         && pos.x() < video.width() && pos.y() < video.height();

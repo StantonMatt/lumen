@@ -2,6 +2,6 @@
 Type=Application
 Name=Lumen
 Exec="@CMAKE_INSTALL_FULL_BINDIR@/lumen-viewer"
-Icon=preferences-desktop-remote-desktop
+Icon=org.lumen.client
 Terminal=false
 Categories=Network;RemoteAccess;

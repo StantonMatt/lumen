@@ -10,6 +10,8 @@ mod adaptive;
 mod fast;
 #[path = "pipeline/fec.rs"]
 mod fec;
+#[path = "pipeline/refine.rs"]
+mod refine;
 use adaptive::AdaptiveRate;
 
 #[cfg(not(target_os = "linux"))]

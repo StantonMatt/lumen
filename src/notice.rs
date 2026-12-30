@@ -1,4 +1,8 @@
-use std::{collections::HashMap, future::pending, time::Duration};
+use std::{
+	collections::HashMap,
+	future::pending,
+	time::{Duration, Instant},
+};
 
 use futures_util::StreamExt;
 use tokio::sync::oneshot;
@@ -62,6 +66,7 @@ async fn prompt(
 		.call_method("Notify", &("Lumen", 0u32, "", title, body, actions, hints, 120_000i32))
 		.await?;
 	let id: u32 = issued.body().deserialize()?;
+	let shown = Instant::now();
 	if id == 0 {
 		return Ok(());
 	}
@@ -75,8 +80,9 @@ async fn prompt(
 				Some("ActionInvoked") => {
 					let (which, key) = signal.body().deserialize::<(u32, String)>().ok()?;
 					if which == id {
-						if key != "allow" {
-							return Some(Some(false));
+						let answer = pressed(&key, shown.elapsed());
+						if answer != Some(true) {
+							return Some(answer);
 						}
 						let locked: bool = screen.call("GetActive", &()).await.ok()?;
 						return (!locked).then_some(Some(true));
@@ -107,6 +113,12 @@ async fn prompt(
 	service.call_noreply("CloseNotification", &id).await
 }
 
+/// What a button says. "Allow" right after the prompt came was the second click on an earlier one in the same place:
+/// no answer, because nobody has read this one yet.
+fn pressed(key: &str, after: Duration) -> Option<bool> {
+	(key != "allow" || after >= Duration::from_millis(500)).then_some(key == "allow")
+}
+
 /// What a closed prompt says. Only the user's own dismissal (2) is a "no". Expired (1), closed by a
 /// call (3) and unknown (4) are no answer.
 fn closed(reason: u32) -> Option<bool> {
@@ -115,6 +127,23 @@ fn closed(reason: u32) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
+	#[test]
+	fn a_second_click_does_not_allow() {
+		for (key, after, answer) in [
+			("allow", 499, None),
+			("allow", 500, Some(true)),
+			("deny", 0, Some(false)),
+		] {
+			assert_eq!(
+				super::pressed(key, Duration::from_millis(after)),
+				answer,
+				"{key} {after}"
+			);
+		}
+	}
+
 	#[test]
 	fn only_the_user_refuses_by_closing_the_prompt() {
 		for (reason, answer) in [(1, None), (2, Some(false)), (3, None), (4, None)] {

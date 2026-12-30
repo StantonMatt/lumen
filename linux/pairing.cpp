@@ -57,29 +57,6 @@ int32_t Request::receiveEvent(void *context, uint32_t kind, uint32_t seq, const 
     return 0;
 }
 
-// This desktop, a lock and the other device.
-static QPixmap link(Kind other)
-{
-    QPixmap image(360, 64);
-    image.setDevicePixelRatio(2);
-    image.fill(Qt::transparent);
-    QPainter p(&image);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.drawPixmap(0, 0, monitor(Kind::Desktop));
-    p.drawPixmap(138, 0, monitor(other));
-    const QColor grey("#8a949c");
-    p.setPen(Qt::NoPen);
-    p.setBrush(grey);
-    for (int x : {59, 66, 73, 107, 114, 121}) p.drawEllipse(QPointF(x, 15), 1.2, 1.2);
-    p.drawRoundedRect(QRectF(84, 13, 12, 9), 2, 2);
-    p.setBrush(Qt::NoBrush);
-    p.setPen(QPen(grey, 1.8));
-    p.drawArc(QRectF(86.5, 7, 7, 9), 0, 180 * 16);
-    p.drawLine(QPointF(86.5, 11.5), QPointF(86.5, 13));
-    p.drawLine(QPointF(93.5, 11.5), QPointF(93.5, 13));
-    return image;
-}
-
 Approval::Approval(QWidget *parent, Vault &store, const QString &target)
     : QDialog(parent), vault(store), token(target), name(target.section('/', 0, 0))
 {
@@ -118,6 +95,7 @@ void Approval::reject()
 }
 
 qint64 Approval::remaining() const { return (deadline.remainingTime() + 999) / 1000; }
+void Approval::count() { if (left) left->setText(clockTime(remaining())); }
 
 void Approval::start()
 {
@@ -186,9 +164,11 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         item->widget()->deleteLater();
         delete item;
     }
-    // All of it, whatever the name: broken anywhere, and smaller until it fits.
-    QString wrapped = name;
-    for (auto i = name.size() - 18; i > 0; i -= 18) wrapped.insert(i, QChar(0x200b));
+    // All of it, whatever the name: broken at its hyphens, inside a part only if that is too long for a line, and smaller until it fits.
+    auto parts = name.split('-');
+    for (auto &part : parts)
+        if (part.size() > 28) for (auto i = part.size() - 18; i > 0; i -= 18) part.insert(i, QChar(0x200b));
+    const QString wrapped = parts.join("-\u200b"); // Before a digit Qt doesn't break by itself.
     auto label = [&](QString text, int size, int height, bool red = false) {
         auto l = new QLabel(text.replace(name, wrapped));
         l->setTextFormat(Qt::PlainText);
@@ -203,10 +183,19 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         while (l->heightForWidth(width() - 32) > height && --size > 9);
         return l;
     };
-    label({}, 13, 44)->setPixmap(link(kind(deviceId(token))));
+    static_cast<QVBoxLayout *>(layout())->addWidget(devices(kind(deviceId(token)), Look::Lit, true, action.isEmpty()), 0, Qt::AlignHCenter);
     label(title, 16, 46);
     label(comparing ? scope : detail, 13, 40, warning && proof.isEmpty());
-    label(comparing ? detail : scope, comparing ? 36 : 13, 52, warning && !proof.isEmpty());
+    auto digits = label(comparing ? detail : scope, comparing ? 36 : 13, 52, warning && !proof.isEmpty());
+    if (comparing) { // The time left stands with them.
+        auto beside = new QHBoxLayout(digits);
+        left = new QLabel(clockTime(remaining()));
+        left->setToolTip("Time left");
+        left->setAccessibleName("Time left");
+        left->setForegroundRole(QPalette::PlaceholderText);
+        left->setStyleSheet("font-size:13px;font-weight:400");
+        beside->addWidget(left, 0, Qt::AlignRight | Qt::AlignVCenter);
+    }
     auto buttons = new QWidget;
     auto row = new QHBoxLayout(buttons);
     row->setContentsMargins(0, 8, 0, 0);
@@ -219,7 +208,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         // The main button by its colour only. Return must not confirm.
         if (!action.isEmpty()) act->setStyleSheet("QPushButton{background:#1976b8;border-color:#21699b;color:white} QPushButton:hover{background:#135d94}");
         connect(act, &QPushButton::clicked, request.get(), [this, detail] {
-            if (!comparing) return;
+            if (!comparing || !settled(this)) return;
             request->compared = true;
             page("Pair with " + name, detail, {}, "Waiting for approval on " + name + "…");
         });
@@ -233,6 +222,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
     }
     row->addStretch();
     layout()->addWidget(buttons);
+    settle(this);
     // Hidden pages have no height until Qt delivers the next show event.
     for (int i = 0; i < layout()->count(); ++i) layout()->itemAt(i)->widget()->show();
     layout()->invalidate();
@@ -267,7 +257,7 @@ static QStringList arguments(const QString &token)
 
 void Approval::approve()
 {
-    if (proof.size() != 32 || ssh || deviceId(token).isEmpty())
+    if (proof.size() != 32 || ssh || deviceId(token).isEmpty() || !settled(this))
         return;
     page("Approving on " + name + "…", "Using this device’s existing SSH access.");
     ssh = new QProcess(this);

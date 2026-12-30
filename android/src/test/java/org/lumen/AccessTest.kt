@@ -1,12 +1,20 @@
 package org.lumen
 
 import java.net.InetAddress
+import java.security.MessageDigest
+import java.util.HexFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AccessTest {
+    /** The library checks the same three certificates in client/src/lib.rs, for the Mac and the desktop. */
+    @Test fun aComputerHasTheSameFaceEverywhere() {
+        val ids = listOf("pin", "studio", "certificate").map { HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(it.toByteArray())) }
+        assertEquals(listOf(12, 21, 6), ids.map(Face::of))
+    }
+
     @Test fun ticketlessBusyAllowsNormalOpenButTakeoverStillNeedsConsent() {
         assertEquals(0, connectStatus(3, byteArrayOf()))
         assertEquals(3, connectStatus(3, ByteArray(32)))
@@ -35,6 +43,18 @@ class AccessTest {
         cancelled.decide(true)
         cancelled.decide(false)
         assertFalse(cancelled.valid)
+    }
+
+    @Test fun aSheetIgnoresTapsThatWereMeantForWhatWasThereBefore() {
+        var clock = 1000L
+        val sheet = Settled { clock }
+        sheet.front()
+        assertFalse(sheet.takes(5000)) // Nobody has seen it yet.
+        sheet.shown()
+        assertEquals(listOf(false, false, false, true), listOf(900L, 1000, 1499, 1500).map(sheet::takes))
+        clock = 9000 // Another one above it has gone.
+        sheet.front()
+        assertEquals(listOf(false, true), listOf(9100L, 9500).map(sheet::takes))
     }
 
     @Test fun acceptsHostnamesOnly() {
