@@ -76,7 +76,6 @@ const OFFLINE: u32 = 12;
 #[cfg(not(target_os = "android"))]
 const OFFER_EXPIRED: u32 = 14;
 /// Declined, and that by somebody. The other device then ignores this one for a minute.
-#[cfg(not(target_os = "android"))]
 const DENIED: u32 = 15;
 const HOST_DISCONNECTED: u32 = 17;
 

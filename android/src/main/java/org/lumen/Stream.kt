@@ -170,7 +170,9 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         })
         toggle.stateDescription = if (on) "Shown" else "Hidden"
     }
+    private val leaving = Runnable { show(false) }
     private fun show(on: Boolean) {
+        removeCallbacks(leaving)
         if (out == on) return
         out = on
         face(on); teach(); rearranged()
@@ -184,9 +186,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     /** What they cover has changed: another view, or the phone was turned. */
     private fun settleTools() {
         val now = covers
-        if (spot != null || !shown || now == covering) return
+        // The very first window that fills the phone: they stay for a moment, to show where they go.
+        val first = part && !once.getBoolean("window",false)
+        if (spot != null || !shown || now == covering && !first) return
         covering = now
-        show(!now && once.getBoolean("buttons",true))
+        show(first || !now && once.getBoolean("buttons",true))
+        if (first) { once.edit().putBoolean("window",true).apply(); postDelayed(leaving,2000) }
     }
     private var covering: Boolean? = null
     val row = LinearLayout(context).apply { setBackgroundColor(ROW) }
@@ -199,7 +204,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         if (name == "Disconnect") setTextColor(0xffffafaa.toInt())
         tag = path
         compoundDrawablePadding = dp(6); ellipsize = TextUtils.TruncateAt.END; setLineSpacing(0f,.92f)
-        setOnClickListener { input(); release(); action(); if (covers && this !== magnify) show(false) }
+        setOnClickListener { input(); release(); removeCallbacks(leaving); action(); if (covers && this !== magnify) show(false) }
         tools.addView(this, LinearLayout.LayoutParams(-1,-1,1f))
     }
     private var apps: (() -> Unit)? = null

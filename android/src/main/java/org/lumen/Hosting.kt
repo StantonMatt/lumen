@@ -46,6 +46,16 @@ internal fun tunnel(links: Map<Network, Link>): Tunnel? {
     return null
 }
 
+private fun ConnectivityManager.link(network: Network, p: LinkProperties) =
+    Link(getNetworkCapabilities(network)?.hasTransport(TRANSPORT_VPN) == true,
+        p.interfaceName?.let { runCatching { NetworkInterface.getByName(it) }.getOrNull() }?.index ?: 0,
+        p.linkAddresses.map { it.address })
+
+/** Whether there is a tunnel right now. For a tap, before Android asks anything. */
+@Suppress("DEPRECATION") // The callbacks come too late for that.
+internal fun ConnectivityManager.tailnet() =
+    tunnel(allNetworks.mapNotNull { n -> getLinkProperties(n)?.let { n to link(n, it) } }.toMap()) != null
+
 /** Another device wants in. Its name comes from Tailscale's DNS and proves nothing. Only the same digits on its screen do. */
 internal class Request(val number: Int, val code: String, val name: String)
 
@@ -95,11 +105,7 @@ internal class Hosting(private val share: Share) : HostCallbacks, Closeable {
     private fun moved() {
         if (closed) return
         val before = tunnel
-        val now = tunnel(links.mapValues { (network, p) ->
-            Link(manager.getNetworkCapabilities(network)?.hasTransport(TRANSPORT_VPN) == true,
-                p.interfaceName?.let { runCatching { NetworkInterface.getByName(it) }.getOrNull() }?.index ?: 0,
-                p.linkAddresses.map { it.address })
-        })
+        val now = tunnel(links.mapValues { (network, p) -> manager.link(network, p) })
         tunnel = now
         if (now != null && now.index > 0) whole = uptimeMillis()
         when {

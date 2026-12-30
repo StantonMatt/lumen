@@ -38,6 +38,7 @@ private class Window(val id: Int, val program: Program, val monitor: Int, privat
     val minimized get() = flags and 1 != 0
     val elsewhere get() = flags and 2 != 0
     val waits get() = flags and 8 != 0
+    val mark get() = Mark(program.name, title.hashCode())
 }
 /** [place]: the monitor counted from the left, or one of these. */
 private class Section(val place: Int, val windows: List<Window>)
@@ -55,6 +56,9 @@ internal fun stays(old: List<Long>, first: Int, count: Int, next: List<Long>): B
     return at >= 0 && next.drop(at).take(count) == visible && (count < old.size || next.size == count)
 }
 
+/** A window the phone showed, to find it again after the connection broke. Of the title only a number stays. */
+data class Mark(val program: String, val title: Int)
+
 /**
  * "Open apps": the desktop's windows by where they are. A tap brings one to the screen the phone shows.
  * Titles are private. Only the open [Sheet] holds them, and nothing here may log, save or pass them on.
@@ -66,9 +70,13 @@ class Apps(private val context: Context, private val offer: Int, private val str
     private val icons = HashMap<Int, Bitmap?>() // By program, as long as the list is open. Null while on its way.
     private var wanted = false
     private var sheet: Sheet? = null
+    var chosen: (Mark?) -> Unit = {}
+    private var seeking: Mark? = null
+    private var quiet = false // Without a sheet, and without a word if there's nothing.
 
     /** The sheet comes with the first list, so it has its size from the start. */
-    fun open() { wanted = true; send(5, 0) }
+    fun open() { quiet = false; wanted = true; send(5, 0) }
+    fun bring(mark: Mark) { seeking = mark; quiet = true; wanted = true; send(5, 0) }
 
     fun close() {
         if (wanted) send(0, 0)
@@ -85,19 +93,32 @@ class Apps(private val context: Context, private val offer: Int, private val str
         fun id() = data.getShort().toInt() and 65535
         fun text() = ByteArray(byte()).also { data.get(it) }.decodeToString()
         when (kind) {
-            0 -> { close(); say("Open apps isn’t available right now", null, null) }
-            1 -> (sheet ?: Sheet().also { sheet = it }).apply {
-                val before = locked
-                locked = byte() and 1 != 0
-                monitors = if (locked) 0 else byte()
-                seen = if (locked) 0 else byte()
-                val programs = List(if (locked) 0 else id()) { Program(id(), text()) }.associateBy { it.id }
-                windows = buildList { while (data.hasRemaining()) add(Window(id(), programs.getValue(id()), byte(), byte(), text())) }
-                if (isShowing && locked == before) refresh() else { home(); show() }
+            0 -> { close(); if (!quiet) say("Open apps isn’t available right now", null, null) }
+            1 -> {
+                val now = byte() and 1 != 0
+                val screens = if (now) 0 else byte()
+                val at = if (now) 0 else byte()
+                val programs = List(if (now) 0 else id()) { Program(id(), text()) }.associateBy { it.id }
+                val all = buildList { while (data.hasRemaining()) add(Window(id(), programs.getValue(id()), byte(), byte(), text())) }
+                if (quiet) {
+                    val mark = seeking ?: return
+                    seeking = null
+                    val same = all.singleOrNull { it.mark == mark } ?: return close()
+                    chosen(mark)
+                    return send(1, same.id)
+                }
+                (sheet ?: Sheet().also { sheet = it }).apply {
+                    val before = locked
+                    locked = now
+                    monitors = screens
+                    seen = at
+                    windows = all
+                    if (isShowing && locked == before) refresh() else { home(); show() }
+                }
             }
             2 -> sheet?.start(buildList { while (data.hasRemaining()) add(Program(id(), text())) })
             3 -> { val id = id(); if (id in icons && icons[id] == null) sheet?.icon(id, BitmapFactory.decodeByteArray(bytes, 2, bytes.size - 2)) }
-            4 -> sheet?.result(byte(), id(), byte())
+            4 -> if (quiet) close() else sheet?.result(byte(), id(), byte())
         }
     }
 
@@ -316,6 +337,7 @@ class Apps(private val context: Context, private val offer: Int, private val str
             if (tapped != request to id) return
             val program = if (request == 1) windows.find { it.id == id }?.program else programs?.find { it.id == id }
             if (code < 2) {
+                chosen(if (request == 1) windows.find { it.id == id }?.mark else null)
                 val picture = program?.let { icons[it.id] ?: letter(it) }
                 close()
                 if (code == 0 && picture != null) say("${program.name} ${if (request == 1) "moved here" else "started"}",

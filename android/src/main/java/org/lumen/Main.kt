@@ -6,6 +6,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
 import android.app.NotificationManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -25,6 +26,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.*
 import android.provider.Settings
+import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
 import android.util.Size
@@ -36,6 +38,7 @@ import android.view.inspector.WindowInspector
 import android.view.inputmethod.EditorInfo
 import android.widget.*
 import androidx.core.graphics.drawable.toDrawable
+import androidx.core.net.toUri
 import androidx.core.text.bold
 import androidx.core.text.buildSpannedString
 import androidx.core.text.color
@@ -61,11 +64,24 @@ internal class Comparison(private val now: () -> Long = SystemClock::elapsedReal
     val remaining get() = (deadline - now()).coerceAtLeast(0)
     val valid get() = matched && remaining > 0
 
+    // The computer's words about whether it asks: how many have come, and how many the page has shown.
+    private var heard = 0
+    private var shown = 0
+    private var open = true
+
     @Synchronized fun decide(accept: Boolean) {
+        if (accept && !open) return
         matched = accept && !decided && remaining > 0
         decided = true
     }
-
+    /** On the network's thread, whatever it said. Whatever was confirmed has to be compared again, and that only the page can allow. */
+    @Synchronized fun heard() {
+        heard++
+        open = false
+        if (matched) { matched = false; decided = false }
+    }
+    /** The page shows it now. If more has come meanwhile, it stays closed. */
+    @Synchronized fun shown(asks: Boolean) { shown++; open = asks && shown == heard }
 }
 
 /** Acts on a tap at once. Android leaves the click to a message, and that waits for the redraw that the ripple always has pending. */
@@ -92,6 +108,10 @@ internal class Settled(private val now: () -> Long = SystemClock::uptimeMillis) 
     /** For the action itself. */
     val ready get() = takes(now())
 }
+
+private const val TAILSCALE = "com.tailscale.ipn"
+/** Somebody declined on the computer. There it is 15, which means something else here. */
+private const val DENIED = 18
 
 internal fun connectStatus(reason: Int, ticket: ByteArray) = if (reason == 3 && ticket.isEmpty()) 0 else reason
 
@@ -122,6 +142,9 @@ class Main : Activity() {
     private val checks = mutableListOf<Call>()
     private var listed = false
     private var banner: Triple<Device?, Int, Boolean> = Triple(null, 0, false)
+    private var lost: Pair<Device, Mark?>? = null // A session that broke off, and the window it showed. Until the next tap.
+    private var mark: Mark? = null
+    private var denied = "" to 0L // That computer ignores this phone until then.
     private val recheck = Runnable { check() }
     private val networks by lazy { getSystemService(ConnectivityManager::class.java)!! }
     private val network = object : ConnectivityManager.NetworkCallback() {
@@ -150,7 +173,7 @@ class Main : Activity() {
     // Android's line would lie over ours for as long as the first picture takes. A quick one doesn't pay the 6 ms for that.
     private val late = Runnable { if (stream != null) window.insetsController?.hide(WindowInsets.Type.statusBars()) }
     // A quick answer brings its own sheet. This one would only come and shrink.
-    private val looking = Runnable { call?.run { pair(host, device, found = false) } }
+    private val looking = Runnable { call?.let { pairing(it, "Requesting pairing…") } }
     private val show = Runnable {
         stream?.dim(true)
         if (sign != null) return@Runnable
@@ -258,7 +281,8 @@ class Main : Activity() {
         window.insetsController?.show(WindowInsets.Type.systemBars())
     }
 
-    private fun home(forget: String? = null) {
+    /** [open]: a computer just paired. It opens as if tapped. */
+    private fun home(forget: String? = null, open: String? = null) {
         clear()
         if (!running) return
         val token = generation
@@ -276,7 +300,9 @@ class Main : Activity() {
                 if (list == null) return@post problem()
                 devices = list
                 viewers = allowed
-                if (list.isEmpty()) entry() else { list(); check() }
+                if (list.isEmpty()) return@post entry()
+                list()
+                if (open == null) check() else cover!!.doOnLayout { it.post { if (token == generation) it.findViewWithTag<View>(open)?.performClick() } }
             }
         }
     }
@@ -304,15 +330,18 @@ class Main : Activity() {
     }
 
     private fun start(op: Int, host: String, d: Device? = null) {
+        if (op == 1 && denied.first == host && denied.second > SystemClock.elapsedRealtime()) return stopped(host, d, DENIED)
         // The desktop makes a second attempt wait while it still hears a first one from this phone.
         val before = checks.filter { it.device == d && it.asking }
-        clear(sheet = op == 1 || op == 5)
+        clear(sheet = op == 1)
         val c = Call(op, host, d, silent = false)
         call = c
+        c.again = lost?.second?.takeIf { d == lost?.first }
+        lost = null
+        mark = null
         when (op) {
-            1 -> pairing(c, "Requesting pairing…")
+            1 -> main.postDelayed(looking, 300)
             2 -> main.postDelayed(connecting, 500)
-            5 -> main.postDelayed(looking, 300)
         }
         c.begin(before)
         if (op == 3) c.open()
@@ -345,6 +374,8 @@ class Main : Activity() {
         @Volatile private var finalizing = false
         @Volatile private var closed = false
         private var returned = false
+        var again: Mark? = null
+        var later: (Boolean) -> Unit = {} // The computer can't ask anybody right now, or does after all.
 
         fun post(block: () -> Unit) = soon.post { if (current) block() }
 
@@ -395,7 +426,7 @@ class Main : Activity() {
                         finalizing = true
                         check(staging && !closed && route!!.valid())
                         vault.commit(id, bytes) { !closed && route!!.valid() }
-                        post { home() }
+                        post { home(open = id) }
                     }
                 } catch (_: Exception) {
                     if (kind == 2) post { failed(13) }
@@ -407,12 +438,13 @@ class Main : Activity() {
                     if (before % 2 != 0 || !prepared.await(2, TimeUnit.SECONDS) || before != pauses || video?.submit(seq, bytes) != true) return -1
                 }
                 6 -> post { clips?.let { copied(it, bytes.decodeToString()) } }
-                7 -> post { failed(seq) }
+                7 -> post { failed(if (seq == 15) DENIED else seq) }
                 8 -> post { warn(seq) }
                 9 -> post { stream?.cursor(bytes) }
                 12 -> post { status(seq, bytes) }
                 13 -> post { stream?.header(host, seq ushr 16) }
                 17 -> post { silent(seq == 1) }
+                25 -> { comparison.heard(); post { later(seq == 1) } }
                 18 -> post { say(if (seq == 1) "Not typed: another window may be in front" else "This app doesn’t accept that character") }
                 19 -> post {
                     laptops.edit().putBoolean("${device?.id} apps", seq and 1 != 0).apply()
@@ -420,7 +452,7 @@ class Main : Activity() {
                 }
                 20 -> post { apps?.receive(seq, bytes) }
                 24 -> { val names = bytes.decodeToString(); post { stream?.way(names) } }
-                21 -> ByteBuffer.wrap(bytes).asCharBuffer().run { place(get().code, get().code, get().code, get().code) }.let { post { stream?.show(it) } }
+                21 -> ByteBuffer.wrap(bytes).asCharBuffer().run { place(get().code, get().code, get().code, get().code) }.let { post { stream?.show(it); if (stream?.part != true) mark = null } }
             }
             return 0
         }
@@ -460,6 +492,9 @@ class Main : Activity() {
                 say(message)
                 notice!!.apply { gravity = CENTER_VERTICAL; compoundDrawablePadding = 10.dp; setCompoundDrawablesWithIntrinsicBounds(before, null, after, null) }
             }
+            apps!!.chosen = { mark = it }
+            if (parts) again?.let(apps!!::bring)
+            again = null
             stream!!.offer { call?.apps?.open() }
         }
 
@@ -474,9 +509,6 @@ class Main : Activity() {
                     confirm(this)
                     main.postDelayed({ if (call === this && op == 2) failed(3) }, expires - SystemClock.elapsedRealtime())
                 } else failed(reason)
-            } else if (op == 5) {
-                clear(sheet = true)
-                pair(host, device)
             } else {
                 op = 3
                 begin()
@@ -502,13 +534,17 @@ class Main : Activity() {
             // An older desktop that is in use can't offer a takeover.
             val result = if (staging && reason != 9) 13 else if (op == 2 && reason == 10) 3
                 else if (reason == 5 && comparison.remaining < 3000) 6 else reason // Nobody declined. The time ran out there first.
-            val pairing = running && (op == 1 || op == 5)
+            val pairing = running && op == 1
+            val broke = reason in 1..2 && stream?.shown == true
+            val window = mark.takeIf { stream?.part == true }
             clear(sheet = pairing)
             if (!running) return
-            if (pairing) return stopped(this, result)
+            if (result == DENIED) denied = host to SystemClock.elapsedRealtime() + 60_000
+            if (pairing) return stopped(host, device, result)
             if (result == 15) return problem()
             if (result == 3) states.remove(device!!.id) else states[device!!.id] = result // Only a check knows whether there is an offer.
-            list(device, result, taken = taken)
+            if (broke) lost = device!! to window
+            if (broke && result == 2) list() else list(device, result, taken = taken) // Its row says how it is now, beside the note.
             recheck(15_000)
         }
 
@@ -539,6 +575,7 @@ class Main : Activity() {
                 root.removeView(cover)
                 opening = null
                 cover = null
+                badge = null
                 root.setBackgroundColor(Opening.AROUND)
                 main.post(::bars)
             }
@@ -845,6 +882,7 @@ class Main : Activity() {
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             isSaveEnabled = false
             isSingleLine = true
+            filters = arrayOf(InputFilter { new, from, to, old, at, _ -> spelled(new.subSequence(from, to), old.getOrNull(at - 1)) })
             setTextColor(fg)
             setHintTextColor(sub)
             setText(name)
@@ -854,10 +892,10 @@ class Main : Activity() {
         val caption = text("Not a name from Tailscale", 14, red)
         val find = button("Find computer") {
             field.windowInsetsController?.hide(WindowInsets.Type.ime())
-            start(5, name)
+            start(1, name)
         }
         fun validate() {
-            name = field.text.toString().trim()
+            name = field.text.toString().trim('-')
             val valid = validName(name)
             val bad = name.isNotEmpty() && !valid
             field.background = shape(panel).apply { setStroke(if (field.hasFocus() || bad) 2.dp else 1.dp,
@@ -874,7 +912,7 @@ class Main : Activity() {
         field.setOnFocusChangeListener { _, _ -> validate() }
         field.setOnEditorActionListener { _, _, _ -> find.isEnabled && find.performClick() }
         content.put(box().apply { devices(phone, Face(this@Main, Kind.DESKTOP, Look.FOUND, null, here = false, night), lock = false) }, 21)
-        content.put(text("Pair a computer", 23, fg, true))
+        content.titled(text("Pair a computer", 23, fg, true))
         content.put(field, 16)
         content.put(caption, 6)
         content.put(find, 12)
@@ -949,11 +987,13 @@ class Main : Activity() {
                 if (reason == 1) put(text(title, 17, red, true))
                 // A computer doesn't answer a phone it no longer knows.
                 put(text(if (taken) "Taken over by another device." else if (ended) "$title." else if (reason == 2) "$message If this $handheld was removed there, pair again." else message, 15))
-                if (reason == 2) put(button("Pair again…", 0) { start(5, device.name, device) }.apply { minHeight = 44.dp; setPadding(0, 0, 0, 0) }, 0, WRAP_CONTENT)
+                (if (reason == 1) tailscale(0) else if (reason == 2) button("Pair again…", 0) { start(1, device.name, device) } else null)
+                    ?.let { put(it.apply { minHeight = 44.dp; setPadding(0, 0, 0, 0) }, 0, WRAP_CONTENT) }
             }
         }
-        content.phone()
-        content.put(heading("Devices"), 20)
+        val gone = lost?.first?.takeIf { it in devices }
+        if (reason == 0 && gone != null) note(neutral) { put(text("The connection to ${gone.name} was lost.", 15)) }
+        content.titled(heading("Devices"), 20)
         fun card() = box().apply { background = shape(panel, 19).apply { setStroke(1.dp, border) }; clipToOutline = true }
         val height = scenery()
         val rows = if (height > 0) box() else card()
@@ -1009,7 +1049,8 @@ class Main : Activity() {
         }, if (line[0] === items[0]) 0 else 12)
         content.put(rows, 12)
         if (reason == 4) content.put(button("Back to devices", 0) { home() }, 12, WRAP_CONTENT)
-        else content.put(button("＋  Pair another", 0) { clear(); name = ""; entry() }, 12, WRAP_CONTENT)
+        else content.put(button("＋  Pair another", 0) { clear(); lost = null; name = ""; entry() }, 12, WRAP_CONTENT)
+        content.phone()
     }
 
     /** Where the landscape of a computer is on the page, and how round. */
@@ -1041,17 +1082,38 @@ class Main : Activity() {
         // Over a session it comes only after a tap on the notice, unless there can be none.
         val here = running && (call == null || !getSystemService(NotificationManager::class.java).areNotificationsEnabled())
         compare(Share.current?.request?.takeIf { here || it === question?.first })
+        sign()
         if (stale) main.post { if (stale) home() }
         return question != null
     }
     // The card is on the list, and on the first page as long as no computer is paired. A sheet ends in the list anyway.
     private val stale get() = running && call == null && dialog == null && (listed || editing && devices.isEmpty())
 
+    /** The first line of a page. While this phone is shared it says so, because the card is further down. */
+    private fun LinearLayout.titled(title: View, gap: Int = 0) {
+        badge = text("", 14, bold = true).apply {
+            isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; maxWidth = 180.dp
+            // The page for another computer has no card. The list has it.
+            setOnClickListener { cover?.findViewWithTag<View>("phone")?.run { requestRectangleOnScreen(Rect(0, 0, width, height)) } ?: home() }
+        }
+        put(box(true).apply { put(title, width = 0, weight = 1f); put(badge!!, width = WRAP_CONTENT) }, gap)
+        sign()
+    }
+    private var badge: TextView? = null
+    private fun sign() { badge?.run {
+        val share = Share.current
+        visibility = if (share == null) View.GONE else View.VISIBLE
+        if (share == null) return
+        text = buildSpannedString { color(if (share.viewer != null) amber else Tone.HERE.of(night)) { append("●  ") }; append(share.viewer ?: "Sharing") }
+        contentDescription = share.viewer?.let { "$it is connected to this $handheld" } ?: "This $handheld is shared"
+    } }
+
     private fun LinearLayout.phone() {
         if (!Share.offered) return
         val share = Share.current
         put(heading("This $handheld"), 20)
         put(box().apply {
+            tag = "phone"
             background = shape(panel, 19).apply { setStroke(1.dp, border) }
             val title = share?.viewer ?: "Sharing" // One line in every state, so that the card keeps its height.
             val status = if (share?.viewer != null) "Connected" else if (share != null) "On" else Share.trouble ?: "Off"
@@ -1061,12 +1123,23 @@ class Main : Activity() {
                 put(when {
                     share != null -> button("Stop", danger) { share.end() }
                     Share.trouble == Share.UNREADABLE -> button("Reset…", neutral) { reset() }
-                    else -> button("Share", neutral) {}.apply { setOnClickListener { isEnabled = false; alpha = .45f; offer() } }
+                    else -> button("Share", neutral) {}.apply { setOnClickListener { if (!networks.tailnet()) unconnected() else { isEnabled = false; alpha = .45f; offer() } } }
                 }, width = WRAP_CONTENT)
                 put(if (viewers.isNotEmpty()) more("this $handheld", ::access) else Space(this@Main).apply { minimumWidth = 9.dp }, width = WRAP_CONTENT)
             })
         }, 12)
         compare(share?.request)
+    }
+
+    /** Nothing works without Tailscale, so the way there is one tap. */
+    private fun unconnected(step: Boolean = false) = issue(1).let { (title, message) -> sheet(title, step = step) {
+        put(text(message, color = sub), 14)
+        put(answers(button("Cancel", neutral) { home() }, tailscale()), 22)
+    } }
+    private val installed get() = packageManager.getLaunchIntentForPackage(TAILSCALE)
+    private fun tailscale(bg: Int = filled) = button(if (installed != null) "Open Tailscale" else "Get Tailscale", bg) {
+        try { startActivity(installed ?: Intent(Intent.ACTION_VIEW, "https://play.google.com/store/apps/details?id=$TAILSCALE".toUri())) }
+        catch (_: ActivityNotFoundException) { }
     }
 
     private fun access() = sheet("Devices with access") {
@@ -1139,12 +1212,17 @@ class Main : Activity() {
         init { requestWindowFeature(Window.FEATURE_NO_TITLE) }
         /** Shows this now. Whatever it is, it takes only what begins half a second after it could be seen. */
         fun turn(body: View, cancel: () -> Unit) {
+            settle(body)
+            setContentView(body)
+            setOnCancelListener { cancel() }
+        }
+        /** Something in it means something else now. */
+        fun settle(body: View) {
             val next = Settled()
             settled = next
             window!!.decorView.tag = next
             body.doOnPreDraw { it.viewTreeObserver.registerFrameCommitCallback { main.post(next::shown) } }
-            setContentView(body)
-            setOnCancelListener { cancel() }
+            window!!.decorView.invalidate()
         }
         // Also when another sheet above it has gone.
         override fun onWindowFocusChanged(on: Boolean) { super.onWindowFocusChanged(on); if (on) settled.front() }
@@ -1208,7 +1286,7 @@ class Main : Activity() {
     private fun menu(device: Device) {
         clear()
         sheet(device.name) {
-            if (states[device.id] != 4) put(button("Pair again…", neutral) { start(5, device.name, device) }, 20)
+            if (states[device.id] != 4) put(button("Pair again…", neutral) { start(1, device.name, device) }, 20)
             put(button("Forget…", neutral) {
                 sheet("Forget ${device.name}?") {
                     put(text("This removes the saved pairing from this $handheld only. To revoke access, remove it on ${device.name} too."), 14)
@@ -1221,21 +1299,6 @@ class Main : Activity() {
     }
 
     private val rights get() = "This $handheld can view and control the computer, hear its sound and share copied text."
-
-    /** First it says whether the computer is there, [found], and until then asks for nothing. */
-    private fun pair(host: String, d: Device?, found: Boolean = true) {
-        sheet(if (d == null) "Pair this $handheld?" else "Pair this $handheld again?", step = true) {
-            devices(phone, face(null))
-            // In the place of the digits, so that the sheet is as high as it will be with them.
-            put(digits("", text("", 14, sub)).apply { addView(identity(host, if (found) "Found" else "Looking for it…", image = null, whole = true).apply { pad(16, 6) },
-                FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, CENTER_VERTICAL)) }, 15)
-            put(text(rights, color = sub).apply { minLines = 2 }, 16) // As high as the next step.
-            put(text(buildSpannedString {
-                bold { append("Other devices stay paired.") }; append(" Only one device can stream at a time.")
-            }, 15, sub).apply { minLines = 2 }, 10)
-            put(answers(button("Cancel", neutral) { home() }, button("Request pairing") { start(1, host, d) }.apply { ready(found) }), 16)
-        }
-    }
 
     /** Side by side, or below each other where the longest word of the second one would break. */
     private fun answers(no: TextView, yes: TextView) = object : LinearLayout(this) {
@@ -1302,18 +1365,32 @@ class Main : Activity() {
     /** One step after the request: everything stands where it will stay. Without a [code] there is nothing to confirm. */
     private fun pairing(pending: Call, title: String, code: String? = null) {
         fun cancel() { if (call === pending && !pending.staging) home() }
+        main.removeCallbacks(looking) // The digits can come before it, and it would cover them.
         sheet(title, ::cancel, step = true) {
             devices(phone, face(null))
             val time = text("", 14, sub)
             put(digits(code, time), 15)
-            val prompt = text("Confirm only if ${pending.host} shows this $handheld’s name and the same digits.").apply { minLines = 2 }
-            put(prompt, 16)
-            put(text(rights, 15, sub).apply { minLines = 2; if (code == null) visibility = View.INVISIBLE }, 10)
-            if (code == null) prompt.visibility = View.INVISIBLE
+            val confirm = "Confirm only if ${pending.host} shows this $handheld’s name and the same digits."
+            val prompt = text(confirm).apply { minLines = 2 }
+            val words = box().apply {
+                put(prompt)
+                put(text(rights, 15, sub).apply { minLines = 2 }, 10)
+                if (code == null) visibility = View.INVISIBLE
+            }
+            val wait = text("${pending.host} can’t ask right now. It asks as soon as nobody is connected there and its screen is unlocked.").apply { visibility = View.INVISIBLE }
+            put(FrameLayout(this@Main).apply { addView(words); addView(wait) }, 16) // In the same place, so that nothing moves.
             var decide = {}
             val yes = button("Codes match") { decide() }.apply { filterTouchesWhenObscured = true; ready(code != null) }
             put(answers(button("Cancel", neutral, ::cancel).apply { ready(!pending.staging) }, yes), 16)
             if (code == null) return@sheet
+            pending.later = { on ->
+                words.visibility = if (on) View.INVISIBLE else View.VISIBLE
+                wait.visibility = if (on) View.VISIBLE else View.INVISIBLE
+                prompt.text = confirm
+                yes.ready(!on)
+                (dialog as? Sheet)?.settle(words)
+                pending.comparison.shown(asks = !on)
+            }
             val match = pending.comparison
             fun tick() {
                 if (call !== pending || pending.staging) return
@@ -1340,13 +1417,22 @@ class Main : Activity() {
     }
 
     /** Why a pairing came to nothing, in the same place. */
-    private fun stopped(c: Call, reason: Int) {
+    private fun stopped(host: String, d: Device?, reason: Int) {
+        if (reason == 1) return unconnected(step = true)
         val (title, message) = issue(reason)
         sheet(title, step = true) {
-            put(text(if (reason == 2 && c.device == null) message.replace("Check that", "Check the name, and that") else message, color = sub), 14)
+            put(text(if (reason == 2 && d == null) message.replace("Check that", "Check the name, and that") else message, color = sub), 14)
             // Unconfirmed, the desktop may have paired this phone. The list then offers "Pair again".
-            put(if (reason == 13) button("Back to devices") { home() }
-                else answers(button("Cancel", neutral) { home() }, button("Try again") { start(5, c.host, c.device) }), 22)
+            if (reason == 13) return@sheet put(button("Back to devices") { home() }, 22)
+            val again = button("Try again") { start(1, host, d) }.apply { fontFeatureSettings = "tnum" }
+            put(answers(button("Cancel", neutral) { home() }, again), 22)
+            fun tick() {
+                val s = (denied.second - SystemClock.elapsedRealtime() + 999) / 1000
+                again.text = if (s > 0) "Try again in %d:%02d".format(s / 60, s % 60) else "Try again"
+                again.ready(s <= 0)
+                if (s > 0) again.postDelayed(::tick, 1000)
+            }
+            if (reason == DENIED) tick()
         }
     }
 
@@ -1434,11 +1520,13 @@ class Main : Activity() {
     private fun spinner() = ProgressBar(this).apply { indeterminateTintList = ColorStateList.valueOf(blue) }
 
     private fun issue(reason: Int) = when (reason) {
-        1 -> "Turn on Tailscale" to "Connect this $handheld to Tailscale, then try again."
+        1 -> if (installed != null) "Turn on Tailscale" to "Connect this $handheld to Tailscale, then try again."
+            else "Get Tailscale" to "Lumen connects your devices through Tailscale. Install it on this $handheld and sign in."
         3 -> "Another session is open" to "End the other stream before connecting."
         4 -> "Connection blocked" to "The computer’s identity no longer matches, or access was revoked there. Check on the computer itself."
         5 -> "Pairing declined" to "It was declined on the computer. You can ask again in a minute."
-        6 -> "Pairing expired" to "The two minutes are over. Unlock the computer, then try again."
+        DENIED -> "Pairing declined" to "It was declined on the computer."
+        6 -> "Pairing didn’t finish" to "Unlock the computer, then try again."
         7 -> "Display unavailable" to "Check the monitor there."
         8 -> "Pairing cancelled" to "Compare all six digits and confirm on both devices."
         9 -> "Pairing wasn’t saved" to "This $handheld couldn’t save the pairing securely. The computer kept its existing pairings."
