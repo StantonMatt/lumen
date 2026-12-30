@@ -15,8 +15,10 @@ int main(int argc, char **argv)
     app.setOrganizationDomain("lumen.org");
     app.setOrganizationName("Lumen");
     app.setDesktopFileName("org.lumen.client");
+    Home::replaceWaiting();
     Home home;
     Stream stream(home);
+    home.listen([&] { return !stream.isVisible(); }, [&] { app.quit(); });
     home.open();
     return app.exec();
 }

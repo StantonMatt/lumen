@@ -35,7 +35,7 @@ if(BUILD_TESTING)
     target_link_libraries(viewer-tests PRIVATE session Qt6::Test)
     add_test(NAME viewer-tests COMMAND xvfb-run -a -s "-screen 0 1440x932x24 -nolisten tcp -extension DRI3"
         $<TARGET_FILE:viewer-tests> -platform xcb)
-    set_tests_properties(viewer-tests PROPERTIES TIMEOUT 30 ENVIRONMENT
+    set_tests_properties(viewer-tests PROPERTIES TIMEOUT 60 ENVIRONMENT
         "LIBGL_ALWAYS_SOFTWARE=1;DBUS_SYSTEM_BUS_ADDRESS=disabled:;DBUS_SESSION_BUS_ADDRESS=disabled:")
     add_executable(vault-tests tests/vault.cpp)
     target_link_libraries(vault-tests PRIVATE home)

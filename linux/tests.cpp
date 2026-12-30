@@ -2,11 +2,15 @@
 #include "screen.h"
 #include "stream.h"
 #include <linux/input-event-codes.h>
+#include <QCheckBox>
 #include <QAccessible>
 #include <QApplication>
 #include <QBuffer>
 #include <QHostAddress>
 #include <QLocalServer>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <QMenu>
 #include <QPushButton>
 #include <QTemporaryDir>
@@ -327,15 +331,15 @@ static void sessionTest(Home &home)
         QLocalServer server;
         CHECK(server.listen(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/lumen-native.sock"));
         home.open();
-        // The start window asks who is connected (S), the viewer says what it shows (V).
+        // The start window asks about this desktop (H), the viewer says what it shows (V).
         auto accept = [&](char kind) {
             CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }, 6000));
             auto socket = server.nextPendingConnection();
             CHECK(QTest::qWaitFor([&] { return socket->bytesAvailable() > 0; }) && socket->read(1) == QByteArray(1, kind));
             return socket;
         };
-        auto host = accept('S');
-        auto says = [&](const QByteArray &name) { host->write(QByteArray(1, char(name.size())) + name); host->flush(); };
+        auto host = accept('H');
+        auto says = [&](const QByteArray &name) { host->write(QByteArray(1, name.isEmpty() ? 1 : 2) + char(name.size()) + name); host->flush(); };
         auto name = bar->findChild<QToolButton *>();
         QTest::keyClick(&home, Qt::Key_Return);
         auto shown = accept('V');
@@ -380,7 +384,7 @@ static void sessionTest(Home &home)
         delete host; // It restarts.
         CHECK(QTest::qWaitFor([&] { return !bar->isVisible(); }));
         shown->abort();
-        host = accept('S');
+        host = accept('H');
         says("attic");
         shown = accept('V'); // Then it's told again what is in front.
         CHECK(hears("studio"));
@@ -1121,18 +1125,97 @@ int main(int argc, char **argv)
     QLocalServer server;
     CHECK(server.listen(dir.path() + "/lumen-native.sock"));
     home.open();
-    CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }));
-    auto host = server.nextPendingConnection();
-    CHECK(QTest::qWaitFor([&] { return host->bytesAvailable() || host->waitForReadyRead(10); }) && host->readAll() == "S");
-    host->write(QByteArray(1, 0));
+    auto accept = [&](const QByteArray &what) {
+        CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }));
+        auto socket = server.nextPendingConnection();
+        CHECK(QTest::qWaitFor([&] { return socket->bytesAvailable() >= what.size(); }) && socket->readAll() == what);
+        return socket;
+    };
+    auto answer = [&](const QByteArray &what, const QByteArray &reply) {
+        auto socket = accept(what);
+        socket->write(reply);
+        socket->disconnectFromServer();
+    };
+    auto host = accept("H");
+    host->write(QByteArray("\1\0", 2));
     CHECK(says("This desktop") && says("On") && !shows("Connected"));
-    host->write("\6gal");
+    host->write("\2\6gal");
     host->flush();
     settle();
     host->write("axy");
     CHECK(says("galaxy") && says("Connected"));
-    host->write(QByteArray(1, 0));
+    auto press = [&](const QString &name) {
+        for (auto b : home.findChildren<QAbstractButton *>())
+            if (b->isVisible() && (b->text() == name || b->accessibleName() == name)) return QTest::mouseClick(b, Qt::LeftButton);
+        CHECK(false);
+    };
+    press("Disconnect"); // Nobody has read the name yet.
+    settle();
+    CHECK(!server.hasPendingConnections());
+    QTest::qWait(500);
+    press("Disconnect");
+    answer("D\6galaxy", "N");
+    CHECK(says("Connected   ·   Not disconnected"));
+    // The switch says first what it does to the session, and moves only when the host has done it.
+    press("Control from my devices");
+    auto asks = [&] { return home.findChild<QDialog *>(); };
+    CHECK(asks() && asks()->isVisible() && !server.hasPendingConnections());
+    host->write("\2\5attic");
+    CHECK(says("attic") && QTest::qWaitFor([&] { return !asks(); })); // It asked about somebody else.
+    press("Control from my devices");
+    asks()->accept();
+    answer(QByteArray("O\0", 2), "Y");
+    host->write(QByteArray("\0\0", 2));
+    CHECK(says("Off"));
+    press("Control from my devices");
+    answer("O\1", "N");
+    CHECK(says("Off   ·   Not changed"));
+    host->write(QByteArray("\1\0", 2));
     CHECK(says("On"));
+    press("Allowed devices");
+    answer("L", "n1\tgalaxy\nn2\tmacbook\n");
+    CHECK(QTest::qWaitFor([&] { return QApplication::activePopupWidget(); }));
+    {
+        QPointer menu = QApplication::activePopupWidget();
+        const auto devices = menu->actions();
+        CHECK(devices.size() == 2 && devices[1]->text() == "Remove macbook…");
+        devices[1]->trigger();
+        if (menu) menu->close();
+        CHECK(asks() && !server.hasPendingConnections());
+        asks()->accept();
+    }
+    answer("X\2n2", "Y");
+    settle();
+    CHECK(shows("On"));
+    // An older host hangs up at that question. It only says who is connected.
+    delete host;
+    delete accept("H");
+    host = accept("S");
+    host->write(QByteArray(1, 0));
+    settle();
+    CHECK(says("On") && std::ranges::none_of(home.findChildren<QCheckBox *>(), [](auto b) { return b->isVisible(); }));
+    // A new start of Lumen: a window that waits makes room, any other one stays. What a crash has left is cleared away.
+    bool waits = false; // As long as the window listens.
+    int left = 0;
+    {
+        const auto place = [&](const QString &pid) { return dir.path() + "/lumen-viewer-" + pid + ".sock"; };
+        home.listen([&] { return waits; }, [&] { ++left; });
+        for (const char *reply : {"N", "Y"}) {
+            QLocalSocket start;
+            start.connectToServer(place(QString::number(QCoreApplication::applicationPid())));
+            CHECK(QTest::qWaitFor([&] { return start.bytesAvailable() > 0; }) && start.readAll() == reply && left == waits);
+            waits = true;
+        }
+        const int dead = socket(AF_UNIX, SOCK_STREAM, 0);
+        sockaddr_un at{AF_UNIX, {}};
+        qstrncpy(at.sun_path, place("1").toUtf8(), sizeof at.sun_path);
+        CHECK(!bind(dead, reinterpret_cast<sockaddr *>(&at), sizeof at));
+        ::close(dead);
+        waits = false;
+        Home::replaceWaiting(); // It asks this window too, which answers now.
+        settle();
+        CHECK(left == 1 && !QFile::exists(place("1")) && QFile::exists(place(QString::number(QCoreApplication::applicationPid()))));
+    }
     // The card is no computer: when the first ones are found, the first of them is selected.
     const auto kept = std::exchange(stored, {});
     const auto ip = [](int last) { return QHostAddress(0x64400000 + last).toString(); };

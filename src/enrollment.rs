@@ -22,6 +22,7 @@ use crate::{
 	grants::{Denials, Grant, Pin, Update, accept},
 	session::manager::{Activity, Desktop},
 	state::write_private,
+	window,
 };
 
 type Registration = (Arc<Identity>, Listener, mpsc::Receiver<Update>);
@@ -47,7 +48,7 @@ fn identity(dir: &Path) -> io::Result<Identity> {
 	})
 }
 
-fn load(path: &Path, allowed: Option<IpAddr>) -> io::Result<Pin> {
+pub(crate) fn load(path: &Path, allowed: Option<IpAddr>) -> io::Result<Pin> {
 	match fs::read_to_string(path) {
 		Ok(data) => {
 			let pin: Pin = toml::from_str(&data)
@@ -83,7 +84,6 @@ pub fn serve(
 	shutdown: ShutdownManager<ShutdownReason>,
 ) -> io::Result<Registration> {
 	let listener = pair::bind(local)?;
-	let socket = socket_path()?;
 	let dir = state_dir.join("native");
 	let path = dir.join("paired.toml");
 	let host = Arc::new(identity(&dir)?);
@@ -91,13 +91,7 @@ pub fn serve(
 	let mut quic = Listener::bind(local, &host, local.ip(), None)?;
 	pin.apply(&mut quic, &host, allowed)?;
 	let delay = shutdown.delay_shutdown_token().map_err(|_| ErrorKind::Interrupted)?;
-	if fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
-		&& std::os::unix::net::UnixStream::connect(&socket).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
-	{
-		fs::remove_file(&socket)?;
-	}
-	let control = UnixListener::bind(&socket)?;
-	fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+	let (control, socket) = control()?;
 	let (pins, updates) = mpsc::channel(1);
 	let identity = host.clone();
 	tokio::spawn(async move {
@@ -125,14 +119,31 @@ pub fn serve(
 	Ok((host, quic, updates))
 }
 
+/// The local socket, and where it is.
+pub(crate) fn control() -> io::Result<(UnixListener, PathBuf)> {
+	let socket = socket_path()?;
+	if fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
+		&& std::os::unix::net::UnixStream::connect(&socket).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+	{
+		fs::remove_file(&socket)?;
+	}
+	let control = UnixListener::bind(&socket)?;
+	fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+	Ok((control, socket))
+}
+
+/// The inner result says whether it's certainly on the disk.
+pub(crate) fn save(path: &Path, pin: &Pin) -> io::Result<io::Result<()>> {
+	let dir = fs::File::open(path.parent().unwrap())?;
+	pin.validate()?;
+	write_private(path, toml::to_string(pin).map_err(Error::other)?.as_bytes())?;
+	let _ = fs::remove_file(path.with_file_name("client.der"));
+	Ok(dir.sync_all())
+}
+
 async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin, adding: bool) -> io::Result<()> {
 	let slot = pins.reserve().await.map_err(|_| ErrorKind::BrokenPipe)?;
-	let dir = fs::File::open(path.parent().unwrap())?;
-	let legacy = path.with_file_name("client.der");
-	pin.validate()?;
-	write_private(path, toml::to_string(&pin).map_err(Error::other)?.as_bytes())?;
-	let _ = fs::remove_file(legacy);
-	let synced = dir.sync_all();
+	let synced = save(path, &pin)?;
 	if adding && synced.is_err() {
 		return synced;
 	}
@@ -267,7 +278,10 @@ async fn run(
 						pin.devices.push(grant);
 						change(path, &pins, pin, !replacing)
 							.await
-							.inspect(|()| drop(write_private(&since(path, &peer.id), now().to_string().as_bytes())))
+							.inspect(|()| {
+								let _ = write_private(&since(path, &peer.id), now().to_string().as_bytes());
+								window::remember(path, &peer.id, &peer.name);
+							})
 							.inspect_err(|e| tracing::error!("Could not commit pairing: {}", e.kind()))
 					},
 				)
@@ -284,6 +298,7 @@ async fn run(
 					// Never queue a second approval behind an outstanding request.
 					_ = accept(listener), if pending => continue,
 				};
+				while windows.try_join_next().is_some() {}
 				match tokio::time::timeout(Duration::from_secs(1), cli.read_u8()).await {
 					Ok(Ok(b'P')) => match waiting.try_recv() {
 						Ok(tx) => {
@@ -294,11 +309,9 @@ async fn run(
 						},
 					},
 					Ok(Ok(b'S')) => {
-						while windows.try_join_next().is_some() {}
 						windows.spawn(report(cli, desktop.viewer()));
 					},
 					Ok(Ok(way::VIEWER)) => {
-						while windows.try_join_next().is_some() {}
 						let (lock, open) = watch::channel(false);
 						let way = desktop.way.clone();
 						windows.spawn(async {
@@ -308,17 +321,21 @@ async fn run(
 							}
 						});
 					},
+					Ok(Ok(window::ROW)) => {
+						windows.spawn(window::row(cli, desktop.clone()));
+					},
+					Ok(Ok(window::LIST)) => drop(windows.spawn(window::list(cli, path.to_owned()))),
+					Ok(Ok(window::END)) => window::end(cli, desktop).await,
+					Ok(Ok(window::SHARE)) => {
+						if window::share(&mut cli, path, desktop).await && !*desktop.shared.borrow() {
+							return Ok(()); // It ends the session too.
+						}
+					},
 					Ok(Ok(b'A')) => forward_approval(cli, binding.get(), &mut remote).await,
-					Ok(Ok(op @ (b'U' | b'R'))) => {
+					Ok(Ok(op @ (b'U' | b'R' | window::REMOVE))) => {
 						let mut id = Vec::new();
 						let result = async {
-							if op == b'R' {
-								tokio::time::timeout(Duration::from_secs(1), (&mut cli).take(97).read_to_end(&mut id))
-									.await??;
-								if id.is_empty() {
-									return Err(ErrorKind::InvalidInput.into());
-								}
-							}
+							id = window::whom(op, &mut cli).await?;
 							let mut pin = load(path, allowed)?;
 							pin.revoke(&id)?;
 							change(path, &pins, pin, false).await
@@ -353,10 +370,7 @@ async fn run(
 /// where Tailscale gives no name.
 async fn report(mut window: UnixStream, mut viewer: watch::Receiver<String>) {
 	loop {
-		let name = match viewer.borrow_and_update().as_str() {
-			address if address.parse::<IpAddr>().is_ok() => "Another device".into(),
-			name => name.to_owned(),
-		};
+		let name = window::label(&viewer.borrow_and_update());
 		let mut message = vec![name.len() as u8];
 		message.extend_from_slice(name.as_bytes());
 		if window.write_all(&message).await.is_err() {

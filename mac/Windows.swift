@@ -208,6 +208,8 @@ extension App {
         heading.stringValue = shortPath(names, min(room, most) - picture - 13, .titleBarFont(ofSize: 0))
         let need = min(picture + 7 + heading.intrinsicContentSize.width, most)
         heading.isHidden = room < min(need, picture + 47)
+        portrait.setAccessibilityElement(heading.isHidden) // Then the picture says it.
+        portrait.setAccessibilityLabel(heading.accessibilityLabel())
         line.frame.size.width = max(0, min(heading.isHidden ? picture : need, room) + side)
     }
 

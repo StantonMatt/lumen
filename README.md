@@ -116,7 +116,10 @@ must explicitly confirm a takeover if its client offers one.
 
 While a viewer is connected, Lumen’s icon in the system tray shows its name.
 **Disconnect** in the icon’s menu ends the session, and the viewer may connect
-again. To keep a device out, use `lumen unpair`.
+again. When another device takes over, a notice says so. **This desktop** in
+Lumen’s window has the same button, a switch that stops all sharing until it is
+turned on again there, and the menu **•••** with the devices that may connect.
+**Remove** there keeps a device out, like `lumen unpair`.
 
 Protect the keys in `~/.local/state/lumen/native/`. `lumen paired` lists the
 paired viewers with their stable Tailscale node IDs and when they were paired.

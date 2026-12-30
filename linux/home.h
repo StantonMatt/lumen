@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QElapsedTimer>
 #include <QListWidget>
+#include <QLocalServer>
 #include <QLocalSocket>
 #include <QPointer>
 #include <QProcess>
@@ -88,6 +89,8 @@ public:
     std::function<void(Pairing, bool)> start;
     std::function<void()> cancel, changed; // Changed: somebody has begun or ended controlling this desktop.
     bool visited() const { return !guest.isEmpty(); }
+    static void replaceWaiting();
+    void listen(std::function<bool()> waits, std::function<void()> leave);
     void open();
     static QString socketPath(); // Of this desktop's own host.
     void finished(int reason = 0);
@@ -113,6 +116,10 @@ private:
     void snapshot(const QString &text, bool more);
     void ask();
     void hear();
+    void tell(const QByteArray &what, std::function<void(QByteArray)> answer);
+    void change(const QByteArray &what, const QString &failed);
+    void share(bool on);
+    void allowed(QPoint position);
     Vault vault;
     QSettings settings;
     QMap<QString, Pairing> paired;
@@ -135,8 +142,15 @@ private:
     QDeadlineTimer typedUntil;
     bool offline = false, locked = false;
     // This desktop, if it can be controlled from other devices. Its host says who is connected.
+    QLocalServer next; // Where a new start of Lumen asks.
     QLocalSocket host;
     QByteArray heard;
-    QString guest;
-    bool shared = false;
+    QString guest, trouble; // Trouble: what the host here couldn't do.
+    QElapsedTimer came; // When the guest has changed.
+    bool shared = false; // Whether there is a host.
+    bool sharing = true; // Whether it lets anybody in.
+    bool older = false, answered = false; // An older host only says who is connected.
+    Glow slide = {1, 1, 0}; // Its switch.
+    QTimer gone; // It comes back at once after a change.
+    QPointer<QDialog> asking;
 };

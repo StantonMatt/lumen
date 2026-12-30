@@ -15,6 +15,7 @@ mod priority;
 mod session;
 mod state;
 mod tray;
+mod window;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

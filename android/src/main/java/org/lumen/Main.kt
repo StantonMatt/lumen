@@ -512,12 +512,12 @@ class Main : Activity() {
             if (first) {
                 lostAt = SystemClock.elapsedRealtime()
                 stream!!.hold()
-                stream!!.way("") // The next connection says it anew.
                 frozen = video
                 main.removeCallbacks(hide)
                 main.postDelayed(show, 300)
                 main.postDelayed(expire, 10_000)
             }
+            stream!!.way("") // The next connection says it anew.
             reserve(stream!!)
             val next = Call(3, host, device, silent = false)
             call = next

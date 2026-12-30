@@ -1,4 +1,5 @@
 #include "home.h"
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QCryptographicHash>
 #include <QDir>
@@ -391,6 +392,38 @@ private:
     }
 };
 
+// It shows what the host here says, and never only what has been clicked.
+class Switch : public QCheckBox {
+public:
+    Switch(bool on, const Glow &position) : at(position)
+    {
+        setChecked(on);
+        setFixedSize(44, 24);
+        setFocusPolicy(Qt::NoFocus);
+        setAccessibleName("Control from my devices");
+        connect(&timer, &QTimer::timeout, this, [this] { update(); if (now() - at.since > 200) timer.stop(); });
+        if (now() - at.since < 200) timer.start(16);
+    }
+private:
+    void nextCheckState() override {}
+    bool hitButton(const QPoint &p) const override { return rect().contains(p); }
+    void paintEvent(QPaintEvent *) override
+    {
+        const double t = at.at();
+        const QColor off(palette().base().color().lightness() < 128 ? "#545d68" : "#b4bbc3"), on = tone(Tone::Here);
+        auto mix = [t](int a, int b) { return int(a + (b - a) * t); };
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(mix(off.red(), on.red()), mix(off.green(), on.green()), mix(off.blue(), on.blue())));
+        p.drawRoundedRect(QRectF(1, 1, 42, 22), 11, 11);
+        p.setBrush(Qt::white);
+        p.drawEllipse(QRectF(3 + 20 * t, 3, 18, 18));
+    }
+    const Glow at;
+    QTimer timer;
+};
+
 Home::Home()
 {
     setWindowTitle("Lumen");
@@ -434,13 +467,21 @@ Home::Home()
     connect(list, &QListWidget::currentItemChanged, this, [this](auto *item) {
         if (item) { selected = item->data(Qt::UserRole).toString(); select(); }
     });
-    connect(&host, &QLocalSocket::connected, this, [this] { host.write("S"); });
+    connect(&host, &QLocalSocket::connected, this, [this] { host.write(older ? "S" : "H"); });
     connect(&host, &QLocalSocket::readyRead, this, &Home::hear);
-    connect(&host, &QLocalSocket::disconnected, this, [this] { // It has ended, or is too old to say it.
+    connect(&host, &QLocalSocket::disconnected, this, [this] {
         heard.clear();
+        older = !std::exchange(answered, false) && !older; // It didn't know the question.
+        if (shared && !gone.isActive()) gone.start(700);
+        QTimer::singleShot(older ? 0 : 250, this, &Home::ask);
+    });
+    gone.setSingleShot(true);
+    connect(&gone, &QTimer::timeout, this, [this] { // It has ended.
+        shared = false;
         guest.clear();
+        if (asking) asking->reject();
         if (changed) changed();
-        if (std::exchange(shared, false) && isVisible()) render();
+        if (isVisible()) render();
     });
     connect(list, &QListWidget::itemDoubleClicked, this, [this](auto *) { activate(selected); });
     connect(list, &QListWidget::customContextMenuRequested, this, [this](QPoint pos) {
@@ -470,8 +511,9 @@ void Home::open()
     if (locked)
         paired.clear();
     // Its card must not push the others down a moment later. The answer comes at once, if there is a host.
+    trouble.clear();
     ask();
-    if (!shared && host.waitForConnected(100)) host.waitForReadyRead(100);
+    for (int i = 0; i < 2 && !shared && host.waitForConnected(100) && !host.waitForReadyRead(100); ++i) ask(); // Once more for an older one.
     render();
     show();
     refresh();
@@ -491,6 +533,34 @@ void Home::refresh()
             inspect(device);
 }
 
+static QString windowPath(const QString &which) { return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/lumen-viewer-" + which + ".sock"; }
+
+// A new start, such as "Open Lumen" in the tray, takes the place of every window that only waits. So there is one, and it comes
+// to the front. One that shows a computer stays.
+void Home::replaceWaiting()
+{
+    const QFileInfo all(windowPath("*"));
+    for (const auto &file : all.dir().entryInfoList({all.fileName()}, QDir::System)) {
+        QLocalSocket window;
+        window.connectToServer(file.filePath());
+        if (window.waitForConnected(100)) window.waitForReadyRead(1000);
+        else QFile::remove(file.filePath()); // Left by a crash.
+    }
+}
+
+void Home::listen(std::function<bool()> waits, std::function<void()> leave)
+{
+    connect(&next, &QLocalServer::newConnection, this, [this, waits, leave] {
+        auto start = next.nextPendingConnection();
+        connect(start, &QLocalSocket::disconnected, start, &QObject::deleteLater);
+        const bool idle = waits() && target.isEmpty() && !approval && !QApplication::activeModalWidget();
+        start->write(idle ? "Y" : "N");
+        start->flush();
+        if (idle) leave();
+    });
+    next.listen(windowPath(QString::number(QCoreApplication::applicationPid())));
+}
+
 QString Home::socketPath() { return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/lumen-native.sock"; }
 
 void Home::ask()
@@ -499,17 +569,78 @@ void Home::ask()
         host.connectToServer(socketPath());
 }
 
-// The host answers with the length of a name and the name, now and with every change. 0 is nobody.
+// The host answers with its state (not from an older one), the length of a name and the name, now and with every change.
 void Home::hear()
 {
     heard += host.readAll();
-    while (!heard.isEmpty() && heard.size() > uchar(heard[0])) {
-        shared = true;
-        guest = QString::fromUtf8(heard.mid(1, uchar(heard[0])));
-        heard.remove(0, 1 + uchar(heard[0]));
+    const int from = older ? 0 : 1;
+    const auto before = std::pair{guest, sharing};
+    while (heard.size() > from && heard.size() > from + uchar(heard[from])) {
+        const bool on = older || heard[0] != 0;
+        guest = QString::fromUtf8(heard.mid(from + 1, uchar(heard[from])));
+        heard.remove(0, from + 1 + uchar(heard[from]));
+        if (std::exchange(sharing, on) != on)
+            slide = {slide.at(), double(on), shared && style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this) ? now() : 0};
+        shared = answered = true;
+        gone.stop();
+    }
+    if (before != std::pair{guest, sharing}) {
+        came.start();
+        trouble.clear();
+        if (asking) asking->reject(); // It asked about something else.
     }
     if (changed) changed();
     if (isVisible()) render();
+}
+
+void Home::tell(const QByteArray &what, std::function<void(QByteArray)> answer)
+{
+    auto line = new QLocalSocket(this);
+    connect(line, &QLocalSocket::connected, line, [line, what] { line->write(what); });
+    auto end = [line, answer] { line->disconnect(); answer(line->readAll()); line->deleteLater(); };
+    connect(line, &QLocalSocket::disconnected, line, end);
+    connect(line, &QLocalSocket::errorOccurred, line, [line, end] { if (line->state() == QLocalSocket::UnconnectedState) end(); });
+    line->connectToServer(socketPath());
+}
+
+void Home::change(const QByteArray &what, const QString &failed)
+{
+    tell(what, [this, failed](const QByteArray &answer) {
+        trouble = answer == "Y" ? QString() : failed;
+        if (isVisible()) render();
+    });
+}
+
+static QByteArray sized(const QByteArray &text) { return QByteArray(1, char(text.size())) + text; }
+
+void Home::share(bool on)
+{
+    if (on || guest.isEmpty()) return change(on ? QByteArray("O\1", 2) : QByteArray("O\0", 2), "Not changed");
+    if (asking) return;
+    asking = question("Stop sharing this desktop?", "This ends " + guest + "’s session. Only somebody at this desktop can turn it on again.",
+        "Cancel", "Stop Sharing", monitor(Kind::Desktop, Look::Used, true, own()));
+    connect(asking, &QDialog::accepted, this, [this] { change(QByteArray("O\0", 2), "Not changed"); });
+    asking->open();
+}
+
+// The devices that may control this desktop.
+void Home::allowed(QPoint position)
+{
+    tell("L", [this, position](const QByteArray &list) {
+        auto options = new QMenu(this);
+        options->setAttribute(Qt::WA_DeleteOnClose);
+        for (const auto &line : QString::fromUtf8(list).split('\n', Qt::SkipEmptyParts))
+            options->addAction("Remove " + line.section('\t', 1) + "…", this, [this, line] {
+                if (asking) return;
+                const auto name = line.section('\t', 1);
+                asking = question("Remove " + name + "?", QString(name == guest ? "This ends its session. " : "")
+                    + "It can’t connect to this desktop again until you pair it again.", "Cancel", "Remove", monitor(Kind::Desktop, Look::Lit, true, own()));
+                connect(asking, &QDialog::accepted, this, [this, line] { change("X" + sized(line.section('\t', 0, 0).toUtf8()), "Device not removed"); });
+                asking->open();
+            });
+        if (options->isEmpty()) options->addAction("No allowed devices")->setEnabled(false);
+        options->popup(position);
+    });
 }
 
 void Home::halt()
@@ -674,22 +805,47 @@ void Home::render()
         line->setContentsMargins(12, 4, 8, 4);
         line->setSpacing(12);
         auto icon = new QLabel;
-        icon->setPixmap(monitor(Kind::Desktop, guest.isEmpty() ? Look::Lit : Look::Used, true, own()));
+        icon->setPixmap(monitor(Kind::Desktop, !guest.isEmpty() ? Look::Used : sharing ? Look::Lit : Look::Off, true, own()));
         line->addWidget(icon);
         auto side = new QVBoxLayout;
         side->setSpacing(2);
         side->setAlignment(Qt::AlignVCenter);
         auto title = label({}, 15, true);
-        title->setText(title->fontMetrics().elidedText(guest.isEmpty() ? "Control from my devices" : guest, Qt::ElideMiddle, 440));
+        title->setText(title->fontMetrics().elidedText(guest.isEmpty() ? "Control from my devices" : guest, Qt::ElideMiddle, older ? 440 : guest.isEmpty() ? 360 : 270));
         title->setToolTip(guest);
         side->addWidget(title);
-        auto status = label(guest.isEmpty() ? "On" : "Connected", 13);
+        auto status = label(!guest.isEmpty() ? "Connected" : sharing ? "On" : "Off", 13);
+        if (!trouble.isEmpty()) status->setText(status->text() + "   ·   " + trouble);
         if (!guest.isEmpty()) {
             status->setForegroundRole(QPalette::WindowText);
             status->setStyleSheet("color:" + amber);
         }
         side->addWidget(status);
         line->addLayout(side, 1);
+        if (!older) {
+            if (!guest.isEmpty()) {
+                auto end = button("Disconnect");
+                end->setMinimumWidth(104);
+                end->setFocusPolicy(Qt::NoFocus);
+                connect(end, &QPushButton::clicked, this, [this, end] {
+                    if (came.elapsed() < 500) return; // Nobody has read this name yet.
+                    end->setEnabled(false);
+                    change("D" + sized(guest.toUtf8()), "Not disconnected");
+                });
+                line->addWidget(end);
+            }
+            auto on = new Switch(sharing, slide);
+            connect(on, &QCheckBox::clicked, this, [this] { share(!sharing); });
+            line->addWidget(on);
+            auto more = new QPushButton("•••");
+            more->setFlat(true);
+            more->setAccessibleName("Allowed devices");
+            more->setToolTip("Allowed devices");
+            more->setFocusPolicy(Qt::NoFocus);
+            more->setFixedSize(30, 30);
+            connect(more, &QPushButton::clicked, this, [this, more] { allowed(more->mapToGlobal(QPoint(0, more->height()))); });
+            line->addWidget(more);
+        }
         add(row, 62);
     }
     if (!devices.isEmpty() && !devices.contains(selected)) {

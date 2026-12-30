@@ -11,6 +11,7 @@ import ServiceManagement
     private var monitor: NWPathMonitor?, path: NWPath?
     private var item: NSStatusItem?, timer: Timer?
     private var suspended = false
+    private var stopping: NSWindow?
     private var controller: String?, activity: NSObjectProtocol?
     private var stuck = [Date]()
     private var permission: PermissionCard?, request: (UInt32, PairingSheet)?
@@ -65,9 +66,28 @@ import ServiceManagement
 
     @objc func toggle(_ sender: NSSwitch) {
         if sender.state == .off {
-            if settingUp { cancelSetup() } else { disable() }
+            if settingUp { cancelSetup() } else if let controller { askToStop(controller) } else { disable() }
         } else if permitted { enable() }
         else { askPermissions() }
+    }
+
+    /// The switch stays on until somebody has confirmed it. The question goes with the session it's about.
+    private func askToStop(_ name: String) {
+        refresh()
+        guard app.small.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Stop sharing this Mac?"
+        alert.informativeText = "This ends \(name)’s session. Only somebody at this Mac can turn it on again."
+        let back = alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Stop Sharing").hasDestructiveAction = true
+        back.keyEquivalent = "\r"
+        alert.window.contentView?.addSubview(CancelOnEscape())
+        stopping = alert.window
+        alert.beginSheetModal(for: app.small) { [weak self] result in
+            guard let self, stopping != nil else { return }
+            stopping = nil
+            if result == .alertSecondButtonReturn { disable() }
+        }
     }
 
     @discardableResult private func disable() -> Bool {
@@ -253,6 +273,10 @@ import ServiceManagement
     }
 
     func disconnected() {
+        if let question = stopping {
+            stopping = nil
+            app.small.endSheet(question, returnCode: .abort)
+        }
         capture?.stop()
         capture = nil
         if let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }

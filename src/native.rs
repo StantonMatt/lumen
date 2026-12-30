@@ -70,8 +70,35 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 		let mut reported = None;
 		let mut retry = 1;
 		let mut lending = Lending::default();
+		let list = dir.join("native/paired.toml");
+		let mut asked = false;
 		// Plasma may finish login before Tailscale is ready.
 		loop {
+			if !asked {
+				match crate::window::is_off(&list) {
+					Ok(off) => drop(desktop.shared.send_replace(!off)),
+					Err(error) => {
+						tracing::warn!("Nobody can say whether this desktop is shared: {error}");
+						tokio::select! {
+							_ = shutdown.wait_shutdown_triggered() => return,
+							_ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+						}
+					},
+				}
+				asked = true;
+			}
+			if !*desktop.shared.borrow() {
+				tracing::info!("This desktop isn't shared");
+				let closed = tokio::select! {
+					_ = shutdown.wait_shutdown_triggered() => return,
+					closed = crate::window::closed(&list, &desktop) => closed,
+				};
+				if let Err(error) = closed {
+					tracing::warn!("Lumen's window can't be answered: {error}");
+					tokio::time::sleep(Duration::from_secs(5)).await;
+				}
+				continue;
+			}
 			let start = async {
 				let local = if bind.is_unspecified() {
 					let v6 = config.native_peer.is_some_and(|ip| ip.is_ipv6());
@@ -130,6 +157,9 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 				},
 				Err(_) => {},
 			}
+			if !*desktop.shared.borrow() {
+				continue;
+			}
 			tokio::select! {
 				_ = shutdown.wait_shutdown_triggered() => return,
 				_ = tokio::time::sleep(Duration::from_secs(retry)) => {},
@@ -158,7 +188,12 @@ pub(crate) async fn sessions(
 	let mut windows_until = Instant::now();
 	// A viewer that was out of reach when somebody pressed Disconnect, and how many packets it had sent.
 	let mut unaware: Option<(Connection, u64, Instant)> = None;
+	#[cfg(target_os = "linux")]
+	let mut last: Option<(IpAddr, String)> = None;
 	loop {
+		// Who had it until somebody else took it.
+		#[cfg(target_os = "linux")]
+		let before = last.take().filter(|_| next.is_some());
 		let (request, checked, _name) = match next.take() {
 			Some(request) => request,
 			None => tokio::select! {
@@ -207,6 +242,11 @@ pub(crate) async fn sessions(
 		waiting.set(authorized(listener, Some(ip), desktop));
 		let started = Instant::now();
 		tracing::info!("Native session launched");
+		#[cfg(target_os = "linux")]
+		if let Ok(dir) = crate::config::state_dir() {
+			let (node, name) = (node.clone(), _name.clone());
+			tokio::task::spawn_blocking(move || crate::window::remember(&dir.join("native/paired.toml"), &node, &name));
+		}
 		// Another device doesn't get the windows of the one before.
 		windows = windows.filter(|(device, _)| *device == ip);
 		#[cfg(target_os = "linux")]
@@ -229,7 +269,14 @@ pub(crate) async fn sessions(
 			#[cfg(target_os = "linux")]
 			let _shown = desktop.show(&_name); // In Lumen's own window as long as in the tray.
 			#[cfg(target_os = "linux")]
-			let disconnect = tray::show(_name);
+			let disconnect = async {
+				let before = before.filter(|(device, _)| *device != ip).map(|(_, name)| name);
+				tokio::select! {
+					() = tray::show(_name.clone()) => {},
+					() = desktop.ending.notified() => {},
+					() = crate::notice::taken_over(&_name, before) => {},
+				}
+			};
 			// Disconnect in the app's menu. It ends the media too, so this must be looked at before `stop`.
 			#[cfg(not(target_os = "linux"))]
 			let disconnect = async {
@@ -269,6 +316,12 @@ pub(crate) async fn sessions(
 							} else {
 								change = Some((grants, applied));
 							}
+						}
+						// This desktop isn't shared any more. The viewer must not try by itself.
+						#[cfg(target_os = "linux")]
+						if !*desktop.shared.borrow() {
+							message = HOST_DISCONNECTED;
+							break 2;
 						}
 						3
 					},
@@ -327,6 +380,13 @@ pub(crate) async fn sessions(
 		crate::gpu::warm();
 		log_summary(&connection, &telemetry, started.elapsed());
 		tracing::info!("Native session stopped");
+		#[cfg(target_os = "linux")]
+		{
+			last = Some((ip, _name));
+			if !*desktop.shared.borrow() {
+				return None;
+			}
+		}
 		if reason == 3 {
 			return change;
 		}

@@ -10,7 +10,6 @@ use zbus::{Proxy, connection::Builder, fdo::DBusProxy, zvariant::Value};
 
 /// Whether the user allowed it, or `None` if the prompt went away without an answer from them.
 pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) -> Option<bool> {
-	let (reply, decision) = oneshot::channel();
 	let mut body = String::new();
 	let title = match code {
 		Some(digits) => {
@@ -20,10 +19,31 @@ pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) 
 		},
 		None => format!("Allow pairing with {name}?"),
 	};
+	body.push_str("This device will be able to view and control your desktop, hear audio and share clipboard text.");
+	if replacing {
+		body.push_str(" This replaces this device’s previous approval.");
+	}
+	ask(title, body, &["deny", "Deny", "allow", "Allow"], 120_000).await
+}
+
+/// Says that another device has taken over, until somebody presses its Disconnect. Without one before it, never.
+pub(crate) async fn taken_over(name: &str, before: Option<String>) {
+	if let Some(before) = before {
+		let title = format!("{} is connected now", crate::window::label(name));
+		let body = format!("It took over from {}.", crate::window::label(&before));
+		if ask(title, body, &["allow", "Disconnect"], 10_000).await == Some(true) {
+			return;
+		}
+	}
+	pending().await
+}
+
+async fn ask(title: String, body: String, actions: &'static [&'static str], ms: i32) -> Option<bool> {
+	let (reply, decision) = oneshot::channel();
 	// If cancelled during Notify, finish reading the ID so we can still dismiss it.
 	tokio::spawn(async move {
-		if let Err(error) = prompt(&title, body, replacing, reply).await {
-			tracing::warn!("Desktop approval unavailable: {error}");
+		if let Err(error) = prompt(&title, body, actions, ms, reply).await {
+			tracing::warn!("Desktop notice unavailable: {error}");
 		}
 	});
 	match decision.await {
@@ -34,8 +54,9 @@ pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) 
 
 async fn prompt(
 	title: &str,
-	mut body: String,
-	replacing: bool,
+	body: String,
+	actions: &[&str],
+	ms: i32,
 	mut reply: oneshot::Sender<Option<bool>>,
 ) -> zbus::Result<()> {
 	const SCREEN: &str = "org.freedesktop.ScreenSaver";
@@ -56,14 +77,14 @@ async fn prompt(
 		return Ok(());
 	}
 
-	body.push_str("This device will be able to view and control your desktop, hear audio and share clipboard text.");
-	if replacing {
-		body.push_str(" This replaces this device’s previous approval.");
-	}
-	let actions = vec!["deny", "Deny", "allow", "Allow"];
-	let hints = HashMap::from([("desktop-entry", Value::from("lumen"))]);
+	let picture = crate::tray::picture(64); // The files of an icon theme may not be there.
+	let (side, data) = (picture.width() as i32, crate::tray::colors(&picture));
+	let hints = HashMap::from([
+		("desktop-entry", Value::from("lumen")),
+		("image-data", Value::from((side, side, side * 4, true, 8, 4, data))),
+	]);
 	let issued = service
-		.call_method("Notify", &("Lumen", 0u32, "", title, body, actions, hints, 120_000i32))
+		.call_method("Notify", &("Lumen", 0u32, "", title, body, actions, hints, ms))
 		.await?;
 	let id: u32 = issued.body().deserialize()?;
 	let shown = Instant::now();

@@ -4,7 +4,6 @@
 #include <QDBusConnection>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QRegularExpression>
 #include <QScreen>
 #include <QVBoxLayout>
 #include <QtEndian>
@@ -206,13 +205,13 @@ void Stream::begin(Pairing pairing, bool takeover)
     launcher->setIcon(monitor(shape, Look::Lit, false, device.face));
     lost->setPixmap(monitor(shape, Look::Lost, false, device.face, true));
     offerApps(settings.value(deviceId(device.token) + "/apps").toBool());
-    // Once: an older host hangs up at once, and none may be there.
-    if (teller.state() == QLocalSocket::UnconnectedState) teller.connectToServer(Home::socketPath());
     attempt(takeover);
 }
 
 void Stream::attempt(bool takeover)
 {
+    // Only now and then: an older host hangs up at once, and none may be there.
+    if (teller.state() == QLocalSocket::UnconnectedState) teller.connectToServer(Home::socketPath());
     // A window opens only with its first picture, so its last size has to do.
     const auto shown = phone ? QSize() : isVisible() ? screen->area() : sameScreen() ? settings.value("shown").toSize() : QSize();
     link = std::make_unique<Link>(device, takeover, shown, [this](auto kind, auto seq, auto data, auto image) {
@@ -602,8 +601,7 @@ QString Stream::shortPath(const QFontMetrics &metrics, int room) const
 void Stream::tellHost()
 {
     if (teller.state() != QLocalSocket::ConnectedState) return;
-    static const QRegularExpression plain("^[A-Za-z0-9-]{1,63}$"); // Not an address from an old pairing.
-    auto names = input && isVisible() && isActiveWindow() && plain.match(windowTitle()).hasMatch() ? path() : QStringList{};
+    auto names = input && isVisible() && isActiveWindow() ? path() : QStringList{};
     while (names.size() > 4) names.removeLast();
     const auto now = names.join('\n');
     if (now == std::exchange(told, now)) return;

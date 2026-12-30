@@ -14,15 +14,37 @@ pub(crate) enum Activity {
 	Pairing,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Desktop {
 	current: watch::Sender<Option<Activity>>,
 	/// The device that is connected, empty if there is none. Elsewhere the app itself knows.
 	#[cfg(target_os = "linux")]
 	viewer: watch::Sender<String>,
+	/// Whether anybody may connect.
+	#[cfg(target_os = "linux")]
+	pub shared: watch::Sender<bool>,
+	/// Somebody has pressed Disconnect in Lumen's own window.
+	#[cfg(target_os = "linux")]
+	pub ending: std::sync::Arc<tokio::sync::Notify>,
 	/// What this computer's own viewer shows in front, see `lumen_protocol::way`. A phone doesn't say it.
 	#[cfg(not(target_os = "android"))]
 	pub way: watch::Sender<String>,
+}
+
+impl Default for Desktop {
+	fn default() -> Self {
+		Self {
+			current: watch::Sender::default(),
+			#[cfg(target_os = "linux")]
+			viewer: watch::Sender::default(),
+			#[cfg(target_os = "linux")]
+			shared: watch::Sender::new(true),
+			#[cfg(target_os = "linux")]
+			ending: Default::default(),
+			#[cfg(not(target_os = "android"))]
+			way: watch::Sender::default(),
+		}
+	}
 }
 
 pub(crate) struct Reservation(Desktop);
