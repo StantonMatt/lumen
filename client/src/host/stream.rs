@@ -490,8 +490,26 @@ mod tests {
 					.await
 					.unwrap();
 				question.finish().unwrap();
-				let offers = [features::SIZE, 1, 1, features::APPS, 1, 7, features::PART, 1, 1];
-				assert_eq!(offer.read_to_end(9).await.unwrap(), offers);
+				let offers = [
+					features::SIZE,
+					1,
+					1,
+					features::WAY,
+					1,
+					1,
+					features::APPS,
+					1,
+					7,
+					features::PART,
+					1,
+					1,
+				];
+				assert_eq!(offer.read_to_end(12).await.unwrap(), offers);
+				// Which computer this one's own viewer shows, as soon as it says so.
+				desktop.way.send_replace("den".into());
+				let (mut opening, mut way) = conn.open_bi().await.unwrap();
+				opening.write_all(&[lumen_protocol::way::STREAM]).await.unwrap();
+				assert_eq!(lumen_protocol::way::read(&mut way).await.unwrap(), "den");
 				while menu && shown() == 0 {
 					sleep(Duration::from_millis(1)).await;
 				}
@@ -552,10 +570,9 @@ mod tests {
 			let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
 			let (_, width, height, flags) = media::Receiver::start(&conn).await.unwrap();
 			assert_eq!((width, height, flags), (480, 640, 1 | media::FEC | features::ASK));
-			assert_eq!(
-				features::ask(&conn, None).await.unwrap().keys().collect::<Vec<_>>(),
-				[&features::SIZE]
-			);
+			let mut offers: Vec<_> = features::ask(&conn, None).await.unwrap().into_keys().collect();
+			offers.sort();
+			assert_eq!(offers, [features::SIZE, features::WAY]);
 			let app_side = opened().await;
 			picture(app_side).await;
 			let mut keys = conn.open_uni().await.unwrap();

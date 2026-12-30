@@ -205,9 +205,40 @@ impl Script {
 	}
 }
 
+const SCREEN: &str = "org.freedesktop.ScreenSaver";
+
+/// Whether the desktop is certainly unlocked, now and after every change. Not while nobody can tell.
+pub(crate) async fn unlocked(open: watch::Sender<bool>) {
+	loop {
+		let _ = follow_lock(&open).await; // It ends with the bus.
+		open.send_replace(false);
+		tokio::time::sleep(Duration::from_secs(5)).await;
+	}
+}
+
+async fn follow_lock(open: &watch::Sender<bool>) -> zbus::Result<()> {
+	let bus = Builder::session()?
+		.method_timeout(Duration::from_secs(5))
+		.build()
+		.await?;
+	let screen = Proxy::new(&bus, SCREEN, "/ScreenSaver", SCREEN).await?;
+	let mut lock = screen.receive_signal("ActiveChanged").await?;
+	let mut restart = screen.receive_owner_changed().await?;
+	loop {
+		open.send_replace(locked(&bus).await == Some(false));
+		let alive = tokio::select! {
+			change = lock.next() => change.is_some(),
+			change = restart.next() => change.is_some(),
+		};
+		open.send_replace(false); // Until it has answered.
+		if !alive {
+			return Ok(());
+		}
+	}
+}
+
 /// Whether the desktop is locked, if anybody can tell.
 async fn locked(bus: &Connection) -> Option<bool> {
-	const SCREEN: &str = "org.freedesktop.ScreenSaver";
 	let answer = bus
 		.call_method(Some(SCREEN), "/ScreenSaver", Some(SCREEN), "GetActive", &())
 		.await;

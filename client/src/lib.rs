@@ -22,6 +22,7 @@ use lumen_protocol::{
 	media::{self, Event, LATER, QUALITY, Receiver},
 	pair, part,
 	tailnet::{self, PORT},
+	way,
 };
 use quinn::{
 	Connection, ConnectionError,
@@ -1190,8 +1191,24 @@ async fn extras(
 			let _ = show_part(conn, shapes, monitor, sink).await;
 		}
 	};
-	tokio::join!(list, look);
+	let way = async {
+		if offered(features::WAY) & 1 != 0 {
+			let _ = follow_way(conn, sink).await;
+			sink.emit(24, 0, &[]);
+		}
+	};
+	tokio::join!(list, look, way);
 	std::future::pending().await
+}
+
+/// Event 24 says which computer that one's own viewer shows in front, if any.
+async fn follow_way(conn: &Connection, sink: &Sink) -> io::Result<()> {
+	let (mut output, mut input) = conn.open_bi().await?;
+	output.write_all(&[way::STREAM]).await?;
+	loop {
+		sink.emit(24, 0, way::read(&mut input).await?.as_bytes());
+		sleep(Duration::from_millis(50)).await; // A host that sends them without end has to wait.
+	}
 }
 
 /// Kind 12 says which shape the app wants, event 21 which part of the monitor the pictures show from now on.
@@ -2086,5 +2103,65 @@ mod tests {
 		expected.push((20, 0, vec![]));
 		expected.push((21, 0, vec![7, 228, 2, 38, 2, 28, 3, 122]));
 		assert_eq!(events.lock().unwrap()[..9], expected);
+	}
+
+	#[tokio::test]
+	async fn a_host_that_can_says_which_computer_comes_next() {
+		type Events = Mutex<Vec<String>>;
+		unsafe extern "C" fn event(ctx: *mut c_void, kind: u32, _: u32, data: *const u8, len: usize) -> i32 {
+			if kind == 24 {
+				let names = String::from_utf8(unsafe { slice::from_raw_parts(data, len) }.to_vec()).unwrap();
+				unsafe { &*ctx.cast::<Events>() }.lock().unwrap().push(names);
+			}
+			0
+		}
+		let ip = "127.0.0.1".parse().unwrap();
+		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
+		let address = listener.local_addr().unwrap();
+		let shown = watch::Sender::new("macbook\nden".to_owned());
+		let events = Events::default();
+		let heard = async |count: usize| {
+			while events.lock().unwrap().len() < count {
+				sleep(Duration::from_millis(2)).await;
+			}
+		};
+		let desktop = async {
+			let session = listener.request().await.unwrap().admit().await.unwrap();
+			let (output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), features::QUESTION);
+			features::answer(output, input, &[features::WAY, 1, 1]).await.unwrap();
+			let (output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), way::STREAM);
+			let changes = async {
+				heard(1).await;
+				shown.send_replace(String::new());
+				heard(2).await;
+				shown.send_replace("attic".into());
+				heard(3).await;
+				session.close(0u32.into(), b"");
+			};
+			let _ = tokio::join!(way::serve(output, shown.subscribe()), changes);
+		};
+		let sink = Sink {
+			callback: event,
+			context: ptr::from_ref(&events).cast_mut().cast(),
+		};
+		let app = async {
+			let conn = lumen_protocol::connect(ip, &viewer, address, &host.certificate)
+				.await
+				.unwrap();
+			let (_requests, queue) = mpsc::unbounded_channel();
+			let (_shape, shapes) = watch::channel([0; 2]);
+			let size = AtomicU32::new(0);
+			select! {
+				() = extras(&conn, (features::ASK, &size), queue, shapes, [2560, 1440], &sink) => unreachable!(),
+				() = heard(4) => {}, // The connection is over: nothing of it stays.
+			}
+		};
+		timeout(Duration::from_secs(5), async { tokio::join!(desktop, app) })
+			.await
+			.unwrap();
+		assert_eq!(*events.lock().unwrap(), ["macbook\nden", "", "attic", ""]);
 	}
 }

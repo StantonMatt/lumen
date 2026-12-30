@@ -491,10 +491,12 @@ void Home::refresh()
             inspect(device);
 }
 
+QString Home::socketPath() { return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/lumen-native.sock"; }
+
 void Home::ask()
 {
     if (host.state() == QLocalSocket::UnconnectedState)
-        host.connectToServer(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/lumen-native.sock");
+        host.connectToServer(socketPath());
 }
 
 // The host answers with the length of a name and the name, now and with every change. 0 is nobody.

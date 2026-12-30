@@ -20,6 +20,9 @@ pub(crate) struct Desktop {
 	/// The device that is connected, empty if there is none. Elsewhere the app itself knows.
 	#[cfg(target_os = "linux")]
 	viewer: watch::Sender<String>,
+	/// What this computer's own viewer shows in front, see `lumen_protocol::way`. A phone doesn't say it.
+	#[cfg(not(target_os = "android"))]
+	pub way: watch::Sender<String>,
 }
 
 pub(crate) struct Reservation(Desktop);

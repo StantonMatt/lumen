@@ -75,6 +75,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var apps: Apps? { didSet { offer(apps: apps != nil) } }
     private var overlay: NSView?, notice: NSView?
     private(set) var tab: NSView?
+    private(set) var names = [String]() // In the title bar: it, and then the ones after it.
+    private var further = "" // What that computer shows in front itself, by its own word: names, one per line.
     private var level = Quality(), frames = 0, sampleStart = 0.0
 
     init(vault: Vault = Keychain(), defaults: UserDefaults = .standard, pasteboard: NSPasteboard = .general,
@@ -160,10 +162,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillBeginSheet(_ notification: Notification) { apps?.close() } // It takes the keyboard.
     func windowDidResignKey(_ notification: Notification) {
-        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.release() } }
+        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.release() }; tellHost() }
     }
     func windowDidBecomeKey(_ notification: Notification) {
-        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.syncCaps() } }
+        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.syncCaps() }; tellHost() }
     }
     /// Not behind a smaller window, where it would be seen, in full screen, where it would cover the picture, or while this
     /// Mac's own screen is shared. It goes in once the stream can be seen, so never alone or on another Space.
@@ -698,6 +700,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             apps = Apps(Int(what), button: appsButton, screen: screen,
                         send: { [weak sender] in sender?.send(11, Int32($0), Int32($1)) }, say: { [weak self] in self?.toast($0) })
         case let .apps(kind, data): apps?.receive(Int(kind), data)
+        case let .way(names):
+            further = names
+            showNames()
+            tellHost()
         case .lost(let reason):
             if streaming && (reason == 1 || reason == 2) { recover(reason) }
             else { failure(reason) }
@@ -706,6 +712,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showApps() { apps?.toggle() }
+
+    /// The computer that has proved who it is, and after it what it only says: which one its own viewer shows, and so on.
+    private func showNames() {
+        names = [stream.title] + further.split(separator: "\n").map(String.init)
+        fitHeading()
+    }
+
+    /// The host here tells its own viewers which computer is in front on this screen. Nobody, while it isn't or can't be used.
+    func tellHost() {
+        let front = screen.input != nil && stream.isKeyWindow
+        MainActor.assumeIsolated { hosting.tell(front ? stream.title : "", front ? further : "") }
+    }
 
     private func show(quality rtt: Int, loss: Double) {
         guard screen.input != nil else { return }
@@ -772,9 +790,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let control = !phone || offered & 16 != 0
         stream.subtitle = control ? "" : "View only"
-        heading.stringValue = stream.title
         watching.isHidden = control
-        fitHeading()
+        showNames()
         navigation.forEach { $0.isEnabled = control }
         screen.input = Input(suppressing: resuming ? NSEvent.modifierFlags : [], phone: phone) { [weak self, weak sender] kind, a, b, c in
             guard let self, let sender, control else { return }
@@ -783,6 +800,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         screen.input?.apps = apps != nil
         screen.input?.syncCaps()
+        tellHost()
         if offered & 1 != 0 && audio == nil && !unavailable.contains(1) {
             let output = Audio(sender.render)
             do {
@@ -875,6 +893,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         (screen.pending, screen.restore, screen.timing) = (nil, nil, nil)
         screen.input?.release()
         screen.input = nil
+        further = ""
+        showNames()
+        tellHost()
         screen.setCursor(Data())
         audio?.stop()
         audio = nil

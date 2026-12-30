@@ -327,12 +327,45 @@ static void sessionTest(Home &home)
         QLocalServer server;
         CHECK(server.listen(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/lumen-native.sock"));
         home.open();
-        CHECK(server.waitForNewConnection(1000));
-        auto host = server.nextPendingConnection();
+        // The start window asks who is connected (S), the viewer says what it shows (V).
+        auto accept = [&](char kind) {
+            CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }, 6000));
+            auto socket = server.nextPendingConnection();
+            CHECK(QTest::qWaitFor([&] { return socket->bytesAvailable() > 0; }) && socket->read(1) == QByteArray(1, kind));
+            return socket;
+        };
+        auto host = accept('S');
         auto says = [&](const QByteArray &name) { host->write(QByteArray(1, char(name.size())) + name); host->flush(); };
         auto name = bar->findChild<QToolButton *>();
         QTest::keyClick(&home, Qt::Key_Return);
+        auto shown = accept('V');
+        auto hears = [&](const QByteArray &names) {
+            const auto message = QByteArray(1, char(names.size())) + names;
+            return QTest::qWaitFor([&] { return shown->bytesAvailable() >= message.size(); }) && shown->readAll() == message;
+        };
         picture();
+        CHECK(hears("studio"));
+        // The way on is that computer's own word. It comes after the name that has been verified, and is passed on.
+        pending->send(24, 0, "macbook\nden");
+        CHECK(hears("studio\nmacbook\nden") && name->text() == "studio › macbook › den");
+        pending->send(24, 0, "macbook\nden\nattic\nloft");
+        CHECK(hears("studio\nmacbook\nden\nattic"));
+        // Too long for the bar: the one that is verified stays, and the last one, because the keys go there.
+        const auto wide = QByteArray(63, 'm');
+        pending->send(24, 0, wide + "\nden");
+        CHECK(hears("studio\n" + wide + "\nden") && name->text() == "studio › … › den");
+        CHECK(name->accessibleName() == "studio › " + wide + " › den");
+        // With another window in front the keys go there.
+        {
+            QWidget front;
+            front.show();
+            front.activateWindow();
+            CHECK(hears(""));
+        }
+        stream.activateWindow();
+        CHECK(hears("studio\n" + wide + "\nden"));
+        pending->send(24, 0, "");
+        CHECK(hears("studio") && name->text() == "studio");
         says("galaxy");
         CHECK(QTest::qWaitFor([&] { return home.visited(); }) && stream.isFullScreen() && end->isVisible());
         CHECK(QTest::qWaitFor([&] { return !end->isVisible(); }) && bar->isVisible() && name->text() == "studio" && bar->width() < 200);
@@ -346,9 +379,11 @@ static void sessionTest(Home &home)
         CHECK(QTest::qWaitFor([&] { return bar->isVisible(); }) && !end->isVisible());
         delete host; // It restarts.
         CHECK(QTest::qWaitFor([&] { return !bar->isVisible(); }));
-        CHECK(server.waitForNewConnection(0) || QTest::qWaitFor([&] { return server.hasPendingConnections(); }, 6000));
-        host = server.nextPendingConnection();
+        shown->abort();
+        host = accept('S');
         says("attic");
+        shown = accept('V'); // Then it's told again what is in front.
+        CHECK(hears("studio"));
         CHECK(QTest::qWaitFor([&] { return bar->isVisible(); }) && !end->isVisible());
         server.close();
         delete host;
@@ -357,6 +392,8 @@ static void sessionTest(Home &home)
         QTest::qWait(550);
         QTest::mouseClick(end, Qt::LeftButton);
         CHECK(!pending && home.isVisible());
+        CHECK(hears(""));
+        delete shown;
     }
     // The next one begins in full screen, with the bar over the picture again.
     QTest::keyClick(&home, Qt::Key_Return);

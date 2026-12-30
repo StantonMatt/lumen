@@ -414,6 +414,7 @@ class Main : Activity() {
                     if (seq and 1 != 0) offer(seq)
                 }
                 20 -> post { apps?.receive(seq, bytes) }
+                24 -> { val names = bytes.decodeToString(); post { stream?.way(names) } }
                 21 -> ByteBuffer.wrap(bytes).asCharBuffer().run { place(get().code, get().code, get().code, get().code) }.let { post { stream?.show(it) } }
             }
             return 0
@@ -511,6 +512,7 @@ class Main : Activity() {
             if (first) {
                 lostAt = SystemClock.elapsedRealtime()
                 stream!!.hold()
+                stream!!.way("") // The next connection says it anew.
                 frozen = video
                 main.removeCallbacks(hide)
                 main.postDelayed(show, 300)

@@ -201,9 +201,12 @@ extension App {
     func fitHeading() {
         guard let line = heading.superview else { return }
         let side = watching.isHidden ? 0 : 7 + watching.intrinsicContentSize.width
-        let picture: CGFloat = 42, need = min(picture + 7 + heading.intrinsicContentSize.width, 260)
+        let picture: CGFloat = 42, most: CGFloat = names.count > 1 ? 420 : 260
         let buttons = stream.standardWindowButton(.zoomButton)?.frame.maxX ?? 70
         let room = stream.frame.width - buttons - (corner.isHidden ? 0 : corner.frame.width) - side - 12
+        heading.setAccessibilityLabel(names.joined(separator: " › ")) // All of it, however little is shown.
+        heading.stringValue = shortPath(names, min(room, most) - picture - 13, .titleBarFont(ofSize: 0))
+        let need = min(picture + 7 + heading.intrinsicContentSize.width, most)
         heading.isHidden = room < min(need, picture + 47)
         line.frame.size.width = max(0, min(heading.isHidden ? picture : need, room) + side)
     }

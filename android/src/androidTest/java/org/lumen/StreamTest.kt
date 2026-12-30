@@ -436,6 +436,24 @@ class StreamTest {
         assertFalse(stream.back())
         stream.close()
     }
+    @Test fun theNameThatIsVerifiedComesFirstAndTheLastOneStays() = runner.runOnMainSync {
+        start(); stream.live(); stream.header("studio",18)
+        val long = "m".repeat(63)
+        for ((names, shown) in listOf("" to "studio", "macbook" to "studio › macbook", "$long\nden" to "studio › … › den", "" to "studio")) {
+            stream.way(names)
+            val line = find((listOf("studio")+names.split('\n').filter { it.isNotEmpty() }).joinToString(" › ")) as android.widget.TextView
+            assertEquals(shown,line.text.toString())
+        }
+        stream.way(long)
+        val line = find("studio › $long") as android.widget.TextView
+        assertTrue(line.text.toString(),line.text.startsWith("studio › m") && '…' in line.text && line.paint.measureText(line.text.toString()) <= line.width)
+        stream.way("macbook")
+        stream.hold() // Another app is in front for a moment. The computer doesn't say it again afterwards.
+        assertEquals("studio › macbook",line.text.toString())
+        stream.header("den",18) // Another computer: nothing of the last one stays.
+        assertEquals("den",line.text.toString())
+        stream.close()
+    }
     @Test fun buttonsLieOverThePictureAndMoveNothing() {
         val once = runner.targetContext.getSharedPreferences("once",android.content.Context.MODE_PRIVATE)
         runner.runOnMainSync {
@@ -525,6 +543,13 @@ class StreamTest {
             until("no window") { stream.part && buttons() == "Hidden" && app.hasWindowFocus() }
             test()
         } finally { app.finish() }
+    }
+    @Test fun aLostConnectionTakesTheWayOnWithIt() = inTheApp {
+        fun name() = main { (Stream::class.java.getDeclaredField("host").apply { isAccessible = true }.get(stream) as android.widget.TextView).contentDescription }
+        main { stream.way("macbook") }
+        assertEquals("studio › macbook",name())
+        main { val call = field("call").get(app)!!; call.javaClass.getMethod("failed",Int::class.java).apply { isAccessible = true }.invoke(call,2) }
+        assertEquals("studio",name())
     }
     @Test fun aNoticeMakesRoomForTheButtons() = inTheApp {
         main { Main::class.java.declaredMethods.first { it.name == "say" && it.parameterCount == 3 }.apply { isAccessible = true }.invoke(app,"Copied",60_000L,{}) }
