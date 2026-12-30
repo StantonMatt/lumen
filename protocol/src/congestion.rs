@@ -27,6 +27,12 @@ const STANDSTILL: Duration = Duration::from_millis(60);
 const CLOSE: Duration = Duration::from_millis(4);
 /// This many bytes in a row show what the link carries.
 pub const ROW: usize = 25_000;
+/// A round trip this much longer than the shortest means that packets wait in a queue. A stretch of their ACKs tells the
+/// link's pace once it has this many bytes. A trickle needs longer than this for them, and tells nothing. So does a link
+/// below 0.8 Mbps.
+const WAITS: Duration = Duration::from_millis(30);
+const STRETCH: u64 = 20_000;
+const TRICKLE: Duration = Duration::from_millis(200);
 /// So much of a sharpening picture leaves at once, before it keeps to its pace. Of others and with short pauses it can be
 /// 8 kB more, so what a row shows is a little high, by about a tenth at 100 kB. If the link lets packets and ACKs go in
 /// bundles, a short row shows only how fast it left. That can be twice what the link carries, so one alone proves nothing.
@@ -62,6 +68,12 @@ pub fn carried(connection: &Connection) -> Option<Carried> {
 	window(connection)?.long_row()
 }
 
+/// What the link carried when our packets last filled it, and when that was. Below about 6 Mbps the pauses between packets
+/// are too long for a row, so there only this tells.
+pub fn filled(connection: &Connection) -> Option<(u64, Instant)> {
+	window(connection)?.filled
+}
+
 /// The link has proven that it carries `bps`, or nothing any more with 0. The window makes room for that. Large pictures are
 /// too rare to show it in a whole interval.
 pub fn proven(connection: &Connection, bps: u64) {
@@ -92,6 +104,17 @@ struct Row {
 	alone: (Instant, u64),
 }
 
+/// The ACKs of packets that waited in a queue.
+#[derive(Clone)]
+struct Waiting {
+	/// When the first and the last one came, and the bytes since the first.
+	from: Instant,
+	last: Instant,
+	bytes: u64,
+	/// When the first and the last of these packets had left.
+	sent: (Instant, Instant),
+}
+
 #[derive(Clone)]
 struct Window {
 	mtu: u16,
@@ -113,6 +136,8 @@ struct Window {
 	backoff: Option<Instant>,
 	row: Option<Row>,
 	carried: Option<Carried>,
+	waiting: Option<Waiting>,
+	filled: Option<(u64, Instant)>,
 }
 
 impl Window {
@@ -136,6 +161,8 @@ impl Window {
 			backoff: None,
 			row: None,
 			carried: None,
+			waiting: None,
+			filled: None,
 		}
 	}
 
@@ -179,6 +206,39 @@ impl Window {
 				..row.seen
 			});
 		}
+	}
+
+	fn waited(&mut self, now: Instant, sent: Instant, bytes: u64) {
+		// In a standstill the link carried nothing, and that isn't its pace.
+		let still = now.duration_since(self.last_ack) >= STANDSTILL;
+		if still || now.duration_since(sent) < self.min_rtt.saturating_add(WAITS) {
+			self.waiting = None;
+			return;
+		}
+		let Some(w) = &mut self.waiting else {
+			self.waiting = Some(Waiting {
+				from: now,
+				last: now,
+				sent: (sent, sent),
+				bytes: 0,
+			});
+			return;
+		};
+		// Only whole ACKs, and one can confirm several packets.
+		let (came, left) = (w.last - w.from, w.sent.1 - w.sent.0);
+		if now > w.last && came >= WAITS && (w.bytes >= STRETCH || came >= TRICKLE) {
+			// Others can fill the link too. It's our queue if we sent faster than this, or all we may.
+			let ours = came > left * 11 / 10 || self.outstanding + 8 * u64::from(self.mtu) >= self.cwnd;
+			if ours && w.bytes >= STRETCH {
+				self.filled = Some(((w.bytes as f64 * 8.0 / came.as_secs_f64()) as u64, w.last));
+			}
+			(w.from, w.sent.0, w.bytes) = (w.last, w.sent.1, 0);
+		}
+		// Those that came with the first one had no time of their own.
+		if now > w.from {
+			w.bytes += bytes;
+		}
+		(w.last, w.sent.1) = (now, w.sent.1.max(sent));
 	}
 
 	fn delivered(&mut self, now: Instant, bytes: u64, rtt: Duration) {
@@ -234,6 +294,7 @@ impl Controller for Window {
 	}
 
 	fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, _: bool, _: &RttEstimator) {
+		self.waited(now, sent, bytes);
 		self.delivered(now, bytes, now.duration_since(sent));
 		self.in_a_row(now, sent, bytes);
 	}
@@ -244,6 +305,7 @@ impl Controller for Window {
 				cwnd: 4 * u64::from(self.mtu),
 				resumed: self.resumed,
 				proven: self.proven.clone(),
+				filled: self.filled,
 				..Self::new(now, self.mtu)
 			};
 		} else if lost == 0 {
@@ -420,6 +482,46 @@ mod tests {
 			assert!((least..=INITIAL * 2 + 240_000).contains(&w.window()));
 			w.on_end_acks(now + Duration::from_secs(60), outstanding, false, None);
 			assert_eq!(w.window(), INITIAL);
+		}
+	}
+
+	#[test]
+	fn a_queue_of_ours_tells_the_links_pace_and_others_traffic_does_not() {
+		// Pairs of packets that leave every `left` us and come back every `came`, after a round trip of `rtt` ms at first.
+		// With `still`, the link stands still for 150 ms after the fifth pair, and the next eight come at once.
+		for (left, came, rtt, still, outstanding, carried) in [
+			(3_100, 6_600, 80, false, 60_000, Some(3)), // Sent at 6.3 Mbps on a link of 3.
+			(6_600, 6_600, 250, false, INITIAL, Some(3)), // The window is full, so ACKs set the pace.
+			(6_600, 6_600, 80, false, 40_000, None),    // Somebody else's queue.
+			(6_600, 6_600, 22, false, INITIAL, None),   // No queue.
+			(40_000, 45_000, 80, false, 60_000, None),  // A trickle.
+			(9_900, 19_800, 80, false, 60_000, Some(1)),
+			(3_100, 6_600, 80, true, 60_000, None),
+		] {
+			let (start, us) = (Instant::now(), Duration::from_micros);
+			let mut w = Window::new(start, 1200);
+			w.delivered(start, 1200, us(20_000));
+			for n in 0..if still { 15 } else { 30 } {
+				let ends = came * 5 + 150_000;
+				let came = match n {
+					5..13 if still => ends,
+					13.. if still => ends + came * (n - 12),
+					_ => came * n,
+				};
+				let (sent, now) = (start + us(left * n), start + us(rtt * 1_000 + came));
+				for _ in 0..2 {
+					w.waited(now, sent, 1240);
+				}
+				w.on_end_acks(now, outstanding, false, None);
+				let seen = w.filled.map(|(bps, _)| bps / 1_000_000);
+				assert!(
+					seen.is_none() || seen == carried,
+					"{seen:?}: {left} {came} {rtt} {still}"
+				);
+			}
+			assert_eq!(w.filled.is_some(), carried.is_some(), "{left} {came} {rtt} {still}");
+			w.on_congestion_event(start, start, true, 1200);
+			assert_eq!(w.filled.is_some(), carried.is_some());
 		}
 	}
 

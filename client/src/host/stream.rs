@@ -4,7 +4,7 @@ use std::sync::{
 	atomic::{AtomicU32, Ordering},
 };
 
-use super::{Config, Sink, io};
+use super::{Config, Sink, io, tailnet};
 use crate::session::{
 	manager::SessionShutdownReason,
 	stream::{audio, video},
@@ -43,6 +43,7 @@ impl Streams {
 		let audio = audio::Sender::new(dest.connection.clone()).map_err(io::Error::other)?;
 		#[cfg(target_os = "macos")]
 		let whole = [0, 0, config.shape().0, config.shape().1];
+		let viewer = dest.connection.remote_address().ip();
 		let media = Arc::new(Media {
 			video: video::Sender::new(dest),
 			audio: Mutex::new(audio),
@@ -53,6 +54,17 @@ impl Streams {
 			#[cfg(target_os = "macos")]
 			whole,
 		});
+		// A question of its own, after the viewer has been let in. The session doesn't wait for it.
+		if cfg!(target_os = "macos") {
+			let media = Arc::downgrade(&media);
+			tokio::spawn(async move {
+				if tailnet::near(viewer).await
+					&& let Some(media) = media.upgrade()
+				{
+					media.video.near();
+				}
+			});
+		}
 		self.0 = Some(config.sink.clone());
 		// The app takes one reference. An old callback can address only its original session.
 		unsafe {

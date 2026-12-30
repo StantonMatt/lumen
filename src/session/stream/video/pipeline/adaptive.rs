@@ -103,6 +103,9 @@ pub(super) struct AdaptiveRate {
 	pub fast: Fast,
 	/// The next picture gets more than the usual rate, so it says nothing about what the usual one needs.
 	apart: bool,
+	/// For an app: the last row as of its last piece, and what the link carried when a piece last came slower than it left.
+	piece: Option<lumen_protocol::Carried>,
+	link: Option<(u64, Instant)>,
 }
 
 impl AdaptiveRate {
@@ -168,6 +171,8 @@ impl AdaptiveRate {
 			movements: (0, 0),
 			fast: Fast::new(0, now),
 			apart: false,
+			piece: None,
+			link: None,
 		}
 	}
 
@@ -268,6 +273,9 @@ impl AdaptiveRate {
 
 	/// The round trip now, and how the last long row of packets passed the link.
 	pub fn passed(&mut self, rtt: Duration, row: Option<lumen_protocol::Carried>, now: Instant) {
+		if self.fast.app.is_some() {
+			self.watch(row, now);
+		}
 		if self.fast.moves(rtt, now) {
 			self.slow_down(now);
 		}
@@ -277,6 +285,50 @@ impl AdaptiveRate {
 		{
 			self.slow_down(now);
 		}
+	}
+
+	/// A row grows with each look. Its newest piece tells what the link carries now, also when it has dropped in the middle.
+	fn watch(&mut self, row: Option<lumen_protocol::Carried>, now: Instant) {
+		let Some(row) = row else { return };
+		let old = self.piece.filter(|old| old.start == row.start);
+		let (bytes, left, came) = old.map_or((row.bytes, row.left, row.came), |old| {
+			let newer = row.came.saturating_sub(old.came);
+			(
+				row.bytes.saturating_sub(old.bytes),
+				row.left.saturating_sub(old.left),
+				newer,
+			)
+		});
+		// Less of it can be a bundle of ACKs.
+		if old.is_some() && (bytes < 12_000 || came < Duration::from_millis(8)) {
+			return;
+		}
+		self.piece = Some(row);
+		let bps = (bytes as f64 * 8.0 / left.max(came).as_secs_f64().max(0.001)) as u64;
+		if came > left * 11 / 10 {
+			self.link = Some((bps, now));
+		} else if let Some((link, _)) = &mut self.link {
+			// It was only late before. The link carries at least the pace of a piece that came on time.
+			*link = bps.max(*link);
+		}
+	}
+
+	/// What the link carried when we last filled it, if that's newer than what a row has told.
+	#[cfg_attr(target_os = "linux", allow(dead_code))]
+	pub fn filled(&mut self, link: Option<(u64, Instant)>) {
+		if link.is_some_and(|(_, at)| self.link.is_none_or(|(_, old)| old < at)) {
+			self.link = link;
+		}
+	}
+
+	/// The pace of a key picture: a little less than the link has just carried. It has the same size at any rate. So right
+	/// after a cut it would take a second, and above what the link carries, its end gets lost and the next one is due.
+	#[cfg_attr(target_os = "linux", allow(dead_code))]
+	pub fn key_pace(&self, now: Instant) -> Option<u64> {
+		let (bps, at) = self.link?;
+		let most = self.target_wire_bps.max(self.initial_wire_bps);
+		let fresh = now.saturating_duration_since(at) < Duration::from_secs(2);
+		(fresh && self.fast.rate(now).is_none()).then_some((bps / 10 * 9).min(most))
 	}
 
 	/// The bytes a picture may still have that got `budget` at `submitted`. Less if the link has been too slow since.
@@ -941,7 +993,8 @@ impl AdaptiveRate {
 		if !apart {
 			self.window_wire_bytes += wire_bytes as u64;
 		}
-		self.window_refined |= extra.is_some();
+		// An app's key picture gets a pace of its own, but it fills the link as before.
+		self.window_refined |= extra.is_some() && !(recovery && self.fast.app.is_some());
 		if !recovery && extra.is_none() && !apart {
 			let budget = (f64::from(self.usual_encoder_bps()) * self.frame_interval.as_secs_f64() / 8.0) as u64;
 			let (bytes, frames, clipped) = &mut self.window_active;
@@ -1013,6 +1066,52 @@ impl AdaptiveRate {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_key_picture_leaves_a_little_below_what_the_link_carries_now() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let row = |bytes, left, came| {
+			Some(lumen_protocol::Carried {
+				start: t + ms(1),
+				bytes,
+				left: ms(left),
+				came: ms(came),
+			})
+		};
+		let later = |bytes, left, came| {
+			row(bytes, left, came).map(|row| lumen_protocol::Carried {
+				start: t + ms(150),
+				..row
+			})
+		};
+		for (rows, after, pace) in [
+			// 80 Mbps, then a drop to 5 in the middle of the row.
+			(
+				&[row(60_000, 20, 20), row(110_000, 40, 100), row(160_000, 60, 180)][..],
+				500,
+				Some(4_500_000),
+			),
+			(&[row(60_000, 20, 20), row(110_000, 40, 220)], 500, Some(1_800_000)), // To 2.
+			(&[row(60_000, 20, 20), row(66_000, 22, 60)], 500, None),              // Too little to tell.
+			(&[row(60_000, 100, 101)], 500, None),                                 // As fast as it left.
+			(&[row(60_000, 20, 40)], 500, Some(5_500_000)),
+			(&[row(50_000, 40, 80)], 2_500, None),
+			(&[row(30_000, 43, 83), later(30_000, 43, 43)], 500, Some(5_023_251)), // Only its last ACKs were late.
+			(&[row(30_000, 43, 83), later(30_000, 120, 120)], 500, Some(2_602_404)), // Sent too slowly to tell more.
+			(&[None], 500, None),
+		] {
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			r.fast = Fast::new(44_000_000, t);
+			r.fast.app = Some(24_000_000);
+			for &row in rows {
+				r.passed(ms(12), row, t + ms(200));
+			}
+			r.target_wire_bps = 1_300_000; // Whatever the cut has left of the rate.
+			assert_eq!(r.key_pace(t + ms(200 + after)), pace, "{:?}", rows.len());
+			r.fast.carried = 30_000_000;
+			assert_eq!(r.key_pace(t + ms(200 + after)), None);
+		}
+	}
 
 	#[test]
 	fn a_link_that_loses_a_hundredth_gets_no_question() {

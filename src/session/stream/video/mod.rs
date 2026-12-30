@@ -244,7 +244,7 @@ impl Native {
 		let (now, is_key) = (Instant::now(), picture.base == 0);
 		let recovery = is_key || picture.base != picture.id - 1;
 		let path = self.connection.stats().path;
-		let (parity, bytes, pace, delay) = {
+		let (parity, bytes, pace, delay, app) = {
 			let mut rate = lock_rate(rate);
 			let used_burst = burst && rate.consume_idle_burst(picture.data.len(), now);
 			if burst {
@@ -279,11 +279,11 @@ impl Native {
 			};
 			// The first keyframe has no earlier media to protect.
 			let pace = (picture.id > 1).then_some((if is_key { bps.max(1_000_000) } else { bps }, burst));
-			(parity, bytes, pace, delay)
+			let app = rate.fast.app.is_some() && !rate.fast.useless;
+			(parity, bytes, pace, delay, app)
 		};
 		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));
-		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
-		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
+		let wait = patience(is_key, app, delay.as_millis() as u64 + pace_ms);
 		let mut handed = (0, 0);
 		let mut begun = !optional;
 		// Asked before every packet, right after the first one got its time.
@@ -324,9 +324,32 @@ impl Native {
 	}
 }
 
+/// How long a picture may take, if its pace needs `needs` ms.
+fn patience(key: bool, app: bool, needs: u64) -> u64 {
+	let (least, room, most) = if key { (500, 300, 1_500) } else { (120, 90, 280) };
+	// An app's encoder can't take a picture back. One that is given up costs a key picture, and that takes several times as
+	// long as what was missing.
+	(needs + room).clamp(least, if app { 4_000 } else { most })
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_app_gives_no_picture_up_that_only_needs_its_time() {
+		for (key, app, needs, wait) in [
+			(false, false, 10, 120),
+			(false, false, 350, 280),
+			(false, true, 10, 120),
+			(false, true, 350, 440), // 100 kB at 2.3 Mbps, right after a cut.
+			(true, false, 1_600, 1_500),
+			(true, true, 1_600, 1_900),
+			(true, true, 9_000, 4_000),
+		] {
+			assert_eq!(patience(key, app, needs), wait, "{key} {app} {needs}");
+		}
+	}
 
 	#[test]
 	fn dispatch_ignores_stale_buffers_and_expires_without_damage() {

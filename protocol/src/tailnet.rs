@@ -1,6 +1,6 @@
 //! Initial trust comes from the local Tailscale daemon, never the remote application.
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -342,6 +342,37 @@ pub async fn identify(local: IpAddr, remote: SocketAddr, protocol: &str) -> io::
 		return Err(DENY.into());
 	}
 	Ok(peer)
+}
+
+/// Whether what we send to `peer` stays in a local network of this Mac right now. Only a hint for the rate: no by default.
+pub async fn near(peer: IpAddr) -> bool {
+	let (Ok(status), Ok(own)) = (query(&["status", "--json"]).await, if_addrs::get_if_addrs()) else {
+		return false;
+	};
+	let own = own.iter().filter_map(|i| match &i.addr {
+		if_addrs::IfAddr::V4(a) => Some((i.name.as_str(), a.ip, a.netmask)),
+		_ => None,
+	});
+	in_a_network(&status, peer, own)
+}
+
+fn in_a_network<'a>(
+	status: &Value,
+	peer: IpAddr,
+	own: impl IntoIterator<Item = (&'a str, Ipv4Addr, Ipv4Addr)>,
+) -> bool {
+	let node = status["Peer"]
+		.as_object()
+		.and_then(|peers| peers.values().find(|p| addresses(p).any(|ip| ip == peer)));
+	// Empty while a relay carries the packets.
+	let way = node.and_then(|p| p["CurAddr"].as_str()?.parse::<SocketAddrV4>().ok());
+	way.is_some_and(|way| {
+		// On a Mac, Wi-Fi and cables are "en", unlike bridges and tunnels.
+		way.ip().is_private()
+			&& own
+				.into_iter()
+				.any(|(name, ip, mask)| name.starts_with("en") && ip & mask == way.ip() & mask)
+	})
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -746,6 +777,36 @@ mod tests {
 				.await;
 		})
 		.await;
+	}
+
+	#[test]
+	fn a_viewer_is_near_only_by_wifi_or_cable_and_not_through_a_relay() {
+		let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+		let mask = ip("255.255.255.0");
+		let own = [
+			("en0", ip("192.168.7.20"), mask),
+			("bridge100", ip("192.168.64.1"), mask),
+			("utun4", ip("10.8.0.2"), mask),
+			("en9", ip("203.0.113.5"), mask),
+		];
+		for (way, near) in [
+			(json!("192.168.7.31:41641"), true),
+			(json!("192.168.8.31:41641"), false),
+			(json!("192.168.64.3:41641"), false), // A virtual machine.
+			(json!("10.8.0.3:41641"), false),     // Another VPN.
+			(json!("203.0.113.9:41641"), false),
+			(json!("[fd00::2]:41641"), false),
+			(json!("192.168.7.31:3478:vni:5"), false), // A peer's relay.
+			(json!(""), false),                        // Tailscale's relay.
+			(Value::Null, false),
+		] {
+			let peer = |ip: &str, way: &Value| json!({"TailscaleIPs": [ip], "Relay": "abc", "CurAddr": way});
+			let status =
+				json!({"Peer": {"a": peer("100.64.0.3", &json!("192.168.7.40:1")), "b": peer("100.64.0.2", &way)}});
+			assert_eq!(in_a_network(&status, ip("100.64.0.2").into(), own), near, "{way}");
+			assert!(!in_a_network(&status, ip("100.64.0.4").into(), own));
+		}
+		assert!(!in_a_network(&json!({}), ip("100.64.0.2").into(), own));
 	}
 
 	#[test]
