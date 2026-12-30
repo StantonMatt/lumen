@@ -136,6 +136,8 @@ int32_t lumen_video_next(const void *media, uint32_t changed, LumenPicture *pict
 int32_t lumen_video_part(const void *media, LumenPicture *picture);
 bool lumen_video_packet(const void *media, const uint8_t *data, size_t size, bool key);
 void lumen_audio_packet(const void *media, const float *stereo, size_t frames);
+// At the end of a session, for the log. Returns the length. Nothing private, not terminated.
+size_t lumen_media_summary(const void *media, uint8_t *buffer, size_t capacity);
 void lumen_media_end(const void *media, bool by_user);
 void lumen_media_release(const void *media);
 #endif

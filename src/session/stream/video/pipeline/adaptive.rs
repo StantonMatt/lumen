@@ -104,6 +104,9 @@ pub(super) struct AdaptiveRate {
 	pub link_seen: (u64, u64),
 	/// Also for the log: the pictures of short movements that got more, and all that asked for it.
 	pub movements: (u32, u32),
+	/// And the longest queue in ms, and the cuts because of a growing queue, a lasting one and losses.
+	longest: u32,
+	cuts: [u32; 3],
 	pub fast: Fast,
 	/// The next picture gets more than the usual rate, so it says nothing about what the usual one needs.
 	apart: bool,
@@ -173,6 +176,8 @@ impl AdaptiveRate {
 			sent: 0,
 			link_seen: (0, 0),
 			movements: (0, 0),
+			longest: 0,
+			cuts: [0; 3],
 			fast: Fast::new(0, now),
 			apart: false,
 			piece: None,
@@ -730,6 +735,12 @@ impl AdaptiveRate {
 		};
 	}
 
+	/// For the session log. The ends of a fast rate aren't among the cuts.
+	pub fn summary(&self, now: Instant) -> String {
+		let (fast, queue, [growing, lasting, loss]) = (self.fast.summary(now), self.longest, self.cuts);
+		format!("{fast} queue_ms={queue} cuts: growing={growing} lasting={lasting} loss={loss}")
+	}
+
 	pub fn fec_telemetry(&self) -> (FecTelemetry, f64) {
 		(self.fec.stats, self.fec_ratio)
 	}
@@ -829,6 +840,7 @@ impl AdaptiveRate {
 		let prev = self.queue_delay_ms;
 		let q = forward_queue;
 		self.queue_delay_ms = q;
+		self.longest = self.longest.max(q);
 		let fast = self.fast.rate(now).is_some();
 		self.window_qdelay.1 = self.window_qdelay.1.min(q);
 		if self.fast.waits(q, now) {
@@ -1054,6 +1066,11 @@ impl AdaptiveRate {
 		{
 			return;
 		}
+		self.cuts[match reason {
+			"growing-queue" => 0,
+			"sustained-queue" => 1,
+			_ => 2,
+		}] += 1;
 		let min_w = self.min_wire();
 		let mut anchor = self.target_wire_bps;
 		let fresh = now.duration_since(self.window_start) <= 2 * MEASURE_WINDOW;
@@ -1190,6 +1207,11 @@ mod tests {
 			s.report_path(36, ms - 36, t0 + Duration::from_millis(dt));
 			assert_eq!(s.encoder_bps(Instant::now()) < 4_000_000, dt == 660);
 		}
+		let summary = s.summary(t0);
+		assert!(
+			summary.ends_with(" queue_ms=124 cuts: growing=1 lasting=0 loss=0"),
+			"{summary}"
+		);
 	}
 
 	#[test]

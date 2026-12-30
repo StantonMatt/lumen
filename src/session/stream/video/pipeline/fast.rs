@@ -92,8 +92,10 @@ pub(super) struct Fast {
 	over: Option<(Instant, End)>,
 	/// The round trip of the last link that has carried twice `FAST`.
 	proven: Option<Duration>,
-	/// For the session log: when it last became fast, how long it was before that, the most a link has carried, and the ends
-	/// by reason.
+	/// For the session log: when the session began, how long until it was first fast, when it last became fast, how long it was
+	/// before that, the most a link has carried, and the ends by reason.
+	new: Instant,
+	first: Option<Duration>,
 	began: Instant,
 	fast: Duration,
 	most: u64,
@@ -140,6 +142,8 @@ impl Fast {
 			wait_until: now,
 			over: None,
 			proven: None,
+			new: now,
+			first: None,
 			began: now,
 			fast: Duration::ZERO,
 			most: 0,
@@ -324,6 +328,7 @@ impl Fast {
 			}
 			if self.carried < FAST && bps >= FAST {
 				self.began = now;
+				self.first.get_or_insert(now - self.new);
 				tracing::debug!(target: "lumen::native", "Fast link: {} kbps", bps / 1000);
 			}
 			// It answers the last question, so the next one may follow at once. The first sign of room answers nothing.
@@ -459,9 +464,10 @@ impl Fast {
 		let running = self.rate(now).map_or(Duration::ZERO, |_| now - self.began);
 		let [queue, loss, slow, route] = self.ends;
 		format!(
-			"fast_s={:.1} most_kbps={} ends: queue={queue} loss={loss} slow={slow} route={route}",
+			"fast_s={:.1} most_kbps={} ends: queue={queue} loss={loss} slow={slow} route={route} first_s={:.1}",
 			(self.fast + running).as_secs_f64(),
-			self.most / 1000
+			self.most / 1000,
+			self.first.map_or(f64::NAN, |after| after.as_secs_f64())
 		)
 	}
 

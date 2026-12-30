@@ -32,6 +32,11 @@ const HELD: Duration = Duration::from_secs(1);
 /// The last two parts of pages, and since when small changes hold up the next one.
 #[derive(Default)]
 struct Parts {
+	/// For the session log: how many there were after each page's first, how many of them had to wait for the viewer, and
+	/// whether the next one does.
+	count: u32,
+	waited: u32,
+	waits: bool,
 	older: u32,
 	newer: u32,
 	held: Option<Instant>,
@@ -42,6 +47,8 @@ impl Parts {
 	fn sent(&mut self, id: u32, seen: u32) {
 		self.older = if seen >= self.newer { id - 1 } else { self.newer };
 		(self.newer, self.held) = (id, None);
+		self.count += 1;
+		self.waited += u32::from(std::mem::take(&mut self.waits));
 	}
 
 	/// Whether the viewer has shown all pictures but one, of `sent` so far. Otherwise letters would wait behind the next
@@ -67,6 +74,7 @@ pub(crate) struct Sender {
 	recovery: AtomicU32,
 	force: AtomicBool,
 	turn: AtomicU32,
+	near: AtomicBool,
 }
 
 impl Sender {
@@ -86,7 +94,18 @@ impl Sender {
 			recovery: AtomicU32::new(0),
 			force: AtomicBool::new(true),
 			turn: AtomicU32::new(0),
+			near: AtomicBool::new(false),
 		}
+	}
+
+	/// For the app's log at the end of a session.
+	pub fn summary(&self) -> String {
+		let n = &self.native;
+		let session = crate::native::summary(&n.connection, &n.telemetry, self.start.elapsed());
+		let fast = lock_rate(&self.rate).summary(Instant::now());
+		let (near, parts) = (self.near.load(Ordering::Relaxed), self.parts.lock().unwrap());
+		let (count, waited) = (parts.count, parts.waited);
+		format!("{session} | {fast} near={near} | parts={count} waited={waited}")
 	}
 
 	pub fn started(&self) -> bool {
@@ -112,6 +131,7 @@ impl Sender {
 
 	/// The viewer is in the same local network.
 	pub fn near(&self) {
+		self.near.store(true, Ordering::Relaxed);
 		lock_rate(&self.rate).fast.near();
 	}
 
@@ -143,8 +163,13 @@ impl Sender {
 		}
 		let nearly_out = || asked.iter().all(|a| a.leaving) && rate.pace_wait(now) <= PART_AHEAD;
 		let (sent, seen) = (self.native.sent.load(Ordering::Relaxed), self.native.ack());
-		if part && (!self.parts.lock().unwrap().room(sent, seen, rate.way(), now) || !nearly_out()) {
-			return None;
+		if part {
+			let mut parts = self.parts.lock().unwrap();
+			let (room, out) = (parts.room(sent, seen, rate.way(), now), nearly_out());
+			parts.waits |= out && !room;
+			if !room || !out {
+				return None;
+			}
 		}
 		// Less while earlier pictures still wait to leave, also on a slow link. Scrolling right after a new page would stay
 		// behind it otherwise.

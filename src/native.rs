@@ -1092,6 +1092,11 @@ async fn log_rates(connection: &Connection, t: &video::NativeTelemetry) {
 }
 
 fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Duration) {
+	tracing::info!("Native session summary: {}", summary(connection, t, elapsed));
+}
+
+/// Goes into a log on any host, so never a device's name or address.
+pub(crate) fn summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Duration) -> String {
 	let seconds = elapsed.as_secs_f64().max(0.001);
 	let [cap, coal, enc, sent, idr, inv, timeouts, _] = t.counts();
 	let [missed, rescued, refused, stale] = [0, 1, 2, 3].map(|i| t.missed[i].load(Ordering::Relaxed));
@@ -1099,17 +1104,29 @@ fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Dur
 	let path = stats.path;
 	let avg = (stats.udp_tx.bytes as f64 * 0.008 / seconds).round() as u64;
 	let peak = t.peak_target.load(Ordering::Relaxed) / 1000;
-	tracing::info!(
-		"Native session summary: duration_s={seconds:.1} cap={cap} enc={enc} sent={sent} coal={coal} idr={idr} \
+	// An app counts `cap` and `coal` itself, and the others can't happen there.
+	let own = |fields: &[(&str, u64)]| -> String {
+		let fields = fields.iter().filter(|_| cfg!(target_os = "linux"));
+		fields.map(|(name, n)| format!(" {name}={n}")).collect()
+	};
+	let (cap, coal) = (own(&[("cap", cap)]), own(&[("coal", coal)]));
+	let missed = own(&[
+		("missed", missed),
+		("rescued", rescued),
+		("refused", refused),
+		("stale", stale),
+		("refused_rates", t.refused_rates.load(Ordering::Relaxed)),
+	]);
+	format!(
+		"duration_s={seconds:.1}{cap} enc={enc} sent={sent}{coal} idr={idr} \
          inv={inv} timeouts={timeouts} avg_sent_kbps={avg} peak_target_kbps={peak} rtt_ms={} min_rtt_ms={} \
-         lost_pkts={} sent_pkts={} cong={} missed={missed} rescued={rescued} refused={refused} stale={stale} refused_rates={}",
+         lost_pkts={} sent_pkts={} cong={}{missed}",
 		path.rtt.as_millis(),
 		path.min_rtt.as_millis(),
 		path.lost_packets,
 		path.sent_packets,
-		path.congestion_events,
-		t.refused_rates.load(Ordering::Relaxed)
-	);
+		path.congestion_events
+	)
 }
 
 #[cfg(target_os = "linux")]

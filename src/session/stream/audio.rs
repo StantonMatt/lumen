@@ -32,6 +32,9 @@ impl Sender {
 			notify_failure(&self.1.connection);
 		}
 	}
+	pub fn summary(&self) -> String {
+		self.1.summary()
+	}
 }
 
 fn notify_failure(connection: &quinn::Connection) {
@@ -79,14 +82,18 @@ impl Native {
 	}
 }
 
+impl Native {
+	fn summary(&self) -> String {
+		// Only Linux counts what the capture has lost here.
+		let lost = Some(self.lost).filter(|_| cfg!(target_os = "linux"));
+		let lost = lost.map_or(String::new(), |lost| format!(" lost={lost}"));
+		format!("packets={} blocked={}{lost}", self.packets, self.blocked)
+	}
+}
+
 impl Drop for Native {
 	fn drop(&mut self) {
-		tracing::info!(
-			"Native audio summary: packets={} blocked={} lost={}",
-			self.packets,
-			self.blocked,
-			self.lost
-		);
+		tracing::info!("Native audio summary: {}", self.summary());
 	}
 }
 

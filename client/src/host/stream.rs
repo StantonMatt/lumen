@@ -308,6 +308,18 @@ pub unsafe extern "C" fn lumen_audio_packet(media: &Media, data: *const f32, fra
 }
 
 /// # Safety
+/// The app must hold the session reference. `buffer` must hold `capacity` bytes.
+/// Writes a summary without private data and returns its length. It isn't terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_media_summary(media: &Media, buffer: *mut u8, capacity: usize) -> usize {
+	let audio = media.audio.lock().unwrap().summary();
+	let summary = format!("{} | sound {audio}", media.video.summary());
+	let length = summary.len().min(capacity);
+	unsafe { std::ptr::copy_nonoverlapping(summary.as_ptr(), buffer, length) };
+	length
+}
+
+/// # Safety
 /// Valid as long as the app holds the reference supplied at open.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_media_end(media: &Media, by_user: bool) {
@@ -453,6 +465,16 @@ mod tests {
 		};
 		let end = |media: usize, menu| unsafe {
 			lumen_media_end(&*(media as *const Media), menu);
+			// The last line of the log, also when it's too long.
+			let mut line = [0; 1024];
+			let n = lumen_media_summary(&*(media as *const Media), line.as_mut_ptr(), line.len());
+			let text = str::from_utf8(&line[..n]).unwrap();
+			assert!(
+				text.contains(" near=false | parts=") && text.contains(" | sound packets="),
+				"{text}"
+			);
+			assert!(!text.contains("127.0.0.1") && !text.contains(" cap="), "{text}");
+			assert_eq!(lumen_media_summary(&*(media as *const Media), line.as_mut_ptr(), 9), 9);
 			lumen_media_release(media as *const Media);
 		};
 		let picture = async |app_side: usize| {

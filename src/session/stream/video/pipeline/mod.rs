@@ -1133,7 +1133,7 @@ fn run_sender(
 	{
 		let ((f, ratio), (most, full), (more, asked), fast) = {
 			let rate = lock_rate(&adaptive);
-			let fast = rate.fast.summary(Instant::now());
+			let fast = rate.summary(Instant::now());
 			(rate.fec_telemetry(), rate.link_seen, rate.movements, fast)
 		};
 		let ovh_pm = f.parity_wire.saturating_mul(1000).checked_div(f.data_wire).unwrap_or(0);

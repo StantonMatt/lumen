@@ -30,6 +30,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     private lazy var page = Page(width: size.width, height: size.height)
     private var asking = false
     private var captured = 0, skipped = 0, encoded = Timings(), dropped = 0
+    private var heard = 0.0, holes = 0, missing = 0.0 // Until when there was sound, and what of it never came.
     private var checkAck: DispatchTime?
     private var retryAfter = DispatchTime.now()
     /// Both viewers give up 5 s after they've connected, so a stuck encoder has to be noticed well before that.
@@ -270,13 +271,22 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
               description.mFormatFlags & kAudioFormatFlagIsFloat != 0 else { return end() }
         let n = sample.numSamples
         guard n > 0 else { return }
+        // If macOS leaves out a block, only its time tells.
+        let at = sample.presentationTimeStamp.seconds
+        if heard > 0 && at - heard > 0.001 { (holes, missing) = (holes + 1, missing + at - heard) }
+        heard = at + Double(n) / 48_000
         try sample.withAudioBufferList { buffers, _ in
             try sendStereo(buffers, frames: n) { lumen_audio_packet(media.pointer, $0, n) }
         }
     }
 
     deinit {
-        let summary = "cap=\(captured) coal=\(skipped) enc=\(encoded.count) dropped=\(dropped) encode_ms_p50/p95/p99=\(encoded.percentiles)"
+        var summary = "cap=\(captured) coal=\(skipped) finished=\(encoded.count) dropped=\(dropped) encode_ms_p50/p95/p99=\(encoded.percentiles) sound_holes=\(holes) sound_missing_ms=\(Int(missing * 1000))"
+        if !left.load(ordering: .relaxed) { // Otherwise the session goes on with another capture.
+            var line = [UInt8](repeating: 0, count: 1024)
+            let count = lumen_media_summary(media.pointer, &line, line.count)
+            summary = String(decoding: line[..<count], as: UTF8.self) + " | " + summary
+        }
         Logger(subsystem: "org.lumen.client", category: "host").notice("Native host session summary: \(summary, privacy: .public)")
     }
 }
