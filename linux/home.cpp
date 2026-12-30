@@ -842,7 +842,8 @@ void Home::render()
             }
         }
         const QString help = target == id ? QString() : locked && saved && !asks ? hint(9) : phone && errors.value(id) == 2
-                ? "Open Lumen on the phone and tap Share." : hint(errors.value(id));
+                ? "Open Lumen on the phone and tap Share." : errors.value(id) == 2 && kind(id) == Kind::Laptop
+                ? "It may be asleep, locked or not shared." : hint(errors.value(id));
         // One or two computers get room for their landscape.
         const bool card = saved && paired.size() <= 2, alone = card && paired.size() == 1;
         auto row = new QWidget;

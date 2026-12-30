@@ -250,10 +250,13 @@ final class Home: Flipped {
 
     /// Beside the heading, on a line that is there anyway.
     private func notice(right: CGFloat, y: CGFloat) -> NSView {
-        let label = text([("Tailscale is off", .systemFont(ofSize: 11.5, weight: .semibold), .inUse)])
-        let open = NSButton(title: "Open Tailscale", target: app, action: #selector(App.openTailscale))
-        (open.isBordered, open.font, open.contentTintColor, open.keyEquivalent) = (false, .systemFont(ofSize: 11.5, weight: .semibold), .linkColor, "\r")
-        let line = NSStackView(views: [label, open])
+        let help = app!.withoutTailscale
+        let line = NSStackView(views: [text([([help.title, help.detail].filter { !$0.isEmpty }.joined(separator: " · "), .systemFont(ofSize: 11.5, weight: .semibold), .inUse)])])
+        if let title = help.button {
+            let open = NSButton(title: title, target: app, action: #selector(App.openTailscale))
+            (open.isBordered, open.font, open.contentTintColor, open.keyEquivalent) = (false, .systemFont(ofSize: 11.5, weight: .semibold), .linkColor, "\r")
+            line.addArrangedSubview(open)
+        }
         line.spacing = 10
         let size = line.fittingSize
         line.frame = NSRect(x: right - size.width, y: y + (16 - size.height) / 2, width: size.width, height: size.height)
@@ -389,8 +392,8 @@ final class Home: Flipped {
             toggle.state = app!.hosting.enabled || app!.hosting.settingUp ? .on : .off
             toggle.setAccessibilityLabel("Control from my devices")
             toggle.sizeToFit()
-            if row.button.isEmpty { action = toggle } else { // Somebody is connected.
-                let end = button(row.button, #selector(Hosting.disconnect)), both = NSControl()
+            if row.button.isEmpty { action = toggle } else { // Somebody is connected, or macOS doesn't allow it.
+                let end = button(row.button, row.look == .used ? #selector(Hosting.disconnect) : #selector(Hosting.askPermissions)), both = NSControl()
                 end.target = app!.hosting
                 both.frame.size = NSSize(width: end.frame.width + 12 + toggle.frame.width, height: end.frame.height)
                 toggle.frame.origin = NSPoint(x: end.frame.width + 12, y: (end.frame.height - toggle.frame.height) / 2)

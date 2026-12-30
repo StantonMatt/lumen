@@ -98,6 +98,28 @@ private final class Notice: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// What to say when Tailscale doesn't answer, and the button that helps. Homebrew's Tailscale has no app to open.
+func tailscaleHelp(app: Bool, command: Bool) -> (title: String, detail: String, button: String?) {
+    if app { return ("Tailscale is off", "", "Open Tailscale") }
+    return command ? ("Tailscale is off", "Run “tailscale up” in Terminal.", nil) : ("Lumen needs Tailscale", "", "Get Tailscale")
+}
+
+func clock(until end: Date) -> String {
+    let left = max(0, Int(end.timeIntervalSinceNow.rounded(.up)))
+    return String(format: "%d:%02d", left / 60, left % 60)
+}
+
+/// Cancel is the button for Return and Escape.
+func question(_ title: String, _ detail: String, _ action: String, over window: NSWindow, _ confirmed: @escaping () -> Void) -> NSWindow {
+    let alert = NSAlert()
+    (alert.messageText, alert.informativeText) = (title, detail)
+    alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+    alert.addButton(withTitle: action).hasDestructiveAction = true
+    alert.window.contentView?.addSubview(CancelOnEscape())
+    alert.beginSheetModal(for: window) { if $0 == .alertSecondButtonReturn { confirmed() } }
+    return alert.window
+}
+
 // NSAlert gives Cancel only one key equivalent. Return is the safe default here.
 final class CancelOnEscape: NSView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -117,7 +139,12 @@ extension App {
             entry.submenu = menu
             return menu
         }
-        menu("Lumen").addItem(withTitle: "Quit Lumen", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
+        let own = menu("Lumen") // While a stream has the keyboard, all but ⌘Q go to the other computer.
+        own.addItem(withTitle: "About Lumen", action: #selector(NSApp.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        own.addItem(.separator())
+        own.addItem(withTitle: "Hide Lumen", action: #selector(NSApp.hide(_:)), keyEquivalent: "h")
+        own.addItem(.separator())
+        own.addItem(withTitle: "Quit Lumen", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
         let edit = menu("Edit")
         for (name,key,action) in [("Cut","x","cut:"),("Copy","c","copy:"),("Paste","v","paste:"),
                                   ("Select All","a","selectAll:"),("Undo","z","undo:")] {
@@ -126,6 +153,7 @@ extension App {
         let window = menu("Window")
         window.addItem(closeItem)
         window.addItem(appsItem)
+        window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)),
                        keyEquivalent: "f").keyEquivalentModifierMask = [.command,.control]
         NSApp.mainMenu = bar

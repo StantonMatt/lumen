@@ -134,11 +134,12 @@ final class HostRun {
                 return -1
             }
         case 3:
-            guard bytes.count > 7 else { return -1 }
+            guard bytes.count > 8 else { return -1 }
             let code = String(decoding: bytes.prefix(6), as: UTF8.self)
             let icon = DeviceIcon(rawValue: bytes[6]) ?? .generic
-            let name = String(decoding: bytes.dropFirst(7), as: UTF8.self)
-            post { $0.approve(seq, name, code, icon) }
+            let end = Date() + Double(bytes[7])
+            let name = String(decoding: bytes.dropFirst(8), as: UTF8.self)
+            post { $0.approve(seq, name, code, icon, until: end) }
         case 4: post { $0.dismiss(seq) }
         case 5: post { $0.ready() }
         case 6: post { $0.unavailable() }

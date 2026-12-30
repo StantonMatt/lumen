@@ -93,7 +93,7 @@ size_t lumen_audio_summary(void *session, uint8_t *buffer, size_t capacity);
 #include <stdbool.h>
 // The app's host worker uses a separate context and event space. All its callbacks
 // are serial. Save 1 identity and 2 grants synchronously, returning zero on success.
-// 3 compare (six digits, one byte 0 generic/1 desktop/2 laptop/3 phone, then name, seq request ID),
+// 3 compare (six digits, one byte 0 generic/1 desktop/2 laptop/3 phone, the seconds left, then name, seq request ID),
 // 4 withdraw, 5 ready, 6 failed,
 // 8 disconnected, 9 input (seq kind, three BE u16s, return holding | dragging << 1). Kind 3 with c >= 2
 // is the character (c - 2) << 16 | a.

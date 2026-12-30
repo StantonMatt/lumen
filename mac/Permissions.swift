@@ -135,6 +135,7 @@ private final class BundleIcon: NSImageView, NSDraggingSource {
     private var paneNumber: Int?
     private var lastSeen = Date()
     private(set) var step: PermissionStep?
+    var missing: Int { (AXIsProcessTrusted() ? 0 : 1) + (screenGranted ? 0 : 1) }
     private let finished: (Bool) -> Void
 
     init(finished: @escaping (Bool) -> Void) {

@@ -261,7 +261,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let others = found.map(\.0).filter { candidate in !desktops.contains { matches($0, candidate) } }
         if desktops.isEmpty && others.isEmpty {
             if tailnetOff {
-                home.center("Tailscale is off", detail: "", spin: false, button: "Open Tailscale", action: #selector(openTailscale))
+                let help = withoutTailscale
+                home.center(help.title, detail: help.detail, spin: false, button: help.button, action: #selector(openTailscale))
             } else if !defaults.bool(forKey: "Hosting") {
                 home.center("Start Lumen on the other device", detail: "Looking for devices on Tailscale…", spin: true)
             } else if defaults.bool(forKey: "Allowed") { // This Mac is only controlled. It has nothing to say.
@@ -286,8 +287,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     var timeLeft: String {
-        let left = max(0, Int((approval ?? .distantPast).timeIntervalSinceNow.rounded(.up)))
-        return String(format: "%d:%02d", left / 60, left % 60)
+        clock(until: approval ?? .distantPast)
     }
 
     private func canTakeOver(_ key: String) -> Bool {
@@ -317,7 +317,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if let reason = failures[key] {
             let (title, hint) = issue(reason)
             (row.look, row.status, row.tone) = (.lost, title, .stop)
-            row.hint = hint.isEmpty ? nil : info.phone == true && reason == 2 ? "Open Lumen on the phone and tap Share." : hint
+            row.hint = hint.isEmpty ? nil : hint
+            if reason == 2 && info.phone == true { row.hint = "Open Lumen on the phone and tap Share." }
+            if reason == 2 && info.laptop == true { row.hint = "It may be asleep, locked or not shared." }
             if reason == 14 { (row.look, row.tone, row.detail) = (.used, .inUse, "Timed out") }
         } else if tailnetOff || check.map({ Date().timeIntervalSince($0.1) > 15 || $0.0 == .unknown }) == true {
             row.status = "Status unknown"
@@ -407,15 +409,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func confirmForget(_ id: String) {
         guard let pairing = pairings.first(where: { $0.desktop.key == id }) else { return }
-        let alert = NSAlert()
-        alert.messageText = "Forget \(pairing.desktop.address)?"
-        alert.informativeText = "This removes the saved pairing on this Mac. Revoke access on the other device separately."
-        let cancel = alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Forget").hasDestructiveAction = true
-        cancel.keyEquivalent = "\r"
-        alert.window.contentView?.addSubview(CancelOnEscape())
-        alert.beginSheetModal(for: small) { result in
-            guard result == .alertSecondButtonReturn else { return }
+        _ = question("Forget \(pairing.desktop.address)?", "This removes the saved pairing on this Mac. Revoke access on the other device separately.",
+                     "Forget", over: small) {
             self.probes.removeValue(forKey: id)?.stop() // A late answer must not outlive the pairing.
             if !pairing.accounts.allSatisfy(self.vault.delete) {
                 self.failedForget.insert(id)
@@ -430,11 +425,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private var tailscale: URL? {
+        ["io.tailscale.ipn.macsys", "io.tailscale.ipn.macos"].lazy
+            .compactMap(NSWorkspace.shared.urlForApplication(withBundleIdentifier:)).first
+    }
+    var withoutTailscale: (title: String, detail: String, button: String?) {
+        tailscaleHelp(app: tailscale != nil, command: ["/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+            .contains(where: FileManager.default.isExecutableFile))
+    }
+
     @objc func openTailscale() {
-        let space = NSWorkspace.shared
-        guard let app = ["io.tailscale.ipn.macsys", "io.tailscale.ipn.macos"].lazy
-            .compactMap(space.urlForApplication(withBundleIdentifier:)).first else { return }
-        space.openApplication(at: app, configuration: .init())
+        NSWorkspace.shared.open(tailscale ?? URL(string: "https://tailscale.com/download/mac")!)
     }
 
     // Refresh statuses every 5 s while Home is visible and nothing else is running.

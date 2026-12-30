@@ -26,6 +26,9 @@ fi
     -o "$app/Contents/MacOS/Lumen"
 cp mac/{Lumen.icns,Assets.car,MenuBar*.png} "$app/Contents/Resources/"
 cp mac/Info.plist "$app/Contents/"
+# "About Lumen" shows the day of the version.
+day=$(git log -1 --format=%cd --date=format:%Y.%-m.%-d 2>/dev/null || date +%Y.%-m.%-d)
+plutil -replace CFBundleVersion -string "$day" "$app/Contents/Info.plist"
 # Without the hardened runtime any program could run its code inside Lumen, with Lumen's permissions and Keychain items.
 codesign --force --options runtime --sign "${SIGN_IDENTITY:--}" --timestamp=none "$app"
 codesign --verify --strict "$app"

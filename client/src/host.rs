@@ -6,6 +6,8 @@ use std::sync::{
 	atomic::{AtomicU64, Ordering},
 };
 
+use std::time::Instant;
+
 use async_shutdown::ShutdownManager;
 use lumen_protocol::Listener;
 use tokio::net::{TcpListener, TcpStream};
@@ -177,6 +179,7 @@ impl Enrollment<'_> {
 	}
 
 	async fn request(&mut self, mut tcp: TcpStream, addr: SocketAddr, number: u32) -> io::Result<()> {
+		let begun = Instant::now();
 		let local = tcp.local_addr()?.ip();
 		let device = tailnet::identify(local, addr, "tcp").await?;
 		if pair::enrolling(&mut tcp).await? != Some(true) {
@@ -211,7 +214,10 @@ impl Enrollment<'_> {
 					"android" | "iOS" => 3,
 					_ => 0,
 				};
-				let prompt = [code.as_slice(), &[icon], device.name.as_bytes()].concat();
+				// The Mac shows how many seconds are left.
+				let left =
+					cfg!(target_os = "macos").then(|| pair::WINDOW.saturating_sub(begun.elapsed()).as_secs() as u8);
+				let prompt = [&code[..], &[icon], left.as_slice(), device.name.as_bytes()].concat();
 				let gone = || Err(ErrorKind::TimedOut.into()); // Nobody has said no.
 				if sink.emit(3, number, &prompt) != 0 {
 					return gone();
