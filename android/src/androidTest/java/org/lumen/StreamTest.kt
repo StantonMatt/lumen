@@ -427,6 +427,10 @@ class StreamTest {
         touch(ACTION_POINTER_DOWN,20,100,second=845)
         touch(ACTION_POINTER_UP,40,100,second=845)
         touch(ACTION_UP,60,100)
+        assertEquals(listOf(259,3),commands.map { it.last() }) // Two fingers mean the same there as in the middle.
+        commands.clear()
+        // First a little inwards and then down: neither the pointer nor a held button.
+        touch(ACTION_DOWN,0,845,200); touch(ACTION_MOVE,150,830,203); touch(ACTION_MOVE,450,825,300); touch(ACTION_UP,460,825,300)
         assertTrue(commands.isEmpty())
         touch(ACTION_DOWN,0,850); touch(ACTION_MOVE,40,755); touch(ACTION_UP,50,755)
         assertTrue(commands.isEmpty())
@@ -539,8 +543,10 @@ class StreamTest {
                 stream = field("stream").get(app) as Stream
             }
             until("no page") { stream.width > 0 && stream.surface != null }
-            main { stream.live(); (field("root").get(app) as ViewGroup).removeView(field("opening").get(app) as View); see(Rect(400,0,900,1000)) }
+            main { stream.live(); (field("root").get(app) as ViewGroup).removeView(field("opening").get(app) as View)
+                Main::class.java.getDeclaredMethod("bars").apply { isAccessible = true }.invoke(app); see(Rect(400,0,900,1000)) }
             until("no window") { stream.part && buttons() == "Hidden" && app.hasWindowFocus() }
+            Thread.sleep(600) // Android's line fades.
             test()
         } finally { app.finish() }
     }
@@ -589,6 +595,30 @@ class StreamTest {
             val end = SystemClock.uptimeMillis()+15_000
             while (!line().sameAs(ours)) { assertTrue("Android's line stays",SystemClock.uptimeMillis() < end); Thread.sleep(200) }
         }
+    }
+    /** Wherever the picture is, a tap clicks and a finger along the edge moves the pointer. A swipe into it is Android's and does nothing here. */
+    @Test fun theEdgesOfThePictureBelongToIt() = inTheApp {
+        @Suppress("UNCHECKED_CAST") fun <T> get(name: String): T = Stream::class.java.getDeclaredField(name).apply { isAccessible = true }.get(stream) as T
+        val d = stream.resources.displayMetrics.density; val own = main { stream.rootWindowInsets.getInsets(WindowInsets.Type.systemGestures()) }
+        assumeTrue(own.left > 0 && own.top > 0)
+        val pad = Rect(get<Rect>("pad")).apply { val at = main { IntArray(2).also(stream::getLocationOnScreen) }; offset(at[0],at[1]) }
+        val far = (90*d).toInt(); val y = pad.centerY(); val x = pad.width()*3/4; val near = (4*d).toInt()
+        fun point() = get<Float>("rx") to get<Float>("ry")
+        for ((what, at, along) in listOf(Triple("left",pad.left+near to y,0 to far),Triple("right",pad.right-near to y,0 to -far),
+            Triple("top",x to pad.top+near,-far to 0),Triple("bottom",x to pad.bottom-near,null))) {
+            val (a, b) = at
+            Thread.sleep(400); val before = get<Long>("tapAt")
+            shell("input tap $a $b"); until("a tap at the $what") { get<Long>("tapAt") > before }
+            if (along == null) continue // A swipe there can change the app.
+            Thread.sleep(400); val was = point(); val tapped = get<Long>("tapAt")
+            shell("input swipe $a $b ${a+along.first} ${b+along.second} 250")
+            assertNotEquals("along the $what",was,point())
+            assertTrue("no click at the $what",get<Long>("tapAt") <= tapped)
+        }
+        val was = point()
+        shell("input swipe ${pad.left+near} $y ${pad.centerX()} $y 150") // Back.
+        until("Android has it") { field("dialog").get(app) != null }
+        assertEquals(was,point()); assertEquals(-301L,get<Long>("tapAt")); assertEquals("STOP",get<Any>("stroke").toString())
     }
     @Test fun keysInHalfAScreenPutTheButtonsAway() = inTheApp {
         main {
