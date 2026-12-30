@@ -13,6 +13,31 @@
 #include <QSocketNotifier>
 #include <QThread>
 #include <QToolButton>
+#include <deque>
+#include <map>
+#include <mutex>
+
+// The pictures on their way through the decoder, and what the window hasn't taken yet. Times are in ms.
+class Waiting {
+public:
+    /// Whether one more may come. After a jam of the link many come at once, and decoding a second of them takes less time than
+    /// asking for a new start. Only a decoder that is really too slow gets that, instead of an ever longer delay.
+    bool admits(uint32_t seq, qint64 now);
+    /// The oldest is through, without an image if it failed. True if the window has to hear of it: while something still waits
+    /// for it, it takes this one too.
+    bool finished(uint32_t seq, std::shared_ptr<AVFrame> image, qint64 now);
+    /// The newest picture and the last failure, whichever there are, in their order.
+    std::map<uint32_t, std::shared_ptr<AVFrame>> take(qint64 now);
+    /// For the log at the end of a session: how many pictures were shown, overtaken by a newer one, turned away here, not
+    /// decoded and never received, and how long one had to wait at most. Empty without any picture.
+    QString summary();
+private:
+    std::mutex lock;
+    std::deque<qint64> since;
+    std::pair<uint32_t, std::shared_ptr<AVFrame>> newest;
+    qint64 told = 0, slowest = 0, longest = 0;
+    uint32_t last = 0, failure = 0, shown = 0, overtaken = 0, rejected = 0, failed = 0, missing = 0;
+};
 
 // Scope queued network, audio and decoder events to one authenticated connection.
 class Link : public QObject {
@@ -26,7 +51,7 @@ public:
     std::unique_ptr<Audio> audio;
 private:
     static int32_t receive(void *, uint32_t, uint32_t, const uint8_t *, size_t);
-    void post(int kind, uint32_t seq, QByteArray data = {}, std::shared_ptr<AVFrame> image = {});
+    void post(int kind, uint32_t seq, QByteArray data = {});
     const QSize shown;
     Handler handler;
     void *handle = nullptr;
@@ -34,7 +59,8 @@ private:
     QThread worker;
     QObject *queue;
     std::unique_ptr<Decoder> decoder;
-    std::atomic_int inFlight = 0;
+    Waiting waiting;
+    QElapsedTimer clock;
     std::atomic_bool ended = false;
 };
 

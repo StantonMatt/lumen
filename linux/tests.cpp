@@ -138,6 +138,31 @@ static void next(Home &home)
     CHECK(QTest::qWaitFor([&] { QTest::keyClick(&home, Qt::Key_Return); return pending != nullptr; }));
 }
 
+static void waitingTest()
+{
+    // So many come at once, and that long after them another one. Only a decoder that is really too slow turns it away.
+    for (const auto [many, later, admitted] : {std::tuple(3, 900, true), {7, 900, true}, {8, 300, true}, {8, 301, false}, {63, 300, true}, {64, 0, false}}) {
+        Waiting waiting;
+        for (int i = 1; i <= many; ++i) CHECK(waiting.admits(i, 0));
+        CHECK(waiting.admits(many + 1, later) == admitted);
+        waiting.finished(1, {}, later);
+        CHECK(waiting.admits(many + 2, 0));
+    }
+    // The window hears once, however many follow, and gets the newest picture and the last failure in their order.
+    const auto image = [] { return std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *p) { av_frame_free(&p); }); };
+    Waiting waiting;
+    CHECK(waiting.summary().isEmpty());
+    const auto last = image();
+    using Taken = std::map<uint32_t, std::shared_ptr<AVFrame>>;
+    for (int seq : {1, 5, 6, 7, 8, 9}) CHECK(waiting.admits(seq, 10));
+    CHECK(waiting.finished(1, image(), 12) && !waiting.finished(5, last, 30) && !waiting.finished(6, {}, 31));
+    CHECK(waiting.take(72) == Taken({{5, last}, {6, {}}}));
+    CHECK(last.use_count() == 1);
+    CHECK(waiting.finished(7, {}, 80) && !waiting.finished(8, {}, 80) && !waiting.finished(9, last, 80));
+    CHECK(waiting.take(81) == Taken({{8, {}}, {9, last}}) && waiting.take(81).empty());
+    CHECK(waiting.summary() == "shown=2 overtaken=1 rejected=0 failed=3 missing=3 decoder_ms_max=70 window_ms_max=60");
+}
+
 static void sessionTest(Home &home)
 {
     Input pointer([](int kind, int x, int y, int c) { sent.append({kind, x, y, c}); });
@@ -1620,6 +1645,7 @@ int main(int argc, char **argv)
     CHECK(QTest::qWaitFor([&] { return !shows("This desktop"); }));
     walletTest();
     askTest();
+    waitingTest();
     sessionTest(home);
     appsTest(home);
     phoneTest(home);
