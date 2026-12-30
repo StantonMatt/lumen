@@ -214,9 +214,9 @@ impl Enrollment<'_> {
 					"android" | "iOS" => 3,
 					_ => 0,
 				};
-				// The Mac shows how many seconds are left.
-				let left = cfg!(target_os = "macos").then(|| (until - Instant::now()).as_secs_f64().ceil() as u8);
-				let prompt = [&code[..], &[icon], left.as_slice(), device.name.as_bytes()].concat();
+				// The Mac and the phone show how many seconds are left.
+				let left = (until - Instant::now()).as_secs_f64().ceil() as u8;
+				let prompt = [&code[..], &[icon, left], device.name.as_bytes()].concat();
 				let gone = || Err(ErrorKind::TimedOut.into()); // Nobody has said no.
 				if sink.emit(3, number, &prompt) != 0 {
 					return gone();

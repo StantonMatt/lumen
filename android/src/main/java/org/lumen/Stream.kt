@@ -323,7 +323,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         glide?.cancel(); spring?.cancel(); spring = null; strain = 1f
         val from = RectF((frame.left-ox)/scale,(frame.top-oy)/scale,(frame.right-ox)/scale,(frame.bottom-oy)/scale); val to = RectF(wanted)
         zoom = 1f; savedZoom = 1f
-        if (keys && side && !part) { view.set(to); zoom = near; viewport(true); return teach() } // Still typing: to the pointer, as near as before.
+        if (low) { view.set(to); if (!part) zoom = near; viewport(true); return teach() } // Still typing in a strip: to the pointer, as near as before.
         // The same factor in every step, so that the zoom looks even. The edges that stay the same don't move.
         fun size(a: Float, b: Float, t: Float) = a*(b/a).pow(t)
         fun edge(a: Float, b: Float, from: Float, to: Float, size: Float) = if (abs(from-to) < 1) b else b+(a-b)*(size-to)/(from-to)
@@ -335,7 +335,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         fun RectF.holds(r: RectF) = RectF(this).apply { inset(-2f,-2f) }.contains(r)
         // Turned: neither lies in the other.
         if (!ValueAnimator.areAnimatorsEnabled() || !from.holds(to) && !RectF(covered).holds(from)) return at(1f)
-        glide = ValueAnimator.ofFloat(0f,1f).apply { duration = 200; addUpdateListener { at(it.animatedFraction) }; start() }
+        glide = ValueAnimator.ofFloat(0f,1f).apply { duration = 200; interpolator = PathInterpolator(.2f,.8f,.2f,1f); addUpdateListener { at(it.animatedFraction) }; start() }
     }
     init {
         isFocusableInTouchMode = true; isMotionEventSplittingEnabled = false

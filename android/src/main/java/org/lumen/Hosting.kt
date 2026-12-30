@@ -9,6 +9,7 @@ import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock.elapsedRealtime
 import android.os.SystemClock.uptimeMillis
 import java.io.Closeable
 import java.net.Inet4Address
@@ -57,7 +58,7 @@ internal fun ConnectivityManager.tailnet() =
     tunnel(allNetworks.mapNotNull { n -> getLinkProperties(n)?.let { n to link(n, it) } }.toMap()) != null
 
 /** Another device wants in. Its name comes from Tailscale's DNS and proves nothing. Only the same digits on its screen do. */
-internal class Request(val number: Int, val code: String, val name: String)
+internal class Request(val number: Int, val code: String, val name: String, val until: Long)
 
 /**
  * Listens for this phone's viewers while the screen is shared, and only in Tailscale's tunnel. Ends the share when the
@@ -174,14 +175,15 @@ internal class Hosting(private val share: Share) : HostCallbacks, Closeable {
             } catch (_: Exception) { return -1 } finally { bytes.fill(0) }
             3 -> {
                 val code = bytes.decodeToString(0, 6)
-                val address = bytes.decodeToString(7)
+                val until = elapsedRealtime() + bytes[7] * 1000L
+                val address = bytes.decodeToString(8)
                 // The question must not wait for a slow answer.
                 CompletableFuture.supplyAsync { InetAddress.getByName(address).canonicalHostName }
                     .completeOnTimeout(address, 1, SECONDS).exceptionally { address }.thenAccept { full ->
                         val node = address.replace('.', 'x')
                         // Without an answer the name from the last time stays.
                         if (full == address) names.putIfAbsent(node, address) else names[node] = full.substringBefore('.')
-                        main.post { if (!closed && seq > gone) share.ask(Request(seq, code, names[node]!!)) }
+                        main.post { if (!closed && seq > gone) share.ask(Request(seq, code, names[node]!!, until)) }
                     }
             }
             4 -> main.post { gone = seq; share.ask(null) }
@@ -206,6 +208,7 @@ internal class Hosting(private val share: Share) : HostCallbacks, Closeable {
         override fun send(picture: ByteBuffer, key: Boolean) = Host.send(media, picture, picture.remaining(), key)
         override fun waiting(overdue: Boolean) = Host.waiting(media, overdue)
         override fun turned() = Host.turned(media)
+        override fun end() = Host.end(media)
         override fun close() = Host.release(media)
     }
 }

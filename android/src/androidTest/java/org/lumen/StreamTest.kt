@@ -679,9 +679,16 @@ class StreamTest {
         until("no whole monitor") { !stream.part && get("goal") == Rect(0,0,2560,1440) }
         val (zoom, usual) = main { get("zoom") as Float to get("usual") as Float }
         assertTrue("$usual",usual > 1); assertEquals(usual,zoom)
-        val frame = get("frame") as Rect
-        val x = get("ox") as Float+get("rx") as Float*get("scale") as Float; val y = get("oy") as Float+get("ry") as Float*get("scale") as Float
-        assertTrue("$x $y outside $frame",frame.contains(x.toInt(),y.toInt()))
+        fun pointer(on: String) = main {
+            val frame = get("frame") as Rect
+            val x = get("ox") as Float+get("rx") as Float*get("scale") as Float; val y = get("oy") as Float+get("ry") as Float*get("scale") as Float
+            assertTrue("$on: $x $y outside $frame",frame.contains(x.toInt(),y.toInt()))
+        }
+        pointer("desktop")
+        main { see(Rect(0,0,2400,1100)) } // A window comes by itself. Its strip shows the pointer, too.
+        until("no window") { stream.part && get("goal") == Rect(0,0,2400,1100) }
+        Thread.sleep(400) // Whatever moves has arrived.
+        pointer("window")
     }
     @Test fun keysInHalfAScreenPutTheButtonsAway() = inTheApp {
         main {

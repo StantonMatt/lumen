@@ -74,6 +74,7 @@ bool lumen_video_refresh(const void *media, bool check_ack);
 uint32_t lumen_video_budget(const void *media);
 void lumen_video_turned(const void *media);
 bool lumen_video_packet(const void *media, const uint8_t *data, size_t size, bool key);
+void lumen_media_end(const void *media, bool by_user);
 void lumen_media_release(const void *media);
 #ifdef __cplusplus
 }

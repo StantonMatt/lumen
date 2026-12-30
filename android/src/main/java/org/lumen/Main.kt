@@ -532,8 +532,7 @@ class Main : Activity() {
                 return recover(reason)
             val taken = reason == 3 && (stream?.shown == true || size != 0)
             // An older desktop that is in use can't offer a takeover.
-            val result = if (staging && reason != 9) 13 else if (op == 2 && reason == 10) 3
-                else if (reason == 5 && comparison.remaining < 3000) 6 else reason // Nobody declined. The time ran out there first.
+            val result = if (staging && reason != 9) 13 else if (op == 2 && reason == 10) 3 else reason
             val pairing = running && op == 1
             val broke = reason in 1..2 && stream?.shown == true
             val window = mark.takeIf { stream?.part == true }
@@ -982,7 +981,7 @@ class Main : Activity() {
         if (blocked.isNotEmpty()) note(alarm) { put(text(blocked.joinToString { it.name } + ": " + issue(4).second, 15)) }
         if (device != null && reason != 0 && reason != 4 && (reason != 3 || call == null)) { // Else the question about it comes next.
             val ended = reason == 17 // Somebody ended it there. Nothing went wrong.
-            val (title, message) = issue(reason)
+            val (title, message) = issue(reason, d = device)
             note(if (ended) neutral else if (reason == 3) warning else alarm) {
                 if (reason == 1) put(text(title, 17, red, true))
                 // A computer doesn't answer a phone it no longer knows.
@@ -1004,7 +1003,7 @@ class Main : Activity() {
                 null -> if (device == null) "Checking…" else "Status unknown"
                 0 -> "Ready"
                 1 -> "Status unknown"
-                2 -> "No answer"
+                2 -> if (d == device) issue(2).first else "No answer" // Nobody has tried yet.
                 3 -> "In use"
                 4 -> "Blocked"
                 12 -> "Offline"
@@ -1142,12 +1141,19 @@ class Main : Activity() {
         catch (_: ActivityNotFoundException) { }
     }
 
-    private fun access() = sheet("Devices with access") {
+    private fun access(): Unit = sheet("Allowed devices") {
         for ((node, name) in viewers) put(box(true).apply {
             put(text(name, 17), width = 0, weight = 1f)
-            put(button("Remove", neutral) { Share.remove(this@Main, node, name); home() }.apply { setTextColor(red) }, width = WRAP_CONTENT)
+            put(button("Remove…", neutral) { remove(node, name) }.apply { setTextColor(red) }, width = WRAP_CONTENT)
         }, 14)
-        put(button("Done", 0) { home() }, 14)
+        Share.current?.run { remote?.let { put(button("Disconnect $viewer", neutral) { disconnect(it); home() }, 22) } }
+        put(button("Done", 0) { home() }, 12)
+    }
+
+    private fun remove(node: String, name: String) = sheet("Remove $name?", ::access) {
+        put(text((if (Share.current?.viewer == name) "This ends its session. " else "") + "It can’t connect to this $handheld again until you pair it again."), 14)
+        put(button("Remove", danger) { Share.remove(this@Main, node, name); home() }, 22)
+        put(button("Cancel", neutral, ::access), 12)
     }
 
     private fun reset() = sheet("Reset sharing on this $handheld?") {
@@ -1196,10 +1202,19 @@ class Main : Activity() {
         if (r == null) return
         val below = dialog
         dialog = null
-        sheet("${r.name} wants to control this $handheld", { Share.current?.answer(r, false) }) {
+        sheet("Allow ${r.name} to control this $handheld?", { Share.current?.answer(r, false) }) {
             devices(face(null), phone)
-            put(digits(r.code), 15)
-            put(text("Allow only if ${r.name} shows the same code."), 16)
+            val time = text("", 14, sub)
+            put(digits(r.code, time), 15)
+            put(text("Allow only if the code matches on ${r.name}."), 16)
+            put(text("It sees the screen of this $handheld.", 15, sub), 10)
+            fun tick() {
+                val s = (r.until - SystemClock.elapsedRealtime() + 999).coerceAtLeast(0) / 1000
+                time.text = "%d:%02d".format(s / 60, s % 60)
+                time.contentDescription = "${time.text} left"
+                if (s > 0) time.postDelayed(::tick, 1000)
+            }
+            tick()
             put(answers(button("Deny", neutral) { Share.current?.answer(r, false) },
                 button("Allow") { Share.current?.answer(r, true) }.apply { filterTouchesWhenObscured = true }), 16)
         }
@@ -1419,9 +1434,9 @@ class Main : Activity() {
     /** Why a pairing came to nothing, in the same place. */
     private fun stopped(host: String, d: Device?, reason: Int) {
         if (reason == 1) return unconnected(step = true)
-        val (title, message) = issue(reason)
+        val (title, message) = issue(reason, host, d)
         sheet(title, step = true) {
-            put(text(if (reason == 2 && d == null) message.replace("Check that", "Check the name, and that") else message, color = sub), 14)
+            put(text(if (reason == 2 && d == null) message.replace("Check", "Check the name, and") else message, color = sub), 14)
             // Unconfirmed, the desktop may have paired this phone. The list then offers "Pair again".
             if (reason == 13) return@sheet put(button("Back to devices") { home() }, 22)
             val again = button("Try again") { start(1, host, d) }.apply { fontFeatureSettings = "tnum" }
@@ -1519,14 +1534,13 @@ class Main : Activity() {
     }
     private fun spinner() = ProgressBar(this).apply { indeterminateTintList = ColorStateList.valueOf(blue) }
 
-    private fun issue(reason: Int) = when (reason) {
+    private fun issue(reason: Int, host: String = "the computer", d: Device? = null) = when (reason) {
         1 -> if (installed != null) "Turn on Tailscale" to "Connect this $handheld to Tailscale, then try again."
             else "Get Tailscale" to "Lumen connects your devices through Tailscale. Install it on this $handheld and sign in."
         3 -> "Another session is open" to "End the other stream before connecting."
         4 -> "Connection blocked" to "The computer’s identity no longer matches, or access was revoked there. Check on the computer itself."
-        5 -> "Pairing declined" to "It was declined on the computer. You can ask again in a minute."
-        DENIED -> "Pairing declined" to "It was declined on the computer."
-        6 -> "Pairing didn’t finish" to "Unlock the computer, then try again."
+        DENIED -> "Pairing declined" to "It was declined on $host."
+        5, 6 -> "Pairing didn’t finish" to "Unlock $host, then try again."
         7 -> "Display unavailable" to "Check the monitor there."
         8 -> "Pairing cancelled" to "Compare all six digits and confirm on both devices."
         9 -> "Pairing wasn’t saved" to "This $handheld couldn’t save the pairing securely. The computer kept its existing pairings."
@@ -1538,7 +1552,7 @@ class Main : Activity() {
         15 -> "Secure storage unavailable" to "Unlock your $handheld and try again."
         16 -> "Unsupported device" to "This $handheld can’t decode HEVC video at the computer’s resolution."
         17 -> "Disconnected on the other computer" to ""
-        else -> "Computer unreachable" to "Check that Lumen and Tailscale are running there."
+        else -> "Device unreachable" to if (kind(d) == Kind.LAPTOP) "It may be asleep, locked or not shared." else "Check Lumen, Tailscale and sharing there."
     }
 
     /** This phone can't read what it has saved. */

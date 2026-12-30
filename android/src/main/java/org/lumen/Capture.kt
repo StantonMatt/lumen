@@ -37,6 +37,8 @@ internal interface Viewer {
     fun waiting(overdue: Boolean): Boolean
     /** The phone was turned. Until the viewer has seen a picture in the new shape, a click would land somewhere else. */
     fun turned() = Unit
+    /** The user of this phone ends the session. */
+    fun end() = Unit
     /** The last call. */
     fun close() = Unit
 }
