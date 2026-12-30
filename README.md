@@ -27,14 +27,25 @@ You can also [open a Mac or a phone](#open-a-mac-or-a-phone).
 Run these host steps only on the desktop you want to control.
 
 From a Plasma Wayland session with Rust and the build dependencies installed,
-run `./install.sh` as your regular user. On Kubuntu you can install the
-build dependencies with `sudo apt-get install libpipewire-0.3-dev libspa-0.2-dev libclang-dev libopus-dev`.
+run `./install.sh` as your regular user. On Kubuntu 26.04 these are the
+build dependencies:
 
-The installer builds a release, installs `~/.local/bin/lumen`, registers its
-KWin permissions and enables the user service at graphical login. It starts
+```sh
+sudo apt-get install build-essential cmake pkg-config qt6-base-dev libqt6opengl6-dev qt6-wayland \
+  liblayershellqtinterface-dev libwayland-dev libavcodec-dev libavutil-dev libpipewire-0.3-dev \
+  libspa-0.2-dev libclang-dev libopus-dev
+```
+
+The installer builds a release and puts the host, Lumen's window and the
+question for new devices into `~/.local/bin`. It registers the host's KWin
+permissions and enables the user service at graphical login. It starts
 the host immediately on a fresh install. An existing host keeps running until
 the next login. If KWin hasn't picked up the new permissions, log out and
-back in. The installer leaves settings and pairings alone.
+back in. The installer leaves settings and pairings alone. It changes nothing
+if a `lumen.service` of your own starts Lumen from another place.
+
+To remove Lumen again, run `./install.sh --remove`. That ends a running session.
+Settings and pairings stay, and it says where they are.
 
 When upgrading, remove any retired keys from `~/.config/lumen/config.toml`
 before restarting. The host rejects `name`, `port`, `rtsp_port`,
@@ -103,9 +114,8 @@ grant. For code-based pairing, check the phone name and all six digits on
 the unlocked desktop. You can do this through an active stream from another
 paired viewer when adding a new phone. The question comes in the middle of the
 shared screen. It’s a notification instead if `lumen-ask` isn’t installed beside
-`lumen`, or while a screen reader is running. The viewer’s build brings that
-program when `liblayershellqtinterface-dev` and `libwayland-dev` are installed. It
-has to lie in the same folder as `lumen`. If the name and code match,
+`lumen`, or while a screen reader is running. It’s only built when
+`liblayershellqtinterface-dev` and `libwayland-dev` are installed. If the name and code match,
 confirm **Codes match** on the phone and **Allow** on the desktop in either order.
 Cancel if either prompt is missing or the codes differ.
 After **Deny**, that device can ask again in a minute.
@@ -200,7 +210,8 @@ While a password field is on the phone's screen, Android makes the picture black
 
 On a Kubuntu 26.04 laptop, use Plasma Wayland, KWallet, PipeWire, Tailscale,
 Rust and a hardware HEVC decoder. Install the viewer as your regular user.
-This installs a Lumen application launcher and leaves host services alone.
+This installs a Lumen application launcher and leaves host services alone. A
+desktop with the [host](#install-on-linux) already has it.
 
 ```sh
 sudo apt-get install build-essential cmake pkg-config qt6-base-dev libqt6opengl6-dev qt6-wayland \
