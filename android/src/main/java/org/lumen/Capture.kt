@@ -173,9 +173,10 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
         source = Surface(next)
         arrived = 0
         synchronized(display) {
-            if (stopped) return
-            display.resize(size.width, size.height, 320)
-            display.surface = source
+            if (!stopped) {
+                display.resize(size.width, size.height, 320)
+                display.surface = source
+            }
         }
         old?.run { second.release(); first.release() }
         busy = false
