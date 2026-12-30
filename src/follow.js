@@ -215,7 +215,9 @@ workspace.windowActivated.connect(tells(w => {
 }));
 
 // "Open apps": Lumen always has one question open, and its answer is the next order.
+let waited = 0; // Half seconds, counted below.
 function next(answer) {
+	waited = 0;
 	callDBus(HOST, "/", "org.lumen.Follow", "Next", answer, order => {
 		let done = "failed";
 		try {
@@ -338,7 +340,11 @@ function goHome(info) {
 const alive = new QTimer();
 alive.interval = 500;
 alive.timeout.connect(() => callDBus("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", HOST, yes => {
-	if (yes) return;
+	if (yes) {
+		// After 25 seconds KWin has dropped the question without a word, and no late answer comes any more: Lumen stood still.
+		if (++waited > 52) next("");
+		return;
+	}
 	if (!leaving++) {
 		alive.interval = 100;
 		shape = part = null;

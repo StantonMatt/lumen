@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout, timeout_at};
 use zbus::{Connection, Proxy, connection::Builder, fdo::DBusProxy};
@@ -121,6 +121,8 @@ struct Script {
 	input: Arc<Mutex<Input>>,
 	/// Orders to come, and who waits for the one the script has.
 	orders: tokio::sync::Mutex<(mpsc::Receiver<Order>, Option<oneshot::Sender<String>>)>,
+	/// How often the script has asked. Only its last question is still open in KWin.
+	asked: watch::Sender<u32>,
 	part: watch::Sender<Option<Part>>,
 	front: watch::Sender<i32>,
 }
@@ -179,18 +181,42 @@ impl Script {
 	/// The script brings the answer to its last order and waits for the next one. An empty order means "ask again",
 	/// because KWin gives up after 25 seconds.
 	async fn next(&self, answer: String, #[zbus(connection)] bus: &Connection) -> String {
+		self.answer(answer, || locked(bus).boxed()).await
+	}
+}
+
+impl Script {
+	async fn answer<'a>(
+		&self,
+		answer: String,
+		locked: impl Fn() -> BoxFuture<'a, Option<bool>> + Send + Sync,
+	) -> String {
+		let mut mine = 0;
+		self.asked.send_modify(|asked| {
+			*asked = asked.wrapping_add(1);
+			mine = *asked;
+		});
+		let mut asked = self.asked.subscribe();
 		let until = tokio::time::Instant::now() + Duration::from_secs(10);
 		let mut orders = self.orders.lock().await;
-		if let Some(waiting) = orders.1.take() {
+		// Without an answer the script asks anew, and the last order never got through.
+		if let Some(waiting) = orders.1.take().filter(|_| !answer.is_empty()) {
 			let _ = waiting.send(answer);
 		}
-		while let Ok(Some((order, waiting))) = timeout_at(until, orders.0.recv()).await {
+		loop {
+			// After Lumen stood still, several questions come at once. An order for an older one would be lost.
+			let order = tokio::select! {
+				biased;
+				_ = asked.wait_for(|asked| *asked != mine) => break,
+				order = timeout_at(until, orders.0.recv()) => order,
+			};
+			let Ok(Some((order, waiting))) = order else { break };
 			if waiting.is_closed() {
 				continue;
 			}
 			// The phone's shape tells and starts nothing, and "part" must not get out of step.
 			if !order.starts_with("part") {
-				let locked = locked(bus).await;
+				let locked = locked().await;
 				if locked != Some(false) {
 					// A key goes to the lock screen, but not if nobody knows whether that's there.
 					let sure = locked.is_some() || order != "front";
@@ -264,6 +290,7 @@ impl Follow {
 		let script = Script {
 			input: input.clone(),
 			orders: (queue, None).into(),
+			asked: watch::Sender::default(),
 			part: part.clone(),
 			front: front.clone(),
 		};
@@ -435,6 +462,32 @@ mod tests {
 			tokio::spawn(async move { front.send_replace(after) });
 			assert_eq!(follow.uncover().await, expected, "{before} {after}");
 		}
+	}
+
+	/// The first question was dropped by KWin while Lumen stood still, and the second one is the script's new one.
+	#[tokio::test(start_paused = true)]
+	async fn an_order_goes_to_the_question_that_is_still_open() {
+		let (orders, queue) = mpsc::channel(8);
+		let script = Script {
+			input: Arc::default(),
+			orders: (queue, None).into(),
+			asked: watch::Sender::default(),
+			part: watch::Sender::default(),
+			front: watch::Sender::default(),
+		};
+		let ask = |answer: &str| script.answer(answer.into(), || async { Some(false) }.boxed());
+		let begun = tokio::time::Instant::now();
+		let (reply, waiting) = oneshot::channel();
+		let give = async {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+			orders.send(("list".into(), reply)).await.unwrap();
+		};
+		let (dropped, open, ()) = tokio::join!(ask(""), ask(""), give);
+		assert_eq!((dropped.as_str(), open.as_str()), ("", "list"));
+		assert!(begun.elapsed() < Duration::from_secs(1));
+		// It asks anew instead of answering: whoever gave the order hears that it wasn't carried out.
+		let (_, heard) = tokio::join!(ask(""), waiting);
+		assert!(heard.is_err());
 	}
 
 	/// Each time: what KWin answers, what it tells after that, and what may land there.
