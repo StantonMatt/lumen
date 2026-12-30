@@ -45,6 +45,30 @@ class AccessTest {
         assertFalse(cancelled.valid)
     }
 
+    /** "Allow" alone must never complete a pairing: the digits count only while the computer shows them. */
+    @Test fun aComputerThatStopsAskingHasToBeComparedAgain() {
+        val question = Comparison { 0 }
+        fun tapped() = question.decide(true).let { question.valid }
+        assertTrue(tapped())
+        question.heard()
+        assertFalse(question.valid)
+        assertFalse(tapped())
+        question.heard() // It asks again, but the page shows nothing of all that yet.
+        assertFalse(tapped())
+        question.shown(asks = false)
+        assertFalse(tapped())
+        question.heard() // And can't once more.
+        question.shown(asks = true)
+        assertFalse(tapped())
+        question.shown(asks = false)
+        question.heard(); question.shown(asks = true)
+        assertFalse(question.valid)
+        assertTrue(tapped())
+        question.decide(false)
+        question.heard(); question.shown(asks = true)
+        assertFalse(tapped()) // Cancelled stays cancelled.
+    }
+
     @Test fun aSheetIgnoresTapsThatWereMeantForWhatWasThereBefore() {
         var clock = 1000L
         val sheet = Settled { clock }
@@ -63,6 +87,14 @@ class AccessTest {
         for (name in listOf("", ".desk", "a..b", "desk..", "-desk", "desk-", "desk:443", "a b",
             "https://desk", "desk.local", "a".repeat(64), "100.64.0.1.", "::1", "127.1", "0x7f000001"))
             assertFalse(name, validName(name))
+    }
+
+    @Test fun writesNamesAsTailscaleDoes() {
+        for ((typed, expected) in listOf("Anna's PC" to "annas-pc", "Living  Room" to "living-room", "Anna’s" to "annas", "studio" to null, "a_b" to null,
+            "a  b" to "a-b", "a - b" to "a--b")) {
+            assertEquals(typed, expected, spelled(typed))
+            assertEquals("$typed, typed", expected ?: typed, typed.fold("") { name, c -> name + (spelled("$c", name.lastOrNull()) ?: c) })
+        }
     }
 
     @Test fun matchesNativeRangesAndExclusions() {

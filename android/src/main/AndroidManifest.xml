@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <queries><package android:name="com.tailscale.ipn" /></queries>
     <application android:label="Lumen" android:icon="@drawable/lumen" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:enableOnBackInvokedCallback="true" android:usesCleartextTraffic="false">

@@ -18,7 +18,8 @@ extern "C" {
 // 17 says whether the link is silent (seq 1, after 0.5 s) or back (seq 0).
 // 18: the active app on the desktop ignored a typed character.
 // Close the list of windows (kind 11) when the app leaves the screen, and forget its titles.
-// Extra reasons: 8 cancelled, 9 storage, 10 unsupported, 13 unresolved save.
+// 25: seq 1 says that the desktop can't ask anybody right now, 0 that it asks after all. The digits stay valid.
+// Extra reasons: 8 cancelled, 9 storage, 10 unsupported, 13 unresolved save, 15 somebody declined.
 typedef int32_t (*LumenEvent)(void *, uint32_t, uint32_t, const uint8_t *, size_t);
 enum { LUMEN_PAIR = 1, LUMEN_CHECK, LUMEN_OPEN, LUMEN_TAKE_OVER, LUMEN_FIND };
 typedef struct {

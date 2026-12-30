@@ -61,6 +61,17 @@ class AppsTest {
         receive(1, windows((1..40).toList()))
         while (!main { list.hasWindowFocus() }) Thread.sleep(20) // Else a key goes to the window behind.
     }
+    /** After an outage: Files was chosen and closed, so whatever else that program shows stays where it is. */
+    @Test fun onlyTheVeryWindowComesBack() {
+        for ((title, expected) in listOf("Window 7" to listOf(5 to 0, 1 to 7), "Window 99" to listOf(5 to 0, 0 to 0))) {
+            main { apps.close(); sent.clear(); apps.bring(Mark("Files", title.hashCode())) }
+            receive(1, windows(listOf(3, 7)))
+            assertEquals(title, expected, sent)
+        }
+        main { apps.close(); sent.clear(); apps.bring(Mark("Files", "Window 3".hashCode())) }
+        receive(1, windows(listOf(3, 3))) // Two of them: neither is certain.
+        assertEquals(listOf(5 to 0, 0 to 0), sent)
+    }
     @After fun close() { if (::apps.isInitialized) main { apps.close() }; if (::activity.isInitialized) activity.finish() }
 
     /** A computer's card, against a plain one of Android's: the same touches count, only sooner. */

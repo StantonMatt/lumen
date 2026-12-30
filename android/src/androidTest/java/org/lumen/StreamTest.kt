@@ -567,6 +567,43 @@ class StreamTest {
         main { val call = field("call").get(app)!!; call.javaClass.getMethod("failed",Int::class.java).apply { isAccessible = true }.invoke(call,2) }
         assertEquals("studio",name())
     }
+    @Test fun afterAnOutageTheRowSaysHowTheComputerIsAndOnlyAShownWindowIsRemembered() {
+        for (closed in listOf(false,true)) inTheApp {
+            val whole = java.nio.ByteBuffer.allocate(8).putShort(0).putShort(0).putShort(2560).putShort(1440).array()
+            main {
+                field("devices").set(app,listOf(Device("00000a","studio",false)))
+                field("mark").set(app,Mark("Files",7)); field("lostAt").setLong(app,1)
+                val call = field("call").get(app)!!
+                call.javaClass.getMethod("event",Int::class.java,Int::class.java,ByteArray::class.java).invoke(call,21,0,if (closed) whole else byteArrayOf(1,-112,0,0,1,-12,3,-24))
+            }
+            until("the window") { stream.part != closed }
+            main { val call = field("call").get(app)!!; call.javaClass.getMethod("failed",Int::class.java).apply { isAccessible = true }.invoke(call,2) }
+            fun shown(text: String) = ArrayList<View>().also { app.window.decorView.findViewsWithText(it,text,View.FIND_VIEWS_WITH_TEXT) }.isNotEmpty()
+            assertTrue(main { shown("The connection to studio was lost.") && !shown("Ready") })
+            assertEquals(!closed,main { (field("lost").get(app) as Pair<*,*>).second != null })
+        }
+    }
+    /** Between a word from the computer and the page that shows it, a tap still means the old page. */
+    @Test fun theDigitsCountOnlyOnAPageThatShowsThatTheComputerAsks() = inTheApp {
+        val type = Class.forName("org.lumen.Main\$Call")
+        val call = main {
+            type.declaredConstructors.first { it.parameterCount == 5 }.apply { isAccessible = true }.newInstance(app,1,"studio",null,false).also { call ->
+                field("call").set(app,call)
+                type.getDeclaredField("comparison").apply { isAccessible = true }.set(call,Comparison())
+                Main::class.java.declaredMethods.first { it.name == "pairing" && it.parameterCount == 3 }.apply { isAccessible = true }.invoke(app,call,"Compare","123456")
+            }
+        }
+        fun event(kind: Int, seq: Int) = type.getMethod("event",Int::class.java,Int::class.java,ByteArray::class.java).invoke(call,kind,seq,byteArrayOf()) as Int
+        fun tapped(): Int {
+            val page = (field("dialog").get(app) as android.app.Dialog).window!!.decorView
+            ArrayList<View>().also { page.findViewsWithText(it,"Codes match",View.FIND_VIEWS_WITH_TEXT) }.single().run { if (isEnabled) performClick() }
+            return event(16,0)
+        }
+        until("the first tap") { tapped() == 1 }
+        main { event(25,1); assertEquals(0,event(16,0)); assertEquals(0,tapped()); event(25,0); assertEquals(0,tapped()) }
+        main { assertEquals(0,tapped()) } // Shown, but not long enough to be meant.
+        until("it can be confirmed again") { tapped() == 1 }
+    }
     @Test fun aNoticeMakesRoomForTheButtons() = inTheApp {
         main { Main::class.java.declaredMethods.first { it.name == "say" && it.parameterCount == 3 }.apply { isAccessible = true }.invoke(app,"Copied",60_000L,{}) }
         val notice = main { field("notice").get(app) as View }
