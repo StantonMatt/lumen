@@ -49,6 +49,7 @@ final class HostRun {
     /// Where the viewer can click, in points.
     func sees(_ part: CGRect?) { input.sees(part) }
     var paged: Double { input.paged.load(ordering: .relaxed) }
+    var typed: Double { input.typed.load(ordering: .relaxed) }
 
     init?(_ hosting: Hosting, vault: Vault) {
         guard let mode = CGDisplayCopyDisplayMode(display) else { return nil }

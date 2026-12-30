@@ -101,42 +101,65 @@ for (shown, target) in [((2065, 1335), (2062, 1334)), ((2560, 1440), (2224, 1440
 }
 check(HostEncoder.size(1440, 900, shown: 2560 << 16 | 1440) == (1440, 900))
 
+// The start of a slice from VideoToolbox: a whole picture, one with a usual set of references, one with a list of them, one cut short.
+for (slice, quantizer) in [("2801af0b58271a730ddfb219e7f79abb", 37), ("0201d00dd310758271a2150848b5c598", 33),
+                           ("0201d01d067aaaa918816b04e2e42058", 37), ("0201d00dd310", nil)] as [(String, Int?)] {
+    let hex = Array(slice)
+    check(HostEncoder.quantizer(stride(from: 0, to: hex.count, by: 2).map { UInt8(String(hex[$0...$0 + 1]), radix: 16)! }) == quantizer)
+}
+
 // The order of events decides how finely the next picture may be drawn, and how often the last one goes out again.
 // l: a letter or a clock, s: a scrolled picture, k: one after Page Down, m: one that moves without input, M: such a one that is late,
-// x: a repeat that the encoder left out, r: a picture that answers a loss, -: 0.4 s of rest, .: 5 s of rest. Written as limits, and repeats after each rest.
+// x: a repeat that the encoder left out, r: a picture that answers a loss, w: a small window, -: 0.4 s of rest, .: 5 s of rest,
+// c: 5 s with a blinking cursor. Written as limits, and repeats after each rest. On a fast link three of them are large.
 for (events, bitrate, expected) in [
-    ("llllss.", 15_800_000, "1 1 1 1 30 30 x8"), // Type, then scroll.
-    ("llllss.ss.", 15_800_000, "1 1 1 1 30 30 x8 30 30 x0"), // And scroll again: as without typing.
-    ("ss.lss.", 15_800_000, "30 30 x0 1 30 30 x0"), // One hover or clock tick makes nothing fine.
-    ("ss.mmm.", 15_800_000, "30 30 x0 1 1 1 x0"), // Page Down after a scroll starts as sharp as ever.
-    ("llllMmm.", 15_800_000, "1 1 1 1 1 30 30 x8"), // After typing, it follows once a picture was late.
-    ("M.m.", 15_800_000, "1 x0 1 x0"), // The next page is one of its own.
+    ("llllss.", 15_800_000, "1 1 1 1 30 30 x7"), // Type, then scroll.
+    ("llllss.ss.", 15_800_000, "1 1 1 1 30 30 x7 30 30 x7"), // And scroll again.
+    ("ss.lss.", 15_800_000, "30 30 x7 1 30 30 x7"),
+    ("ss.mmm.", 15_800_000, "30 30 x7 30 30 30 x7"), // From a sharp page, a movement that nothing announces is drawn like any other.
+    ("llllMmm.", 15_800_000, "1 1 1 1 1 30 30 x7"), // It follows once a picture was late.
+    ("M.m.", 15_800_000, "1 x7 30 x7"), // So is the next page, and then it gets sharp.
     ("llllsxm.", 15_800_000, "1 1 1 1 30 1 1 x7"), // A repeat that was left out is no movement.
-    ("lllls-s.", 15_800_000, "1 1 1 1 30 x8 30 x0"),
+    ("lllls-s.", 15_800_000, "1 1 1 1 30 x7 30 x7"),
     ("lllls-s.", 4_400_000, "1 1 1 1 30 x0 30 x8"), // A slower link waits for a full second of rest.
     ("llllMmm.", 4_400_000, "1 1 1 1 1 1 1 x0"),
-    ("llllkk.", 15_800_000, "1 1 1 1 30 30 x8"), // Page Down after typing, as with the wheel.
-    ("llllkk.kk.ss.kk.", 15_800_000, "1 1 1 1 30 30 x8 30 30 x8 30 30 x0 1 1 x0"), // And the next one, on the page that got fine again.
-    ("kkrkk.", 15_800_000, "1 1 1 1 x0"), // A loss while reading makes nothing fine.
-    ("kk.lkk.", 15_800_000, "1 1 x0 1 1 1 x0"), // While reading, it stays as sharp as ever.
+    ("llllkk.", 15_800_000, "1 1 1 1 30 30 x7"), // Page Down after typing, as with the wheel.
+    ("llllkk.kk.ss.kk.", 15_800_000, "1 1 1 1 30 30 x7 30 30 x7 30 30 x7 30 30 x7"), // And the next one, on the page that got fine again.
+    ("kkrkk.", 15_800_000, "1 1 1 1 x7"), // A loss while reading makes nothing fine.
+    ("kk.lkk.", 15_800_000, "1 1 x7 1 30 30 x7"), // While reading, every page gets fine.
+    ("w.w-l.", 15_800_000, "1 x7 1 x7 1 x0"), // So does a small window, and a letter needs nothing.
+    ("wllll.", 15_800_000, "1 30 30 30 30 x7"), // Letters don't hold it up, and don't bring the sharpness themselves.
+    ("llllsc", 4_400_000, "1 1 1 1 30 x8"), // Nor does a cursor on a slower link.
+    ("lrc", 4_400_000, "1 x10"), // A loss there makes the page coarse, so it gets sharp again.
+    ("lrss.", 4_400_000, "1 30 30 x0"), // Unless something moves.
 ] {
     var movement = Movement(), now = 10.0, seen = [String]()
-    let screen = CGSize(width: 1920, height: 1242), letter = CGRect(x: 9, y: 9, width: 20, height: 30)
+    let screen = CGSize(width: 1920, height: 1242), letter = CGRect(x: 9, y: 9, width: 20, height: 30), half = CGRect(x: 0, y: 0, width: 960, height: 1242)
+    let window = CGRect(x: 0, y: 0, width: 480, height: 480)
     for event in events {
-        if event == "-" || event == "." {
+        if "-.c".contains(event) {
             var repeats = 0
-            for _ in 0..<(event == "." ? 150 : 12) {
+            for tick in 1...(event == "-" ? 12 : 150) {
                 now += 1.0 / 30
+                if event == "c" && tick % 16 == 0 {
+                    movement.changed([letter], of: screen, waiting: false, typing: false, at: now)
+                    _ = movement.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+                }
                 guard movement.again(at: now) else { continue }
                 _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+                movement.repeated(repeats < 3 ? 45_000 : 2_000)
                 repeats += 1
             }
             seen.append("x\(repeats)")
             continue
         }
         now += 1.0 / 60
-        if event == "r" { _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now); continue }
-        if event != "x" { movement.changed(event == "l" ? [letter] : [CGRect(x: 0, y: 0, width: 960, height: 1242)], of: screen, waiting: false, at: now) }
+        if event == "r" {
+            _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+            movement.sharpen(at: now, lost: true)
+            continue
+        }
+        if event != "x" { movement.changed([event == "l" ? letter : event == "w" ? window : half], of: screen, waiting: false, typing: event == "l", at: now) }
         else { _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now) }
         let (finest, moves) = movement.next(new: true, sinceInput: event == "s" || event == "x" ? 0.02 : 9,
                                             sinceKey: event == "k" ? 0.02 : 9, bitrate: bitrate, at: now)
@@ -217,21 +240,137 @@ do { // A page in parts. Lines of 12 rows of noise, 12 rows apart, so a clean cu
 
     var movement = Movement()
     let size = CGSize(width: 320, height: 640), all = [CGRect(origin: .zero, size: size)]
-    movement.changed(all, of: size, waiting: false, at: 1)
+    movement.changed(all, of: size, waiting: false, typing: false, at: 1)
     check(movement.page(sinceInput: 9, at: 1) && !movement.page(sinceInput: 0.1, at: 1))
-    movement.changed(all, of: size, waiting: true, at: 1.02)
+    movement.changed(all, of: size, waiting: true, typing: false, at: 1.02)
     check(!movement.page(sinceInput: 9, at: 1.02))
-    movement.changed(all, of: size, waiting: false, at: 1.2)
+    movement.changed(all, of: size, waiting: false, typing: false, at: 1.2)
     check(movement.page(sinceInput: 9, at: 1.2))
-    check(movement.part(bitrate: 15_800_000, at: 1.2) == 1 && !movement.again(at: 9))
+    check(movement.part(bitrate: 15_800_000, at: 1.2) == 1 && !movement.again(at: 1.25) && movement.again(at: 1.35))
+    do { // After a sharp page, all its parts are drawn like a movement.
+        var next = movement
+        next.repeated(45_000)
+        check(next.sharp && next.part(bitrate: 15_800_000, at: 2) == 30 && next.part(bitrate: 15_800_000, at: 2.1) == 30)
+    }
     check(movement.part(bitrate: 4_400_000, at: 1.2) == 30 && !movement.again(at: 1.25) && movement.again(at: 1.35))
+    do { // The first letter after it doesn't bring its sharpness.
+        var typed = movement
+        typed.changed(all, of: size, waiting: false, typing: false, at: 1.25)
+        _ = typed.part(bitrate: 4_400_000, at: 1.25)
+        typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: 1.3)
+        check(typed.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 4_400_000, at: 1.3).finest == 28)
+    }
+    do { // After a loss on a slower link, a step the encoder leaves out goes again at once, but not before a letter.
+        var lost = Movement()
+        func step(_ now: Double) -> Int { lost.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: 4_400_000, at: now).finest }
+        lost.changed(all, of: size, waiting: false, typing: false, at: 1)
+        _ = step(1)
+        lost.sharpen(at: 1, lost: true)
+        check(!lost.again(at: 1.05) && lost.again(at: 1.11) && step(1.11) == 40)
+        lost.left()
+        check(lost.again(at: 1.12) && step(1.12) == 40 && !lost.again(at: 1.2))
+        lost.changed([CGRect(x: 9, y: 9, width: 20, height: 30)], of: size, waiting: false, typing: true, at: 1.125)
+        lost.left()
+        check(!lost.again(at: 1.24) && lost.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 4_400_000, at: 1.13).finest == 40)
+        for _ in 0..<12 { // Nearly empty before the first large one: the encoder is still paying for the answer.
+            _ = step(3)
+            lost.repeated(100)
+        }
+        check(lost.again(at: 4))
+        for _ in 0..<40 { // For as long as it helps.
+            _ = step(3)
+            lost.repeated(20_000)
+        }
+        for count in 1...6 { // Up to five small ones came before the next large one.
+            check(lost.again(at: 4) && step(3) == 10)
+            lost.repeated(3_000)
+            check(lost.again(at: 4) == (count < 6))
+        }
+    }
+    // Ten seconds of typing after a loss right behind a new page: it still gets sharp, and the letters too. On a long way a letter
+    // is always under way, so no repeat ever goes.
+    for (every, goes, bitrate) in [(0.13, true, 4_400_000), (0.35, true, 4_400_000), (0.13, false, 4_400_000), (0.13, false, 15_800_000)] {
+        var typed = Movement(), now = 1.0, limits = [Int](), left = 0.0
+        typed.changed(all, of: size, waiting: false, typing: true, at: now)
+        _ = typed.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+        typed.sharpen(at: now, lost: true)
+        while now < 11 {
+            now += 1.0 / 30
+            left -= 1.0 / 30
+            if left <= 0 {
+                left = every
+                typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: now)
+                limits.append(typed.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now).finest)
+            } else if goes && typed.again(at: now) {
+                _ = typed.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+                typed.repeated(typed.sharp ? 0 : limits.count < Int(5 / every) ? 40_000 : 2_000)
+            }
+        }
+        check(limits[0] == (bitrate > 8_000_000 ? 30 : 40) && limits[Int(4 / every)] <= 13 && limits.last == 1)
+    }
+    do { // Typing right after a movement: a letter is as fine as the page, so that every step goes on from there until it's done.
+        var typed = Movement(), drawn = 33, seen = [String]()
+        func picture(_ limit: Int) -> Int { // The encoder gets at most 4 finer from one picture to the next.
+            let was = drawn
+            drawn = max(limit, 12, drawn - 4)
+            typed.drawn(drawn, number: typed.sending(limit, whole: false))
+            return was - drawn
+        }
+        typed.changed(all, of: size, waiting: false, typing: false, at: 1)
+        _ = typed.next(new: true, sinceInput: 0.1, sinceKey: 9, bitrate: 15_800_000, at: 1)
+        typed.drawn(drawn, number: typed.sending(30, whole: true))
+        for i in 0..<16 {
+            let now = 1.12 + Double(i) * 0.13
+            typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: now)
+            check(picture(typed.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 15_800_000, at: now).finest) == 0)
+            guard typed.again(at: now + 0.02) else { continue }
+            let finer = picture(typed.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: 15_800_000, at: now + 0.02).finest)
+            typed.repeated(finer > 0 ? 45_000 : 1_000)
+            seen.append("\(drawn)")
+        }
+        check(seen == ["31", "29", "27", "25", "23", "21", "19", "17", "15", "13", "12", "12", "12", "12", "12"] && !typed.again(at: 9))
+    }
+    do { // The next picture can come before the encoder has given back the last one.
+        var typed = Movement()
+        func letter(_ now: Double) -> Int {
+            typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: now)
+            return typed.next(new: true, sinceInput: 0.1, sinceKey: 9, bitrate: 15_800_000, at: now).finest
+        }
+        typed.drawn(12, number: typed.sending(1, whole: true)) // A sharp page.
+        typed.changed(all, of: size, waiting: false, typing: true, at: 1)
+        let page = typed.sending(typed.next(new: true, sinceInput: 0.1, sinceKey: 9, bitrate: 15_800_000, at: 1).finest, whole: true)
+        check(letter(1.01) == 30) // Not as finely as the page before.
+        typed.drawn(33, number: page)
+        check(letter(1.02) == 33 && typed.again(at: 1.12))
+        let step = typed.sending(typed.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: 15_800_000, at: 1.12).finest, whole: false)
+        check(letter(1.13) == 31) // As finely as the step before it, so that the next one goes on from there.
+        let last = typed.sending(31, whole: false)
+        typed.drawn(33, number: step)
+        check(letter(1.14) == 31)
+        typed.drawn(32, number: last)
+        check(letter(1.15) == 32)
+    }
+    do { // On a fast link one repeat goes between two letters, and the others once nobody types.
+        var typed = Movement(), went = [Int]()
+        for tick in 0..<60 { // 33 ms each.
+            let now = 1 + Double(tick) / 30
+            if tick == 0 { typed.changed(all, of: size, waiting: false, typing: false, at: now) }
+            if tick % 4 == 0 && (4...16).contains(tick) { typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: now) }
+            if tick % 4 == 0 && tick <= 16 { _ = typed.next(new: true, sinceInput: 0.1, sinceKey: 9, bitrate: 15_800_000, at: now) } else if typed.again(at: now) {
+                _ = typed.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: 15_800_000, at: now)
+                typed.repeated(40_000)
+                went.append(tick)
+            }
+        }
+        check(went == [3, 5, 9, 13, 17] + Array(24...34))
+    }
     for sinceInput in [0.1, 9] { // Whatever moves, nothing is owed to that page any more.
         var moved = movement
-        moved.changed(all, of: size, waiting: false, at: 1.3)
+        moved.changed(all, of: size, waiting: false, typing: false, at: 1.3)
         moved.interrupts(at: 1.3)
         check(moved.next(new: true, sinceInput: sinceInput, sinceKey: 9, bitrate: 4_400_000, at: 1.3) == (30, true) && !moved.again(at: 9))
     }
-    movement.changed(all, of: size, waiting: false, at: 1.3)
+    movement.changed(all, of: size, waiting: false, typing: false, at: 1.3)
     movement.interrupts(at: 1.2)
     check(!movement.page(sinceInput: 9, at: 1.3) && movement.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 5_000_000, at: 1.3) == (30, true))
 }

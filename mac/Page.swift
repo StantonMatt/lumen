@@ -14,7 +14,7 @@ final class Page {
     private var top = 0
     /// Rows of small changes: those still to go, and those that went before their part of the page. The next part's end may
     /// not draw over them.
-    private var ahead = [Range<Int>](), early = [Range<Int>](), last = 0.0, scale = 1.0
+    private var ahead = [Range<Int>](), early = [Range<Int>](), last = 0.0, scale = 1.0, most = 0.06
     private(set) var open = false
 
     init(width: Int, height: Int) {
@@ -48,19 +48,20 @@ final class Page {
     /// As far as the page is, for a viewer that lost something.
     func composed(_ newest: CVPixelBuffer) -> CVPixelBuffer { shown ?? newest }
 
-    /// A new page. Whole if it leaves within 0.1 s, a quarter faster than the encoder's rate, otherwise its first part. `coarse` if the encoder draws it like a movement.
-    func start(_ newest: CVPixelBuffer, bitrate: Int, coarse: Bool) -> (image: CVPixelBuffer, bytes: Double) {
+    /// A new page. Whole if it leaves within 0.1 s, a quarter faster than the encoder's rate, otherwise its first part. `coarse` if the encoder draws it like a movement. `after` a sharp page
+    /// that makes the parts larger than expected, and letters would wait behind them if the link has just become slow.
+    func start(_ newest: CVPixelBuffer, bitrate: Int, coarse: Bool, after sharp: Bool = false) -> (image: CVPixelBuffer, bytes: Double) {
         guard let shown, pool != nil else { return (whole(newest), 0) }
         // What a page takes on average for each step in brightness between neighbours, up to 40 a pixel. Measured.
         compare(shown, newest, bytes: coarse ? 15.5e-3 : 27e-3)
         guard sizes.reduce(0, +) * 8 > Double(bitrate) * 0.125 else { return (whole(newest), 0) }
-        (open, top, scale, ahead, early) = (true, 0, 1, [], [])
+        (open, top, scale, most, ahead, early) = (true, 0, 1, sharp ? 0.045 : 0.06, [], [])
         return part(newest, bitrate: bitrate)
     }
 
-    /// The next part takes 60 ms to leave, going by the size of the last ones.
+    /// The next part takes 45 or 60 ms to leave, going by the size of the last ones.
     func part(_ newest: CVPixelBuffer, bitrate: Int) -> (image: CVPixelBuffer, bytes: Double) {
-        var row = top / Self.tile, left = Double(bitrate) * 0.06 / 8, bytes = 0.0, part = 1 - Double(top % Self.tile) / Double(Self.tile)
+        var row = top / Self.tile, left = Double(bitrate) * most / 8, bytes = 0.0, part = 1 - Double(top % Self.tile) / Double(Self.tile)
         while row < sizes.count {
             let size = sizes[row] * part
             if bytes > 0 && size * scale > left { break }

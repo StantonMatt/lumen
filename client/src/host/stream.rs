@@ -186,6 +186,13 @@ pub unsafe extern "C" fn lumen_video_refresh(media: &Media, check_ack: bool) -> 
 	!media.stop.is_shutdown_triggered() && media.video.needs_key(check_ack)
 }
 
+/// # Safety
+/// The app must hold the session reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_shown(media: &Media) -> bool {
+	media.video.shown()
+}
+
 /// The phone was turned, and the next picture is a key picture in the new shape.
 /// # Safety
 /// Use one live session on the serial sender queue.

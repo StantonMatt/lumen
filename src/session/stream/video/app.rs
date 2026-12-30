@@ -207,6 +207,13 @@ impl Sender {
 		self.force.load(Ordering::Relaxed)
 	}
 
+	/// Whether the viewer has shown everything and nothing queues, so that the same picture again would hold up no letter.
+	pub fn shown(&self) -> bool {
+		self.asked.lock().unwrap().is_empty()
+			&& self.native.ack() >= self.native.sent.load(Ordering::Relaxed)
+			&& !lock_rate(&self.rate).congested_burst(Instant::now())
+	}
+
 	pub fn budget(&self) -> u32 {
 		let mut rate = lock_rate(&self.rate);
 		let now = Instant::now();
