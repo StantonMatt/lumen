@@ -1,5 +1,5 @@
 #include "home.h"
-#include <QCheckBox>
+#include <QAbstractButton>
 #include <QCloseEvent>
 #include <QCryptographicHash>
 #include <QDir>
@@ -212,13 +212,16 @@ private:
 };
 
 // It shows what the host here says, and never only what has been clicked.
-class Switch : public QCheckBox {
+class Switch : public QAbstractButton {
 public:
     Switch(bool on, const Glow &position) : at(position)
     {
+        setCheckable(true);
         setChecked(on);
         setFixedSize(44, 24);
-        setFocusPolicy(Qt::NoFocus);
+        setFocusPolicy(Qt::TabFocus);
+        setObjectName("switch");
+        ringed(this, 11);
         setAccessibleName("Control from my devices");
         connect(&timer, &QTimer::timeout, this, [this] { update(); if (now() - at.since > 200) timer.stop(); });
         if (now() - at.since < 200) timer.start(16);
@@ -281,6 +284,14 @@ Home::Home()
     list->setFlow(QListView::LeftToRight);
     list->setWrapping(true);
     list->setFocusPolicy(Qt::NoFocus);
+    setFocusPolicy(Qt::StrongFocus); // The window itself has the keyboard until somebody presses Tab. Then Return is the button's.
+    setFocus();
+    connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *now) {
+        if (now) if (auto item = itemOf(now)) {
+            list->scrollToItem(item);
+            if (item->flags().testFlag(Qt::ItemIsSelectable)) list->setCurrentItem(item);
+        }
+    });
     list->setContextMenuPolicy(Qt::CustomContextMenu);
     layout->addWidget(list);
     connect(list, &QListWidget::currentItemChanged, this, [this](auto *item) {
@@ -298,7 +309,7 @@ Home::Home()
     connect(&gone, &QTimer::timeout, this, [this] { // It has ended.
         shared = false;
         guest.clear();
-        if (asking) asking->reject();
+        withdraw();
         if (changed) changed();
         if (isVisible()) render();
     });
@@ -406,7 +417,7 @@ void Home::hear()
     if (before != std::pair{guest, sharing}) {
         came.start();
         trouble.clear();
-        if (asking) asking->reject(); // It asked about something else.
+        withdraw(); // It asked about something else.
     }
     if (changed) changed();
     if (isVisible()) render();
@@ -547,6 +558,11 @@ void Home::select()
 
 void Home::render()
 {
+    // The rows are made anew. The keyboard stays with the same button.
+    const auto held = focusWidget();
+    const auto heldIn = held ? itemOf(held) : nullptr;
+    const auto heldRow = heldIn ? heldIn->data(Qt::UserRole).toString() : QString();
+    const auto heldName = held ? held->objectName() : QString();
     if (banner) {
         banner->hide();
         banner->deleteLater();
@@ -588,12 +604,14 @@ void Home::render()
                            0, Qt::AlignCenter);
         if (locked || offline) {
             auto retry = button("Retry", true);
+            retry->setObjectName("retry");
+            retry->setFocusPolicy(Qt::TabFocus);
             box->addSpacing(8);
             box->addWidget(retry, 0, Qt::AlignCenter);
             connect(retry, &QPushButton::clicked, this, &Home::open);
         }
         layout()->addWidget(banner);
-        if (!shared) return;
+        banner->show(); // Before the keyboard comes back to its button.
     }
     auto tinted = [this](QColor color, int percent) {
         auto base = palette().base().color();
@@ -645,22 +663,26 @@ void Home::render()
             if (!guest.isEmpty()) {
                 auto end = button("Disconnect");
                 end->setMinimumWidth(104);
-                end->setFocusPolicy(Qt::NoFocus);
+                end->setFocusPolicy(Qt::TabFocus);
+                end->setObjectName("end");
                 connect(end, &QPushButton::clicked, this, [this, end] {
                     if (came.elapsed() < 500) return; // Nobody has read this name yet.
+                    letGo(); // Else Qt gives the keyboard to the switch beside it.
                     end->setEnabled(false);
                     change("D" + sized(guest.toUtf8()), "Not disconnected");
                 });
                 line->addWidget(end);
             }
             auto on = new Switch(sharing, slide);
-            connect(on, &QCheckBox::clicked, this, [this] { share(!sharing); });
+            connect(on, &QAbstractButton::clicked, this, [this] { share(!sharing); });
             line->addWidget(on);
             auto more = new QPushButton("•••");
             more->setFlat(true);
             more->setAccessibleName("Allowed devices");
             more->setToolTip("Allowed devices");
-            more->setFocusPolicy(Qt::NoFocus);
+            more->setFocusPolicy(Qt::TabFocus);
+            more->setObjectName("more");
+            ringed(more);
             more->setFixedSize(30, 30);
             connect(more, &QPushButton::clicked, this, [this, more] { allowed(more->mapToGlobal(QPoint(0, more->height()))); });
             line->addWidget(more);
@@ -692,6 +714,9 @@ void Home::render()
                 line->addWidget(off);
                 auto retry = new QPushButton("Retry");
                 retry->setFlat(true);
+                retry->setFocusPolicy(Qt::TabFocus);
+                retry->setObjectName("retry");
+                ringed(retry);
                 retry->setStyleSheet("font-size:12px;font-weight:600;color:palette(link)");
                 connect(retry, &QPushButton::clicked, this, &Home::open);
                 line->addWidget(retry);
@@ -793,13 +818,15 @@ void Home::render()
         act->setParent(row);
         act->setObjectName("act");
         act->setMinimumWidth(104); // Wide enough for all its names, so that it never moves.
-        act->setFocusPolicy(Qt::NoFocus);
+        act->setFocusPolicy(Qt::TabFocus);
         act->setEnabled(enabled);
         connect(act, &QPushButton::clicked, this, [this, id] { selected = id; activate(id); });
         auto more = new QPushButton("•••", row);
         more->setFlat(true);
         more->setAccessibleName("Options for " + name);
-        more->setFocusPolicy(Qt::NoFocus);
+        more->setFocusPolicy(Qt::TabFocus);
+        more->setObjectName("more");
+        ringed(more);
         more->setFixedSize(30, 30);
         auto side = new QVBoxLayout; // Name, state and history, one below the other.
         side->setSpacing(2);
@@ -879,6 +906,40 @@ void Home::render()
     select();
     list->doItemsLayout(); // Else the bar and the place in the list still belong to the old rows.
     list->verticalScrollBar()->setValue(scroll);
+    // From the top to the bottom, and in each row from left to right.
+    QWidget *last = this;
+    QWidget *again = nullptr;
+    for (int i = 0; i <= list->count(); ++i) {
+        const auto item = list->item(i);
+        auto row = item ? list->itemWidget(item) : banner;
+        for (const char *name : {"retry", "end", "switch", "act", "more"}) {
+            auto control = row ? row->findChild<QWidget *>(name) : nullptr;
+            if (!control) continue;
+            setTabOrder(last, control);
+            control->installEventFilter(this);
+            last = control;
+            if (name == heldName && (item ? item->data(Qt::UserRole).toString() : QString()) == heldRow) again = control;
+        }
+    }
+    if (!heldName.isEmpty()) {
+        if (again && again->isEnabled()) again->setFocus(Qt::TabFocusReason);
+        else letGo();
+    }
+}
+
+// The question goes by itself.
+void Home::withdraw()
+{
+    if (!asking) return;
+    asking->reject();
+    letGo();
+}
+
+// The window itself takes the keyboard back. What is pressed next was meant for the button.
+void Home::letGo()
+{
+    setFocus();
+    still = QDeadlineTimer(500);
 }
 
 void Home::activate(QString id)
@@ -1047,7 +1108,9 @@ void Home::finished(int reason)
     else if (reason) errors[target] = reason;
     if (reason == 4) settings.setValue(target + "/refused", true);
     target.clear();
+    const bool back = isHidden();
     open();
+    if (back) letGo(); // What is pressed now was meant for the other computer.
 }
 
 void Home::resizeEvent(QResizeEvent *)
@@ -1067,11 +1130,35 @@ void Home::closeEvent(QCloseEvent *event)
     QWidget::closeEvent(event);
 }
 
+// The row that a control is in.
+QListWidgetItem *Home::itemOf(QWidget *control) const
+{
+    for (int i = 0; i < list->count(); ++i)
+        if (auto row = list->itemWidget(list->item(i)); row && row->isAncestorOf(control)) return list->item(i);
+    return nullptr;
+}
+
+// Every key at a button comes here first. Return and Space press it only while its ring can be seen.
+bool Home::eventFilter(QObject *button, QEvent *event)
+{
+    if (event->type() != QEvent::KeyPress) return false;
+    auto key = static_cast<QKeyEvent *>(event);
+    const bool space = key->key() == Qt::Key_Space;
+    if (key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab) return false;
+    if ((space || key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) && !marked(static_cast<QWidget *>(button))) letGo();
+    else if (space) return false;
+    keyPressEvent(key);
+    key->accept();
+    return true;
+}
+
 void Home::keyPressEvent(QKeyEvent *event)
 {
     int direction = event->key() == Qt::Key_Up || event->key() == Qt::Key_Left ? -1 : 1;
     switch (event->key()) {
     case Qt::Key_Return: case Qt::Key_Enter:
+        if (event->isAutoRepeat() || !still.hasExpired()) return;
+        if (auto control = qobject_cast<QAbstractButton *>(focusWidget())) return control->click();
         if (locked || offline) return open();
         if (target.isEmpty()) activate(selected);
         return;
@@ -1080,9 +1167,11 @@ void Home::keyPressEvent(QKeyEvent *event)
             menu(selected, list->viewport()->mapToGlobal(list->visualItemRect(list->currentItem()).center()));
         return;
     case Qt::Key_Escape:
+        setFocus();
         if (!target.isEmpty() && !approval) cancel();
         return;
     case Qt::Key_Up: case Qt::Key_Down: case Qt::Key_Left: case Qt::Key_Right:
+        setFocus(); // Return means the selected one again.
         for (int i = list->currentRow() + direction; i >= 0 && i < list->count(); i += direction) {
             if (list->item(i)->flags().testFlag(Qt::ItemIsSelectable)) {
                 list->setCurrentRow(i);
@@ -1091,13 +1180,14 @@ void Home::keyPressEvent(QKeyEvent *event)
         }
         return;
     default:
-        if (!(event->modifiers() & (Qt::MetaModifier | Qt::ControlModifier))
+        if (!(event->modifiers() & (Qt::MetaModifier | Qt::ControlModifier | Qt::AltModifier))
             && !event->text().isEmpty() && (event->text().front().isLetterOrNumber() || event->text() == "-")) {
             if (typedUntil.hasExpired()) typed.clear();
             typed += event->text();
             typedUntil = QDeadlineTimer(1000);
             for (int i = 0; i < list->count(); ++i) {
                 if (list->item(i)->data(Qt::AccessibleTextRole).toString().startsWith(typed, Qt::CaseInsensitive)) {
+                    setFocus();
                     list->setCurrentRow(i);
                     return;
                 }

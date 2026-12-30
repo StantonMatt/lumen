@@ -1,7 +1,10 @@
 #include "parts.h"
 #include <QElapsedTimer>
 #include <QPainter>
+#include <QFocusEvent>
+#include <QFocusFrame>
 #include <QPainterPath>
+#include <QPointer>
 #include <QPushButton>
 #include <QStyle>
 #include <QTimer>
@@ -130,8 +133,10 @@ QString clockTime(qint64 seconds) { return QString("%1:%2").arg(seconds / 60).ar
 QString breakable(const QString &name)
 {
     auto parts = name.split('-');
-    for (auto &part : parts)
-        if (part.size() > 28) for (auto i = part.size() - 18; i > 0; i -= 18) part.insert(i, QChar(0x200b));
+    for (auto &part : parts) {
+        const auto size = part.size(), pieces = (size + 17) / 18;
+        for (auto i = pieces - 1; i > 0; --i) part.insert(size * i / pieces, QChar(0x200b));
+    }
     return parts.join("-\u200b"); // Before a digit Qt doesn't break by itself.
 }
 
@@ -188,11 +193,70 @@ private:
 
 QWidget *devices(Kind other, Look look, bool lock, bool waits, bool asked) { return new Devices(other, look, lock, waits, asked); }
 
+// Around the control, beside it in the same parent, so it scrolls along and nothing has to make room.
+class Ring : public QWidget {
+public:
+    Ring(QWidget *around, double radius) : QWidget(around->parentWidget()), control(around), round(radius)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setGeometry(control->geometry().adjusted(-4, -4, 4, 4));
+        show();
+    }
+    QWidget *const control;
+private:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(QPen(tone(Tone::Here), 2));
+        p.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), round + 3, round + 3);
+    }
+    const double round;
+};
+
+// There is one keyboard, so one ring. Whether it shows outlives the control: a row that is made anew gets it back.
+static QPointer<Ring> ring;
+static bool keys;
+
+bool marked(const QWidget *control) { return ring && ring->control == control && !ring->visibleRegion().isEmpty(); }
+
+class Rings : public QObject {
+public:
+    Rings(QWidget *around, double radius) : QObject(around), control(around), round(radius) { around->installEventFilter(this); }
+private:
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        const auto type = event->type();
+        if (type == QEvent::FocusIn) {
+            const auto reason = static_cast<QFocusEvent *>(event)->reason();
+            if (reason == Qt::TabFocusReason || reason == Qt::BacktabFocusReason) keys = true;
+            if (reason == Qt::MouseFocusReason) keys = false;
+            delete ring;
+            if (keys) ring = new Ring(control, round);
+            if (keys) QMetaObject::invokeMethod(control, [this] { // Plasma's style adds a frame of its own. One is enough.
+                for (auto frame : control->window()->findChildren<QFocusFrame *>()) frame->setWidget(nullptr);
+            }, Qt::QueuedConnection);
+        } else if (type == QEvent::FocusOut) {
+            const auto reason = static_cast<QFocusEvent *>(event)->reason();
+            if (reason != Qt::ActiveWindowFocusReason && reason != Qt::PopupFocusReason) keys = false; // After those it comes back.
+            delete ring;
+        } else if (ring && ring->control == control && (type == QEvent::Move || type == QEvent::Resize)) {
+            ring->setGeometry(control->geometry().adjusted(-4, -4, 4, 4));
+        }
+        return false;
+    }
+    QWidget *control;
+    const double round;
+};
+
+void ringed(QWidget *control, double radius) { new Rings(control, radius); }
+
 QPushButton *button(const QString &text, bool primary)
 {
     auto b = new QPushButton(text);
     b->setAutoDefault(false);
     b->setMinimumSize(88, 30);
     b->setDefault(primary);
+    ringed(b);
     return b;
 }

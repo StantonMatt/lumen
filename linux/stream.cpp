@@ -591,7 +591,7 @@ QString Stream::shortPath(const QFontMetrics &metrics, int room) const
     const auto first = names.takeFirst();
     const auto rest = names.isEmpty() ? QString() : arrow + names.join(arrow);
     const int left = room - metrics.horizontalAdvance(rest);
-    const int least = qMin(metrics.horizontalAdvance(first), metrics.averageCharWidth() * 5);
+    const int least = qMin(metrics.horizontalAdvance(first), metrics.averageCharWidth() * 6);
     if (left >= least) return metrics.elidedText(first, Qt::ElideMiddle, left) + rest;
     return metrics.elidedText(first, Qt::ElideMiddle, least) + metrics.elidedText(rest, Qt::ElideMiddle, qMax(0, room - least));
 }

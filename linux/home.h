@@ -91,6 +91,7 @@ protected:
     void closeEvent(QCloseEvent *) override;
     void resizeEvent(QResizeEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
+    bool eventFilter(QObject *, QEvent *) override;
 private:
     struct Status { int code; QDeadlineTimer expiry; };
     void refresh();
@@ -106,6 +107,9 @@ private:
     void snapshot(const QString &text, bool more);
     void ask();
     void hear();
+    QListWidgetItem *itemOf(QWidget *control) const;
+    void letGo();
+    void withdraw();
     void tell(const QByteArray &what, std::function<void(QByteArray)> answer);
     void change(const QByteArray &what, const QString &failed);
     void share(bool on);
@@ -129,7 +133,7 @@ private:
     QElapsedTimer begun; // This attempt.
     bool asked = false; // Whether this attempt already asks to take over.
     QString typed;
-    QDeadlineTimer typedUntil;
+    QDeadlineTimer typedUntil, still; // Still: the keyboard has just lost its button.
     bool offline = false, locked = false;
     // This desktop, if it can be controlled from other devices. Its host says who is connected.
     QLocalServer next; // Where a new start of Lumen asks.

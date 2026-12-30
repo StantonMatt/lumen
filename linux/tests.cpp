@@ -2,7 +2,7 @@
 #include "screen.h"
 #include "stream.h"
 #include <linux/input-event-codes.h>
-#include <QCheckBox>
+#include <QFocusFrame>
 #include <QAccessible>
 #include <QApplication>
 #include <QBuffer>
@@ -130,6 +130,12 @@ std::shared_ptr<AVFrame> Decoder::decode(const uint8_t *data, size_t size)
     return f;
 }
 
+// Connects again after a session. The window takes no Return in its first half second.
+static void next(Home &home)
+{
+    CHECK(QTest::qWaitFor([&] { QTest::keyClick(&home, Qt::Key_Return); return pending != nullptr; }));
+}
+
 static void sessionTest(Home &home)
 {
     Input pointer([](int kind, int x, int y, int c) { sent.append({kind, x, y, c}); });
@@ -222,6 +228,8 @@ static void sessionTest(Home &home)
     const Packet shown{14, screen->width(), screen->height()}; // Remembered for the next window, and as it is after a drop
     sent.clear();
     QTest::keyClick(&home, Qt::Key_Return);
+    CHECK(sent.isEmpty()); // It was still meant for the other computer.
+    next(home);
     CHECK(sent == QList{shown});
     picture();
     sent.clear();
@@ -268,7 +276,7 @@ static void sessionTest(Home &home)
         QApplication::sendEvent(screen, &edge);
     };
     for (bool over : {false, true}) {
-        QTest::keyClick(&home, Qt::Key_Return);
+        next(home);
         picture();
         if (over) {
             stream.showFullScreen();
@@ -317,7 +325,7 @@ static void sessionTest(Home &home)
     }
     // Quitting opens no other window, also while it reconnects. Closing the window then leads to the start window.
     for (bool lost : {false, true}) for (bool quit : {true, false}) {
-        QTest::keyClick(&home, Qt::Key_Return);
+        next(home);
         picture();
         if (lost) { pending->send(7, 2); QTest::qWait(400); }
         if (quit) key(KEY_Q, true, Qt::Key_Q, chord); else stream.close();
@@ -341,7 +349,7 @@ static void sessionTest(Home &home)
         auto host = accept('H');
         auto says = [&](const QByteArray &name) { host->write(QByteArray(1, name.isEmpty() ? 1 : 2) + char(name.size()) + name); host->flush(); };
         auto name = bar->findChild<QToolButton *>();
-        QTest::keyClick(&home, Qt::Key_Return);
+        next(home);
         auto shown = accept('V');
         auto hears = [&](const QByteArray &names) {
             const auto message = QByteArray(1, char(names.size())) + names;
@@ -400,7 +408,7 @@ static void sessionTest(Home &home)
         delete shown;
     }
     // The next one begins in full screen, with the bar over the picture again.
-    QTest::keyClick(&home, Qt::Key_Return);
+    next(home);
     picture();
     CHECK(stream.isFullScreen() && bar->isVisible());
     QTest::mouseClick(end, Qt::LeftButton);
@@ -415,7 +423,7 @@ static void sessionTest(Home &home)
     QApplication::setDoubleClickInterval(usual);
     QSettings().remove("full");
 
-    auto activate = [&] { QTest::keyClick(&home, Qt::Key_Return); settle(); };
+    auto activate = [&] { next(home); settle(); };
     status = 11;
     home.open();
     settle();
@@ -570,7 +578,7 @@ static void appsTest(Home &home)
     auto apps = static_cast<Apps *>(stream.findChild<QWidget *>("apps"));
     QPushButton *button = nullptr;
     for (auto b : stream.findChild<QWidget *>("bar")->findChildren<QPushButton *>()) if (b->isCheckable()) button = b;
-    QTest::keyClick(&home, Qt::Key_Return);
+    next(home);
     CHECK(pending && button->isHidden());
     pending->send(3, (64 << 16) | 48, QByteArray(1, 3));
     pending->send(4, 2, "picture");
@@ -786,7 +794,7 @@ static void phoneTest(Home &home)
         qFatal("No Back button");
     };
     stream.setWindowState(Qt::WindowFullScreen); // As a desktop's session left it.
-    QTest::keyClick(&home, Qt::Key_Return);
+    next(home);
     picture(16);
     CHECK(QTest::qWaitFor([&] { return !home.isVisible(); }));
     auto shape = [&] { return double(screen->width()) / screen->height(); };
@@ -835,7 +843,7 @@ static void phoneTest(Home &home)
     auto opens = [&](const char *name) {
         for (int i = 0; i < list->count(); ++i)
             if (list->item(i)->data(Qt::AccessibleTextRole).toString().startsWith(name)) list->setCurrentRow(i);
-        QTest::keyClick(&home, Qt::Key_Return);
+        next(home);
         picture(0);
         return stream.windowHandle()->windowStates(); // On Wayland this counts, whatever the widget says.
     };
@@ -862,21 +870,16 @@ static void phoneTest(Home &home)
 // The host's question never comes as a window that could have the keyboard, and never without the whole name.
 static void askTest()
 {
-    const QFont font = [] { QFont f; f.setPixelSize(16); f.setBold(true); return f; }();
-    auto shown = [&](const QString &name) {
-        QLabel l("Allow " + breakable(name) + " to control this desktop?");
-        l.setFont(font);
-        l.setWordWrap(true);
-        l.resize(436, l.heightForWidth(436));
-        CHECK(l.fontMetrics().boundingRect(QRect(0, 0, 436, 999), Qt::TextWordWrap, l.text()).width() <= 436);
-        return l.grab().toImage();
-    };
-    for (const QString &name : {QString(61, 'W'), QString("workstation").repeated(5) + "123456"})
-        CHECK(shown(name + "01") != shown(name + "02"));
+    for (const QString &name : {QString(63, 'W'), QString(28, 'm'), QString("workstation").repeated(5) + "-12345678"}) {
+        CHECK(breakable(name).remove(QChar(0x200b)) == name);
+        for (const auto &part : breakable(name).split(QChar(0x200b))) CHECK(!part.isEmpty() && part.size() <= 19); // One line of any letter.
+    }
 #ifdef LUMEN_ASK
     for (const char *platform : {"xcb", "offscreen"}) {
         int line[2];
         CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, line));
+        const QByteArray about = "Virtual-0\ngalaxy\n492071\n0\n5\n";
+        CHECK(::write(line[0], about.constData(), about.size()) == about.size());
         QProcess ask;
         auto environment = QProcessEnvironment::systemEnvironment();
         environment.remove("WAYLAND_DISPLAY");
@@ -886,8 +889,6 @@ static void askTest()
         ask.start(LUMEN_ASK, QStringList{});
         CHECK(ask.waitForStarted());
         ::close(line[1]);
-        const QByteArray about = "Virtual-0\ngalaxy\n492071\n0\n5\n";
-        CHECK(::write(line[0], about.constData(), about.size()) == about.size());
         CHECK(ask.waitForFinished(4000) && ask.exitStatus() == QProcess::NormalExit && ask.exitCode() == 1);
         char said;
         CHECK(::read(line[0], &said, 1) <= 0);
@@ -898,11 +899,14 @@ static void askTest()
 
 int main(int argc, char **argv)
 {
-    QApplication app(argc, argv);
+    // Never on the screen somebody works at, and never with its host: only on the private one that ctest makes.
+    if (!qgetenv("XAUTHORITY").contains("/xvfb-run.")) { fputs("These tests need a screen of their own. Run ctest.\n", stderr); return 1; }
     QTemporaryDir dir;
     CHECK(dir.isValid());
+    qputenv("XDG_RUNTIME_DIR", dir.path().toUtf8());
+    qunsetenv("WAYLAND_DISPLAY");
+    QApplication app(argc, argv);
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, dir.path());
-    qputenv("XDG_RUNTIME_DIR", dir.path().toUtf8()); // Never this desktop's real host.
     app.setOrganizationName("ViewerTests");
     app.setApplicationName("Home");
     const auto token = QString("studio/A/") + QHostAddress(0x64400001).toString();
@@ -1230,7 +1234,170 @@ int main(int argc, char **argv)
     host = accept("S");
     host->write(QByteArray(1, 0));
     settle();
-    CHECK(says("On") && std::ranges::none_of(home.findChildren<QCheckBox *>(), [](auto b) { return b->isVisible(); }));
+    CHECK(says("On") && std::ranges::none_of(home.findChildren<QWidget *>("switch"), [](auto b) { return b->isVisible(); }));
+    // Tab goes through every button, Return and Space press it, and the place survives a redraw. The arrows give Return back
+    // to the selected computer.
+    {
+        delete host;
+        host = accept("H");
+        host->write("\2\6galaxy");
+        CHECK(says("Connected"));
+        home.activateWindow();
+        CHECK(QTest::qWaitForWindowActive(&home));
+        home.setFocus();
+        QStringList way;
+        auto ring = [&](QWidget *window = nullptr) {
+            const auto at = (window ? window : &home)->focusWidget();
+            for (auto w : at->parentWidget()->findChildren<QWidget *>(Qt::FindDirectChildrenOnly))
+                if (w != at && w->isVisible() && w->geometry() == at->geometry().adjusted(-4, -4, 4, 4)) return true;
+            return false;
+        };
+        auto tab = [&](Qt::Key key = Qt::Key_Tab) {
+            QTest::keyClick(home.focusWidget(), key);
+            const auto at = home.focusWidget();
+            CHECK(at == &home || ring());
+            settle();
+            CHECK(std::ranges::none_of(home.findChildren<QFocusFrame *>(), [](auto f) { return f->isVisible(); })); // Not two.
+            return at->objectName();
+        };
+        for (int i = 0; i < 5; ++i) way << tab();
+        CHECK(way == QStringList({"end", "switch", "more", "act", "more"}));
+        CHECK(tab(Qt::Key_Backtab) == "act");
+        host->write("\2\5attic");
+        CHECK(says("attic") && home.focusWidget()->objectName() == "act" && ring()); // Drawn anew.
+        for (const char *name : {"more", "switch"}) CHECK(tab(Qt::Key_Backtab) == name);
+        QTest::keyClick(home.focusWidget(), Qt::Key_Return);
+        CHECK(asks() && asks()->isVisible() && !pending); // Not "Connect".
+        asks()->reject();
+        settle();
+        host->write(QByteArray("\1\0", 2));
+        CHECK(says("On") && home.focusWidget()->objectName() == "switch");
+        QTest::keyClick(home.focusWidget(), Qt::Key_Space);
+        answer(QByteArray("O\0", 2), "Y");
+        QTest::keyClick(home.focusWidget(), Qt::Key_Down);
+        CHECK(home.focusWidget() == &home);
+        // Return and Space press only what is marked, and once.
+        auto press = [&](Qt::Key key = Qt::Key_Return) { QTest::keyClick(home.focusWidget(), key); settle(); };
+        auto at = [&](const char *name) { return home.focusWidget()->objectName() == name && ring(); };
+        auto visit = [&](const char *name, const QByteArray &state) { // From the window itself, with this said by the host.
+            host->write(state);
+            CHECK(says(state.size() > 2 ? "Connected" : "On"));
+            home.setFocus();
+            QTest::qWait(550);
+            while (tab() != name) CHECK(home.focusWidget() != &home);
+        };
+        auto front = [&](QWidget &window) { window.show(); window.activateWindow(); CHECK(QTest::qWaitForWindowActive(&window)); settle(); };
+        const QByteArray free("\1\0", 2), used("\2\6galaxy");
+        const int streamed = streams;
+        {
+            visit("end", used);
+            press();
+            press(); // The button is off now. Nothing else takes the second one.
+            press(Qt::Key_Space);
+            CHECK(!asks() && streams == streamed);
+            answer("D\6galaxy", "Y");
+            CHECK(!server.hasPendingConnections());
+        }
+        { // The rows are made anew behind another window, behind a question, and after a session.
+            visit("switch", used);
+            QWidget other;
+            front(other);
+            host->write("\2\5attic");
+            CHECK(says("attic"));
+            front(home);
+            CHECK(at("switch"));
+            press();
+            CHECK(asks());
+            host->write(used);
+            CHECK(says("galaxy") && QTest::qWaitFor([&] { return !asks(); }));
+            front(home);
+            CHECK(home.focusWidget() == &home); // The question has gone by itself, so what was meant for it does nothing.
+            press();
+            CHECK(!asks() && streams == streamed);
+            visit("act", free);
+            press();
+            CHECK(streams == streamed + 1);
+            home.connected({64, 48});
+            front(other);
+            home.finished();
+            front(home);
+            press();
+            press(Qt::Key_Space);
+            CHECK(home.focusWidget() == &home && streams == streamed + 1); // They were meant for the other computer.
+        }
+        { // Whoever only uses the mouse sees no ring, also not in the second question.
+            visit("switch", used);
+            home.setFocus();
+            for (int i = 0; i < 2; ++i) {
+                QTest::mouseClick(home.findChild<QWidget *>("switch"), Qt::LeftButton);
+                front(*asks());
+                CHECK(asks()->focusWidget() && !ring(asks()));
+                asks()->reject();
+                CHECK(QTest::qWaitFor([&] { return !asks(); }));
+                front(home);
+            }
+        }
+        { // Typing chooses a computer, also from a button.
+            visit("switch", free);
+            press(Qt::Key_X);
+            CHECK(at("switch"));
+            QTest::qWait(1050);
+            press(Qt::Key_S);
+            CHECK(home.focusWidget() == &home && !server.hasPendingConnections());
+        }
+        { // Held down.
+            visit("more", free);
+            for (auto key : {Qt::Key_Return, Qt::Key_Enter}) {
+                QKeyEvent held(QEvent::KeyPress, key, {}, "\r", true);
+                QApplication::sendEvent(home.focusWidget(), &held);
+                settle();
+                CHECK(!server.hasPendingConnections());
+            }
+        }
+        { // It has gone by itself.
+            visit("end", used);
+            const int before = streams;
+            list->setCurrentRow(3);
+            CHECK(home.focusWidget()->objectName() == "end" && list->currentItem()->data(Qt::UserRole) == "A");
+            host->write(free);
+            CHECK(says("On") && home.focusWidget() == &home);
+            press();
+            CHECK(streams == before);
+            QTest::qWait(550);
+            press();
+            CHECK(streams == before + 1);
+            home.finished();
+        }
+        {
+            const auto all = std::exchange(stored, {});
+            const auto devices = std::exchange(snapshot, {});
+            home.open();
+            visit("retry", free);
+            host->write(used);
+            CHECK(says("Connected") && at("retry"));
+            stored = all;
+            snapshot = devices;
+            home.open();
+        }
+        { // Scrolled out of view.
+            visit("switch", used);
+            home.resize(600, 360);
+            settle();
+            list->verticalScrollBar()->setValue(999);
+            const int before = streams;
+            press(Qt::Key_Space);
+            CHECK(home.focusWidget() == &home);
+            press();
+            CHECK(!asks() && streams == before);
+        }
+        host->write(free);
+        CHECK(says("On"));
+        delete host;
+        delete accept("H");
+        host = accept("S");
+        host->write(QByteArray(1, 0));
+        CHECK(says("On"));
+    }
     // A new start of Lumen: a window that waits makes room, any other one stays. What a crash has left is cleared away.
     bool waits = false; // As long as the window listens.
     int left = 0;

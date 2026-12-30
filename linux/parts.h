@@ -16,6 +16,8 @@ enum class Tone { Here, There, Notice, Stop, Quiet };
 QColor tone(Tone which, bool dark = QApplication::palette().base().color().lightness() < 128);
 QPixmap monitor(Kind kind, Look look = Look::Lit, bool here = false, int face = -1, bool dark = QApplication::palette().base().color().lightness() < 128);
 QPushButton *button(const QString &text, bool primary = false);
+void ringed(QWidget *control, double radius = 4); // Shows where the keyboard is, once somebody has pressed Tab.
+bool marked(const QWidget *control); // Whether its ring can be seen.
 QWidget *devices(Kind other, Look look, bool lock, bool waits, bool asked = false); // Asked: the other one comes first.
 QString clockTime(qint64 seconds);
 QString breakable(const QString &name); // The whole name can be seen, however long: it breaks at its hyphens, and inside long parts.
