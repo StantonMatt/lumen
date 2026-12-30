@@ -474,9 +474,8 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
         break;
     case 15: {
         if (data.size() != 32) return finish(2);
-        auto dialog = home.question("Disconnect the other viewer?",
-            "Taking over " + windowTitle() + " will end its current stream immediately. Both devices stay paired.",
-            "Cancel", "Disconnect and Take Over",
+        auto dialog = home.question("Take over " + windowTitle() + "?",
+            "This disconnects the device that is connected now.", "Cancel", "Take Over",
             monitor(::kind(deviceId(device.token)), Look::Used, false, device.face));
         connect(link.get(), &QObject::destroyed, dialog, &QObject::deleteLater);
         connect(dialog, &QDialog::finished, link.get(), [this, data](int result) {
