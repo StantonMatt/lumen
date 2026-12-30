@@ -147,6 +147,10 @@ class Main : Activity() {
     private var cover: View? = null
     private var opening: Opening? = null // Lies over the session's page as long.
     private val connecting = Runnable { call?.run { progress(host) } }
+    // Android's line would lie over ours for as long as the first picture takes. A quick one doesn't pay the 6 ms for that.
+    private val late = Runnable { if (stream != null) window.insetsController?.hide(WindowInsets.Type.statusBars()) }
+    // A quick answer brings its own sheet. This one would only come and shrink.
+    private val looking = Runnable { call?.run { pair(host, device, found = false) } }
     private val show = Runnable {
         stream?.dim(true)
         if (sign != null) return@Runnable
@@ -232,7 +236,7 @@ class Main : Activity() {
             dialog = null
         }
         val old = call
-        for (task in listOf(show, hide, expire, recheck, leaveFor, connecting)) main.removeCallbacks(task)
+        for (task in listOf(show, hide, expire, recheck, leaveFor, connecting, late, looking)) main.removeCallbacks(task)
         checks.forEach { it.close() }
         checks.clear()
         lostAt = 0L
@@ -308,7 +312,7 @@ class Main : Activity() {
         when (op) {
             1 -> pairing(c, "Requesting pairing…")
             2 -> main.postDelayed(connecting, 500)
-            5 -> pair(host, d, found = false)
+            5 -> main.postDelayed(looking, 300)
         }
         c.begin(before)
         if (op == 3) c.open()
@@ -340,6 +344,7 @@ class Main : Activity() {
         @Volatile var staging = false
         @Volatile private var finalizing = false
         @Volatile private var closed = false
+        private var returned = false
 
         fun post(block: () -> Unit) = soon.post { if (current) block() }
 
@@ -408,7 +413,7 @@ class Main : Activity() {
                 12 -> post { status(seq, bytes) }
                 13 -> post { stream?.header(host, seq ushr 16) }
                 17 -> post { silent(seq == 1) }
-                18 -> post { say(if (seq == 1) "Not typed: another window is in front" else "This app doesn’t accept that character") }
+                18 -> post { say(if (seq == 1) "Not typed: another window may be in front" else "This app doesn’t accept that character") }
                 19 -> post {
                     laptops.edit().putBoolean("${device?.id} apps", seq and 1 != 0).apply()
                     if (seq and 1 != 0) offer(seq)
@@ -495,7 +500,8 @@ class Main : Activity() {
                 return recover(reason)
             val taken = reason == 3 && (stream?.shown == true || size != 0)
             // An older desktop that is in use can't offer a takeover.
-            val result = if (staging && reason != 9) 13 else if (op == 2 && reason == 10) 3 else reason
+            val result = if (staging && reason != 9) 13 else if (op == 2 && reason == 10) 3
+                else if (reason == 5 && comparison.remaining < 3000) 6 else reason // Nobody declined. The time ran out there first.
             val pairing = running && (op == 1 || op == 5)
             clear(sheet = pairing)
             if (!running) return
@@ -536,8 +542,8 @@ class Main : Activity() {
                 root.setBackgroundColor(Opening.AROUND)
                 main.post(::bars)
             }
-            val notify = Manifest.permission.POST_NOTIFICATIONS // For the notification while away.
-            if (pausable && checkSelfPermission(notify) != PERMISSION_GRANTED && !once.contains(notify)) {
+            val notify = Manifest.permission.POST_NOTIFICATIONS // For the notification while away. Asked after the first time away.
+            if (returned && checkSelfPermission(notify) != PERMISSION_GRANTED && !once.contains(notify)) {
                 once.edit().putBoolean(notify, true).apply()
                 requestPermissions(arrayOf(notify), 0)
             }
@@ -567,6 +573,7 @@ class Main : Activity() {
 
         fun back() {
             away = false
+            returned = true
             main.removeCallbacks(leaveFor)
             Keep.stop()
             if (trouble != 0) return failed(trouble.also { trouble = 0 })
@@ -635,6 +642,7 @@ class Main : Activity() {
             } }
             root.addView(screen, 0)
             bars()
+            main.postDelayed(late, 150)
             opening = Opening(this@Main, id, from, corners, cover, dim, color, root::setBackgroundColor, button("Cancel", neutral) { home() }).also {
                 root.addView(it)
                 screen.await(it::place)
@@ -939,7 +947,9 @@ class Main : Activity() {
             val (title, message) = issue(reason)
             note(if (ended) neutral else if (reason == 3) warning else alarm) {
                 if (reason == 1) put(text(title, 17, red, true))
-                put(text(if (taken) "Taken over by another device." else if (ended) "$title." else message, 15))
+                // A computer doesn't answer a phone it no longer knows.
+                put(text(if (taken) "Taken over by another device." else if (ended) "$title." else if (reason == 2) "$message If this $handheld was removed there, pair again." else message, 15))
+                if (reason == 2) put(button("Pair again…", 0) { start(5, device.name, device) }.apply { minHeight = 44.dp; setPadding(0, 0, 0, 0) }, 0, WRAP_CONTENT)
             }
         }
         content.phone()
@@ -1210,14 +1220,16 @@ class Main : Activity() {
         }
     }
 
+    private val rights get() = "This $handheld can view and control the computer, hear its sound and share copied text."
+
     /** First it says whether the computer is there, [found], and until then asks for nothing. */
     private fun pair(host: String, d: Device?, found: Boolean = true) {
         sheet(if (d == null) "Pair this $handheld?" else "Pair this $handheld again?", step = true) {
             devices(phone, face(null))
             // In the place of the digits, so that the sheet is as high as it will be with them.
-            put(digits("", text("", 14, sub)).apply { addView(identity(host, if (found) "Found via VPN" else "Looking for it…", image = null, whole = true).apply { pad(16, 6) },
+            put(digits("", text("", 14, sub)).apply { addView(identity(host, if (found) "Found" else "Looking for it…", image = null, whole = true).apply { pad(16, 6) },
                 FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, CENTER_VERTICAL)) }, 15)
-            put(text("This $handheld can view and control the computer, hear its sound and share copied text.", color = sub).apply { minLines = 2 }, 16) // As high as the next step.
+            put(text(rights, color = sub).apply { minLines = 2 }, 16) // As high as the next step.
             put(text(buildSpannedString {
                 bold { append("Other devices stay paired.") }; append(" Only one device can stream at a time.")
             }, 15, sub).apply { minLines = 2 }, 10)
@@ -1294,9 +1306,9 @@ class Main : Activity() {
             devices(phone, face(null))
             val time = text("", 14, sub)
             put(digits(code, time), 15)
-            val prompt = text("Check the $handheld’s name and all six digits on ${pending.host}. Confirm only if they match.").apply { minLines = 2 }
+            val prompt = text("Confirm only if ${pending.host} shows this $handheld’s name and the same digits.").apply { minLines = 2 }
             put(prompt, 16)
-            put(text("Cancel if ${pending.host} doesn’t ask, or the codes differ.", 15, sub).apply { minLines = 2; if (code == null) visibility = View.INVISIBLE }, 10)
+            put(text(rights, 15, sub).apply { minLines = 2; if (code == null) visibility = View.INVISIBLE }, 10)
             if (code == null) prompt.visibility = View.INVISIBLE
             var decide = {}
             val yes = button("Codes match") { decide() }.apply { filterTouchesWhenObscured = true; ready(code != null) }
@@ -1339,13 +1351,10 @@ class Main : Activity() {
     }
 
     private fun confirm(c: Call) {
-        sheet("Disconnect the other viewer?", image = face(c.device, Look.USED)) {
-            put(text(buildSpannedString {
-                append("Taking over "); bold { append(c.host) }
-                append(" will end its current stream immediately. Both devices stay paired.")
-            }, color = sub), 14)
+        sheet("Take over ${c.host}?", image = face(c.device, Look.USED)) {
+            put(text("This disconnects the device that is connected now.", color = sub), 14)
             put(button("Cancel") { home() }, 22)
-            put(button("Disconnect and take over", danger, c::confirm), 12)
+            put(button("Take over", danger, c::confirm), 12)
         }
     }
 
@@ -1428,7 +1437,7 @@ class Main : Activity() {
         1 -> "Turn on Tailscale" to "Connect this $handheld to Tailscale, then try again."
         3 -> "Another session is open" to "End the other stream before connecting."
         4 -> "Connection blocked" to "The computer’s identity no longer matches, or access was revoked there. Check on the computer itself."
-        5 -> "Pairing declined" to "It was declined on the computer. Existing pairings are unchanged."
+        5 -> "Pairing declined" to "It was declined on the computer. You can ask again in a minute."
         6 -> "Pairing expired" to "The two minutes are over. Unlock the computer, then try again."
         7 -> "Display unavailable" to "Check the monitor there."
         8 -> "Pairing cancelled" to "Compare all six digits and confirm on both devices."

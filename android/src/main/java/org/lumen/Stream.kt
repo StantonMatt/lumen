@@ -44,6 +44,7 @@ internal inline fun dots(width: Int, height: Int, unitPx: Float, draw: (Float, F
 private const val LINE = 32 // The line with the name beside the camera, at least, in dp.
 private const val REACH = 48 // From the edge of the screen, for a finger on its button.
 private const val PANEL = 76 // The buttons over the picture.
+private const val ROUND = 18f // Its corners.
 private val LIVE = 0xff56dbac.toInt()
 private val WAITS = 0xfff5b84b.toInt()
 private enum class Border { SIDE, TOP, BOTTOM }
@@ -140,14 +141,14 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         val text = if (waits) "Connecting…" else ping?.let { "$it ms" } ?: ""
         quality.text = buildSpannedString {
             if (!waits) color(if (live) LIVE else WAITS) { append("●  ") }
-            append(text)
+            if (waits) append("Connecting") else if (live) append(text) else color(Color.TRANSPARENT) { append(text) } // An old number, but it keeps the dot in its place.
         }
-        quality.contentDescription = if (waits) text else listOf(if (live) "Connected" else "Reconnecting",text).filter { it.isNotEmpty() }.joinToString()
+        quality.contentDescription = if (waits) text else if (!live) "Reconnecting" else listOf("Connected",text).filter { it.isNotEmpty() }.joinToString()
     }
     private var live = false
     /** The buttons. They lie over the picture, so nothing moves when they come and go. */
     val tools = LinearLayout(context).apply {
-        background = GradientDrawable().apply { setColor(0xff121a24.toInt()); cornerRadius = dp(18).toFloat(); setStroke(dp(1),0xff2b3848.toInt()) }
+        background = GradientDrawable().apply { setColor(0xff121a24.toInt()); cornerRadius = ROUND*unitPx; setStroke(dp(1),0xff2b3848.toInt()) }
         visibility = INVISIBLE; isClickable = true
     }
     private val once = context.getSharedPreferences("once",Context.MODE_PRIVATE)
@@ -407,10 +408,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         tools.orientation = if (flat) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         val across = if (flat) min(pad.width()-dp(16),dp(480)) else dp(86); val high = if (flat) min(dp(PANEL),area-dp(16)) else area-dp(16)
         val count = (0 until tools.childCount).count { tools.getChildAt(it).visibility != GONE }
+        val ends = if (flat) dp(6) else 0; val room = if (flat) (across-2*ends)/count else across
+        tools.setPadding(ends,0,ends,0)
         for (i in 0 until tools.childCount) (tools.getChildAt(i) as TextView).apply {
             (layoutParams as LinearLayout.LayoutParams).apply { width = if (flat) 0 else -1; height = if (flat) -1 else 0 }
             textSize = 11.5f
-            if (textSize > (if (flat) across/count else across)/5.3f) setTextSize(TypedValue.COMPLEX_UNIT_PX,(if (flat) across/count else across)/5.3f) // So that the names fit side by side.
+            if (textSize > room/5.3f) setTextSize(TypedValue.COMPLEX_UNIT_PX,room/5.3f) // So that the names fit side by side.
             setPadding(0,if (flat) dp(14) else max(0,(high/count-dp(24)-compoundDrawablePadding-lineHeight)/2),0,0)
         }
         tools.place(if (flat) pad.left+(pad.width()-across)/2 else if (mirrored) dp(8) else width-dp(8)-across,if (flat) pad.bottom-dp(8)-high else pad.top+dp(8),across,high)
@@ -591,7 +594,10 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         super.dispatchDraw(canvas)
         // The empty surface would be a black hole beside the background.
         if (dimmed || spot != null) { paint.color = if (dimmed) 0x910c1014.toInt() else Opening.AROUND; paint.style = Paint.Style.FILL
-            canvas.withSave { if (out) clipOutRect(tools.left,tools.top,tools.right,tools.bottom); drawRect(frame,paint) } } // "Disconnect" still works.
+            canvas.withSave {
+                if (out) clipOutPath(Path().apply { tools.run { addRoundRect(left.toFloat(),top.toFloat(),right.toFloat(),bottom.toFloat(),ROUND*unitPx,ROUND*unitPx,Path.Direction.CW) } })
+                drawRect(frame,paint)
+            } } // "Disconnect" still works.
         if (!active) return
         val drag = stroke == Stroke.DRAG
         if (drag && !land && !part) {
