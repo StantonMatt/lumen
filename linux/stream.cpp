@@ -562,7 +562,7 @@ void Stream::showName()
         return launcher->setText(shortPath(metrics, 240));
     }
     const auto measure = [&] {
-        room = bar->width() - 34 - (launcher->toolButtonStyle() == Qt::ToolButtonTextOnly ? 0 : 32); // Margins and the picture.
+        room = bar->width() - 38 - (launcher->toolButtonStyle() == Qt::ToolButtonTextOnly ? 0 : 32); // Margins and the picture.
         for (QWidget *w : QList<QWidget *>{watching, status, appsButton, wide, end, shortcut}) if (!w->isHidden()) room -= w->sizeHint().width() + 8;
         return room >= least;
     };

@@ -42,7 +42,8 @@ int32_t Request::receiveEvent(void *context, uint32_t kind, uint32_t seq, const 
 {
     auto *self = static_cast<Request *>(context);
     QByteArray data(reinterpret_cast<const char *>(bytes), qsizetype(size));
-    if (kind == 16) return self->compared.load();
+    if (kind == 16) return self->comparison.done();
+    if (kind == 25) self->comparison.news();
     if (kind == 11) {
         // The worker must win against Cancel and stage a separate copy before authorizing the host.
         if (!self->vault || self->decided.exchange(true))
@@ -143,8 +144,8 @@ void Approval::receive(int kind, int code, QByteArray payload)
         deadline = QDeadlineTimer(120000);
         if (payload.size() == 6) {
             comparing = true;
-            auto digits = QString::fromLatin1(payload).insert(3, ' ');
-            return page("Pair with " + name, digits, "Codes Match", "Confirm only if all six digits match on " + name + ".");
+            digits = QString::fromLatin1(payload).insert(3, ' ');
+            return compare();
         }
         if (payload.size() == 32) proof = payload;
         page("Pair with " + name, "Click Allow on " + name + ".", "Approve from This Device",
@@ -157,7 +158,9 @@ void Approval::receive(int kind, int code, QByteArray payload)
         choice.start(3000);
     } else if (kind == 25) { // It keeps the reason to itself. The question comes there as soon as it can.
         later = code;
-        say(usual);
+        if (comparing) compare(); // From the beginning.
+        else say(usual);
+        request->comparison.shown(!later);
     } else if (kind == 11) {
         later = false;
         choice.stop();
@@ -186,6 +189,12 @@ static void fit(QLabel *label, const QString &style, int size)
 {
     do label->setStyleSheet(style.arg(size));
     while (label->heightForWidth(label->parentWidget()->width() - 32) > label->height() && --size > 9);
+}
+
+// The digits, to be confirmed while the other device shows them too.
+void Approval::compare()
+{
+    page("Pair with " + name, digits, later ? QString() : "Codes Match", "Confirm only if all six digits match on " + name + ".");
 }
 
 void Approval::say(const QString &sentence)
@@ -247,8 +256,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         // The main button by its colour only. Return must not confirm.
         if (!action.isEmpty()) act->setStyleSheet("QPushButton{background:#1976b8;border-color:#21699b;color:white} QPushButton:hover{background:#135d94}");
         connect(act, &QPushButton::clicked, request.get(), [this, detail] {
-            if (!comparing || !settled(this)) return;
-            request->compared = true;
+            if (!comparing || !settled(this) || !request->comparison.confirm()) return;
             page("Pair with " + name, detail, {}, "Waiting for approval on " + name + "…");
         });
     } else {

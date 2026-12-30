@@ -1,5 +1,6 @@
 import AppKit
 import Security
+import Synchronization
 
 private func tailnetIP(_ value: String) -> Bool {
     guard !value.isEmpty, !value.utf8.contains(0) else { return false }
@@ -417,5 +418,28 @@ final class Clipboard {
         let ok = board.writeObjects([item])
         seen = board.changeCount
         return ok
+    }
+}
+
+/// Whether somebody has compared the digits. It only counts while the other device shows them, and starts again after that. News
+/// of that comes on the network's thread, which only ever closes this. The window opens it again once it shows the newest news.
+final class Comparison: @unchecked Sendable {
+    private static let open = 0, shut = 1, done = 2
+    private let state = Atomic(open) // And four times how much news there has been.
+    private var seen = 0 // How much of it the window has shown. Only on the main thread.
+
+    // On the network's thread
+    func news() { state.store((state.load(ordering: .sequentiallyConsistent) / 4 + 1) * 4 + Self.shut, ordering: .sequentiallyConsistent) }
+    var done: Bool { state.load(ordering: .sequentiallyConsistent) % 4 == Self.done }
+
+    // In the window
+    func shown(asks: Bool) {
+        seen += 1
+        if asks { _ = change(Self.shut, Self.open) }
+    }
+    func confirm() -> Bool { change(Self.open, Self.done) }
+
+    private func change(_ from: Int, _ to: Int) -> Bool {
+        state.compareExchange(expected: seen * 4 + from, desired: seen * 4 + to, ordering: .sequentiallyConsistent).exchanged
     }
 }

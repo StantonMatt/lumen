@@ -1077,7 +1077,7 @@ do {
     }
     check(apps.page!.list.query == "zz" && apps.page!.list.starting && sent.last == [4, 0])
     apps.receive(0, Data())
-    check(apps.page == nil && said.last == "Open apps isn’t available right now")
+    check(apps.page == nil && said.last == "Open Apps isn’t available right now")
     weak var titles: AppsPage?
     autoreleasepool {
         apps.toggle()
@@ -1284,5 +1284,23 @@ if CommandLine.arguments.count == 2 {
         }
     }
     check(submitted && ready.wait(timeout: .now() + 5) == .success)
+}
+do { // The digits count only while the other device shows them, and only what somebody clicks on the newest page.
+    let digits = Comparison()
+    check(!digits.done && digits.confirm() && digits.done && !digits.confirm())
+    digits.news()
+    check(!digits.done && !digits.confirm())
+    digits.shown(asks: false)
+    check(!digits.confirm())
+    digits.news()
+    check(!digits.confirm() && !digits.done) // It asks again, but the window doesn't show that yet.
+    digits.shown(asks: true)
+    check(digits.confirm() && digits.done)
+    for _ in 0..<4 { digits.news() } // It can't, it can, it can't, it can. The window shows one after the other.
+    for asks in [false, true, false, true] {
+        check(!digits.confirm() && !digits.done)
+        digits.shown(asks: asks)
+    }
+    check(!digits.done && digits.confirm() && digits.done)
 }
 print("\(checks) checks passed")

@@ -257,7 +257,7 @@ extension App {
 
     @discardableResult
     func page(_ candidate: Candidate, _ title: String, _ detail: String, problem: String? = nil, digits: String? = nil, scope: String? = nil, warning: Bool = false,
-              busy: Bool = false, cancel: Bool = true, _ name: String? = "Codes match", _ action: Selector? = nil, key: Bool = false) -> NSButton {
+              busy: Bool = false, cancel: Bool = true, _ name: String? = "Codes Match", _ action: Selector? = nil, key: Bool = false) -> NSButton {
         drawAgain = { [weak self] in
             self?.page(candidate, title, detail, problem: problem, digits: digits, scope: scope, warning: warning, busy: busy, cancel: cancel, name, action, key: key)
         }
@@ -271,9 +271,11 @@ extension App {
         back.isEnabled = cancel
         let next = NSButton(title: name ?? "", target: self, action: action)
         next.cell?.representedObject = candidate
-        (next.isEnabled, next.isHidden) = (action != nil, name == nil)
+        let approves = action == #selector(approve(_:))
+        (next.isEnabled, next.isHidden) = (action != nil && (!approves || proof != nil) && !(digits != nil && later), name == nil)
+        if approves { next.toolTip = "With this Mac’s SSH access" }
         // Return confirms only a retry.
-        if key { next.keyEquivalent = "\r" } else if action != nil { next.bezelColor = .controlAccentColor }
+        if key { next.keyEquivalent = "\r" } else if next.isEnabled { next.bezelColor = .controlAccentColor }
         if digits != nil, compared { waits(next) }
         remaining.stringValue = timeLeft
         sheet.contentView = pairingPage(link(.laptop, candidate.phone ? .phone : .desktop), candidate.name, title, detail, problem: problem, digits: digits,
@@ -286,11 +288,12 @@ extension App {
         (button.title, button.isEnabled, button.bezelColor) = ("Waiting…", false, nil) // White on pale blue can't be read.
     }
 
-    func remoteChoice(_ candidate: Candidate, replacing: Bool) {
+    /// All of it stands there from the start. Only the button lights up later.
+    func waitThere(_ candidate: Candidate, replacing: Bool, ssh: Bool) {
         let scope = replacing ? "This Mac will replace the paired device and gain control, audio and clipboard access."
                               : "This Mac can view and control the desktop, hear audio and sync clipboard text."
-        page(candidate, "Approve pairing with \(candidate.name)", "Click Allow on the desktop or use this Mac’s SSH access.",
-             scope: scope, warning: replacing, "Approve from This Mac", #selector(approve(_:)))
+        page(candidate, "Pair with \(candidate.name)", "Click Allow on \(candidate.name).", scope: scope, warning: replacing,
+             ssh ? "Approve from This Mac" : nil, #selector(approve(_:)))
     }
 
     func remoteFailure(_ candidate: Candidate, trust: Bool) {

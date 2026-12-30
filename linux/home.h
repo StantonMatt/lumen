@@ -31,13 +31,30 @@ bool settled(const QDialog *dialog);
 // How bright a landscape was, is going to be, and since when.
 struct Glow { double from = .4, to = .4; qint64 since = 0; double at() const; };
 
+// Whether somebody has compared the digits. It only counts while the other device shows them, and starts again after that. News of
+// that comes on the network's thread, which only ever closes this. The window opens it again once it shows the newest news.
+class Comparison {
+public:
+    // On the network's thread
+    void news() { state = (state / 4 + 1) * 4 + Shut; }
+    bool done() const { return state % 4 == Done; }
+    // In the window
+    void shown(bool asks) { ++seen; if (asks) change(Shut, Open); }
+    bool confirm() { return change(Open, Done); }
+private:
+    enum { Open, Shut, Done };
+    bool change(int from, int to) { from += seen * 4; return state.compare_exchange_strong(from, seen * 4 + to); }
+    std::atomic_int state = Open; // And four times how much news there has been.
+    int seen = 0; // How much of it the window has shown.
+};
+
 class Request : public QObject {
 public:
     using Handler = std::function<void(int, int, QByteArray)>;
     Request(Pairing device, bool check, Handler callback, Vault *store = nullptr);
     ~Request() override;
     bool cancel() { return !decided.exchange(true); }
-    std::atomic_bool compared = false;
+    Comparison comparison;
 private:
     Handler handler;
     Vault *vault;
@@ -67,11 +84,13 @@ private:
     std::unique_ptr<Request> request;
     QProcess *ssh = nullptr;
     QByteArray proof, confirmed;
+    QString digits;
     bool comparing = false, later = false; // Later: the other device can't ask anybody right now.
     bool reload = false, committing = false;
     QDeadlineTimer deadline;
     QTimer choice;
     void pause();
+    void compare();
     void say(const QString &sentence);
     QPointer<QLabel> left; // The time beside the digits.
     QPointer<QLabel> line; // The sentence below the title.

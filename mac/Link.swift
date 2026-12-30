@@ -25,7 +25,7 @@ final class Link {
     private let decoder = Decoder()
     // Exactly one of Cancel on the main thread and ACK on the worker wins.
     private let decided = Atomic(false)
-    let compared = Atomic(false)
+    let comparison = Comparison()
     func mayCancel() -> Bool {
         guard case .pair = request else { return true }
         return !decided.exchange(true, ordering: .acquiringAndReleasing)
@@ -138,11 +138,13 @@ final class Link {
             post(.status(seq, Candidate(text), laptop: text == "laptop"))
         case 13: post(.quality(seq))
         case 15: post(.offer(Data(bytes)))
-        case 16: return compared.load(ordering: .acquiring) ? 1 : 0
+        case 16: return comparison.done ? 1 : 0
         case 19: post(.offers(seq))
         case 20: post(.apps(seq, Data(bytes)))
         case 24: post(.way(String(decoding: bytes, as: UTF8.self)))
-        case 25: post(.later(seq == 1))
+        case 25:
+            comparison.news()
+            post(.later(seq == 1))
         default: return -1
         }
         return 0

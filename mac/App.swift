@@ -24,7 +24,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let corner = NSStackView()
     let closeItem = NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     let appsItem = NSMenuItem(title: "Open Apps", action: #selector(App.showApps), keyEquivalent: "O")
-    let appsButton = NSButton(title: "Open apps ⇧⌘O", image: NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "Open apps")!,
+    let appsButton = NSButton(title: "Open Apps ⇧⌘O", image: NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "Open Apps")!,
                               target: nil, action: #selector(App.showApps))
     let vault: Vault
     let defaults: UserDefaults
@@ -48,9 +48,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var approval: Date?
     private(set) var later = false // The other device can't ask anybody right now.
     var drawAgain: (() -> Void)? // The page of the pairing sheet
-    var compared: Bool { link?.compared.load(ordering: .acquiring) == true }
+    var compared: Bool { link?.comparison.done == true }
     private var declined = [String: Date]() // Somebody said no there. Until then it doesn't answer.
-    private var tailnetOff = false, loadFailed = false, sheetOpen = false
+    private(set) var tailnetOff = false
+    private var loadFailed = false, sheetOpen = false
     private(set) var session: Session?
     private var link: Link?
     private var network: NWPathMonitor?, path: NWPath?
@@ -74,7 +75,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var navigation = [NSButton]()
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
-    private var proof: Data?
+    private(set) var proof: Data? // For approving from here, once the other device had a moment to answer.
     private var ssh: Process?
     private var apps: Apps? { didSet { offer(apps: apps != nil) } }
     private var overlay: NSView?, notice: NSView?
@@ -261,8 +262,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if desktops.isEmpty && others.isEmpty {
             if tailnetOff {
                 home.center("Tailscale is off", detail: "", spin: false, button: "Open Tailscale", action: #selector(openTailscale))
-            } else {
+            } else if !defaults.bool(forKey: "Hosting") {
                 home.center("Start Lumen on the other device", detail: "Looking for devices on Tailscale…", spin: true)
+            } else if defaults.bool(forKey: "Allowed") { // This Mac is only controlled. It has nothing to say.
+                home.show(paired: [], found: [], selected: nil)
+            } else {
+                home.center("Open Lumen on your other device", detail: "Then choose this Mac there.", spin: true)
             }
             return
         }
@@ -570,7 +575,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func codesMatch(_ button: NSButton) {
         guard button.window === sheet, settled.now, let link, case .pair = link.request else { return }
-        link.compared.store(true, ordering: .releasing)
+        guard link.comparison.confirm() else { return }
         waits(button)
     }
 
@@ -636,20 +641,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             render()
             if binding.count == 6 {
                 page(candidate, "Pair with \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",
-                            digits: String(decoding: binding, as: UTF8.self), "Codes match", #selector(codesMatch(_:)))
+                            digits: String(decoding: binding, as: UTF8.self), "Codes Match", #selector(codesMatch(_:)))
                 return
             }
-            page(candidate, "Approve on \(candidate.name)", "Click Allow for control, audio and clipboard access.", busy: true,
-                 binding.isEmpty ? nil : "Approve from This Mac")
+            waitThere(candidate, replacing: replacing, ssh: !binding.isEmpty)
             if !binding.isEmpty {
                 watchdog = after(3) {
                     self.proof = binding
-                    self.remoteChoice(candidate, replacing: replacing)
+                    self.drawAgain?()
                 }
             }
         case .later(let now):
             later = now
             drawAgain?()
+            sender.comparison.shown(asks: !now)
         case .committing:
             later = false
             watchdog?.invalidate()

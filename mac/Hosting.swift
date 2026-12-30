@@ -20,7 +20,11 @@ import ServiceManagement
     private var status = "Off"
     private var removing = Set<String>()
     var devices = [Allowed.Device]() {
-        didSet { removing.formIntersection(devices.map(\.node)); refresh() }
+        didSet {
+            removing.formIntersection(devices.map(\.node))
+            app.defaults.set(!devices.isEmpty, forKey: "Allowed") // For the first moments of the next start.
+            refresh()
+        }
     }
     /// Remembered, because drawing it must not open the key.
     var face: Int? {
@@ -56,6 +60,7 @@ import ServiceManagement
     }
 
     var row: Row {
+        let status = status == "Check Tailscale" && app.tailnetOff ? "Tailscale is off" : status
         var detail = controller == nil ? status : "Connected"
         if !removing.isEmpty && run == nil { detail += " · Device not removed" }
         if !removing.isEmpty, !devices.isEmpty { detail += " · " + devices.map(\.name).joined(separator: ", ") }

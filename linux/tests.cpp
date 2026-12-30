@@ -951,6 +951,60 @@ static void walletTest()
     walletAsks = false;
 }
 
+// The digits count only while the other device shows them. Whoever has confirmed them before that has to do it again.
+static void comparisonTest(Home &home)
+{
+    Comparison some;
+    CHECK(some.confirm() && some.done());
+    for (int i = 0; i < 4; ++i) some.news(); // It can't, it can, it can't, it can. The window shows one after the other.
+    for (bool asks : {false, true, false, true}) {
+        CHECK(!some.confirm() && !some.done());
+        some.shown(asks);
+    }
+    CHECK(!some.done() && some.confirm() && some.done());
+    stored.clear();
+    snapshot = "studio/A/100.64.0.1";
+    home.open();
+    settle();
+    auto main = [] { return QApplication::activeModalWidget()->findChildren<QPushButton *>().last(); };
+    auto news = [&](int later) { pending->send(25, later); settle(); };
+    auto press = [&](bool counts) {
+        QTest::qWait(650);
+        CHECK(main()->text() == "Codes Match" && main()->isEnabled() == counts);
+        main()->click();
+        settle();
+        CHECK(pending->send(16) == int(counts));
+    };
+    next(home);
+    pending->send(1, 0, "012345");
+    settle();
+    news(1);
+    press(false);
+    news(0);
+    press(true);
+    pending->send(25, 1);
+    CHECK(pending->send(16) == 0); // At once, before the window has heard it.
+    settle();
+    press(false);
+    pending->send(25, 0);
+    CHECK(pending->send(16) == 0);
+    settle();
+    press(true);
+    // Both come before the window has time. A click on what it still shows never counts, not even until the window hears of them.
+    news(1);
+    news(0);
+    QTest::qWait(650);
+    pending->send(25, 1);
+    pending->send(25, 0);
+    main()->click();
+    CHECK(pending->send(16) == 0);
+    settle();
+    CHECK(pending->send(16) == 0);
+    press(true);
+    QTest::keyClick(QApplication::activeModalWidget(), Qt::Key_Escape);
+    settle();
+}
+
 static void approvalTest(Home &home)
 {
     stored.clear();
@@ -1569,6 +1623,7 @@ int main(int argc, char **argv)
     sessionTest(home);
     appsTest(home);
     phoneTest(home);
+    comparisonTest(home);
     approvalTest(home);
     return 0;
 }
