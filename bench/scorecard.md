@@ -6,7 +6,8 @@ hardware comparison on a trusted machine for media changes and commit
 `bench/media.json` with the code. Unchanged code reuses its card. No PR code
 runs on personal machines from GitHub Actions.
 
-See [the current card](#sooner-back-from-a-fast-link),
+See [the current card](#who-is-connected-and-a-faster-mac-host),
+[the card for a link that becomes slow](#sooner-back-from-a-fast-link),
 [the card for a Mac as a smoother host](#a-mac-as-a-smoother-host),
 [the card for shared host code](#shared-host-code-and-slow-links),
 [the card for a fast home network](#a-fast-home-network),
@@ -372,12 +373,102 @@ to find the first increase above 5.5 Mbps. The target is a send budget.
 Use the receive timestamps and payload sizes in `frames.csv` for the
 delivered video rate.
 
-## Sooner back from a fast link
+## Who is connected, and a faster Mac host
 
-The [current card](media.json) compares source `ce960ca2` with `bbdf9d94`, the
+The [current card](media.json) compares source `d4617aa0` with `ce960ca2`, the
 candidate of the card below. All required checks passed without exceptions.
 Audio remains the only qualification, and the synthetic audio results match the
 base.
+
+For the Linux host this update tells Lumen's own window who is connected, shows
+notices with the new mark, and moves the sharpening schedule into a file of its
+own. Its rate control shares two files with a Mac host, which now finds a fast
+link without scrolling and sends a new page in parts. In a simulation of 41
+links with 400 sessions each, the Linux host's rate control gave the same as the
+base's in every one. No row here covers a Mac as a host.
+
+The rows, their order, the limits they are judged by and the least number of
+pairs are those of the card below. The 18 workloads took 77 pairs, and none
+dropped a picture from its queue. The table shows medians from base to
+candidate, including scheduled outages.
+
+| Workload | Pairs | Pictures/s | Frozen (%) | p50 latency (ms) | p95 latency (ms) | VMAF |
+|---|---:|---:|---:|---:|---:|---:|
+| LAN motion | 2 | 59.98 → 59.96 | 0 → 0 | 20.96 → 19.58 | 22.51 → 22.40 | 63.92 → 66.99 |
+| WAN25 motion | 2 | 59.97 → 59.93 | 0 → 0 | 40.55 → 40.35 | 43.54 → 43.36 | 63.73 → 63.76 |
+| 0.2% loss, motion | 3 | 58.82 → 58.92 | 1.53 → 1.24 | 35.37 → 34.56 | 64.10 → 64.25 | 51.91 → 51.71 |
+| 1.2% loss, motion | 4 | 58.13 → 58.25 | 2.28 → 1.58 | 34.63 → 34.26 | 62.87 → 61.04 | 51.31 → 51.36 |
+| 3% loss, motion | 8 | 57.04 → 57.13 | 2.38 → 2.13 | 34.07 → 33.80 | 63.55 → 63.52 | 50.16 → 50.59 |
+| Steady scrolling | 2 | 59.98 → 59.98 | 0 → 0 | 27.73 → 27.68 | 29.86 → 29.63 | 95.47 → 95.47 |
+| Starlink scrolling | 2 | 59.46 → 59.52 | 0.92 → 0.93 | 28.78 → 28.73 | 31.64 → 31.47 | 95.47 → 95.45 |
+| Slow scrolling | 8 | 59.53 → 59.53 | 0.96 → 0.95 | 28.74 → 28.72 | 34.63 → 34.71 | 87.67 → 90.06 |
+
+The aim here is no damage, not a gain. The higher VMAF of LAN motion comes from
+one of the two candidate runs: 70.07, where the other three runs have 63.9. The
+same run has the higher p99 jitter listed below. Text over LAN settled in 67
+instead of 85 ms, which the rule counts as better. The same source as this base
+had 67 ms in the card below, so it's no gain either.
+
+Some rows lean the wrong way. The table shows every metric whose median paired
+difference is worse by more than a fifth of what counts, and how many single
+pairs were beyond that:
+
+| Workload | Metric | Worse in | By | Counts from | Pairs beyond |
+|---|---|---:|---:|---:|---:|
+| LAN motion | p99 jitter (ms) | 1 of 2 | 2.03 | 5 | 0 |
+| 0.2% loss, motion | VMAF | 2 of 3 | 0.32 | 1.10 | 0 |
+| 0.2% loss, text | Worst page (VMAF) | 2 of 4 | 0.89 | 2.60 | 1 |
+| 0.2% loss, text | Settling (ms) | 3 of 4 | 15.7 | 29.7 | 0 |
+| 1.2% loss, motion | p95 jitter (ms) | 3 of 4 | 0.43 | 2 | 0 |
+| 1.2% loss, text | Settling (ms) | 8 of 10 | 8.8 | 26.5 | 1 |
+
+**Text on links with some loss may take a little longer to get sharp:** the two
+settling rows point the same way. At 3% loss it doesn't show.
+
+One value that the card doesn't judge leans too. In motion at 3% loss, 165
+pictures were more than 110 ms late, against 116 in the base, in eight runs of
+about 3,600 pictures each. The same source as this base had 133 there as the
+candidate of the card below, and that card's base had 161. At 0.2% loss it was
+81 against 61, at 1.2% loss 58 against 60.
+
+18% of the differences within the candidate and 20% within the base exceed the
+noise table's 80th percentile. Unchanged code gives 20% on a normal night. The
+base's own scatter, in rows with fewer than four pairs that of both sides, is
+more than 1.5 times the noise table in 26 values. In 15 of them it is also more
+than half of what the rule counts. Judged again with the wider scatter, all 26
+pass.
+
+**Runs that were repeated.** 40, none because a program broke by itself.
+
+- **Four at the start couldn't be scored.** The helper that limits the scorer to
+  six threads was missing in the card's folder, for both sides alike. The
+  collector had listed them as broken by themselves. Before the first pair was
+  complete, it was decided and written down that they stay in the record with
+  this cause and count as disturbed.
+- **32 belong to 16 pairs** in which the CPU pressure of the two runs differed
+  by more than 1.5 points: seven different pairs, one of them five times.
+- **Four** because the load had risen to 12 or more.
+
+**Load.** Every run started below a load of 8 and counted only if it ended below
+12, as in the card below. A pair started only while nobody was at the desk. The
+card ran from the afternoon of December 29 until 04:40 the next morning, and 73
+of its 77 pairs were complete after midnight. The CPU pressure in the runs that
+count was 0.4% at the median, 8.2% in the busiest twentieth and 20.8% at most.
+In the card below it was 0.5%, 1.4% and 2.8%. Programs of other projects had the
+graphics card open for computing during every run that counts. The collector
+notes that they were there, not how much they computed.
+
+Text and FEC remain unqualified, open targets. Frozen time missed the FEC target
+in two of three runs at 0.2% loss on both sides, at 1.2% loss in all four runs
+of the base and two of the candidate, and in one of eight at 3% in the candidate
+only. The 500 ms deadline for text was missed in one of ten runs at 1.2% loss on
+both sides, and in one of four at 0.2% loss in the base only.
+
+## Sooner back from a fast link
+
+This card compared source `ce960ca2` with `bbdf9d94`, the candidate of the card
+below. All required checks passed without exceptions. Audio remains the only
+qualification, and the synthetic audio results match the base.
 
 For the Linux host this update changes what happens when a fast link becomes
 slow: a queue that ends the fast rate halves the usual one at once, a picture
