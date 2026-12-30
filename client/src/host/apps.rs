@@ -1,21 +1,40 @@
 //! "Open apps" on a Mac. The app knows the windows and programs, and answers one question after another.
 //! Titles go to the viewer only. Never log them.
-use std::{ffi::c_void, rc::Rc, time::Duration};
+use std::{
+	ffi::c_void,
+	io,
+	rc::Rc,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+	time::Duration,
+};
 
-use lumen_protocol::apps::{self, List, message, request};
+use lumen_protocol::{
+	apps::{self, List, message, request},
+	part,
+};
 use quinn::{RecvStream, SendStream};
 use tokio::{
 	sync::{Semaphore, oneshot},
 	time::timeout,
 };
 
-use super::{Sink, ptr, slice, stream::Stop};
+use super::{
+	Sink, ptr, slice,
+	stream::{Media, Stop},
+};
 
 #[path = "../../../src/apps/serve.rs"]
 mod serve;
 
-/// What the app is asked besides the viewer's own requests, all but the first without an answer.
+/// What the app is asked besides the viewer's own requests. From `ENDED` on without an answer.
 const LIST: u8 = 0;
+/// A phone's shape, width << 16 | height, or 0 for the whole screen.
+const SHAPE: u8 = 5;
+/// The window that a phone shows comes to the front again.
+const FRONT: u8 = 6;
 /// The session is over. Windows that came stay for now, but no other may follow.
 const ENDED: u8 = 253;
 /// The list was closed. Nothing of it may be kept.
@@ -28,7 +47,7 @@ pub struct Reply {
 	answer: oneshot::Sender<Vec<u8>>,
 	stop: Stop,
 }
-pub(crate) type Ask = unsafe extern "C" fn(*mut c_void, *mut Reply, u32, u16);
+pub(crate) type Ask = unsafe extern "C" fn(*mut c_void, *mut Reply, u32, u32);
 
 fn tell(sink: &Sink, ask: Ask, kind: u8) {
 	unsafe { ask(sink.context, ptr::null_mut(), kind.into(), 0) };
@@ -38,18 +57,81 @@ fn tell(sink: &Sink, ask: Ask, kind: u8) {
 pub(crate) struct Follow {
 	sink: Rc<Sink>,
 	ask: Ask,
+	/// While a phone sees one window: whether another has the keyboard. The app keeps it up to date.
+	covered: Arc<AtomicBool>,
+}
+
+/// Whoever drops this takes the question back.
+async fn question(sink: &Sink, ask: Ask, stop: &Stop, kind: u8, id: u32) -> Option<Vec<u8>> {
+	let (answer, answered) = oneshot::channel();
+	let reply = Reply {
+		answer,
+		stop: stop.clone(),
+	};
+	unsafe { ask(sink.context, Box::into_raw(Box::new(reply)), kind.into(), id) };
+	// The first start of a program takes a while.
+	let wait = Duration::from_secs(if kind == request::START { 10 } else { 5 });
+	timeout(wait, answered).await.ok()?.ok()
 }
 
 impl Follow {
-	pub(super) fn new(sink: Rc<Sink>, ask: Ask) -> Self {
-		Self { sink, ask }
+	pub(super) fn new(sink: Rc<Sink>, ask: Ask, covered: Arc<AtomicBool>) -> Self {
+		covered.store(false, Ordering::Relaxed);
+		Self { sink, ask, covered }
 	}
 
-	/// These two are only for the way windows follow in KWin.
+	/// Only for the way windows follow in KWin.
 	pub fn record(&self, _: u8, _: u16, _: u16, _: u16) {}
+
+	/// If another window has the keyboard, the one that a phone shows gets it back. True if so, and `None` if it may not have it.
 	pub async fn uncover(&self) -> Option<bool> {
-		Some(false)
+		if !self.covered.load(Ordering::Relaxed) {
+			return Some(false);
+		}
+		let stop = Stop::new(); // It can't outlive this wait.
+		let answer = question(&self.sink, self.ask, &stop, FRONT, 0);
+		let answer = timeout(Duration::from_millis(300), answer).await.ok()??;
+		match answer[..] {
+			[apps::DONE] => Some(true),
+			[apps::HERE] => Some(false),
+			_ => None,
+		}
 	}
+
+	async fn shape(&self, stop: &Stop, [width, height]: [u16; 2]) {
+		let shape = if width.min(height) < 200 {
+			0
+		} else {
+			u32::from(width) << 16 | u32::from(height)
+		};
+		question(&self.sink, self.ask, stop, SHAPE, shape).await;
+	}
+}
+
+/// A phone says which shape it has, and hears which part of the screen the pictures show from now on.
+pub(crate) async fn show_part(desktop: &Follow, media: &Media, mut output: SendStream, mut input: RecvStream) {
+	let (stop, mut views) = (media.stop(), media.view.subscribe());
+	if *views.borrow() != media.whole {
+		views.mark_changed(); // The first window can have come before this stream.
+	}
+	let asked = async {
+		loop {
+			let shape = part::read(&mut input).await?;
+			desktop.shape(&stop, shape).await;
+		}
+	};
+	let shown = async {
+		while views.changed().await.is_ok() {
+			let part = *views.borrow_and_update();
+			part::write(&mut output, part).await?;
+		}
+		Ok(())
+	};
+	let _: io::Result<()> = tokio::select! {
+		result = asked => result,
+		result = shown => result,
+	};
+	desktop.shape(&stop, [0; 2]).await;
 }
 
 impl Drop for Follow {
@@ -99,17 +181,8 @@ impl Drop for Programs {
 }
 
 impl Programs {
-	/// Whoever drops this takes the question back.
 	async fn ask(&self, kind: u8, id: u16) -> Option<Vec<u8>> {
-		let (answer, answered) = oneshot::channel();
-		let reply = Reply {
-			answer,
-			stop: self.stop.clone(),
-		};
-		unsafe { (self.ask)(self.sink.context, Box::into_raw(Box::new(reply)), kind.into(), id) };
-		// The first start of a program takes a while.
-		let wait = Duration::from_secs(if kind == request::START { 10 } else { 5 });
-		timeout(wait, answered).await.ok()?.ok()
+		question(&self.sink, self.ask, &self.stop, kind, id.into()).await
 	}
 
 	async fn windows(&self, _: &Follow) -> Option<List> {
@@ -137,7 +210,10 @@ impl Programs {
 		apps::read_names(&names).unwrap_or_default()
 	}
 
-	async fn shape(&self, _: &Follow, _: [u16; 2]) {}
+	/// It comes right before a window is picked, because that must not come before its shape is known.
+	async fn shape(&self, desktop: &Follow, shape: [u16; 2]) {
+		desktop.shape(&self.stop, shape).await;
+	}
 }
 
 /// Whether the viewer is still connected, has that list open and waits. Ask right before anything it leads to.

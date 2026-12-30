@@ -10,6 +10,8 @@ use crate::session::{
 	stream::{audio, video},
 };
 use async_shutdown::ShutdownManager;
+#[cfg(target_os = "macos")]
+use {lumen_protocol::part::Part, tokio::sync::watch};
 
 pub(super) type Open = unsafe extern "C" fn(*mut std::ffi::c_void, *const Media, *const u8, usize);
 pub(super) type Stop = ShutdownManager<SessionShutdownReason>;
@@ -19,6 +21,11 @@ pub struct Media {
 	audio: Mutex<audio::Sender>,
 	stop: Stop,
 	wish: AtomicU32,
+	/// What the pictures show: x, y, width and height, in pixels of the size that the viewer was told.
+	#[cfg(target_os = "macos")]
+	pub view: watch::Sender<Part>,
+	#[cfg(target_os = "macos")]
+	pub whole: Part,
 }
 
 #[derive(Default)]
@@ -34,11 +41,17 @@ impl Streams {
 		stop: &Stop,
 	) -> io::Result<(Arc<Media>, Option<Injector>)> {
 		let audio = audio::Sender::new(dest.connection.clone()).map_err(io::Error::other)?;
+		#[cfg(target_os = "macos")]
+		let whole = [0, 0, config.shape().0, config.shape().1];
 		let media = Arc::new(Media {
 			video: video::Sender::new(dest),
 			audio: Mutex::new(audio),
 			stop: stop.clone(),
 			wish: AtomicU32::new(0),
+			#[cfg(target_os = "macos")]
+			view: watch::Sender::new(whole),
+			#[cfg(target_os = "macos")]
+			whole,
 		});
 		self.0 = Some(config.sink.clone());
 		// The app takes one reference. An old callback can address only its original session.
@@ -74,10 +87,16 @@ impl Injector {
 		if kind != 5 && (self.2.stop.is_shutdown_triggered() || !self.2.video.started()) {
 			return;
 		}
-		let aims = kind == 4 || kind == 2 && c & 0x100 != 0;
+		let aims = matches!(kind, 1 | 4) || kind == 2 && c & 0x100 != 0;
 		if aims && !self.2.video.settled() {
 			return;
 		}
+		#[cfg(target_os = "macos")]
+		let (a, b) = if matches!(kind, 1 | 2) {
+			self.2.on_screen(a, b)
+		} else {
+			(a, b)
+		};
 		let args = [a.to_be_bytes(), b.to_be_bytes(), c.to_be_bytes()];
 		self.1 = self.0.emit(9, kind.into(), args.as_flattened());
 	}
@@ -86,7 +105,9 @@ impl Injector {
 		false
 	}
 	/// Called only when the pictures change to another part of the screen.
-	pub fn release_buttons(&mut self) {}
+	pub fn release_buttons(&mut self) {
+		self.native(5, 0, 0, 0);
+	}
 	/// These four are asked only when a clipboard is lent.
 	pub fn paste(&mut self) -> Option<bool> {
 		None
@@ -125,6 +146,16 @@ impl Media {
 	#[cfg(target_os = "macos")]
 	pub fn stop(&self) -> Stop {
 		self.stop.clone()
+	}
+	/// A place in the pictures, as one on the whole screen.
+	#[cfg(target_os = "macos")]
+	fn on_screen(&self, a: u16, b: u16) -> (u16, u16) {
+		let ([x, y, width, height], [.., w, h]) = (*self.view.borrow(), self.whole);
+		let place = |at: u16, from: u16, length: u16, all: u16| {
+			let pixel = f64::from(from) + f64::from(at) * f64::from(length - 1) / 65535.0;
+			(pixel * 65535.0 / f64::from(all - 1)).round() as u16
+		};
+		(place(a, x, width, w), place(b, y, height, h))
 	}
 	pub fn wish(&self, size: u32) {
 		self.wish.store(size, Ordering::Relaxed);
@@ -167,6 +198,24 @@ pub unsafe extern "C" fn lumen_video_budget(media: &Media) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_video_pictures(media: &Media, per_second: u32) {
 	media.video.pictures(per_second);
+}
+
+/// From the next picture on, which is a key picture, they show this part of the screen, or all of it if the width is 0. In
+/// pixels of the size given at the start, and exactly as large as the pictures. False if that can't be.
+/// # Safety
+/// Use one live session, with no picture underway.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_view(media: &Media, x: u16, y: u16, width: u16, height: u16) -> bool {
+	let part = if width == 0 { media.whole } else { [x, y, width, height] };
+	if width.min(height) < 2 && width != 0 || !lumen_protocol::part::fits(part, [media.whole[2], media.whole[3]]) {
+		return false;
+	}
+	if *media.view.borrow() != part {
+		media.video.turned();
+		media.view.send_replace(part);
+	}
+	true
 }
 
 /// How large the viewer shows the pictures: width << 16 | height in its screen's pixels, unchecked. 0 until it says so.
@@ -281,10 +330,13 @@ mod tests {
 		media: Cell<usize>,
 		input: RefCell<Vec<(u32, Vec<u8>)>>,
 		/// What was asked about windows, except for the list.
-		asked: RefCell<Vec<(u32, u16)>>,
+		asked: RefCell<Vec<(u32, u32)>>,
 		/// A question the app takes its time for.
 		#[cfg(target_os = "macos")]
 		waits: Cell<Option<*mut crate::host::apps::Reply>>,
+		/// How bringing the phone's window back ends, or `None` if that takes too long.
+		#[cfg(target_os = "macos")]
+		front: Cell<Option<u8>>,
 	}
 
 	unsafe extern "C" fn open(app: *mut c_void, media: *const Media, _: *const u8, _: usize) {
@@ -303,7 +355,7 @@ mod tests {
 
 	/// The app knows window 7 of program 3.
 	#[cfg(target_os = "macos")]
-	unsafe extern "C" fn ask(app: *mut c_void, reply: *mut crate::host::apps::Reply, kind: u32, id: u16) {
+	unsafe extern "C" fn ask(app: *mut c_void, reply: *mut crate::host::apps::Reply, kind: u32, id: u32) {
 		use lumen_protocol::apps::{HERE, List, Window, request};
 		let list = List {
 			monitors: 1,
@@ -329,7 +381,11 @@ mod tests {
 				.borrow_mut()
 				.push((kind.into(), id));
 		}
-		if kind == request::START {
+		let front = unsafe { &*app.cast::<App>() }.front.get();
+		if kind == 6 && front.is_some() {
+			return unsafe { crate::host::apps::lumen_host_reply(Box::from_raw(reply), [front.unwrap()].as_ptr(), 1) };
+		}
+		if kind == request::START || kind == 6 {
 			return unsafe { &*app.cast::<App>() }.waits.set(Some(reply));
 		}
 		if !reply.is_null() {
@@ -353,6 +409,8 @@ mod tests {
 			callback: event,
 			context: std::ptr::from_ref(&app).cast_mut().cast(),
 		};
+		#[cfg(target_os = "macos")]
+		let covered = Arc::<std::sync::atomic::AtomicBool>::default();
 		let config = Config {
 			shape: Arc::new(shape(640, 480, true).into()),
 			audio: true,
@@ -361,6 +419,8 @@ mod tests {
 			open,
 			#[cfg(target_os = "macos")]
 			ask,
+			#[cfg(target_os = "macos")]
+			covered: covered.clone(),
 		};
 		let (desktop, shutdown, mut lending) = (Desktop::default(), ShutdownManager::new(), Default::default());
 		let (_grants, mut pins) = tokio::sync::mpsc::channel(1);
@@ -430,7 +490,7 @@ mod tests {
 					.await
 					.unwrap();
 				question.finish().unwrap();
-				let offers = [features::SIZE, 1, 1, features::APPS, 1, 7];
+				let offers = [features::SIZE, 1, 1, features::APPS, 1, 7, features::PART, 1, 1];
 				assert_eq!(offer.read_to_end(9).await.unwrap(), offers);
 				while menu && shown() == 0 {
 					sleep(Duration::from_millis(1)).await;
@@ -543,7 +603,7 @@ mod tests {
 						assert_eq!(apps::read(&mut list).await.unwrap(), answer);
 					}
 				}
-				let asked = async |expected: &[(u8, u16)]| {
+				let asked = async |expected: &[(u8, u32)]| {
 					while app.asked.borrow().len() < expected.len() {
 						sleep(Duration::from_millis(1)).await;
 					}
@@ -610,6 +670,101 @@ mod tests {
 				late(second);
 				conn.closed().await;
 				asked(&[(254, 0), (253, 0), (255, 0)]).await;
+			}
+
+			// A phone sees one window in its own shape, and touches count inside it. Another window takes the keyboard meanwhile.
+			#[cfg(target_os = "macos")]
+			{
+				use lumen_protocol::part;
+				let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
+				let app_side = opened().await;
+				let mut keys = conn.open_uni().await.unwrap();
+				keys.write_all(b"I").await.unwrap();
+				picture(app_side).await;
+				let (mut shapes, mut parts) = conn.open_bi().await.unwrap();
+				shapes.write_all(&[part::STREAM, 1, 4, 1, 144]).await.unwrap();
+				while app.asked.borrow().is_empty() {
+					sleep(Duration::from_millis(1)).await;
+				}
+				assert_eq!(app.asked.take(), [(5, 260 << 16 | 400)]);
+				let view = |x, y, w, h| unsafe { lumen_video_view(&*(app_side as *const Media), x, y, w, h) };
+				assert!(!view(381, 80, 260, 400) && view(380, 80, 260, 400));
+				assert_eq!(part::read(&mut parts).await.unwrap(), [380, 80, 260, 400]);
+				// Until the viewer has seen it, a touch would land somewhere else.
+				app.input.take();
+				keys.write_all(&record(1, 2, 0, 0, 0x101)).await.unwrap();
+				keys.write_all(&record(2, 3, 30, 1, 0)).await.unwrap(); // Right behind it.
+				while !app.input.borrow().iter().any(|i| i.0 == 3) {
+					sleep(Duration::from_millis(1)).await;
+				}
+				assert!(app.input.take().iter().all(|i| i.0 != 2));
+				assert_eq!(ask(app_side, 1), (1, true));
+				picture(app_side).await;
+				let seen = [&[0x91][..], &[2u32, 0, 2, 0].map(u32::to_be_bytes).concat()].concat(); // It has decoded picture 2.
+				conn.send_datagram(seen.into()).unwrap();
+				sleep(Duration::from_millis(50)).await;
+				let late =
+					|reply| unsafe { crate::host::apps::lumen_host_reply(Box::from_raw(reply), [0].as_ptr(), 1) };
+				covered.store(true, Ordering::Relaxed);
+				// It may not have come back, or nobody knows: no key lands in the other window, and the phone hears it. Only
+				// letting go does, without a question. After that it's back: a tap has done just that, and a key lands.
+				// If it was there all the time, both do.
+				let mut seq = 2;
+				for (front, lands, tap) in [
+					(Some(3), false, false),
+					(None, false, false),
+					(Some(0), true, false),
+					(Some(1), true, true),
+				] {
+					app.front.set(front);
+					for sent in [
+						(2, 0, u16::MAX, 0x101),
+						(3, 30, 1, 0),
+						(3, 0xf1, 0, 2),
+						(6, 47, 0, 0),
+						(3, 30, 0, 0),
+					] {
+						seq += 1;
+						keys.write_all(&record(seq, sent.0, sent.1, sent.2, sent.3))
+							.await
+							.unwrap();
+						app.waits.take().map(late);
+						let lets_go = sent == (3, 30, 0, 0);
+						while !lets_go && app.asked.borrow().is_empty() {
+							sleep(Duration::from_millis(1)).await;
+						}
+						let asked = if lets_go { vec![] } else { vec![(6, 0)] };
+						assert_eq!(app.asked.take(), asked);
+						let landed = [sent.1, sent.2, sent.3].map(u16::to_be_bytes).as_flattened().to_vec();
+						if sent.0 != 2 && !lands && !lets_go {
+							while conn.read_datagram().await.unwrap().as_ref() != media::REFUSED {}
+							app.waits.take().map(late);
+							assert!(app.input.take().iter().all(|i| i.0 == 5), "{front:?} {sent:?}");
+						} else if sent.0 != 2 {
+							while !app.input.borrow().contains(&(sent.0.into(), landed.clone())) {
+								sleep(Duration::from_millis(1)).await;
+							}
+							app.waits.take().map(late);
+							let clicked = app.input.take().iter().any(|i| i.0 == 2);
+							assert_eq!(clicked, tap && sent == (3, 30, 1, 0), "{front:?} {sent:?}");
+						}
+					}
+				}
+				covered.store(false, Ordering::Relaxed);
+				app.input.take();
+				keys.write_all(&record(40, 2, 0, u16::MAX, 0x101)).await.unwrap();
+				let click = |c: u16| [38972u16, 65535, c].map(u16::to_be_bytes).as_flattened().to_vec();
+				while !app.input.borrow().contains(&(2, click(0x101))) {
+					sleep(Duration::from_millis(1)).await;
+				}
+				assert!(view(0, 0, 0, 0));
+				assert_eq!(part::read(&mut parts).await.unwrap(), [0, 0, 640, 480]);
+				end(app_side, true);
+				conn.closed().await;
+				while app.asked.borrow().last() != Some(&(255, 0)) {
+					sleep(Duration::from_millis(1)).await;
+				}
+				app.asked.take();
 			}
 
 			// A viewer goes out of reach with a key held, and then Disconnect is pressed. The key ends with its lease,

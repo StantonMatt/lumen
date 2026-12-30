@@ -23,13 +23,13 @@ use tokio::sync::{mpsc, watch};
 #[cfg(target_os = "linux")]
 use {
 	crate::{ShutdownReason, capture, config::Config, follow, input::Injector, session::stream::audio, tray},
-	lumen_protocol::{clipboard::wayland, part},
+	lumen_protocol::clipboard::wayland,
 	tokio::sync::oneshot,
 };
 #[cfg(not(target_os = "android"))]
 use {
 	futures_util::{StreamExt, stream::FuturesUnordered},
-	lumen_protocol::apps,
+	lumen_protocol::{apps, part},
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -572,7 +572,9 @@ async fn stream(
 	};
 	#[cfg(target_os = "linux")]
 	let mut views = telemetry.view.subscribe();
-	#[cfg(not(target_os = "linux"))] // It always shows its whole screen.
+	#[cfg(target_os = "macos")]
+	let mut views = video.view.subscribe();
+	#[cfg(target_os = "android")] // It always shows its whole screen.
 	let mut views = watch::channel(()).1;
 	loop {
 		// Another character joins a run. Anything else ends it, or a moment without one.
@@ -822,7 +824,7 @@ async fn answer(connection: &Connection, video: &Media, _: Option<&follow::Follo
 async fn answer(connection: &Connection, video: &Media, windows: Option<&follow::Follow>) {
 	const LIST: u8 = apps::WINDOWS | apps::STARTS | apps::ICONS;
 	let offer: &[u8] = match windows {
-		Some(_) => &[features::SIZE, 1, 1, features::APPS, 1, LIST],
+		Some(_) => &[features::SIZE, 1, 1, features::APPS, 1, LIST, features::PART, 1, 1],
 		None => &[features::SIZE, 1, 1],
 	};
 	let read = async |(output, mut input): (_, quinn::RecvStream)| match input.read_u8().await.ok()? {
@@ -834,14 +836,15 @@ async fn answer(connection: &Connection, video: &Media, windows: Option<&follow:
 			}
 			None
 		},
-		apps::STREAM => Some((output, input)),
+		kind @ (apps::STREAM | part::STREAM) => Some((kind, output, input)),
 		_ => None,
 	};
 	let mut open = FuturesUnordered::new();
 	let mut session = windows.map(crate::host::apps::Session);
 	let stop = video.stop();
-	// One at a time: a new one ends the one before. They can arrive in another order.
+	// One of each kind at a time: a new one ends the one before. They can arrive in another order.
 	let (mut list, mut newest) = (None, 0);
+	let (mut shape, mut latest) = (None, 0);
 	loop {
 		tokio::select! {
 			streams = connection.accept_bi() => match streams {
@@ -849,16 +852,21 @@ async fn answer(connection: &Connection, video: &Media, windows: Option<&follow:
 				Err(_) => std::future::pending().await, // The session is ending.
 			},
 			Some(opened) = open.next() => {
-				if let (Some((output, input)), Some(windows)) = (opened, windows)
-					&& output.id().index() >= newest
-				{
-					newest = output.id().index();
-					list = Some(Box::pin(crate::host::apps::open(windows, video.stop(), output, input)));
+				if let (Some((kind, output, input)), Some(windows)) = (opened, windows) {
+					let id = output.id().index();
+					if kind == apps::STREAM && id >= newest {
+						newest = id;
+						list = Some(Box::pin(crate::host::apps::open(windows, video.stop(), output, input)));
+					} else if kind == part::STREAM && id >= latest {
+						latest = id;
+						shape = Some(Box::pin(crate::host::apps::show_part(windows, video, output, input)));
+					}
 				}
 			},
 			() = async { list.as_mut().unwrap().await }, if list.is_some() => list = None,
+			() = async { shape.as_mut().unwrap().await }, if shape.is_some() => shape = None,
 			// Somebody pressed Disconnect. The rest of the session can still take a second.
-			_ = stop.wait_shutdown_triggered(), if session.is_some() => (list, session) = (None, None),
+			_ = stop.wait_shutdown_triggered(), if session.is_some() => (list, shape, session) = (None, None, None),
 		}
 	}
 }

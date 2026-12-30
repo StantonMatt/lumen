@@ -96,13 +96,16 @@ size_t lumen_audio_summary(void *session, uint8_t *buffer, size_t capacity);
 typedef void (*LumenConnected)(void *, const void *media, const uint8_t *node, size_t length);
 // A question about windows: kind 0 the list, or a request of a viewer in protocol/src/apps.rs (1 bring window id, 2 start
 // program id, 3 its icon, 4 the programs). Answer once, on any thread and within 5 s, with the content of the message
-// there, for 1 and 2 with the code alone. Without a reply: 253 the session is over,
-// 254 the list was closed, 255 moved windows return.
+// there, for 1 and 2 with the code alone. 5: a phone wants a picked window in its own shape, id = width << 16 | height in
+// points, or 0 for the whole screen. 6: that window comes to the front again. Both are answered with anything once done.
+// Without a reply: 253 the session is over, 254 the list was closed, 255 moved windows return.
 // Titles are private. Never log or persist them.
-typedef void (*LumenAsk)(void *, void *reply, uint32_t kind, uint16_t id);
+typedef void (*LumenAsk)(void *, void *reply, uint32_t kind, uint32_t id);
 void lumen_host_reply(void *reply, const uint8_t *data, size_t length);
 // Whether the viewer is still there and has that list open. Ask right before anything it leads to, never after the answer.
 bool lumen_host_wanted(const void *reply);
+// While a phone sees one window: whether another has the keyboard. Before its next key or click, question 6 comes.
+void lumen_host_covered(void *host, bool covered);
 void *lumen_host_start(uint16_t width, uint16_t height, const uint8_t *key, size_t keyLen, const uint8_t *pins, size_t pinsLen,
                        LumenEvent event, LumenConnected connected, LumenAsk ask, void *context);
 void lumen_host_answer(void *host, uint32_t request, bool allow);
@@ -115,6 +118,9 @@ bool lumen_video_refresh(const void *media, bool check_ack);
 void lumen_video_pictures(const void *media, uint32_t per_second);
 // Width << 16 | height the viewer shows the pictures at, unchecked. 0 until it says so.
 uint32_t lumen_video_size(const void *media);
+// From the next picture on, which is a key picture, they show this part of the screen, or all of it if the width is 0. In pixels
+// of the size given to lumen_host_start, and exactly as large as the pictures. Only with no picture underway.
+bool lumen_video_view(const void *media, uint16_t x, uint16_t y, uint16_t width, uint16_t height);
 typedef struct {
     uint32_t bits_per_second;
     bool key;

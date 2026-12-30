@@ -52,6 +52,8 @@ pub(crate) struct Config {
 	open: stream::Open,
 	#[cfg(target_os = "macos")]
 	ask: apps::Ask,
+	#[cfg(target_os = "macos")]
+	covered: Arc<std::sync::atomic::AtomicBool>,
 	#[cfg(target_os = "android")]
 	local: IpAddr,
 }
@@ -65,7 +67,7 @@ impl Config {
 
 	#[cfg(target_os = "macos")]
 	pub fn windows(&self) -> follow::Follow {
-		follow::Follow::new(self.sink.clone(), self.ask)
+		follow::Follow::new(self.sink.clone(), self.ask, self.covered.clone())
 	}
 }
 
@@ -105,6 +107,8 @@ pub struct Host {
 	remove: mpsc::UnboundedSender<String>,
 	answer: Arc<Answer>,
 	shape: Arc<AtomicU64>,
+	#[cfg(target_os = "macos")]
+	covered: Arc<std::sync::atomic::AtomicBool>,
 	#[cfg(target_os = "android")]
 	tunnel: tailnet::Tunnel,
 }
@@ -402,6 +406,10 @@ unsafe fn start(
 	let answer = Arc::new(Answer::default());
 	let shape = Arc::new(AtomicU64::new(shape(width, height, input)));
 	let stop = ShutdownManager::new();
+	#[cfg(target_os = "macos")]
+	let covered = Arc::<std::sync::atomic::AtomicBool>::default();
+	#[cfg(target_os = "macos")]
+	let covers = covered.clone();
 	let (cancel, prompt, current) = (stop.clone(), answer.clone(), shape.clone());
 	#[cfg(target_os = "android")]
 	let tunnel = phone.tunnel.clone();
@@ -416,6 +424,8 @@ unsafe fn start(
 			open,
 			#[cfg(target_os = "macos")]
 			ask,
+			#[cfg(target_os = "macos")]
+			covered: covers,
 			#[cfg(target_os = "android")]
 			local: phone.local.into(),
 		};
@@ -444,6 +454,8 @@ unsafe fn start(
 		remove,
 		answer,
 		shape,
+		#[cfg(target_os = "macos")]
+		covered,
 		#[cfg(target_os = "android")]
 		tunnel,
 	}))
@@ -528,6 +540,15 @@ pub unsafe extern "C" fn lumen_android_host_start(r: &Request) -> *mut Host {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_android_host_tunnel(host: &Host, index: u32) -> bool {
 	host.tunnel.set(index).is_ok()
+}
+
+/// While a phone sees one window: whether another has the keyboard. Before the next key or click, the app is asked to change that.
+/// # Safety
+/// The host must be live.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_covered(host: &Host, covered: bool) {
+	host.covered.store(covered, Ordering::Relaxed);
 }
 
 /// What the next viewer is told: the picture's size and whether input is accepted.

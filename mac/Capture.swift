@@ -13,6 +13,10 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     private let display: CGDirectDisplayID
     private let panel: CGDisplayMode?
     private(set) var size: (width: Int, height: Int) // Fixed once capture starts.
+    private(set) var whole: (width: Int, height: Int) // The same for all of the screen.
+    /// What the viewer shall see, in points on the screen, or all of it.
+    @MainActor var wanted: CGRect?
+    private let part: (points: CGRect, x: Int, y: Int)?
     private let goesOn: Bool
     private let halved: Bool, perSecond: Int
     private let video = DispatchQueue(label: "org.lumen.capture", qos: .userInteractive)
@@ -34,7 +38,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     private var granted = 0 // Pictures that Rust still waits for. Only on the sender queue.
 
     /// After another capture that got stuck, with its size: a picture never changes it within a session.
-    init(_ media: HostMedia, run: HostRun, after old: Capture? = nil, stuck: @escaping @Sendable () -> Void = {}) {
+    init(_ media: HostMedia, run: HostRun, after old: Capture? = nil, showing part: CGRect? = nil, stuck: @escaping @Sendable () -> Void = {}) {
         self.stuck = Stuck {
             Logger(subsystem: "org.lumen.client", category: "host").error("Encoder stuck: \($0, privacy: .public)")
             stuck()
@@ -43,7 +47,11 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         self.media = media
         self.run = run
         display = run.display
-        size = old?.size ?? run.size
+        whole = old?.whole ?? run.size
+        let bounds = CGDisplayBounds(display), cut = part.map { HostApps.cut($0, bounds, of: run.size) }
+        self.part = cut.map { ($0.points, $0.x, $0.y) }
+        size = cut.map { ($0.width, $0.height) } ?? whole
+        wanted = part
         // Of 120 Hz, take every second. macOS reports 0 for some screens.
         panel = CGDisplayCopyDisplayMode(display)
         let hz = panel?.refreshRate ?? 0
@@ -62,8 +70,16 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             guard active, let screen = content.displays.first(where: { $0.displayID == display }) else { return end() }
             let config = SCStreamConfiguration()
             // The viewer's answer has usually arrived by now. Nothing waits for it.
-            if let panel, !goesOn { size = HostEncoder.size(panel.pixelWidth, panel.pixelHeight, shown: lumen_video_size(media.pointer)) }
+            if let panel, !goesOn {
+                whole = HostEncoder.size(panel.pixelWidth, panel.pixelHeight, shown: lumen_video_size(media.pointer))
+                size = whole
+            }
             (config.width, config.height) = size
+            if let part { config.sourceRect = part.points }
+            // The capture before this one has let go of the session, so its next picture is the first of this view.
+            if goesOn && !lumen_video_view(media.pointer, UInt16(part?.x ?? 0), UInt16(part?.y ?? 0), UInt16(part == nil ? 0 : size.width),
+                                           UInt16(size.height)) { return end() }
+            run.sees(part?.points)
             // With 1/60 s, macOS leaves out every refresh of a 60 Hz screen that comes a little early.
             config.minimumFrameInterval = halved ? CMTime(value: 9, timescale: 600) : .zero
             lumen_video_pictures(media.pointer, UInt32(perSecond))

@@ -216,8 +216,18 @@ import ServiceManagement
         begin(media, run)
     }
 
-    private func begin(_ media: HostMedia, _ run: HostRun, after old: Capture? = nil) {
-        let source = Capture(media, run: run, after: old) { [weak self] in DispatchQueue.main.async { self?.renew(media, run) } }
+    /// The part of the screen that the viewer sees from now on, in points, or all of it. A capture of its own takes over.
+    func show(_ part: CGRect?) {
+        guard let old = capture, let run, old.wanted != part else { return }
+        old.wanted = part
+        old.leave { [weak self] in
+            guard let self, capture === old else { return }
+            begin(old.media, run, after: old, showing: old.wanted)
+        }
+    }
+
+    private func begin(_ media: HostMedia, _ run: HostRun, after old: Capture? = nil, showing part: CGRect? = nil) {
+        let source = Capture(media, run: run, after: old, showing: part) { [weak self] in DispatchQueue.main.async { self?.renew(media, run) } }
         capture = source
         Task { await source.start() }
     }
@@ -230,7 +240,7 @@ import ServiceManagement
         guard stuck.count < 3 else { return old.end() }
         old.leave { [weak self] in
             guard let self, capture === old else { return }
-            begin(media, run, after: old)
+            begin(media, run, after: old, showing: old.wanted)
         }
     }
 

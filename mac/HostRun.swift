@@ -38,11 +38,16 @@ final class HostRun {
     let display = CGMainDisplayID()
     let size: (width: Int, height: Int)
     private weak var owner: Hosting?
-    private lazy var apps = HostApps(display) { [weak self, display] in availableDisplay(display) && self?.canControl() == true }
+    private lazy var apps = HostApps(display, view: { [weak self] part in self?.post { $0.show(part) } }, covered: { [weak self] on in
+        // Only the main thread knows whether the host still runs.
+        DispatchQueue.main.async { if let handle = self?.handle { lumen_host_covered(handle, on) } }
+    }) { [weak self, display] in availableDisplay(display) && self?.canControl() == true }
     private(set) var handle: UnsafeMutableRawPointer?
     private(set) var face: Int?
     /// When the viewer last scrolled or dragged. A click whose mouse slips by a pixel counts as a drag.
     let moved = Atomic(0.0)
+    /// Where the viewer can click, in points.
+    func sees(_ part: CGRect?) { input.sees(part) }
     var paged: Double { input.paged.load(ordering: .relaxed) }
 
     init?(_ hosting: Hosting, vault: Vault) {

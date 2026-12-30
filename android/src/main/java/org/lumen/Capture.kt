@@ -92,6 +92,9 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
         if (next == size || codec == null) return@on
         size = next
         viewer.turned() // Again with the first new picture: an old one still under way may lift this.
+        fresh = false // And nothing is drawn again before that. The last picture has the old shape.
+        drawn = 0
+        repeats = 0
         close()
         open()
     }
@@ -147,7 +150,6 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, id[0])
         for (filter in listOf(GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER)) glTexParameteri(GL_TEXTURE_EXTERNAL_OES, filter, GL_LINEAR)
         texture = SurfaceTexture(id[0])
-        texture.setOnFrameAvailableListener({ guard { arrived++; fresh = true; submit() } }, draw)
         source = Surface(texture)
         check(glGetError() == GL_NO_ERROR)
     }
@@ -164,6 +166,8 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
         target = eglCreateWindowSurface(egl, config, input, intArrayOf(EGL_NONE), 0)
         check(eglMakeCurrent(egl, target, target, context))
         if (program == 0) shaders()
+        val shape = size
+        texture.setOnFrameAvailableListener({ guard { arrived++; if (shape === size) { fresh = true; submit() } } }, draw) // An old one may come late.
         texture.setDefaultBufferSize(size.width, size.height)
         synchronized(display) {
             if (stopped) return
