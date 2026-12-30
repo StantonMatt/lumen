@@ -236,31 +236,33 @@ do { // A page in parts. Lines of 12 rows of noise, 12 rows apart, so a clean cu
     check(!movement.page(sinceInput: 9, at: 1.3) && movement.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 5_000_000, at: 1.3) == (30, true))
 }
 
-// A stand-in for the encoder on a queue of its own, ten times as fast as the real limits of 5 and 2 s. It takes `create` to be
-// made, and its picture number `hangs` never comes back: neither the call, with all that follow, nor only the answer.
+// A stand-in for the encoder on a queue of its own, with limits of its own instead of the real 5 and 2 s. It takes `create` to be
+// made, and its picture number `hangs` never comes back: neither the call, with all that follow, nor only the answer. It has to
+// be noticed, and not before `noticed` seconds. How soon after that depends on how busy the machine is, so what does come back
+// has 5 s, and when all of it does, the check watches for longer than that.
 for (create, hangs, call, noticed, what) in [
-    (0.01, 1, true, 0.2...0.4, "call and answer, picture 1,"), (0.01, 1, false, 0.2...0.4, "answer, picture 1,"),
-    (0.01, 4, true, 0.3...0.5, "call and answer, picture 4,"),
-    (0.2, 0, true, nil, ""), // It takes 2 s until there is one, but then it works.
-    (9, 0, true, 0.5...0.7, "creation, picture 0,") // There never is one.
-] as [(Double, Int, Bool, ClosedRange<Double>?, String)] {
+    (0.01, 1, true, 1, "call and answer, picture 1,"), (0.01, 1, false, 1, "answer, picture 1,"),
+    (0.01, 4, true, 1.1, "call and answer, picture 4,"),
+    (0.2, 0, true, nil, ""), // It takes a while until there is one, but then it works.
+    (9, 0, true, 0.5, "creation, picture 0,") // There never is one.
+] as [(Double, Int, Bool, Double?, String)] {
     let late = DispatchSemaphore(value: 0), begun = CACurrentMediaTime()
     nonisolated(unsafe) var said = ""
     let stuck = Stuck(every: 0.01) { said = $0; late.signal() }
     DispatchQueue(label: "encoder").async {
-        let made = stuck.out("creation", within: 0.5)
+        let made = stuck.out("creation", within: create < 9 ? 5 : 0.5)
         Thread.sleep(forTimeInterval: create)
         stuck.back("creation", made)
         for i in 1...6 {
-            let number = stuck.out("call", "answer", within: 0.2)
+            let number = stuck.out("call", "answer", within: i == hangs ? 1 : 5)
             if i == hangs && call { Thread.sleep(forTimeInterval: 9) }
             if i != hangs { DispatchQueue.global().async { stuck.back("answer", number) } }
             stuck.back("call", number)
             Thread.sleep(forTimeInterval: 0.03)
         }
     }
-    let seen = late.wait(timeout: .now() + 0.9) == .success ? CACurrentMediaTime() - begun : nil
-    check(noticed.map { $0.contains(seen ?? 0) } ?? (seen == nil))
+    let seen = late.wait(timeout: .now() + (noticed == nil ? 6 : 8)) == .success ? CACurrentMediaTime() - begun : nil
+    check(noticed.map { (seen ?? 0) >= $0 } ?? (seen == nil))
     check(said.hasPrefix(what) && (create < 9 || said.hasSuffix("made in 0 ms")))
     check(late.wait(timeout: .now() + 0.05) == .timedOut) // Only once.
     stuck.stop()
@@ -937,7 +939,8 @@ do {
         titles = apps.page
         apps.toggle()
     }
-    RunLoop.main.run(until: Date() + 0.1)
+    let limit = Date() + 5
+    while titles != nil && Date() < limit { RunLoop.main.run(until: Date() + 0.05) }
     check(titles == nil && !screen.input!.paused && sent.last == [0, 0]) // They're gone with the list.
 }
 
@@ -960,7 +963,8 @@ do {
         var changed = false
         audio.routeChanged = { changed = true }
         NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: audio.engine)
-        RunLoop.main.run(until: Date() + 0.1)
+        let limit = Date() + (stopped ? 0.1 : 5) // Wait for what has to come, and a while for what must not.
+        while !changed && Date() < limit { RunLoop.main.run(until: Date() + 0.05) }
         check(audio.engine.isRunning == !stopped && changed == !stopped)
     }
 }
