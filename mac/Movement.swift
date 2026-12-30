@@ -17,6 +17,10 @@ struct Movement {
     private var soft = false // Whether something has changed that a single picture doesn't make sharp.
     private var small = 0, better = false // Repeats in a row that hardly had anything to add, and whether any had.
     private var letter = false, wrote = -1.0 // Whether a small change came right after a key or a click, and the last one.
+    private var half = false // Whether the last repeat went only half as far.
+    /// How finely the last picture is drawn, if anybody knows. The encoder gets at most 4 finer from one to the next, down to 12.
+    private(set) var quantizer: Int?
+    private var sent = 0
 
     /// The screen has changed. `waiting` if the picture before hasn't been encoded yet, `typing` right after a key or a click.
     mutating func changed(_ rects: [CGRect], of size: CGSize, waiting: Bool, typing: Bool, at now: Double) {
@@ -64,7 +68,20 @@ struct Movement {
     mutating func sharpen(at now: Double, lost: Bool = false) {
         soft = false
         guard quick || lost else { return }
-        (repeats, steps, small, better, due) = (quick ? 8 : 20, !quick, 0, false, now + 0.1)
+        (repeats, steps, small, better, due) = (quick ? 16 : 20, !quick, 0, false, now + 0.1)
+    }
+
+    /// A picture goes to the encoder, `whole` if it's new all over. The next one may come before anybody can read how finely this
+    /// one is drawn, so until then that's reckoned. Returns its number.
+    mutating func sending(_ finest: Int, whole: Bool) -> Int {
+        quantizer = whole ? nil : quantizer.map { max(finest, 12, $0 - 4) }
+        sent += 1
+        return sent
+    }
+
+    /// The encoder has drawn this one so finely. Only the last one counts.
+    mutating func drawn(_ quantizer: Int?, number: Int) {
+        if number == sent { self.quantizer = quantizer }
     }
 
     /// The size of such a repeat. The encoder makes a few large ones, each 3 to 4 dB better, and the page is sharp once several in
@@ -72,7 +89,7 @@ struct Movement {
     /// answer to a loss, before the first.
     mutating func repeated(_ bytes: Int) {
         guard repeats > 0, quick != steps else { return }
-        if bytes > 6_000 { (small, better, sharp) = (0, true, quick) } else if quick || better { small += 1 }
+        if bytes > (half ? 3_000 : 6_000) { (small, better, sharp) = (0, true, quick) } else if quick || better { small += 1 }
         if small >= (steps ? 6 : 4), !steps || repeats < 11 { (repeats, interrupted, sharp) = (0, false, true) }
         if steps && better && repeats > 0 { repeats = max(repeats, 7 - small) } // For as long as it helps.
     }
@@ -90,19 +107,20 @@ struct Movement {
         guard new else {
             // On a slower link a page gets a little sharper each time, so that a letter never waits for much: a new one from 28
             // on, the coarse answer to a loss from 40 on.
-            let finest = quick || !steps ? 1 : stair
+            // On a fast one a step while somebody types goes half as far, so that it's out before the next letter.
+            half = quick && quantizer != nil && now - wrote < 0.25
+            let finest = steps && !quick ? stair : half ? max(1, quantizer! - 2) : 1
+            if !quick && !steps { repeats = min(repeats, 8) }
             if repeats == 1 { (sharp, interrupted) = (true, false) } // Not by a picture that answers a loss.
             repeats = max(0, repeats - 1)
             (large, coarse) = (false, false)
             due = quick ? max(now, wrote + 0.25) : now + (steps ? 0.12 : 0.25) // Letters go first.
             return (finest, false)
         }
-        // A letter would bring the sharpness of the whole page, and come as late as that. The repeats do it, unless they can't go
+        // A letter would bring the sharpness of the whole page, and come as late as that. So it's drawn as finely as the page is
+        // by now. Any coarser, and the repeats would have to start again from there. They do the rest, unless they can't go
         // because something is always on its way to the viewer.
-        if letter && !large && !soft && repeats > 0 && now < due + 1 {
-            if quick { small = 0 } // One more for the letter.
-            return (steps ? stair : 30, false)
-        }
+        if letter && !large && !soft && repeats > 0 && now < due + 1 { return (steps ? stair : quantizer ?? 30, false) }
         // Page Down only counts on a fine page. Any other runs well by itself, and the limit would leave it softer.
         let key = sinceKey < 0.25
         // A page that still has steps wasn't fine yet, so nothing is owed to it once something moves. One of them right before
@@ -120,7 +138,7 @@ struct Movement {
             coarse = false
             return (1, large)
         }
-        if fine { (repeats, steps, interrupted) = (8, false, true) }
+        if fine { (repeats, steps, interrupted) = (quick ? 16 : 8, false, true) }
         (letters, coarse) = (0, !fine)
         return (30, true)
     }

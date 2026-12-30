@@ -79,7 +79,7 @@ final class HostEncoder {
     }
 
     // VideoToolbox emits length-prefixed NALs. Each sync picture must carry its own parameter sets.
-    static func picture(_ frame: CMSampleBuffer) -> (data: Data, key: Bool)? {
+    static func picture(_ frame: CMSampleBuffer) -> (data: Data, key: Bool, quantizer: Int?)? {
         guard let block = frame.dataBuffer, let format = frame.formatDescription else { return nil }
         let attrs = CMSampleBufferGetSampleAttachmentsArray(frame, createIfNecessary: false) as? [[CFString: Any]]
         let sync = attrs?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true
@@ -97,6 +97,7 @@ final class HostEncoder {
         let start = bytes.count, count = CMBlockBufferGetDataLength(block)
         guard count >= 6 else { return nil }
         bytes.count += count
+        var quantizer: Int?
         let valid = bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
             guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count,
                 destination: raw.baseAddress! + start) == noErr else { return false }
@@ -105,10 +106,47 @@ final class HostEncoder {
                 let n = Int(raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian)
                 guard n >= 2, n <= raw.count - offset - 4 else { return false }
                 raw.storeBytes(of: UInt32(1).bigEndian, toByteOffset: offset, as: UInt32.self)
+                quantizer = quantizer ?? Self.quantizer(Array(raw[(offset + 4)..<(offset + 4 + min(n, 16))]))
                 offset += n + 4
             }
             return offset == raw.count
         }
-        return valid ? (bytes, sync) : nil
+        return valid ? (bytes, sync, quantizer) : nil
+    }
+
+    /// How finely the picture is drawn: the quantizer at the start of a slice as VideoToolbox writes it, with 11 bits for the
+    /// picture's number and 4 for its references. There is no other way to learn it. `nil` for anything else.
+    static func quantizer(_ slice: [UInt8]) -> Int? {
+        var at = 16
+        func bits(_ n: Int) -> Int {
+            var value = 0
+            for _ in 0..<n {
+                let byte = at / 8 < slice.count ? slice[at / 8] : 0
+                value = value << 1 | Int(byte >> (7 - at % 8) & 1)
+                at += 1
+            }
+            return value
+        }
+        func number() -> Int { // Exp-Golomb.
+            var zeros = 0
+            while zeros < 16 && bits(1) == 0 { zeros += 1 }
+            return 1 << zeros - 1 + bits(zeros)
+        }
+        guard slice.count > 8 else { return nil }
+        let kind = slice[0] >> 1 & 63, key = kind == 19 || kind == 20
+        guard key || kind == 1, bits(1) == 1, !key || bits(1) == 0, number() == 0, number() == (key ? 2 : 1) else { return nil }
+        if !key {
+            _ = bits(11)
+            if bits(1) == 1 { _ = bits(4) } else { // Its references, one of the usual sets or a list.
+                guard bits(1) == 0 else { return nil }
+                let count = number()
+                guard count < 17, number() == 0 else { return nil }
+                for _ in 0..<count { _ = (number(), bits(1)) }
+            }
+            _ = bits(1)
+        }
+        guard bits(2) == 3, key || bits(1) == 0 && number() < 5 else { return nil }
+        let k = number(), quantizer = 26 + (k % 2 == 0 ? -k / 2 : k / 2 + 1)
+        return (1...51).contains(quantizer) ? quantizer : nil
     }
 }

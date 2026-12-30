@@ -208,6 +208,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             if part || page.open || fresh && bitrate <= 8_000_000 {
                 (finest, moves) = (repair ? 1 : movement.part(bitrate: bitrate, at: start), false)
             } else { (finest, moves) = movement.next(new: pending, sinceInput: sinceInput, sinceKey: sinceKey, bitrate: bitrate, at: start) }
+            let before = movement.quantizer, sent = movement.sending(finest, whole: next.key || large && !part)
             // No limit on a new encoder until its first picture has come back. One once got stuck there.
             if encoded.count > 0 { codec.limit(finest) }
             if next.key { movement.sharpen(at: start, lost: true) }
@@ -222,6 +223,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
                 let elapsed = CACurrentMediaTime() - start
                 let picture = frame.flatMap(HostEncoder.picture)
                 if frame != nil && picture == nil { return end() }
+                video.async { self.movement.drawn(picture == nil ? before : picture?.quantizer, number: sent) }
                 if again, let picture { video.async { self.movement.repeated(picture.data.count) } }
                 if moves, let picture { video.async { self.movement.took(Double(picture.data.count * 8) / Double(bitrate), asked: start) } }
                 if let picture, !picture.key { video.async { self.page.took(picture.data.count, expected: expected) } }
