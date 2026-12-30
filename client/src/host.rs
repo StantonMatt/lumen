@@ -179,7 +179,6 @@ impl Enrollment<'_> {
 	}
 
 	async fn request(&mut self, mut tcp: TcpStream, addr: SocketAddr, number: u32) -> io::Result<()> {
-		let begun = Instant::now();
 		let local = tcp.local_addr()?.ip();
 		let device = tailnet::identify(local, addr, "tcp").await?;
 		if pair::enrolling(&mut tcp).await? != Some(true) {
@@ -190,6 +189,7 @@ impl Enrollment<'_> {
 		let alone = replacing || cfg!(target_os = "android");
 		let (sink, answer, desktop) = (self.sink, self.answer, self.desktop);
 		let mut reservation = None;
+		let until = Instant::now() + pair::WINDOW;
 		pair::request(
 			tcp,
 			self.host,
@@ -215,8 +215,7 @@ impl Enrollment<'_> {
 					_ => 0,
 				};
 				// The Mac shows how many seconds are left.
-				let left =
-					cfg!(target_os = "macos").then(|| pair::WINDOW.saturating_sub(begun.elapsed()).as_secs() as u8);
+				let left = cfg!(target_os = "macos").then(|| (until - Instant::now()).as_secs_f64().ceil() as u8);
 				let prompt = [&code[..], &[icon], left.as_slice(), device.name.as_bytes()].concat();
 				let gone = || Err(ErrorKind::TimedOut.into()); // Nobody has said no.
 				if sink.emit(3, number, &prompt) != 0 {

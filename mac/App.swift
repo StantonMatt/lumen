@@ -22,6 +22,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @MainActor lazy var hosting = Hosting(self)
     let quality = NSTextField(labelWithString: "")
     let corner = NSStackView()
+    let leaveItem = NSMenuItem(title: "Quit Lumen", action: #selector(App.leave), keyEquivalent: "q")
     let closeItem = NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     let appsItem = NSMenuItem(title: "Open Apps", action: #selector(App.showApps), keyEquivalent: "O")
     let appsButton = NSButton(title: "Open Apps ⇧⌘O", image: NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "Open Apps")!,
@@ -109,6 +110,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showHome() {
+        if NSApp.activationPolicy() == .accessory { NSApp.setActivationPolicy(.regular) } // After ⌘Q.
         load()
         small.makeKeyAndOrderFront(nil)
         render()
@@ -124,9 +126,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard link?.mayCancel() != false else { return .terminateCancel }
+        guard hosting.mayQuit(), link?.mayCancel() != false else { return .terminateCancel }
         hosting.prepareToQuit()
         return .terminateNow
+    }
+
+    /// ⌘Q. While this Mac is shared, only what is on its screen goes: the session, the windows and the icon in the Dock.
+    @MainActor @objc func leave() {
+        guard hosting.enabled else { return NSApp.terminate(nil) }
+        guard link?.mayCancel() != false else { return }
+        end(session?.dropped == nil ? .you : .stopped)
+        _ = windowShouldClose(small)
+        if let question = small.attachedSheet { small.endSheet(question) }
+        if NSApp.activationPolicy() == .regular { NSApp.setActivationPolicy(.accessory) }
+        hosting.stays()
     }
 
     func applicationWillTerminate(_ notification: Notification) {

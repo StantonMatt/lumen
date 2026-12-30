@@ -206,6 +206,13 @@ permission for Lumen, or you can only watch. A Mac sends its sound, a phone does
 other Spaces. Neither syncs the clipboard, and Lumen never wakes or unlocks them.
 While a password field is on the phone's screen, Android makes the picture black.
 
+A Mac can be opened until its screen turns off, it is locked, or its lid is closed
+without another monitor. **••• → Keep the Screen On While Plugged In** prevents the
+first, but then it doesn't lock itself either. ⌘Q only closes Lumen's windows while the
+Mac is shared. **Quit Lumen** in the menu bar ends sharing too. When you set it up, and
+about once a month after that, macOS asks whether Lumen may go on recording the screen.
+Answer that at the Mac.
+
 ## Kubuntu viewer
 
 On a Kubuntu 26.04 laptop, use Plasma Wayland, KWallet, PipeWire, Tailscale,
@@ -239,31 +246,32 @@ Use **Pair Again…** if the desktop’s saved pairing changes.
 
 ## Build on macOS
 
-The client uses a Rust static library, AppKit, VideoToolbox hardware HEVC
-decode, Metal and stereo Opus. On Apple silicon with macOS 26 or newer,
-install Xcode, Rust, pkg-config and Opus, then run these commands in the
-repository.
+On Apple silicon with macOS 26 or newer, install Xcode, Rust, pkg-config and Opus,
+then run this in the repository. It builds Lumen, puts it into Applications and
+opens it.
 
 ```sh
-./mac/build.sh
-open target/release/Lumen.app
+./mac/build.sh install
 ```
 
-The build signs locally. Set `SIGN_IDENTITY` to a valid development signing
-identity for consistent Keychain access across builds. You can move
-`Lumen.app` to Applications. A Mac can pair with several desktops, each with
-its own Keychain record. A record saved by an earlier version stays where it
-is until that desktop is paired again or forgotten. Lumen always opens to
-Home, even with one paired desktop. Click **Connect** or press Return to
-start streaming from the selected desktop. Disconnecting or reopening Home
-from the Dock leaves you on the device list.
+Run it again to update. It installs nothing while somebody is connected. To remove
+Lumen again, run `./mac/build.sh remove`. Settings and pairings stay, and it says
+where they are.
+
+Set `SIGN_IDENTITY` to a valid signing identity of your own. Without one, macOS takes
+every build for a different program and forgets Lumen's two permissions and its access
+to the Keychain. If Lumen is already on in those lists after an update, remove it with
+**−** and add it again.
+
+A Mac can pair with several desktops, each with its own Keychain record. Lumen always
+opens to Home. Click **Connect** or press Return to start streaming from the selected
+desktop.
 
 Home refreshes every 5 s while it is visible. Paired desktops show **Ready**,
-**In use**, **Not shared right now**, **Offline**, **Needs pairing** or
-**Status unknown**. Only a paired desktop answers whether it is in use, and only after
-both sides prove their pinned certificates. The check never starts, replaces
-or interrupts a stream. Older hosts can still connect while their status is
-unknown. Each row also shows how its latest session ended. **Connect** also works for a
+**In use**, **No answer**, **Offline**, **Needs pairing** or **Status unknown**.
+Only a paired desktop answers whether it is in use, and only after both sides prove
+their pinned certificates. The check never starts, replaces or interrupts a stream.
+Each row also shows how its latest session ended. **Connect** also works for a
 desktop that is in use: it asks before it disconnects the other viewer.
 
 To replace a pairing, choose **••• → Pair Again…** on that desktop.
@@ -272,7 +280,7 @@ before asking the desktop to commit. It keeps the old record active until
 the desktop confirms. Cancelling, declining or letting the request expire
 keeps the old pairing. If the final confirmation is lost or Keychain fails
 after the desktop commits, use **Pair Again…** to restore access. If the app shows **Device unreachable**,
-**Not shared right now** or **Offline**, check that Lumen is running there and both
+**No answer** or **Offline**, check that Lumen is running there and both
 devices are connected first. A timeout cannot prove that access was revoked.
 
 **Forget…** removes this Mac's Keychain record for that desktop. Revoke access
