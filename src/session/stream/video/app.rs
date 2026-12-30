@@ -125,6 +125,7 @@ impl Sender {
 	pub fn report_path(&self, rtt: u32, queue: u32, fec: bool) {
 		let mut rate = lock_rate(&self.rate);
 		rate.peer_fec = fec;
+		rate.fast.jammed = lumen_protocol::jammed(&self.native.connection);
 		rate.report_path(rtt, queue, Instant::now());
 		self.native.telemetry.sync_rate(rate.snapshot());
 	}
@@ -142,6 +143,7 @@ impl Sender {
 
 	fn look(&self, rate: &mut AdaptiveRate, now: Instant) {
 		let connection = &self.native.connection;
+		rate.fast.jammed = lumen_protocol::jammed(connection);
 		rate.passed(connection.rtt(), lumen_protocol::carried(connection), now);
 		rate.filled(lumen_protocol::filled(connection));
 		// The fast rate is four fifths of what the link has carried.
