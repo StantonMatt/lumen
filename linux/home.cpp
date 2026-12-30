@@ -64,19 +64,17 @@ static int own()
     return uchar(id[0]) % 3 << 3 | uchar(id[1]) % 8; // As lumen_face does.
 }
 
-double Glow::at() const { return from + (to - from) * qBound(0., (now() - since) / 200., 1.); }
-
 // The landscape of a computer across its card. It fades over when it lights up or goes dark. While the computer connects
 // its sun rises a little and sinks again, but a quick connection stays still.
 class Scene : public QWidget {
 public:
-    Scene(QWidget *parent, Kind device, Look state, int which, const Glow &brightness, qint64 begun)
-        : QWidget(parent), kind(device), look(state), face(which), glow(brightness), since(begun)
+    Scene(QWidget *parent, Kind device, Look state, int which, const Glow &brightness, const Glow &shade, qint64 begun)
+        : QWidget(parent), kind(device), look(state), face(which), glow(brightness), dusk(shade), since(begun)
     {
         still = face < 0 || !style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this);
         connect(&timer, &QTimer::timeout, this, [this] {
-            if (visibleRegion().isEmpty() || (painted == glow.to && !since)) timer.stop();
-            else if (painted != glow.to || now() - since > 600) update();
+            if (visibleRegion().isEmpty()) timer.stop();
+            else if (now() - since > 600) update();
         });
     }
 private:
@@ -93,17 +91,18 @@ private:
         if (face >= 0) {
             const qint64 waited = since ? now() - since - 600 : 0;
             const bool moving = waited > 0 && !still;
-            const double up = .5 - cos(waited % 3600 / 3600. * 2 * M_PI) / 2;
-            p.setOpacity(painted = still || moving ? glow.to : glow.at());
+            const double up = .5 - cos(waited % 3600 / 3600. * 2 * M_PI) / 2, shade = still ? dusk.to : dusk.at();
+            p.setOpacity(still || moving ? glow.to : glow.at());
             if (moving) {
                 p.drawPixmap(0, 0, picture(Part::Sky));
                 paintFace(p, rect(), face, Part::Sun, up, qMin(1., waited / 700.) * (.35 + .65 * up));
                 p.drawPixmap(0, 0, picture(Part::Front));
             } else p.drawPixmap(0, 0, picture(Part::All));
-            if (look == Look::Used) p.fillRect(rect(), QColor(11, 18, 34, 158));
-            else if (palette().base().color().lightness() < 128) p.fillRect(rect(), QColor(0, 0, 0, 41));
+            if (palette().base().color().lightness() < 128) p.fillRect(rect(), QColor(0, 0, 0, 41 * (1 - shade)));
+            if (shade) p.fillRect(rect(), QColor(11, 18, 34, 158 * shade));
             p.setOpacity(1);
-            if (!still && !timer.isActive() && (painted != glow.to || since)) timer.start(16);
+            if (!still && (glow.moving() || dusk.moving())) next(this);
+            if (!still && since && !timer.isActive()) timer.start(16);
         }
         if (face < 0 || look == Look::Off || look == Look::Lost || look == Look::Used) {
             p.translate(width() / 2. - 44, height() / 2. - 33);
@@ -128,9 +127,8 @@ private:
     const Kind kind;
     const Look look;
     const int face;
-    const Glow glow;
+    const Glow glow, dusk;
     const qint64 since;
-    double painted = -1;
     bool still;
     QTimer timer;
 };
@@ -221,8 +219,6 @@ public:
         setObjectName("switch");
         ringed(this, 11);
         setAccessibleName("Control from my devices");
-        connect(&timer, &QTimer::timeout, this, [this] { update(); if (now() - at.since > 200) timer.stop(); });
-        if (now() - at.since < 200) timer.start(16);
     }
 private:
     void nextCheckState() override {}
@@ -230,6 +226,7 @@ private:
     void paintEvent(QPaintEvent *) override
     {
         const double t = at.at();
+        if (at.moving()) next(this);
         const QColor off(palette().base().color().lightness() < 128 ? "#545d68" : "#b4bbc3"), on = tone(Tone::Here);
         auto mix = [t](int a, int b) { return int(a + (b - a) * t); };
         QPainter p(this);
@@ -241,7 +238,6 @@ private:
         p.drawEllipse(QRectF(3 + 20 * t, 3, 18, 18));
     }
     const Glow at;
-    QTimer timer;
 };
 
 Home::Home()
@@ -453,7 +449,7 @@ void Home::hear()
         guest = QString::fromUtf8(heard.mid(from + 1, uchar(heard[from])));
         heard.remove(0, from + 1 + uchar(heard[from]));
         if (std::exchange(sharing, on) != on)
-            slide = {slide.at(), double(on), shared && style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this) ? now() : 0};
+            slide = {shared && style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this) ? slide.at() : on, double(on), now()};
         shared = answered = true;
         gone.stop();
     }
@@ -914,12 +910,14 @@ void Home::render()
                 // Until there is an answer it stays as it was.
                 : look == Look::Unknown ? (text == "Checking…" ? qMax(shine.to, .4) : .4) : 1;
             if (light != shine.to) shine = {shine.at(), light, now()};
+            auto &shade = dusk.contains(id) ? dusk[id] : dusk[id] = {0, 0, 0};
+            if (const double dark = look == Look::Used; dark != shade.to) shade = {shade.at(), dark, now()};
             if (look != Look::Waiting) { if (waiting.first == id) waiting = {}; }
             else if (waiting.first != id) waiting = {id, now()};
             auto stack = new QVBoxLayout(row);
             stack->setContentsMargins(1, 1, 1, 0);
             stack->setSpacing(0);
-            auto scene = new Scene(row, device, look, face, shine, waiting.first == id ? waiting.second : 0);
+            auto scene = new Scene(row, device, look, face, shine, shade, waiting.first == id ? waiting.second : 0);
             scene->setFixedHeight(alone ? 220 : 170);
             stack->addWidget(scene);
             auto low = new QHBoxLayout;

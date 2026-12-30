@@ -15,7 +15,7 @@ void main() {
 )";
 
 static constexpr auto fragment = R"(#version 330 core
-uniform bool dimmed;
+uniform float colour;
 uniform sampler2D luma;
 uniform sampler2D chroma;
 in vec2 uv;
@@ -26,8 +26,7 @@ void main() {
     vec2 c = texture(chroma, pos / (2.0 * vec2(textureSize(chroma, 0)))).rg;
     // Invert the limited-range BT.709 matrix on the original sRGB values.
     float y = (texture(luma, uv).r * 255.0 - 16.0) / 219.0;
-    vec2 cbcr = (c * 255.0 - 128.0) / 224.0;
-    if (dimmed) cbcr = vec2(0.0);
+    vec2 cbcr = (c * 255.0 - 128.0) / 224.0 * colour;
     color = vec4(y + 1.5748 * cbcr.y,
                  y - 0.187324 * cbcr.x - 0.468124 * cbcr.y,
                  y + 1.8556 * cbcr.x, 1.0);
@@ -62,10 +61,10 @@ void Screen::present(std::shared_ptr<AVFrame> next, QWidget *beside)
     beside->update();
 }
 
-void Screen::dim(bool value)
+void Screen::colour(double value)
 {
-    if (dimmed == value) return;
-    dimmed = value;
+    if (chroma == float(value)) return;
+    chroma = value;
     update();
 }
 
@@ -200,7 +199,7 @@ void Screen::paintGL()
     glViewport(viewport.x(), qRound(height() * devicePixelRatioF()) - viewport.y() - viewport.height(),
                viewport.width(), viewport.height());
     program->bind();
-    program->setUniformValue("dimmed", GLint(dimmed));
+    program->setUniformValue("colour", chroma);
     glBindVertexArray(vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);

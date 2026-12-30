@@ -521,7 +521,7 @@ private final class PairingSheet: NSWindow {
     private func count() { left.stringValue = clock(until: end) }
 
     private func page(_ title: String, _ detail: String) {
-        contentView = pairingPage(link(requester, .laptop, viewing: false), name, title, detail, digits: digits, remaining: left, deny, allow)
+        contentView = pairingPage(link(requester, .laptop, viewing: false, waits: !allow.isEnabled), name, title, detail, digits: digits, remaining: left, deny, allow)
     }
 
     func waitForViewer() {

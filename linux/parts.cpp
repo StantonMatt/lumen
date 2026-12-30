@@ -8,6 +8,7 @@
 #include <QPushButton>
 #include <QStyle>
 #include <QTimer>
+#include <QWindow>
 #include <cmath>
 
 extern "C" {
@@ -144,6 +145,13 @@ qint64 now()
 {
     static const auto clock = [] { QElapsedTimer t; t.start(); return t; }();
     return clock.elapsed();
+}
+
+double moved(qint64 since) { return 1 - pow(1 - qBound(0., (now() - since) / 200., 1.), 4); }
+
+void next(QWidget *widget)
+{
+    if (auto window = widget->window()->windowHandle()) window->requestUpdate();
 }
 
 // This desktop and the other device, with a lock between them if they are being paired. While something is awaited, the dots

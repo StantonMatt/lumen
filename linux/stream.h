@@ -107,7 +107,8 @@ private:
 
     Home &home;
     Screen *screen;
-    QWidget *bar, *shade, *keys;
+    QWidget *bar, *keys;
+    class Shade *shade;
     QMenu *menu;
     QToolButton *launcher, *wide;
     QPushButton *end, *appsButton;

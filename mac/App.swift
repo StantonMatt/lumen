@@ -549,11 +549,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let id = id(for: candidate)
         failedForget.remove(id)
         (failures[id], target, selected, approval) = (nil, id, id, nil)
+        start(.pair(candidate)) // Its page first, or the sheet would slide in empty.
         if !sheetOpen {
             sheetOpen = true
             small.beginSheet(sheet)
+            settled.again() // It has slid in only now, and its page may be the last one for a while.
         }
-        start(.pair(candidate))
         render()
     }
 
@@ -564,7 +565,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func closeSheet() {
         guard sheetOpen else { return }
         sheetOpen = false
-        small.endSheet(sheet)
+        small.endSheet(sheet) // Comes back once it has slid out.
+        if !sheetOpen { sheet.contentView = NSView() } // Else its dots would go on unseen.
     }
 
     private func start(_ request: Link.Request, takeover: Bool = false) {
@@ -792,7 +794,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             shape = .zero
             dress(phone: phone)
             closeItem.title = "Disconnect"
+            stream.animationBehavior = .none // The first picture is sharp at once.
             stream.makeKeyAndOrderFront(nil)
+            stream.animationBehavior = .default
             stream.makeFirstResponder(screen)
             if !phone, defaults.object(forKey: "FullScreen") as? Bool == true, !stream.styleMask.contains(.fullScreen) {
                 stream.toggleFullScreen(nil)

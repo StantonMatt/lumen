@@ -67,15 +67,18 @@ final class RowView: Flipped {
 /// The landscape of a computer across its card. It fades over when it lights up or goes dark.
 private final class Scene: Flipped {
     private static var pictures = [String: NSImage]()
-    /// How bright it was, is going to be, and since when.
+    /// How bright it was, or how much shade lay on it, what it's going to be, and since when.
     struct Glow {
         var from: Float = 0.4, to: Float = 0.4, since = 0.0
-        var now: Float { from + (to - from) * Float(min(1, max(0, (CACurrentMediaTime() - since) / 0.2))) }
+        /// As `move` does it, closely enough to go on from there.
+        var now: Float { to + (from - to) * pow(1 - Float(min(1, max(0, (CACurrentMediaTime() - since) / 0.2))), 4) }
+        /// One that is still going on goes on, also in a new list.
+        func on(to next: Float) -> Glow { to == next ? self : Glow(from: now, to: next, since: CACurrentMediaTime()) }
     }
-    let glow: Glow
+    let glow: Glow, dusk: Glow
     private let row: Row, dark: Bool
 
-    init(_ row: Row, _ last: Glow, dark: Bool) {
+    init(_ row: Row, _ last: Glow, _ shade: Glow, dark: Bool) {
         (self.row, self.dark) = (row, dark)
         let light: Float = switch row.look {
         case .off, .lost: 0
@@ -83,8 +86,7 @@ private final class Scene: Flipped {
         case .unknown: row.status == "Checking…" ? max(last.to, 0.4) : 0.4
         default: 1
         }
-        // One that is still going on goes on, also in a new list.
-        glow = last.to == light ? last : Glow(from: last.now, to: light, since: CACurrentMediaTime())
+        (glow, dusk) = (last.on(to: light), shade.on(to: row.look == .used ? 1 : 0))
         super.init(frame: .zero)
         wantsLayer = true
     }
@@ -107,18 +109,18 @@ private final class Scene: Flipped {
         if let since, !still {
             land.subviews = [picture(.sky), sun(since + 0.6), picture(.front)]
         } else { land.addSubview(picture(.all)) }
-        let shade = NSView(frame: bounds)
-        shade.wantsLayer = true
-        shade.layer?.backgroundColor = row.look == .used ? NSColor(srgbRed: 0.043, green: 0.07, blue: 0.133, alpha: 0.62).cgColor
-            : NSColor.black.withAlphaComponent(dark ? 0.16 : 0).cgColor
-        land.addSubview(shade)
+        // At night, and while somebody uses it.
+        for (color, there) in [(NSColor.black.withAlphaComponent(dark ? 0.16 : 0), 1 - dusk.to), (NSColor(srgbRed: 0.043, green: 0.07, blue: 0.133, alpha: 0.62), dusk.to)] {
+            let shade = NSView(frame: bounds)
+            shade.wantsLayer = true
+            shade.layer?.backgroundColor = color.cgColor
+            shade.alphaValue = CGFloat(there)
+            land.addSubview(shade)
+            if dusk.now != dusk.to { move(shade.layer, "opacity", from: there == dusk.to ? dusk.from : 1 - dusk.from, since: dusk.since) }
+        }
         land.alphaValue = CGFloat(glow.to)
         addSubview(land)
-        if glow.now != glow.to, !still {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            (fade.fromValue, fade.duration, fade.beginTime) = (glow.from, 0.2, glow.since)
-            land.layer?.add(fade, forKey: nil)
-        }
+        if glow.now != glow.to { move(land.layer, "opacity", from: glow.from, since: glow.since) }
     }
 
     private func picture(_ part: FacePart) -> NSView {
@@ -161,7 +163,8 @@ final class Home: Flipped {
     private(set) var order = [String]()
     private var names = [String: String]()
     private var typed = ("", Date.distantPast)
-    private var glow = [String: Scene.Glow]()
+    private var glow = [String: Scene.Glow](), dusk = [String: Scene.Glow]()
+    private let toggle = NSSwitch() // One for every list, so that it slides on, and nothing is replaced under a finger.
     private var waiting: (String, Double)? // Which computer connects, and since when.
 
     override init(frame: NSRect) {
@@ -260,7 +263,7 @@ final class Home: Flipped {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.spacing = 8
-        let devices = link(.laptop, .desktop, other: spin ? .found : .off)
+        let devices = link(.laptop, .desktop, other: spin ? .found : .off, waits: spin)
         for (side, length) in [(devices.widthAnchor, 180), (devices.heightAnchor, 41)] as [(NSLayoutDimension, CGFloat)] {
             side.constraint(equalToConstant: length).isActive = true
         }
@@ -356,8 +359,8 @@ final class Home: Flipped {
         view.card = true
         view.frame = NSRect(x: x, y: 0, width: width, height: top + (alone ? 76 : 98))
         frame(view)
-        let scene = Scene(row, glow[row.id] ?? .init(), dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
-        glow[row.id] = scene.glow
+        let scene = Scene(row, glow[row.id] ?? .init(), dusk[row.id] ?? .init(from: 0, to: 0), dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        (glow[row.id], dusk[row.id]) = (scene.glow, scene.dusk)
         scene.frame = NSRect(x: 0, y: 0, width: width, height: top)
         scene.build(since: row.look == .waiting ? waiting?.1 : nil)
         view.addSubview(scene)
@@ -379,15 +382,17 @@ final class Home: Flipped {
         let action: NSControl
         if row.id.isEmpty {
             view.app = nil
-            let toggle = NSSwitch()
-            toggle.target = app!.hosting
+            let hosting = app!.hosting
+            func state() -> NSControl.StateValue { hosting.enabled || hosting.settingUp ? .on : .off }
+            if toggle.target == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { toggle.state = state() }
+            else { DispatchQueue.main.async { [toggle] in if toggle.state != state() { toggle.animator().state = state() } } } // Once it has its place.
+            toggle.target = hosting
             toggle.action = #selector(Hosting.toggle(_:))
-            toggle.state = app!.hosting.enabled || app!.hosting.settingUp ? .on : .off
             toggle.setAccessibilityLabel("Control from my devices")
             toggle.sizeToFit()
             if row.button.isEmpty { action = toggle } else { // Somebody is connected, or macOS doesn't allow it.
                 let end = button(row.button, row.look == .used ? #selector(Hosting.disconnect) : #selector(Hosting.askPermissions)), both = NSControl()
-                end.target = app!.hosting
+                end.target = hosting
                 both.frame.size = NSSize(width: end.frame.width + 12 + toggle.frame.width, height: end.frame.height)
                 toggle.frame.origin = NSPoint(x: end.frame.width + 12, y: (end.frame.height - toggle.frame.height) / 2)
                 both.subviews = [end, toggle]
