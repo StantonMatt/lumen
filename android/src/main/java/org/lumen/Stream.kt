@@ -46,7 +46,8 @@ private const val REACH = 48 // From the edge of the screen, for a finger on its
 private const val PANEL = 76 // The buttons over the picture.
 private val LIVE = 0xff56dbac.toInt()
 private val WAITS = 0xfff5b84b.toInt()
-private enum class Stroke { STOP, BUTTON, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PAN, PINCH, H, V, EDGE }
+private enum class Border { SIDE, TOP, BOTTOM }
+private enum class Stroke { STOP, BORDER, TAP, MOVE, SELECT, DRAG, TWO, RIGHT, PAN, PINCH, H, V, EDGE }
 class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, private val input: () -> Unit,
              disconnect: () -> Unit, lostSurface: () -> Unit, help: () -> Unit,
              private val paste: (String) -> Boolean = { false }) : FrameLayout(context) {
@@ -419,8 +420,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         val x = if (mirrored) width-line else 0
         for (v in listOf(mark,host,quality)) v.visibility = if (tight) INVISIBLE else VISIBLE
         if (side) {
-            mark.place(x+(line-dp(25))/2,from+dp(20),dp(25),dp(19)) // Clear of the screen's round corner.
-            up(host,x,from+dp(47),line,before-from-dp(55),Gravity.END)
+            mark.place(x+(line-dp(25))/2,from+dp(24),dp(25),dp(19)) // Clear of the screen's round corner.
+            up(host,x,from+dp(51),line,before-from-dp(59),Gravity.END)
             toggle.place(x,button,line,wide)
             up(quality,x,button+wide,line,to-dp(20)-button-wide,Gravity.START)
             reach.set(if (mirrored) width-dp(REACH) else 0,button,if (mirrored) width else dp(REACH),button+wide)
@@ -656,6 +657,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     }
 
     private var stroke = Stroke.STOP
+    private var border: Border? = null // Android's, where the finger came down.
     private var finger = 0
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var px = 0f
@@ -733,6 +735,17 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         inside()
         if (ox != x || oy != y) viewport() else point()
     }
+    private val gestures get() = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
+    /** Where Android's own swipes begin in its window. This view can end before that, above a keyboard or beside Android's bars. */
+    private fun border(x: Float, y: Float): Border? {
+        val at = IntArray(2).also(::getLocationInWindow); val left = x+at[0]; val top = y+at[1]
+        return gestures.run { when {
+            top > rootView.height-bottom -> Border.BOTTOM
+            left < this.left || left > rootView.width-right -> Border.SIDE
+            top < this.top -> Border.TOP
+            else -> null
+        } }
+    }
     override fun dispatchTouchEvent(e: MotionEvent) = touch(e).also { hint?.finger(e.actionMasked) }
     private fun touch(e: MotionEvent): Boolean {
         val action = e.actionMasked
@@ -746,14 +759,13 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             if (!nearby) selectAt = 0L
             if (active) input()
             if (!pad.contains(a.toInt(),b.toInt()) || out && a.toInt() in tools.left until tools.right && b.toInt() in tools.top until tools.bottom) return super.dispatchTouchEvent(e)
-            val edges = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
-            val edge = a < edges.left || a > width-edges.right || b < edges.top || b > height-edges.bottom // Android's, and its Back puts them away itself.
-            if (out && covers && !edge && !reach.contains(a.toInt(),b.toInt())) show(false) // They lay in the way. The finger means what is below.
+            border = border(a,b)
+            if (out && covers && border == null && !reach.contains(a.toInt(),b.toInt())) show(false) // They lay in the way. The finger means what is below.
             if (!allowed || !settled || !covered.contains(wanted)) return true
             requestUnbufferedDispatch(e); movie.requestUnbufferedDispatch(e)
             stroke = when {
-                side && !out && !mirrored && a > width - edges.right - dp(28) -> Stroke.EDGE
-                edge -> if (reach.contains(a.toInt(),b.toInt())) Stroke.BUTTON else Stroke.STOP // A swipe there is Android's, a tap is not.
+                side && !out && !mirrored && a > width - gestures.right - dp(28) -> Stroke.EDGE.also { border = border ?: Border.SIDE }
+                border != null -> Stroke.BORDER
                 else -> Stroke.TAP
             }
             px = a; py = b; time = e.eventTime
@@ -775,14 +787,22 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             return true
         }
         val heldLong = e.eventTime - e.downTime >= 400
+        // Where Android's own swipes begin, only those into the picture are its. A tap clicks, and a finger along the edge moves the
+        // pointer. Along the bottom it would change the app. Decided once, where the finger leaves its place.
+        if (action == ACTION_MOVE && (stroke == Stroke.BORDER || stroke == Stroke.EDGE) && border != null && hypot(a-px,b-py) > slop) {
+            val across = abs(a-px); val down = abs(b-py)
+            if (border == Border.SIDE && down > 2*across || border == Border.TOP && across > 2*down) {
+                if (out && covers) show(false)
+                stroke = Stroke.TAP
+            } else if (stroke == Stroke.BORDER) stroke = Stroke.STOP
+            else border = null
+        }
         when {
             e.pointerCount > 2 && stroke != Stroke.DRAG -> release()
             action == ACTION_POINTER_DOWN -> {
                 val x = e.getX(e.actionIndex); val y = e.getY(e.actionIndex)
-                val edges = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
-                if (stroke != Stroke.TAP || heldLong || !pad.contains(x.toInt(),y.toInt()) ||
-                    x < edges.left || x > width-edges.right || y < edges.top || y > height-edges.bottom ||
-                    side && !out && !mirrored && x > width-edges.right-dp(28)) { release(); return true }
+                // At the border, too: with a second finger Android gives up its own swipe.
+                if (stroke != Stroke.TAP && stroke != Stroke.BORDER && stroke != Stroke.EDGE || heldLong || !pad.contains(x.toInt(),y.toInt())) { release(); return true }
                 pan = pan && frame.contains(x.toInt(),y.toInt())
                 stroke = Stroke.TWO; rest = 0f
                 spring?.end() // Each gesture starts at "fills the phone".
@@ -797,9 +817,11 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             }
             action == ACTION_UP -> {
                 val click = if (stroke == Stroke.RIGHT) 3 else 1
+                val tapped = stroke == Stroke.TAP || stroke == Stroke.BORDER || stroke == Stroke.EDGE && border != null
                 if (stroke == Stroke.DRAG) send(2,nx,ny,1)
-                else if ((stroke == Stroke.TAP || stroke == Stroke.BUTTON) && !heldLong && reach.contains(px.toInt(),py.toInt())) toggle.performClick() // Only a tap. Everything else there belongs to the picture.
-                else if (!heldLong && (stroke == Stroke.RIGHT || stroke == Stroke.TAP) && !bringPointer()) {
+                else if (tapped && !heldLong && reach.contains(px.toInt(),py.toInt())) toggle.performClick() // Only a tap. Everything else there belongs to the picture.
+                else if (!heldLong && (stroke == Stroke.RIGHT || tapped) && !bringPointer()) {
+                    if (out && covers) show(false) // At the border they are still there.
                     send(2,nx,ny,click or 256); send(2,nx,ny,click)
                     if (click == 1) {
                         hint?.learn(Hint.TAP)
@@ -810,7 +832,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 stroke = Stroke.STOP; invalidate()
             }
             action != ACTION_MOVE -> return true
-            stroke == Stroke.BUTTON -> if (hypot(a-px,b-py) > slop) stroke = Stroke.STOP
+            stroke == Stroke.BORDER || stroke == Stroke.STOP -> return true
             stroke == Stroke.EDGE -> if (px-a > dp(24)) { show(true); stroke = Stroke.STOP }
             e.pointerCount == 2 && stroke != Stroke.DRAG -> {
                 val cx = (a+e.getX(1))/2; val cy = (b+e.getY(1))/2

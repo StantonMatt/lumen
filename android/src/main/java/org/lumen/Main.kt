@@ -532,6 +532,7 @@ class Main : Activity() {
                 opening = null
                 cover = null
                 root.setBackgroundColor(Opening.AROUND)
+                main.post(::bars)
             }
             val notify = Manifest.permission.POST_NOTIFICATIONS // For the notification while away.
             if (pausable && checkSelfPermission(notify) != PERMISSION_GRANTED && !once.contains(notify)) {
@@ -760,7 +761,8 @@ class Main : Activity() {
             setSystemBarsAppearance(if (night || video) 0 else mask, mask)
             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             if (video && !landscape) show(WindowInsets.Type.navigationBars())
-            if (video) hide(if (landscape) WindowInsets.Type.systemBars() else WindowInsets.Type.statusBars())
+            // Upright Android's line goes only once there is a picture. During the opening that would take 6 ms.
+            if (video) { if (landscape || stream!!.shown) hide(if (landscape) WindowInsets.Type.systemBars() else WindowInsets.Type.statusBars()) }
             else show(WindowInsets.Type.systemBars())
         }
         root.requestApplyInsets() // In half a screen Android changes nothing, but a session has other margins.
