@@ -369,7 +369,9 @@ async fn run(script: Script, output: &str) -> zbus::Result<()> {
 		if let Err(error) = load(&bus, output).await {
 			tracing::warn!("Windows on other monitors cannot come here: {error}");
 		}
-		while let Some(change) = kwin.next().await {
+		loop {
+			// Without the session's bus there is no KWin to wait for.
+			let Some(change) = kwin.next().await else { return Ok(()) };
 			if change.args()?.new_owner().is_some() {
 				break;
 			}
