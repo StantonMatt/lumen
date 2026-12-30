@@ -1,5 +1,6 @@
 #pragma once
 
+#include "parts.h"
 #include "vault.h"
 #include <QApplication>
 #include <QDateTime>
@@ -23,18 +24,7 @@ extern "C" {
 QString hint(int code);
 QString deviceId(const QString &token);
 QString issue(int code);
-QString clockTime(qint64 seconds);
-enum class Kind { Desktop, Laptop, Phone };
 Kind kind(const QString &id);
-// The state of a computer shows in its little screen: its landscape, half of it while connecting, a person while somebody
-// uses it, nothing if it can't be opened, a plus if it's not paired yet. The frame says whose it is: this device's (here) or another one's.
-enum class Look { Lit, Unknown, Off, Used, Waiting, Lost, Found };
-enum class Tone { Here, There, Notice, Stop, Quiet };
-QColor tone(Tone which, bool dark = QApplication::palette().base().color().lightness() < 128);
-QPixmap monitor(Kind kind, Look look = Look::Lit, bool here = false, int face = -1, bool dark = QApplication::palette().base().color().lightness() < 128);
-QPushButton *button(const QString &text, bool primary = false);
-QWidget *devices(Kind other, Look look, bool lock, bool waits);
-
 void settle(QDialog *dialog);
 bool settled(const QDialog *dialog);
 // How bright a landscape was, is going to be, and since when.

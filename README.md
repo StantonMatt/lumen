@@ -101,8 +101,11 @@ after changing settings.
 Each viewer has its own approval. Re-pairing replaces only that device’s
 grant. For code-based pairing, check the phone name and all six digits on
 the unlocked desktop. You can do this through an active stream from another
-paired viewer when adding a new phone. Open the notification bell on the
-streamed screen to find the pairing request. If the name and code match,
+paired viewer when adding a new phone. The question comes in the middle of the
+shared screen. It’s a notification instead if `lumen-ask` isn’t installed beside
+`lumen`, or while a screen reader is running. The viewer’s build brings that
+program when `liblayershellqtinterface-dev` and `libwayland-dev` are installed. It
+has to lie in the same folder as `lumen`. If the name and code match,
 confirm **Codes match** on the phone and **Allow** on the desktop in either order.
 Cancel if either prompt is missing or the codes differ.
 After **Deny**, that device can ask again in a minute.
