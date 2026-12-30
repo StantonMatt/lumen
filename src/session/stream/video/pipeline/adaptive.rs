@@ -2,12 +2,16 @@
 
 use std::time::{Duration, Instant};
 
+use lumen_protocol::media::MAX_FEC_DATA;
+
 use super::{
 	fast::Fast,
 	fec::{AdaptiveFec, FecTelemetry},
 };
 
 const MEASURE_WINDOW: Duration = Duration::from_millis(250);
+/// The shortest round trip in ms at home, where it is 5 to 7. Outside it has been 19 or more.
+const HOME: u32 = 15;
 /// Forward queue in ms that shows a full link. Ordinary delay noise stays below it.
 const FULL: u32 = 25;
 /// Picture bytes that try how much the link carries, how many of them are enough to tell, and how many of them have to leave
@@ -561,6 +565,12 @@ impl AdaptiveRate {
 		used
 	}
 
+	/// Whether a picture gets a repair packet although nothing was lost lately. On Wi-Fi a single packet gets lost now and
+	/// then, and that would cost three or four pictures. Only on a fast link close by, where there's room for it.
+	fn spares(&self, data_shards: usize, now: Instant) -> bool {
+		self.fast.rate(now).is_some() && self.min_rtt_ms <= HOME && data_shards <= MAX_FEC_DATA
+	}
+
 	pub fn plan_native_frame(
 		&mut self,
 		(data_shards, data_wire): (usize, usize),
@@ -578,6 +588,8 @@ impl AdaptiveRate {
 		} else {
 			0
 		};
+		let spare = wanted == 0 && self.peer_fec && !refine && !optional && self.spares(data_shards, now);
+		let wanted = wanted.max(usize::from(spare));
 		// Count whole shards against sustained capacity. Pacing alone permits a short burst.
 		let sharpen = || {
 			let known = self.known(now).map_or(u64::MAX, |c| c.bps);
@@ -610,7 +622,9 @@ impl AdaptiveRate {
 			self.fast.asked(now);
 		}
 		self.wire_at = (self.wire_at.max(now) + cost(bytes)).min(now + limit);
-		self.fec_ratio = self.fec.record_frame(data_wire, bytes, data_shards, parity);
+		// The spare one says nothing about the link, so the pictures don't get smaller or slower for it.
+		let counted = if spare { data_wire } else { bytes };
+		self.fec_ratio = self.fec.record_frame(data_wire, counted, data_shards, parity);
 		let plan = self.on_frame_packetized_fec(bytes, data_wire, (recovery, extra), now);
 		(parity, bytes, plan)
 	}
@@ -1801,6 +1815,38 @@ mod tests {
 			}
 			assert!(total > bytes * (2 * hz) as usize && total * 4 <= 515_000);
 			assert!(send(&mut r, 3 * hz, true).0 >= 2);
+		}
+	}
+
+	#[test]
+	fn a_fast_link_at_home_gets_one_spare_repair_packet_that_counts_as_no_loss() {
+		let t = Instant::now();
+		// Carried Mbps, round trip, one packet in a hundred lost, data packets of a picture.
+		for (carried, rtt, loses, shards, wanted) in [
+			(40, 6, false, 20, 1),
+			(40, 15, false, 20, 1),
+			(40, 16, false, 20, 0),
+			(19, 6, false, 20, 0),
+			(100, 6, false, MAX_FEC_DATA, 1),
+			(100, 6, false, MAX_FEC_DATA + 1, 0),
+			(40, 6, false, 120, 0), // It would take more than two pictures' time.
+			(40, 6, true, 20, 3),   // No spare one on top of these.
+		] {
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			(r.peer_fec, r.fast) = (true, Fast::new(100_000_000, t));
+			r.fast.carried = carried * 1_000_000;
+			let mut parity = 0;
+			for i in 0..60 {
+				let now = t + Duration::from_millis(100 * i);
+				r.report_path(rtt, 0, now);
+				let (sent, lost) = (100 * i, if loses { i } else { 0 });
+				let wire = |m| (shards + m) * 1_250;
+				let kind = (false, false, false);
+				(parity, ..) = r.plan_native_frame((shards, wire(0)), wire, kind, None, [sent, lost, lost], now);
+			}
+			let case = format!("{carried} Mbps, {rtt} ms, {shards} packets, loses {loses}");
+			assert_eq!(parity, wanted, "{case}");
+			assert_eq!(r.fec_telemetry().1 > 1.0, loses, "{case}");
 		}
 	}
 
