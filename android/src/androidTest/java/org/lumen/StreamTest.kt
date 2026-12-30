@@ -184,7 +184,7 @@ class StreamTest {
             assertEquals(filled,picture.width)
             assertTrue(commands.isEmpty())
             assertTrue(find("Zoom").isEnabled) // It leaves nothing.
-            find("Whole desktop").performClick()
+            find("Desktop").performClick()
             assertEquals(listOf(listOf(12,0,0,0)),commands)
         }
     }
@@ -274,6 +274,16 @@ class StreamTest {
         tapKeys("Shift"); type("ñ"); assertEquals(listOf(listOf(3,0xd1,0,2)),commands); commands.clear()
         tapKeys("Shift","Shift"); type("a"); assertEquals(chord(30),sent())
         stream.close()
+    }
+    /** The buttons cover the row, so nobody would see that Ctrl still waits for the next letter. */
+    @Test fun theSwipeForTheButtonsLetsCtrlGo() = runner.runOnMainSync {
+        start(true,narrow=412); stream.live()
+        stream.row.getChildAt(4).performClick()
+        touch(ACTION_DOWN,0,850); touch(ACTION_MOVE,20,810); touch(ACTION_UP,40,810)
+        assertEquals("Shown",find("Buttons").stateDescription)
+        commands.clear()
+        @Suppress("DEPRECATION") stream.dispatchKeyEvent(KeyEvent(0,"c",0,0))
+        assertEquals(listOf(listOf(3,46,1,0),listOf(3,46,0,0)),commands)
     }
     @Test fun charactersOutsideTheUsLayoutGoWhole() = runner.runOnMainSync {
         start(); stream.live()
@@ -621,6 +631,20 @@ class StreamTest {
         }
         until("Android has it") { field("dialog").get(app) != null }
         assertEquals(was,point()); assertEquals(-301L,get<Long>("tapAt")); assertEquals("STOP",get<Any>("stroke").toString())
+    }
+    @Test fun fromAWindowToTheDesktopOneTypesOnAsLarge() = inTheApp {
+        fun get(name: String) = Stream::class.java.getDeclaredField(name).apply { isAccessible = true }.get(stream)
+        app.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        until("not on its side") { stream.width > stream.height }
+        main { find("Buttons").performClick(); find("Keyboard").performClick() }
+        until("no keyboard") { get("low") == true }
+        main { find("Buttons").performClick(); find("Desktop").performClick(); see(Rect(0,0,2560,1440)) }
+        until("no whole monitor") { !stream.part && get("goal") == Rect(0,0,2560,1440) }
+        val (zoom, usual) = main { get("zoom") as Float to get("usual") as Float }
+        assertTrue("$usual",usual > 1); assertEquals(usual,zoom)
+        val frame = get("frame") as Rect
+        val x = get("ox") as Float+get("rx") as Float*get("scale") as Float; val y = get("oy") as Float+get("ry") as Float*get("scale") as Float
+        assertTrue("$x $y outside $frame",frame.contains(x.toInt(),y.toInt()))
     }
     @Test fun keysInHalfAScreenPutTheButtonsAway() = inTheApp {
         main {

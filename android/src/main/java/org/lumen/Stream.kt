@@ -5,8 +5,10 @@ import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.*
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.shapes.PathShape
@@ -45,6 +47,7 @@ private const val LINE = 32 // The line with the name beside the camera, at leas
 private const val REACH = 48 // From the edge of the screen, for a finger on its button.
 private const val PANEL = 76 // The buttons over the picture.
 private const val ROUND = 18f // Its corners.
+private const val ROW = 0xff161e28.toInt()
 private val LIVE = 0xff56dbac.toInt()
 private val WAITS = 0xfff5b84b.toInt()
 private enum class Border { SIDE, TOP, BOTTOM }
@@ -146,9 +149,10 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         quality.contentDescription = if (waits) text else if (!live) "Reconnecting" else listOf("Connected",text).filter { it.isNotEmpty() }.joinToString()
     }
     private var live = false
+    private val panel = GradientDrawable().apply { setColor(0xff121a24.toInt()); cornerRadius = ROUND*unitPx; setStroke(dp(1),0xff2b3848.toInt()) }
     /** The buttons. They lie over the picture, so nothing moves when they come and go. */
     val tools = LinearLayout(context).apply {
-        background = GradientDrawable().apply { setColor(0xff121a24.toInt()); cornerRadius = ROUND*unitPx; setStroke(dp(1),0xff2b3848.toInt()) }
+        background = panel
         visibility = INVISIBLE; isClickable = true
     }
     private val once = context.getSharedPreferences("once",Context.MODE_PRIVATE)
@@ -170,11 +174,11 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         if (out == on) return
         out = on
         face(on); teach(); rearranged()
-        val away = dp(PANEL+16).toFloat()
+        val away = if (inRow) 0f else dp(PANEL+16).toFloat() // In the keys' row they only fade.
         val x = if (tools.orientation == LinearLayout.VERTICAL) (if (mirrored) -away else away) else 0f; val y = if (x == 0f) away else 0f
         tools.animate().cancel()
         if (on) { tools.visibility = VISIBLE; tools.translationX = x; tools.translationY = y; tools.alpha = 0f }
-        tools.animate().translationX(if (on) 0f else x).translationY(if (on) 0f else y).alpha(if (on) 1f else 0f).setDuration(200)
+        tools.animate().translationX(if (on) 0f else x).translationY(if (on) 0f else y).alpha(if (on) 1f else 0f).setDuration(if (inRow) 120 else 200)
             .setInterpolator(PathInterpolator(.2f,.8f,.2f,1f)).withEndAction { if (!out) tools.visibility = INVISIBLE }
     }
     /** What they cover has changed: another view, or the phone was turned. */
@@ -185,7 +189,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         show(!now && once.getBoolean("buttons",true))
     }
     private var covering: Boolean? = null
-    val row = LinearLayout(context).apply { setBackgroundColor(0xff161e28.toInt()) }
+    val row = LinearLayout(context).apply { setBackgroundColor(ROW) }
     private val mods = mutableSetOf<Int>()
     private val ime = WindowInsets.Type.ime()
     private fun tool(name: String, path: String, action: () -> Unit) = label(name, 11.5f).apply {
@@ -193,9 +197,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         contentDescription = name
         isFocusable = true
         if (name == "Disconnect") setTextColor(0xffffafaa.toInt())
-        setCompoundDrawablesWithIntrinsicBounds(null,icon(context,path,currentTextColor),null,null)
-        compoundDrawablePadding = dp(6)
-        gravity = Gravity.CENTER_HORIZONTAL; maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setLineSpacing(0f,.92f)
+        tag = path
+        compoundDrawablePadding = dp(6); ellipsize = TextUtils.TruncateAt.END; setLineSpacing(0f,.92f)
         setOnClickListener { input(); release(); action(); if (covers && this !== magnify) show(false) }
         tools.addView(this, LinearLayout.LayoutParams(-1,-1,1f))
     }
@@ -211,13 +214,31 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         tool("Open apps",path) { windowInsetsController?.hide(ime); apps?.invoke() }.apply {
             visibility = GONE
             setTextColor(Tone.LINK.of(true)); typeface = Typeface.create(Typeface.DEFAULT,600,false)
-            val tile = GradientDrawable().apply { setColor(0xff1e3d63.toInt()); cornerRadius = dp(13).toFloat() }
-            setCompoundDrawablesWithIntrinsicBounds(null,LayerDrawable(arrayOf(tile,icon(context,path,currentTextColor))).apply {
-                setLayerInset(0,-dp(13),-dp(6),-dp(13),-dp(6))
-            },null,null)
         }
     }
-    private val keyboard = tool("Keyboard","M3 5H21Q23 5 23 7V17Q23 19 21 19H3Q1 19 1 17V7Q1 5 3 5M6 9h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M6 12h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M8 15h8") {
+    private fun patch(color: Int, radius: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    /** Over the picture the names stand below their icons. In the keys' row, [wide] each, beside them and all in the same patch,
+     *  or not at all where even smaller letters don't fit. */
+    private fun TextView.dress(wide: Int) {
+        val on = this === keyboard && keys; val open = text == "Open apps"
+        val art = icon(context,tag as String,currentTextColor)
+        if (inRow) {
+            background = InsetDrawable(patch(if (on) 0xff265285.toInt() else if (open) 0xff1e3d63.toInt() else 0xff212c3a.toInt(),10),dp(3),dp(4),dp(3),dp(4))
+            art.setBounds(0,0,dp(20),dp(20)); setCompoundDrawables(art,null,null,null)
+            textSize = 11.5f
+            val beside = dp(20)+compoundDrawablePadding; val fits = (wide-beside-dp(18))/paint.measureText(text.toString())
+            if (fits < 1) setTextSize(TypedValue.COMPLEX_UNIT_PX,if (fits < .75f) 0f else textSize*fits)
+            setPadding((wide-if (fits < .75f) dp(20) else beside+paint.measureText(text.toString()).toInt())/2,0,0,0)
+            gravity = Gravity.CENTER_VERTICAL; maxLines = 1
+        } else {
+            background = if (on) patch(0xff22436a.toInt(),14) else null
+            setCompoundDrawablesWithIntrinsicBounds(null,if (!open) art else LayerDrawable(arrayOf(patch(0xff1e3d63.toInt(),13),art)).apply {
+                setLayerInset(0,-dp(13),-dp(6),-dp(13),-dp(6))
+            },null,null)
+            gravity = Gravity.CENTER_HORIZONTAL; maxLines = 2
+        }
+    }
+    private val keyboard: TextView = tool("Keyboard","M3 5H21Q23 5 23 7V17Q23 19 21 19H3Q1 19 1 17V7Q1 5 3 5M6 9h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M6 12h.1m3 0h.1m3 0h.1m3 0h.1m3 0h.1M8 15h8") {
         if (keys) back() else { this@Stream.requestFocus(); windowInsetsController?.show(ime) }
     }
     private var hint: Hint? = Hint(context,{ ms, paint -> pulse(ms,paint,1f) }) { removeView(it); hint = null }.takeUnless { it.done }
@@ -229,12 +250,12 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val plus = "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6M7 10h6M10 7v6"
     private val fit = "M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4M7 9h10v6H7z"
     private val magnify: TextView = tool("Zoom",plus) {
-        zoom = if (zoom > 1) 1f else 3f
+        zoom = if (zoom > 1) 1f else if (keys) near else 3f
         if (keys) savedZoom = zoom // It lasts, also when the keyboard goes.
         viewport(true)
     }
     private val whole by lazy {
-        tool("Whole desktop","M4 4.5H20Q22 4.5 22 6.5V14.5Q22 16.5 20 16.5H4Q2 16.5 2 14.5V6.5Q2 4.5 4 4.5M8.5 20.5H15.5") { leave() }.apply { visibility = GONE; setTextColor(0xff5fe0cf.toInt()) }
+        tool("Desktop","M4 4.5H20Q22 4.5 22 6.5V14.5Q22 16.5 20 16.5H4Q2 16.5 2 14.5V6.5Q2 4.5 4 4.5M8.5 20.5H15.5") { leave() }.apply { visibility = GONE; setTextColor(0xff5fe0cf.toInt()) }
     }
     /** The shape of the free area, whatever covers it right now. 540 pixels across the narrow side is the smallest text that is still easy to read. */
     private fun free(): Point {
@@ -297,6 +318,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         glide?.cancel(); spring?.cancel(); spring = null; strain = 1f
         val from = RectF((frame.left-ox)/scale,(frame.top-oy)/scale,(frame.right-ox)/scale,(frame.bottom-oy)/scale); val to = RectF(wanted)
         zoom = 1f; savedZoom = 1f
+        if (keys && side && !part) { view.set(to); zoom = near; viewport(true); return teach() } // Still typing: to the pointer, as near as before.
         // The same factor in every step, so that the zoom looks even. The edges that stay the same don't move.
         fun size(a: Float, b: Float, t: Float) = a*(b/a).pow(t)
         fun edge(a: Float, b: Float, from: Float, to: Float, size: Float) = if (abs(from-to) < 1) b else b+(a-b)*(size-to)/(from-to)
@@ -313,7 +335,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     init {
         isFocusableInTouchMode = true; isMotionEventSplittingEnabled = false
         setBackgroundColor(0xff0a0f15.toInt())
-        addView(movie); hint?.let(::addView); addView(host); addView(mark); addView(quality); addView(toggle); addView(tools); addView(row)
+        addView(movie); hint?.let(::addView); addView(host); addView(mark); addView(quality); addView(toggle); addView(row); addView(tools)
         face(false)
         for (button in listOf(list,whole)) button.visibility = GONE // In this order.
         tool("Gestures","M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0M9 9a3 3 0 1 1 4 3q-1 .4-1 2m0 3v.1") { windowInsetsController?.hide(ime); help() }
@@ -376,25 +398,30 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     }
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         val open = rootWindowInsets?.isVisible(ime) == true && typing
-        val restoring = keys && !open
+        val restoring = keys && !open; val stayed = keys && open
         val center = changed || keys != open
         if (center) {
             release()
             if (keys != open) {
                 if (open) {
-                    savedZoom = zoom; savedOrigin.set(ox,oy); if (!part) zoom = max(zoom, 3f)
+                    savedZoom = zoom; savedOrigin.set(ox,oy); if (!part) zoom = max(zoom, near)
                 } else {
                     zoom = savedZoom; ox = savedOrigin.x; oy = savedOrigin.y
                 }
                 keys = open; keyboard.contentDescription = if (open) "Hide keys" else "Keyboard"
-                keyboard.background = if (!open) null else GradientDrawable().apply {
-                    setColor(0xff22436a.toInt()); cornerRadius = dp(14).toFloat()
-                }
             }
         }
         val line = line(rootWindowInsets)
-        // Half a screen with a keyboard: as much of the picture as there is room for.
-        low = keys && !land && height < dp(LINE+48+96)
+        // Half a screen or a phone on its side with a keyboard: as much of the picture as there is room for.
+        low = keys && (side || !land && height < dp(LINE+48+96))
+        if (stayed && !part && zoom == usual) zoom = near // Turned while typing. One chosen by hand stays.
+        usual = near
+        if (inRow != low) {
+            inRow = low
+            tools.background = if (inRow) ColorDrawable(ROW) else panel
+            tools.animate().cancel() // What was still on its way belongs to the other place.
+            tools.translationX = 0f; tools.translationY = 0f; tools.alpha = 1f; tools.visibility = if (out) VISIBLE else INVISIBLE
+        }
         val head = if (side) 0 else line
         val extra = if (!keys) 0 else dp(if (low) 36 else 48)
         val area = max(1,height - extra - head)
@@ -406,23 +433,28 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         // Below each other on a phone on its side, unless a keyboard leaves no room for that.
         val flat = !side || area < dp(300)
         tools.orientation = if (flat) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-        val across = if (flat) min(pad.width()-dp(16),dp(480)) else dp(86); val high = if (flat) min(dp(PANEL),area-dp(16)) else area-dp(16)
+        val across = if (inRow) width else if (flat) min(pad.width()-dp(16),dp(480)) else dp(86); val high = if (inRow) extra else if (flat) min(dp(PANEL),area-dp(16)) else area-dp(16)
         val count = (0 until tools.childCount).count { tools.getChildAt(it).visibility != GONE }
-        val ends = if (flat) dp(6) else 0; val room = if (flat) (across-2*ends)/count else across
+        val ends = if (flat && !inRow) dp(6) else 0; val room = if (flat) (across-2*ends)/count else across
         tools.setPadding(ends,0,ends,0)
         for (i in 0 until tools.childCount) (tools.getChildAt(i) as TextView).apply {
             (layoutParams as LinearLayout.LayoutParams).apply { width = if (flat) 0 else -1; height = if (flat) -1 else 0 }
             textSize = 11.5f
             if (textSize > room/5.3f) setTextSize(TypedValue.COMPLEX_UNIT_PX,room/5.3f) // So that the names fit side by side.
             setPadding(0,if (flat) dp(14) else max(0,(high/count-dp(24)-compoundDrawablePadding-lineHeight)/2),0,0)
+            dress(room)
         }
-        tools.place(if (flat) pad.left+(pad.width()-across)/2 else if (mirrored) dp(8) else width-dp(8)-across,if (flat) pad.bottom-dp(8)-high else pad.top+dp(8),across,high)
+        if (inRow) tools.place(0,height-extra,width,extra) else tools.place(if (flat) pad.left+(pad.width()-across)/2 else if (mirrored) dp(8) else width-dp(8)-across,if (flat) pad.bottom-dp(8)-high else pad.top+dp(8),across,high)
         settleTools()
         if (changed) turned()
         viewport(center && !restoring)
         teach()
     }
     private var low = false
+    private var inRow = false // The buttons take the place of the keys' row, so they never cover what one types.
+    private var usual = 3f
+    /** Three times the whole monitor, as upright. On its side the letters get the same size, whatever is left of the height. */
+    private val near get() = if (side) 3f*resources.displayMetrics.run { min(widthPixels,heightPixels) }/max(1,width) else 3f
     private var mirrored = false // The camera is on the right.
     private val reach = Rect() // Where a tap is meant for the button in the line.
     /** Picture and name before the camera, behind it the button for the others, and the state at the end. [length]: of the line, [hole]: the camera. */
@@ -489,7 +521,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         val title = if (zoom > 1) "Fit" else "Zoom"
         if (magnify.contentDescription != title) {
             magnify.contentDescription = title; magnify.text = title
-            magnify.setCompoundDrawablesWithIntrinsicBounds(null,icon(context,if (title == "Fit") fit else plus,magnify.currentTextColor),null,null)
+            magnify.tag = if (title == "Fit") fit else plus
+            magnify.dress(magnify.width)
             teach()
         }
         spot?.invoke(frame)
@@ -855,7 +888,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             }
             action != ACTION_MOVE -> return true
             stroke == Stroke.BORDER || stroke == Stroke.STOP -> return true
-            stroke == Stroke.EDGE -> if (px-a > dp(24)) { show(true); stroke = Stroke.STOP }
+            stroke == Stroke.EDGE -> if (px-a > dp(24)) { release(); show(true) } // No Ctrl stays armed under the row that covers it.
             e.pointerCount == 2 && stroke != Stroke.DRAG -> {
                 val cx = (a+e.getX(1))/2; val cy = (b+e.getY(1))/2
                 val gap = hypot(a-e.getX(1),b-e.getY(1)).coerceAtLeast(1f)
