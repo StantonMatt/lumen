@@ -67,6 +67,7 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
     private var codec: MediaCodec? = null
     private var input: Surface? = null
     private var program = 0
+    private val id = IntArray(1)
     private val matrix = FloatArray(16)
     private var arrived = 0
     private var fresh = false
@@ -139,7 +140,6 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
         glUseProgram(program)
         val corners = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer()
         corners.put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)).position(0)
-        val id = IntArray(1)
         // The graphics chip needs its own copy. Nothing would keep this one alive between two pictures.
         glGenBuffers(1, id, 0)
         glBindBuffer(GL_ARRAY_BUFFER, id[0])
@@ -149,8 +149,6 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
         glGenTextures(1, id, 0)
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, id[0])
         for (filter in listOf(GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER)) glTexParameteri(GL_TEXTURE_EXTERNAL_OES, filter, GL_LINEAR)
-        texture = SurfaceTexture(id[0])
-        source = Surface(texture)
         check(glGetError() == GL_NO_ERROR)
     }
 
@@ -166,14 +164,20 @@ internal class Capture(private val display: VirtualDisplay, width: Int, height: 
         target = eglCreateWindowSurface(egl, config, input, intArrayOf(EGL_NONE), 0)
         check(eglMakeCurrent(egl, target, target, context))
         if (program == 0) shaders()
-        val shape = size
-        texture.setOnFrameAvailableListener({ guard { arrived++; if (shape === size) { fresh = true; submit() } } }, draw) // An old one may come late.
-        texture.setDefaultBufferSize(size.width, size.height)
+        // A new one for each shape. A late picture in the old shape has nowhere to go.
+        val old = if (::texture.isInitialized) texture to source else null
+        val next = SurfaceTexture(id[0])
+        next.setOnFrameAvailableListener({ if (next === texture) guard { arrived++; fresh = true; submit() } }, draw)
+        next.setDefaultBufferSize(size.width, size.height)
+        texture = next
+        source = Surface(next)
+        arrived = 0
         synchronized(display) {
             if (stopped) return
             display.resize(size.width, size.height, 320)
             display.surface = source
         }
+        old?.run { second.release(); first.release() }
         busy = false
     }
 

@@ -408,7 +408,7 @@ class Main : Activity() {
                 12 -> post { status(seq, bytes) }
                 13 -> post { stream?.header(host, seq ushr 16) }
                 17 -> post { silent(seq == 1) }
-                18 -> post { say("This app doesn’t accept that character") }
+                18 -> post { say(if (seq == 1) "Not typed: another window is in front" else "This app doesn’t accept that character") }
                 19 -> post {
                     laptops.edit().putBoolean("${device?.id} apps", seq and 1 != 0).apply()
                     if (seq and 1 != 0) offer(seq)

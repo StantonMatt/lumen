@@ -1405,10 +1405,10 @@ async fn play(
 				sink.emit(13, u32::from(rtt_ms) << 16 | u32::from(loss_per_mille), &[]);
 			},
 			Event::Later { ms } => output.waited.store(ms.into(), Ordering::Relaxed),
-			Event::Refused if due(&mut refused) => {
-				sink.emit(18, 0, &[]);
+			Event::Refused { elsewhere } if due(&mut refused) => {
+				sink.emit(18, elsewhere.into(), &[]);
 			},
-			Event::Quality { .. } | Event::Refused => {},
+			Event::Quality { .. } | Event::Refused { .. } => {},
 			Event::AudioUnavailable => {
 				if std::mem::take(&mut audio) {
 					sink.emit(8, 1, &[]);
@@ -1633,13 +1633,18 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "current_thread")]
-	async fn the_host_hears_how_late_the_sound_is_and_answers() {
-		unsafe extern "C" fn event(_: *mut c_void, _: u32, _: u32, _: *const u8, _: usize) -> i32 {
+	async fn the_host_hears_how_late_the_sound_is_and_its_signals_arrive() {
+		/// Remembers why a key wasn't typed.
+		unsafe extern "C" fn event(why: *mut c_void, kind: u32, seq: u32, _: *const u8, _: usize) -> i32 {
+			if kind == 18 {
+				unsafe { &*why.cast::<AtomicU32>() }.store(seq, Ordering::Relaxed);
+			}
 			0
 		}
+		let why = AtomicU32::new(9);
 		let sink = Sink {
 			callback: event,
-			context: ptr::null_mut(),
+			context: ptr::from_ref(&why).cast_mut().cast(),
 		};
 		let ip = "127.0.0.1".parse().unwrap();
 		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
@@ -1659,10 +1664,16 @@ mod tests {
 			while output.waited.load(Ordering::Relaxed) != 270 {
 				sleep(Duration::from_millis(1)).await;
 			}
+			for (reason, signal) in [(0, media::REFUSED), (1, media::ELSEWHERE)] {
+				while why.load(Ordering::Relaxed) != reason {
+					desktop.send_datagram(signal.into()).unwrap();
+					sleep(Duration::from_millis(50)).await;
+				}
+			}
 		};
 		select! {
 			_ = stream(&conn, &commands, &NO_SIZE, &sink, &output, packets) => panic!("the session ended"),
-			_ = timeout(Duration::from_secs(5), answer) => assert_eq!(output.waited.load(Ordering::Relaxed), 270),
+			done = timeout(Duration::from_secs(5), answer) => done.unwrap(),
 		}
 	}
 

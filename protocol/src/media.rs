@@ -25,6 +25,8 @@ pub const PAUSE: u16 = 1;
 pub const RESUME: u16 = 2;
 /// The active app ignored a typed character. Older viewers ignore this.
 pub const REFUSED: &[u8] = &[0x95];
+/// A key was dropped, because another window than the one a phone shows may have the keyboard. Older viewers take it for `REFUSED`.
+pub const ELSEWHERE: &[u8] = &[0x95, 1];
 
 const VIDEO: u8 = 1;
 const VIDEO_PARITY: u8 = 2;
@@ -388,7 +390,7 @@ pub enum Event<'a> {
 	Video { id: u32, data: &'a [u8] },
 	Audio { seq: u16, data: Bytes },
 	AudioUnavailable,
-	Refused,
+	Refused { elsewhere: bool },
 	Quality { rtt_ms: u16, loss_per_mille: u16 },
 	Later { ms: u16 },
 }
@@ -464,7 +466,11 @@ impl Receiver {
 					});
 				},
 				0x81 => return Ok(Event::AudioUnavailable),
-				0x95 => return Ok(Event::Refused),
+				0x95 => {
+					return Ok(Event::Refused {
+						elsewhere: *packet == ELSEWHERE[1..],
+					});
+				},
 				LATER if packet.len() == 2 => return Ok(Event::Later { ms: packet.get_u16() }),
 				QUALITY if packet.len() == 4 => {
 					return Ok(Event::Quality {

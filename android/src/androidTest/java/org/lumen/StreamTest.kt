@@ -616,7 +616,9 @@ class StreamTest {
             assertTrue("no click at the $what",get<Long>("tapAt") <= tapped)
         }
         val was = point()
-        shell("input swipe ${pad.left+near} $y ${pad.centerX()} $y 150") // Back.
+        for (i in 1..4) if (main { field("dialog").get(app) } == null) { // Android's Back. On a busy machine it can miss one.
+            Thread.sleep(1000); shell("input swipe ${pad.left+near} $y ${pad.centerX()} $y 150"); Thread.sleep(1000)
+        }
         until("Android has it") { field("dialog").get(app) != null }
         assertEquals(was,point()); assertEquals(-301L,get<Long>("tapAt")); assertEquals("STOP",get<Any>("stroke").toString())
     }
