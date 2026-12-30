@@ -1,7 +1,10 @@
 import AppKit
 import ApplicationServices
 import CoreServices
+import IOKit.ps
+import IOKit.pwr_mgt
 import Network
+import ScreenCaptureKit
 import ServiceManagement
 
 @MainActor final class Hosting: NSObject {
@@ -12,12 +15,14 @@ import ServiceManagement
     private var item: NSStatusItem?, timer: Timer?
     private var suspended = false
     private weak var stopping: NSWindow?
+    private weak var note: Note?
     private var controller: String?, activity: NSObjectProtocol?
     private var stuck = [Date]()
     private var permission: PermissionCard?, request: (UInt32, PairingSheet)?
     private(set) var restarting = false
     var settingUp: Bool { permission != nil || restarting }
     private var status = "Off"
+    private var awake: NSObjectProtocol?, reach = "On", quitting = false
     private var removing = Set<String>()
     var devices = [Allowed.Device]() {
         didSet {
@@ -55,13 +60,22 @@ import ServiceManagement
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let resuming = PermissionStep.takeRestart(app.defaults, quiet: quiet)
         if enabled { start() }
-        else if resuming && permitted { enable() }
+        else if resuming && permitted {
+            enable()
+            // macOS asks once more when an app first records, and then about once a month. Here somebody is at the Mac.
+            Task {
+                guard let screen = try? await SCShareableContent.current.displays.first else { return }
+                let small = SCStreamConfiguration()
+                (small.width, small.height) = (16, 16)
+                _ = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: screen, excludingWindows: []), configuration: small)
+            }
+        }
         return quiet
     }
 
     var row: Row {
         let status = status == "Check Tailscale" && app.tailnetOff ? "Tailscale is off" : status
-        var detail = controller == nil ? status : "Connected"
+        var detail = controller != nil ? "Connected" : status == "On" ? reach : status
         if !removing.isEmpty && run == nil { detail += " · Device not removed" }
         if !removing.isEmpty, !devices.isEmpty { detail += " · " + devices.map(\.name).joined(separator: ", ") }
         let blocked = status == "Check permissions" || status.hasSuffix("missing")
@@ -103,7 +117,7 @@ import ServiceManagement
         do {
             if service.status != .enabled && service.status != .requiresApproval { try service.register() }
             if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-            app.defaults.set(true, forKey: "Hosting")
+            for key in ["Hosting", "HadPermissions"] { app.defaults.set(true, forKey: key) }
             start()
         } catch { show("Off · Check Login Items") }
     }
@@ -131,8 +145,38 @@ import ServiceManagement
     private var usable: Bool { !suspended && availableDisplay(CGMainDisplayID()) && permitted }
     private var retry = Date.distantPast
 
+    /// Keeps the screen on if that's wanted, and says how long this Mac can be reached.
+    private func power() {
+        let plugged = IOPSGetProvidingPowerSourceType(IOPSCopyPowerSourcesInfo().takeRetainedValue()).takeUnretainedValue() as String == kIOPSACPowerValue
+        let keep = enabled && status == "On" && plugged && app.defaults.bool(forKey: "KeepScreenOn")
+        if keep, awake == nil {
+            awake = ProcessInfo.processInfo.beginActivity(options: .idleDisplaySleepDisabled, reason: "Lumen keeps the screen on")
+        } else if !keep, let held = awake {
+            ProcessInfo.processInfo.endActivity(held)
+            awake = nil
+        }
+        guard controller == nil else { return } // Its session holds the screen too.
+        func setting(_ key: String, _ domain: String, _ user: CFString) -> Any? {
+            CFPreferencesCopyValue(key as CFString, domain as CFString, user, kCFPreferencesCurrentHost)
+        }
+        var held: Unmanaged<CFDictionary>?
+        IOPMCopyAssertionsStatus(&held)
+        let times = setting(plugged ? "AC Power" : "Battery Power", "com.apple.PowerManagement", kCFPreferencesAnyUser) as? [String: Any]
+        // Never, or somebody else keeps it on.
+        let on = (held?.takeRetainedValue() as? [String: Int])?[kIOPMAssertionTypePreventUserIdleDisplaySleep] ?? 0 > 0
+            || times?["Display Sleep Timer"] as? Int == 0 && setting("idleTime", "com.apple.screensaver", kCFPreferencesCurrentUser) as? Int == 0
+        let next = awake != nil ? "On · keeps the screen on" : on ? "On" : "On · until the screen turns off"
+        if next != reach { reach = next; refresh() }
+    }
+
+    @objc private func keepScreenOn() {
+        app.defaults.set(!app.defaults.bool(forKey: "KeepScreenOn"), forKey: "KeepScreenOn")
+        power()
+    }
+
     @objc func check() {
         guard enabled else { return }
+        power()
         if !usable || path?.status != .satisfied {
             reset()
             show(!permitted ? "Check permissions" : path?.status != .satisfied ? "Check Tailscale" : "Paused")
@@ -148,7 +192,7 @@ import ServiceManagement
         } catch { storageFailure() }
     }
 
-    @objc private func pause() { suspended = true; reset(); if enabled { show("Paused") } }
+    @objc private func pause() { suspended = true; reset(); power(); if enabled { show("Paused") } }
     @objc private func resume() { suspended = false; retry = .distantPast; check() }
 
     @objc private func reset() {
@@ -157,6 +201,7 @@ import ServiceManagement
         old.stop()
         _ = finishRemovals()
         if let request { dismiss(request.0) }
+        if status == "On" { status = "Starting…" } // Nobody can reach it now.
         disconnected()
     }
 
@@ -176,10 +221,11 @@ import ServiceManagement
         monitor = nil
         path = nil
         reset()
+        power()
         if let item { NSStatusBar.system.removeStatusItem(item); self.item = nil }
     }
 
-    func ready() { show("On") }
+    func ready() { show("On"); power() }
     func storageFailure() {
         retry = .distantFuture
         reset()
@@ -200,6 +246,7 @@ import ServiceManagement
 
     private func refresh() {
         if app.small.isVisible { app.render() }
+        app.leaveItem.title = enabled ? "Close Lumen" : "Quit Lumen" // While sharing goes on, ⌘Q doesn't quit.
         let icon = NSImage(named: controller == nil ? "MenuBar" : "MenuBarConnected")
         icon?.isTemplate = true
         item?.button?.image = icon
@@ -212,12 +259,37 @@ import ServiceManagement
         } else { menu.addItem(withTitle: status == "On" ? "This Mac can be controlled" : row.status, action: nil, keyEquivalent: "") }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Open Lumen", action: #selector(openApp), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Quit Lumen", action: #selector(NSApp.terminate(_:)), keyEquivalent: "").target = NSApp
         item?.menu = menu
     }
 
     @objc private func openApp() {
         _ = app.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+        NSApp.activate(ignoringOtherApps: true) // After ⌘Q macOS refuses the newer call.
+    }
+
+    /// Lumen's windows have just gone. The first time it says where it is now.
+    func stays() {
+        guard !app.defaults.bool(forKey: "KnowsMenuBar"), let icon = item?.button?.window, let screen = icon.screen else { return }
+        app.defaults.set(true, forKey: "KnowsMenuBar")
+        Note("Lumen stays here and keeps sharing this Mac").show(under: NSPoint(x: icon.frame.midX, y: icon.frame.minY - 6), on: screen)
+    }
+
+    /// It asks only if quitting ends somebody's session, and never while the Mac logs out or shuts down.
+    func mayQuit() -> Bool {
+        let event = NSAppleEventManager.shared().currentAppleEvent, reason = AEKeyword(kAEQuitReason)
+        guard let controller, !quitting, event?.attributeDescriptor(forKeyword: reason) ?? event?.paramDescriptor(forKeyword: reason) == nil else { return true }
+        let parent = app.stream.isVisible ? app.stream : app.small
+        if !parent.isVisible { app.showHome() }
+        parent.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        guard parent.attachedSheet == nil else { return false }
+        stopping = question("Quit Lumen?", "This ends \(controller)’s session. This Mac can’t be controlled until you open Lumen again.", "Quit", over: parent) { [weak self] in
+            self?.quitting = true
+            NSApp.terminate(nil)
+            self?.quitting = false // Something else wants to finish first.
+        }
+        return false
     }
 
     // The session may wait up to a second for the viewer. The capture and the menu don't.
@@ -227,10 +299,18 @@ import ServiceManagement
             lumen_media_end(media.pointer, false)
             return
         }
-        controller = label(device, in: devices)
+        let name = label(device, in: devices)
+        controller = name
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Lumen stream")
         refresh()
         begin(media, run)
+        DispatchQueue.main.async { [self] in // The first picture doesn't wait for it. It stays, however short the session is.
+            guard let screen = NSScreen.screens.first else { return } // The one that is shared.
+            note?.orderOut(nil)
+            let words = Note("\(name) is controlling this Mac")
+            words.show(under: NSPoint(x: screen.frame.midX, y: screen.visibleFrame.maxY - 10), on: screen)
+            note = words
+        }
     }
 
     /// The part of the screen that the viewer sees from now on, in points, or all of it. A capture of its own takes over.
@@ -269,7 +349,9 @@ import ServiceManagement
     }
 
     func disconnected() {
-        if let stopping, app.small.attachedSheet === stopping { app.small.endSheet(stopping, returnCode: .abort) }
+        for window in [app.small, app.stream] {
+            if let stopping, window.attachedSheet === stopping { window.endSheet(stopping, returnCode: .abort) }
+        }
         capture?.stop()
         capture = nil
         if let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
@@ -283,6 +365,9 @@ import ServiceManagement
 
     @objc func more(_ sender: NSButton) {
         let menu = NSMenu()
+        let keep = menu.addItem(withTitle: "Keep the Screen On While Plugged In", action: #selector(keepScreenOn), keyEquivalent: "")
+        (keep.target, keep.state) = (self, app.defaults.bool(forKey: "KeepScreenOn") ? .on : .off)
+        menu.addItem(.separator())
         let allowed: [Allowed.Device]
         do { allowed = run == nil ? try Allowed.read(app.vault.read("host-grants")) : devices }
         catch { show("Check Keychain"); return }
@@ -325,8 +410,9 @@ import ServiceManagement
 
     @objc func askPermissions() {
         guard !settingUp, app.canSetUpHosting else { app.render(); return }
+        let again = enabled || app.defaults.bool(forKey: "HadPermissions")
         if enabled && !disable() { return }
-        let card = PermissionCard { [weak self] granted in
+        let card = PermissionCard(again: again) { [weak self] granted in
             guard let self else { return }
             let missing = permission?.missing ?? 0
             permission = nil

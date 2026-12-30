@@ -152,7 +152,7 @@ private var repeats: Bool {
     return event.type == .keyDown ? event.isARepeat : [.leftMouseDown, .leftMouseUp].contains(event.type) && event.clickCount > 1
 }
 
-private func announce(_ text: String) {
+func announce(_ text: String) {
     NSAccessibility.post(element: NSApp!, notification: .announcementRequested,
                          userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
 }

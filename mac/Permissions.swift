@@ -136,10 +136,11 @@ private final class BundleIcon: NSImageView, NSDraggingSource {
     private var lastSeen = Date()
     private(set) var step: PermissionStep?
     var missing: Int { (AXIsProcessTrusted() ? 0 : 1) + (screenGranted ? 0 : 1) }
-    private let finished: (Bool) -> Void
+    private let finished: (Bool) -> Void, again: Bool
 
-    init(finished: @escaping (Bool) -> Void) {
-        self.finished = finished
+    /// [again]: this Mac had both before. macOS may still list an earlier build then, which only looks as if it were allowed.
+    init(again: Bool = false, finished: @escaping (Bool) -> Void) {
+        (self.finished, self.again) = (finished, again)
         super.init(contentRect: .zero, styleMask: [.titled, .closable, .nonactivatingPanel, .fullSizeContentView],
                    backing: .buffered, defer: false)
         title = "Lumen"
@@ -305,7 +306,7 @@ private final class BundleIcon: NSImageView, NSDraggingSource {
         let x: CGFloat = compact ? 259 : 0, y: CGFloat = 11
         label("Drag to the list", .systemFont(ofSize: 13, weight: .semibold), .labelColor,
               NSRect(x: x, y: y + 17, width: size.width - x, height: 18), center: true)
-        label("or turn Lumen on", .systemFont(ofSize: 12), .secondaryLabelColor,
+        label(again ? "Already on? Remove it first" : "or turn Lumen on", .systemFont(ofSize: again ? 11 : 12), .secondaryLabelColor,
               NSRect(x: x, y: y, width: size.width - x, height: 17), center: true)
     }
 }

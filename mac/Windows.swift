@@ -120,6 +120,42 @@ func question(_ title: String, _ detail: String, _ action: String, over window: 
     return alert.window
 }
 
+/// A line above everything for a few seconds, also over a full screen. It takes no click and no focus.
+final class Note: NSPanel {
+    init(_ words: String) {
+        let icon = NSImageView(image: NSApp.applicationIconImage), text = NSTextField(labelWithString: words)
+        text.font = .systemFont(ofSize: 13, weight: .semibold)
+        icon.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        let line = NSStackView(views: [icon, text])
+        (line.spacing, line.edgeInsets) = (10, NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 18))
+        let back = NSVisualEffectView(frame: NSRect(origin: .zero, size: line.fittingSize))
+        (back.material, back.state) = (.popover, .active)
+        super.init(contentRect: back.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let round = NSImage(size: NSSize(width: 29, height: 29), flipped: false) { NSBezierPath(roundedRect: $0, xRadius: 14, yRadius: 14).fill(); return true }
+        (round.capInsets, round.resizingMode) = (NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14), .stretch)
+        back.maskImage = round
+        line.frame = back.bounds
+        back.addSubview(line)
+        contentView = back
+        (isOpaque, backgroundColor, level) = (false, .clear, .statusBar)
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        (ignoresMouseEvents, hidesOnDeactivate, canHide, isReleasedWhenClosed) = (true, false, false, false)
+        sharingType = .none
+    }
+
+    /// Its top edge in the middle of this line, whole on that screen.
+    func show(under top: NSPoint, on screen: NSScreen) {
+        let room = screen.frame.insetBy(dx: 10, dy: 0)
+        setFrameOrigin(NSPoint(x: max(room.minX, min(room.maxX - frame.width, top.x - frame.width / 2)).rounded(), y: top.y - frame.height))
+        orderFrontRegardless()
+        announce((contentView?.subviews.first as? NSStackView)?.views.compactMap { ($0 as? NSTextField)?.stringValue }.first ?? "")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { // This keeps it until then.
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.3; self.animator().alphaValue = 0 }) { self.orderOut(nil) }
+        }
+    }
+}
+
 // NSAlert gives Cancel only one key equivalent. Return is the safe default here.
 final class CancelOnEscape: NSView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -144,7 +180,8 @@ extension App {
         own.addItem(.separator())
         own.addItem(withTitle: "Hide Lumen", action: #selector(NSApp.hide(_:)), keyEquivalent: "h")
         own.addItem(.separator())
-        own.addItem(withTitle: "Quit Lumen", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
+        leaveItem.target = self
+        own.addItem(leaveItem)
         let edit = menu("Edit")
         for (name,key,action) in [("Cut","x","cut:"),("Copy","c","copy:"),("Paste","v","paste:"),
                                   ("Select All","a","selectAll:"),("Undo","z","undo:")] {
