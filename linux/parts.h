@@ -23,6 +23,9 @@ QWidget *devices(Kind other, Look look, bool lock, bool waits, bool asked = fals
 QString clockTime(qint64 seconds);
 QString breakable(const QString &name); // The whole name can be seen, however long: it breaks at its hyphens, and inside long parts.
 qint64 now(); // In milliseconds, from the first call.
+// Every change takes 200 ms, quick at first and then settling. How far one is that began then.
+double moved(qint64 since);
+void next(QWidget *widget); // Draws it again with the screen's next picture. Only what still moves asks for that.
 // Fills the area, cutting off what is too much but not the sun. That can stand higher (up, 0 to 1) and glow.
 enum class Part { All, Sky, Sun, Front };
 void paintFace(QPainter &p, const QRectF &area, int face, Part part = Part::All, double up = 0, double glow = 0);

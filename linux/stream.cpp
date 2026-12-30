@@ -31,6 +31,24 @@ static QIcon icon(int code, const QColor &color)
     return image;
 }
 
+// Over the last picture while it reconnects. It darkens and loses its colour, but the new one never waits for that.
+class Shade : public QWidget {
+public:
+    Shade(QWidget *parent, std::function<void(double)> grey) : QWidget(parent), tell(std::move(grey)) {}
+    void begin() { since = now(); } // Not when it's shown: a window that comes back from the taskbar shows it again.
+private:
+    void paintEvent(QPaintEvent *) override
+    {
+        const bool still = !style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, this);
+        const double t = still ? 1 : moved(since);
+        QPainter(this).fillRect(rect(), QColor(12, 16, 20, 145 * t));
+        tell(t);
+        if (t < 1) next(this);
+    }
+    const std::function<void(double)> tell;
+    qint64 since = 0;
+};
+
 Stream::Stream(Home &home) : home(home)
 {
     home.start = [this](Pairing pairing, bool takeover) { begin(std::move(pairing), takeover); };
@@ -125,9 +143,9 @@ Stream::Stream(Home &home) : home(home)
         });
     }
     keys->hide();
-    shade = new QWidget(this);
+    shade = new Shade(this, [this](double t) { screen->colour(1 - t); });
     shade->setObjectName("shade");
-    shade->setStyleSheet("#shade{background:rgba(12,16,20,145)} #panel{background:#1a2027;border-radius:10px} #shade QLabel{color:white}");
+    shade->setStyleSheet("#panel{background:#1a2027;border-radius:10px} #shade QLabel{color:white}");
     shade->hide();
     auto panel = new QWidget(shade);
     panel->setObjectName("panel");
@@ -297,7 +315,7 @@ void Stream::finish(int reason, bool quit)
     suspended = waking = false;
     device = {};
     shade->hide();
-    screen->dim(false);
+    screen->colour(1);
     screen->clear();
     if (quit) {
         hide(); // First, or Qt asks this window to close, and that would open the start window.
@@ -347,8 +365,8 @@ void Stream::recover()
 
 void Stream::overlay()
 {
-    screen->dim(true);
     resizeEvent(nullptr); // For the name.
+    shade->begin();
     shade->show();
     shade->raise();
     bar->raise();
@@ -368,7 +386,7 @@ void Stream::resume()
 {
     screen->painted = {};
     const bool shown = shade->isVisible();
-    screen->dim(false);
+    screen->colour(1);
     shade->hide();
     if (!started.isValid()) {
         started = QDateTime::currentDateTime();

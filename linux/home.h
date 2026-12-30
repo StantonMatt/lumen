@@ -29,7 +29,12 @@ Kind kind(const QString &id);
 void settle(QDialog *dialog);
 bool settled(const QDialog *dialog);
 // How bright a landscape was, is going to be, and since when.
-struct Glow { double from = .4, to = .4; qint64 since = 0; double at() const; };
+struct Glow {
+    double from = .4, to = .4;
+    qint64 since = 0;
+    double at() const { return from + (to - from) * moved(since); }
+    bool moving() const { return from != to && now() - since < 200; }
+};
 
 // Whether somebody has compared the digits. It only counts while the other device shows them, and starts again after that. News of
 // that comes on the network's thread, which only ever closes this. The window opens it again once it shows the newest news.
@@ -158,7 +163,7 @@ private:
     QWidget *banner = nullptr;
     Approval *approval = nullptr;
     QString selected, target;
-    QMap<QString, Glow> glow;
+    QMap<QString, Glow> glow, dusk; // How bright a computer's landscape is, and how much shade lies on it while somebody uses it.
     QPair<QString, qint64> waiting; // Which computer connects, and since when.
     QElapsedTimer begun; // This attempt.
     bool asked = false; // Whether this attempt already asks to take over.
