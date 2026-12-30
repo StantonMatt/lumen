@@ -144,7 +144,7 @@ void Approval::receive(int kind, int code, QByteArray payload)
         if (payload.size() == 6) {
             comparing = true;
             auto digits = QString::fromLatin1(payload).insert(3, ' ');
-            return page("Pair with " + name, digits, "Codes match", "Confirm only if all six digits match on " + name + ".");
+            return page("Pair with " + name, digits, "Codes Match", "Confirm only if all six digits match on " + name + ".");
         }
         if (payload.size() == 32) proof = payload;
         page("Pair with " + name, "Click Allow on " + name + ".", "Approve from This Device",
@@ -240,7 +240,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
     auto cancel = button("Cancel");
     cancel->setEnabled(!committing);
     connect(cancel, &QPushButton::clicked, this, &Approval::reject);
-    auto act = button(!action.isEmpty() ? action : title.startsWith("Pair") ? "Codes match" : "Approve from This Device");
+    auto act = button(!action.isEmpty() ? action : title.startsWith("Pair") ? "Codes Match" : "Approve from This Device");
     act->setEnabled(!action.isEmpty());
     main = act;
     if (comparing) {

@@ -202,7 +202,7 @@ disconnects. Allow a new device only if both screens show the same six digits.
 
 Picture, mouse and keyboard work on both. A phone also needs the Accessibility
 permission for Lumen, or you can only watch. A Mac sends its sound, a phone doesn't.
-**Open apps** lists a Mac's windows and programs as on the desktop, also those on
+**Open Apps** lists a Mac's windows and programs as on the desktop, also those on
 other Spaces. Neither syncs the clipboard, and Lumen never wakes or unlocks them.
 While a password field is on the phone's screen, Android makes the picture black.
 
@@ -288,7 +288,7 @@ the indicator for desktop-to-Mac loss and frame rate.
 
 The entire monitor fits in the window. Use Control-Command-F for full screen,
 Command-W (**Window → Disconnect**) to return to Home and Command-Q to quit.
-Shift-Command-O (**Open apps** in the title bar) lists the desktop's open windows
+Shift-Command-O (**Open Apps** in the title bar) lists the desktop's open windows
 and brings the one you pick to the monitor in view. Command-C, X, V, A, Z and
 Shift-Command-Z map to Linux Control shortcuts. Copy and paste in a recognized
 standalone terminal add Shift. Embedded terminals use their editor’s mapping.

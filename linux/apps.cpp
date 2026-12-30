@@ -227,16 +227,18 @@ private:
         auto font = option.font;
         font.setPixelSize(11);
         font.setWeight(QFont::DemiBold);
-        if (row.key < 0) { // The monitors from left to right, filled where these windows are.
-            const auto color = row.place == AppList::here ? QColor("#1fa564") : tone(Tone::Here);
+        if (row.key < 0) { // The monitors from left to right. The one that is shown is filled, and where these windows are is strong.
+            const auto color = tone(Tone::There);
+            auto weak = color;
+            weak.setAlphaF(.2);
             double x = box.x() + 8.5;
             const double y = box.y() + 12.5;
             for (int i = 0; i < apps->list.monitors; ++i, x += 11) {
                 const bool lit = row.monitors.contains(i);
                 auto line = color;
                 line.setAlphaF(lit ? 1 : .45);
-                p->setPen(line);
-                p->setBrush(lit ? QBrush(color) : Qt::NoBrush);
+                p->setPen(QPen(line, lit ? 1.4 : 1));
+                p->setBrush(!lit ? Qt::NoBrush : QBrush(row.place == AppList::here ? color : weak));
                 p->drawRoundedRect(QRectF(x, y, 9, 7), 1.5, 1.5);
             }
             p->setFont(font);
@@ -365,7 +367,7 @@ Apps::Apps(QWidget *window, QPushButton *button) : QWidget(window), button(butto
     setStyleSheet("#apps QLabel{font-size:12px} #apps QLineEdit{font-size:13px} #cap{font-size:11px;font-weight:500;background:palette(midlight);"
                   "color:palette(window-text);border-radius:4px;padding:0 5px}"
                   "#apps QPushButton{border:1px solid transparent;border-radius:4px;background:transparent;color:palette(link);font-size:13px;"
-                  "font-weight:600;padding:2px 6px;margin-left:-4px} #apps QPushButton[chosen=true]{border-color:palette(highlight)}"
+                  "font-weight:600;padding:2px 6px}"
                   "#apps QListWidget{background:palette(window)}");
     connect(field, &QLineEdit::textChanged, this, [this](const QString &text) { if (open()) change([&] { list.search(text); }); });
     connect(other, &QPushButton::clicked, this, &Apps::turn);
@@ -430,13 +432,8 @@ void Apps::change(const std::function<void()> &step, bool follow)
         item->setFlags(rows[i].key < 0 ? Qt::NoItemFlags : Qt::ItemIsEnabled | Qt::ItemIsSelectable);
     }
     const bool onButton = list.chosen == rows.size();
-    other->setText(list.starting ? "‹ Open apps" : "＋ Start an app");
+    other->setText(list.starting ? "‹ Open Apps" : "＋ Start an App");
     other->setVisible(list.turns());
-    if (other->property("chosen").toBool() != onButton) {
-        other->setProperty("chosen", onButton);
-        other->style()->unpolish(other);
-        other->style()->polish(other);
-    }
     verb->setText(onButton ? "Open" : list.starting ? "Start" : "Bring here");
     none->setText(list.nothing());
     none->setVisible(!none->text().isEmpty());
@@ -466,6 +463,9 @@ void Apps::place()
     adjustSize();
     const int right = button->mapTo(parentWidget(), QPoint(button->width(), 0)).x();
     QWidget::move(qBound(4, right - wide + 2 * shadow, window.width() - wide + 2 * shadow - 4) - shadow, top - shadow);
+    layout()->activate();
+    delete std::exchange(ring, nullptr);
+    if (list.chosen == list.rows.size()) ring = ringAround(other);
 }
 
 void Apps::pick(bool byMouse)
@@ -493,7 +493,7 @@ void Apps::receive(int kind, const QByteArray &data)
     if (!open()) return;
     if (kind == 0) {
         dismiss();
-        return say("Open apps isn’t available right now");
+        return say("Open Apps isn’t available right now");
     }
     if (kind == 1 || kind == 2) return change([&] { list.read(kind, data); });
     const auto id = [&](int at) { return uchar(data[at]) << 8 | uchar(data[at + 1]); };
@@ -573,10 +573,11 @@ void Apps::paintEvent(QPaintEvent *)
     const QRectF box = QRectF(rect()).adjusted(shadow, shadow, -shadow, -shadow);
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(0, 0, 0, 10));
-    for (int i = shadow; i > 0; i -= 2) p.drawRoundedRect(box.adjusted(-i, 2 - i, i, i), 7 + i, 7 + i);
+    for (int i = shadow; i > 0; i -= 2) p.drawRoundedRect(box.adjusted(-i, 2 - i, i, i), 10 + i, 10 + i);
     p.setPen(palette().color(QPalette::Mid));
     p.setBrush(palette().color(QPalette::Window));
-    p.drawRoundedRect(box.adjusted(.5, .5, -.5, -.5), 7, 7);
+    p.drawRoundedRect(box.adjusted(.5, .5, -.5, -.5), 10, 10);
     const double line = view->geometry().bottom() + 5.5;
+    if (palette().window().color().lightness() < 128) p.setPen(palette().color(QPalette::Midlight)); // The other one is too dark there.
     p.drawLine(QPointF(box.x() + 1, line), QPointF(box.right() - 1, line));
 }

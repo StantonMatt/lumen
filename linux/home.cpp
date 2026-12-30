@@ -22,7 +22,7 @@ QString issue(int code)
     case 1: return "Tailscale unavailable";
     case 3: return "In use by another device";
     case 13: return "Taken over by another device";
-    case 14: return "In use   ·   Timed out";
+    case 14: return "In use · Timed out";
     case 4: return "Device identity changed";
     case 5: return "Pairing declined";
     case 6: return "Pairing expired";
@@ -719,7 +719,7 @@ void Home::render()
         title->setToolTip(guest);
         side->addWidget(title);
         auto status = label(!guest.isEmpty() ? "Connected" : cut ? "Tailscale is off" : sharing ? "On" : "Off", 13);
-        if (!trouble.isEmpty()) status->setText(status->text() + "   ·   " + trouble);
+        if (!trouble.isEmpty()) status->setText(status->text() + " · " + trouble);
         if (!guest.isEmpty() || cut) {
             status->setForegroundRole(QPalette::WindowText);
             status->setStyleSheet("color:" + amber);
@@ -767,7 +767,7 @@ void Home::render()
     QListWidgetItem *choice = nullptr;
     auto font = this->font();
     font.setPixelSize(13);
-    const int widest = qMax(104, QFontMetrics(font).horizontalAdvance("Open wallet…") + 24);
+    const int widest = qMax(104, QFontMetrics(font).horizontalAdvance("Open Wallet…") + 24);
     for (int i = 0; i < devices.size(); i++) {
         auto id = devices[i];
         const bool saved = paired.contains(id);
@@ -794,7 +794,7 @@ void Home::render()
             add(header, i || shared ? 35 : 27);
         }
         auto name = (saved ? paired[id].token : available[id]).section('/', 0, 0);
-        QString history = settings.value(id + "/last").toString();
+        QString history = settings.value(id + "/last").toString().replace("   ·   ", " · "); // As older versions saved it.
         qint64 days = 0;
         if (!history.isEmpty()) {
             auto ended = settings.value(id + "/ended").toDateTime().toLocalTime();
@@ -811,13 +811,13 @@ void Home::render()
         auto look = saved ? Look::Unknown : Look::Found;
         if (locked || (asks && (!saved || paired[id].credentials.isEmpty()))) {
             if (saved) text = asks ? QString("Waiting for KDE Wallet") : issue(9);
-            action = "Open wallet…";
+            action = "Open Wallet…";
             enabled = !asks || mayAsk();
         } else if (target == id && approval && approval->pending()) {
             qint64 seconds = approval->remaining();
             text = "Pairing…";
             if (seconds) { // The other device asks somebody now.
-                text = "Needs approval   ·   " + clockTime(seconds) + " left";
+                text = "Needs approval · " + clockTime(seconds) + " left";
                 look = Look::Used;
             }
             if (saved) action = "Pair Again…";
@@ -830,11 +830,11 @@ void Home::render()
         } else if (saved && (offline || statuses.contains(id))) {
             const auto status = statuses.value(id);
             switch (offline || status.expiry.hasExpired() ? 1 : status.code) {
-            case 0: text = "Ready"; if (!display.isEmpty()) text += "   ·   " + display;
+            case 0: text = "Ready"; if (!display.isEmpty()) text += " · " + display;
                     look = Look::Lit; break;
             case 1: text = "Status unknown"; break;
             case 3: text = "In use"; look = Look::Used; break;
-            case 11: text = "In use   ·   pairing in progress"; look = Look::Used; break;
+            case 11: text = "In use · pairing in progress"; look = Look::Used; break;
             case 12: text = "Offline"; look = Look::Off; break;
             default:
                 text = phone ? "Not shared" : "No answer";
@@ -877,14 +877,14 @@ void Home::render()
                 const QString tint = history.endsWith("stopped by you") ? (dark ? "#efa828" : "#905300")
                                                                          : (dark ? "#ff858c" : "#ae2531");
                 bool busy = history.startsWith(issue(3)) || history.startsWith(issue(13));
-                auto title = label(history.section("   ·   ", 0, 0), 12, !busy);
+                auto title = label(history.section(" · ", 0, 0), 12, !busy);
                 title->setForegroundRole(QPalette::WindowText);
                 title->setStyleSheet("color:" + (busy ? amber : tint));
                 title->setToolTip(history);
                 last->addWidget(title);
                 detail.remove(0, title->text().size());
             }
-            auto record = new SessionDetail(detail.replace("   ·   ", " · "));
+            auto record = new SessionDetail(detail);
             record->setToolTip(history);
             static_cast<QHBoxLayout *>(last)->addWidget(record, 1);
         }

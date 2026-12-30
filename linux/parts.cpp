@@ -214,6 +214,8 @@ private:
     const double round;
 };
 
+QWidget *ringAround(QWidget *control, double radius) { return new Ring(control, radius); }
+
 // There is one keyboard, so one ring. Whether it shows outlives the control: a row that is made anew gets it back.
 static QPointer<Ring> ring;
 static bool keys;

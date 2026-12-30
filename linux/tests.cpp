@@ -646,6 +646,14 @@ static void appsTest(Home &home)
     settle();
     QTest::qWait(50);
     CHECK(sent.contains({11, 3, 0, 0}) && apps->view->item(1)->toolTip().contains("&lt;i&gt;"));
+    QTest::keyClicks(apps->field, "qqq"); // Nothing matches, so the button below is chosen. Its ring goes with the next letters.
+    auto rings = [&] {
+        auto button = apps->findChild<QPushButton *>();
+        return std::ranges::count_if(apps->findChildren<QWidget *>(), [&](auto w) { return w->geometry() == button->geometry().adjusted(-4, -4, 4, 4); });
+    };
+    CHECK(rings() == 1);
+    QTest::keyClicks(apps->field, "\b\b\b");
+    CHECK(rings() == 0);
     // Icons go with the list: one that has arrived is asked for again.
     QByteArray png(2, 0);
     QBuffer buffer;
@@ -1069,7 +1077,7 @@ int main(int argc, char **argv)
         CHECK(pending);
         pending->send(1, 0, "012345");
         settle();
-        CHECK(last()->text() == "Codes match");
+        CHECK(last()->text() == "Codes Match");
         press();
         CHECK(pending->send(16) == 0);
         QTest::qWait(700);
@@ -1126,7 +1134,7 @@ int main(int argc, char **argv)
     CHECK(streams == 1 && used == "old" && stored.size() == 1);
     QSettings history;
     const auto ended = QDateTime::currentDateTime();
-    home.outcome("Connection lost   ·   %1", ended);
+    home.outcome("Connection lost · %1", ended);
     home.finished();
     settle();
     CHECK(history.value("A/ended").toDateTime() == ended && !history.contains("B/ended"));
@@ -1302,7 +1310,7 @@ int main(int argc, char **argv)
     QTest::qWait(500);
     press("Disconnect");
     answer("D\6galaxy", "N");
-    CHECK(says("Connected   ·   Not disconnected"));
+    CHECK(says("Connected · Not disconnected"));
     // The switch says first what it does to the session, and moves only when the host has done it.
     press("Control from my devices");
     auto asks = [&] { return home.findChild<QDialog *>(); };
@@ -1316,7 +1324,7 @@ int main(int argc, char **argv)
     CHECK(says("Off"));
     press("Control from my devices");
     answer("O\1", "N");
-    CHECK(says("Off   ·   Not changed"));
+    CHECK(says("Off · Not changed"));
     host->write(QByteArray("\1\0", 2));
     CHECK(says("On"));
     CHECK(quiet());

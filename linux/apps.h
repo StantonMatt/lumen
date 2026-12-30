@@ -80,6 +80,7 @@ private:
     void turn();
     void place();
     QPushButton *button, *other;
+    QWidget *ring = nullptr; // Around the button below, while it is chosen.
     QLabel *none, *verb;
     QMap<int, QPixmap> icons; // By program.
     std::set<int> coming;

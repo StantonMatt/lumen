@@ -52,7 +52,7 @@ Stream::Stream(Home &home) : home(home)
     bar = new QWidget(this);
     bar->setObjectName("bar");
     auto controls = new QHBoxLayout(bar);
-    controls->setContentsMargins(4, 0, 6, 0);
+    controls->setContentsMargins(4, 0, 10, 0);
     controls->setSpacing(8);
     launcher = new QToolButton;
     launcher->setFocusPolicy(Qt::NoFocus);
@@ -86,7 +86,7 @@ Stream::Stream(Home &home) : home(home)
     end->setObjectName("end");
     end->setToolTip("Disconnect (Ctrl+Alt+Shift+W)");
     end->setFixedHeight(22);
-    appsButton = new QPushButton("Open apps");
+    appsButton = new QPushButton("Open Apps");
     appsButton->setToolTip("Open Apps (Ctrl+Alt+Shift+O)");
     appsButton->setCheckable(true);
     appsButton->setFixedHeight(22);
@@ -127,7 +127,7 @@ Stream::Stream(Home &home) : home(home)
     keys->hide();
     shade = new QWidget(this);
     shade->setObjectName("shade");
-    shade->setStyleSheet("#shade{background:rgba(12,16,20,145)} #panel{background:#1a2027;border-radius:12px} #shade QLabel{color:white}");
+    shade->setStyleSheet("#shade{background:rgba(12,16,20,145)} #panel{background:#1a2027;border-radius:10px} #shade QLabel{color:white}");
     shade->hide();
     auto panel = new QWidget(shade);
     panel->setObjectName("panel");
@@ -161,7 +161,7 @@ Stream::Stream(Home &home) : home(home)
         tellHost();
     });
     toast = new QLabel(this);
-    toast->setStyleSheet("color:white;background:rgba(20,26,32,216);border-radius:9px;padding:10px 16px");
+    toast->setStyleSheet("color:white;background:rgba(20,26,32,216);border-radius:10px;padding:10px 16px");
     toast->setTextFormat(Qt::PlainText); // It can name a program of the other computer.
     toast->setAttribute(Qt::WA_TransparentForMouseEvents);
     toast->hide();
@@ -267,19 +267,19 @@ void Stream::finish(int reason, bool quit)
     const bool lost = dropped.isValid() && (reason == 1 || reason == 2 || reason == 11);
     if (started.isValid()) {
         const auto end = dropped.isValid() ? dropped : QDateTime::currentDateTime();
-        const QString when = "   ·   %1   ·   ";
+        const QString when = " · %1 · ";
         const auto span = duration(started.secsTo(end));
         QString summary;
         if (!reason && !dropped.isValid()) {
             summary = "Disconnected by you" + when + span;
-            if (drops) summary += QString("   ·   %1 drop%2 recovered").arg(drops).arg(drops == 1 ? "" : "s");
+            if (drops) summary += QString(" · %1 drop%2 recovered").arg(drops).arg(drops == 1 ? "" : "s");
         } else if (reason == 3 || reason == 13 || reason == 17) {
             summary = issue(reason) + when + span;
         } else if (lost || !reason) {
             summary = "Connection lost" + when + "after " + span
-                    + (reason ? "   ·   reconnect failed   ·   " + issue(reason) : "   ·   stopped by you");
+                    + (reason ? " · reconnect failed · " + issue(reason) : " · stopped by you");
         } else {
-            summary = "Ended   ·   " + (reason == 4 ? "pairing removed or changed" : issue(reason)) + when + span;
+            summary = "Ended · " + (reason == 4 ? "pairing removed or changed" : issue(reason)) + when + span;
         }
         home.outcome(summary, end);
         if (reason != 4 && reason != 3 && reason != 13) reason = 0;
@@ -392,7 +392,7 @@ void Stream::resume()
     QStringList messages;
     if (shown) messages << QString("Reconnected after %1 s").arg(qRound(elapsed.elapsed() / 1000.0));
     if (!disabled.isEmpty()) messages << warning();
-    if (!messages.isEmpty()) notice(messages.join("   ·   "));
+    if (!messages.isEmpty()) notice(messages.join(" · "));
 }
 
 void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AVFrame> frame)
@@ -524,7 +524,7 @@ void Stream::quality(uint32_t value)
     }
     band = level;
     nextBand = -1;
-    const char *colors[] = {"#169457", "#dc8b1a", "#dc4751"};
+    const QString colors[] = {"#169457", tone(Tone::Notice).name(), tone(Tone::Stop).name()};
     // The bar takes some 4 ms to draw, and by itself a whole refresh of the screen, which makes a picture that comes just
     // then late. So it goes along with one of many pictures, or into the pause after a single one, such as a typed letter's.
     news = [this, text = QString("<font color='%1'>●</font>  %2 ms").arg(colors[level]).arg(ms),
@@ -554,7 +554,7 @@ void Stream::showName()
     int room = 0;
     for (QWidget *w : QList<QWidget *>{wide, end}) w->setVisible(!folded);
     appsButton->setVisible(!folded && appsAction->isVisible());
-    appsButton->setText("Open apps");
+    appsButton->setText("Open Apps");
     shortcut->setVisible(!folded && isFullScreen() && bar->width() > 480);
     launcher->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     if (folded) {
