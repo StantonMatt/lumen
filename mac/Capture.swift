@@ -131,7 +131,8 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         if pending { skipped += 1 }
         latest = image
         let rects = (info.first?[.dirtyRects] as? [CFDictionary] ?? []).compactMap(CGRect.init(dictionaryRepresentation:))
-        movement.changed(rects, of: CGSize(width: size.width, height: size.height), waiting: pending, at: CACurrentMediaTime())
+        let now = CACurrentMediaTime()
+        movement.changed(rects, of: CGSize(width: size.width, height: size.height), waiting: pending, typing: now - run.typed < 1, at: now)
         if !movement.large { page.touch(rects) }
         pending = true
         submit()
@@ -140,7 +141,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     // Loss can arrive after ScreenCaptureKit has stopped delivering changes.
     private func refresh() {
         // The encoder left the last one out.
-        if underway == 0 && !page.open && (pending || movement.again(at: CACurrentMediaTime())) { submit() }
+        if underway == 0 && !page.open && (pending || movement.again(at: CACurrentMediaTime()) && lumen_video_shown(media.pointer)) { submit() }
         if underway == 0 && latest != nil && DispatchTime.now() >= retryAfter {
             let overdue = checkAck.map { $0 <= .now() } ?? false
             if overdue { checkAck = nil }
@@ -159,7 +160,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         video.asyncAfter(deadline: .now() + .milliseconds(4)) { [weak self] in
             guard let self else { return }
             asking = false
-            submit()
+            if pending || page.open { submit() }
             ask()
         }
     }
@@ -169,7 +170,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         var next = LumenPicture()
         let start = CACurrentMediaTime(), sinceInput = start - run.moved.load(ordering: .relaxed), sinceKey = start - run.paged
         let large = pending && movement.large, repair = changed == 0 && page.open
-        let part = page.open && !repair && !large && !page.waits(at: start)
+        let part = page.open && !repair && !large && !page.waits(at: start), again = !pending && !page.open && changed != 0
         guard let latest, !left.load(ordering: .relaxed),
               (part ? lumen_video_part(media.pointer, &next) : lumen_video_next(media.pointer, changed, &next)) == 1 else { return }
         sender.async { [self] in
@@ -181,7 +182,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         if repair {
             image = page.composed(latest)
         } else if fresh {
-            (image, expected) = page.start(latest, bitrate: bitrate, coarse: movement.coarse || bitrate <= 8_000_000)
+            (image, expected) = page.start(latest, bitrate: bitrate, coarse: movement.coarse || movement.sharp || bitrate <= 8_000_000, after: movement.sharp)
         } else if part {
             (image, expected) = page.part(latest, bitrate: bitrate)
         } else if page.open && !large {
@@ -201,13 +202,15 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             }
             let number = stuck.out("call", "answer", within: Self.patience)
             defer { stuck.back("call", number) }
-            try codec.update(bitrate)
+            // The same screen again may take half as much more. It then gets sharp in half the time, and still leaves in about 20 ms.
+            try codec.update(again && bitrate > 8_000_000 ? bitrate * 3 / 2 : bitrate)
             let finest: Int, moves: Bool
             if part || page.open || fresh && bitrate <= 8_000_000 {
                 (finest, moves) = (repair ? 1 : movement.part(bitrate: bitrate, at: start), false)
             } else { (finest, moves) = movement.next(new: pending, sinceInput: sinceInput, sinceKey: sinceKey, bitrate: bitrate, at: start) }
             // No limit on a new encoder until its first picture has come back. One once got stuck there.
             if encoded.count > 0 { codec.limit(finest) }
+            if next.key { movement.sharpen(at: start, lost: true) }
             underway += 1
             pending = pending && repair
             checkAck = nil
@@ -219,6 +222,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
                 let elapsed = CACurrentMediaTime() - start
                 let picture = frame.flatMap(HostEncoder.picture)
                 if frame != nil && picture == nil { return end() }
+                if again, let picture { video.async { self.movement.repeated(picture.data.count) } }
                 if moves, let picture { video.async { self.movement.took(Double(picture.data.count * 8) / Double(bitrate), asked: start) } }
                 if let picture, !picture.key { video.async { self.page.took(picture.data.count, expected: expected) } }
                 sender.async {
@@ -227,17 +231,20 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
                     let live = (picture?.data ?? Data()).withUnsafeBytes {
                         lumen_video_packet(self.media.pointer, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, picture?.key ?? false)
                     }
-                    if live { self.video.async { self.finished(picture == nil ? nil : elapsed, recovery) } }
+                    if live { self.video.async { self.finished(picture == nil ? nil : elapsed, recovery, step: again && bitrate <= 8_000_000) } }
                 }
             }
         } catch { end() }
     }
 
-    private func finished(_ elapsed: Double?, _ recovery: Bool) {
+    private func finished(_ elapsed: Double?, _ recovery: Bool, step: Bool) {
         underway -= 1
         guard let elapsed else {
             dropped += 1
-            if underway == 0 && !page.open { pending = true } // Otherwise a newer one is leaving, or the next part brings it.
+            if step {
+                movement.left()
+                if pending { submit() } // A letter that has come meanwhile.
+            } else if underway == 0 && !page.open { pending = true } // Otherwise a newer one is leaving, or the next part brings it.
             return
         }
         encoded.record(elapsed)

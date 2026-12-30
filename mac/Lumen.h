@@ -111,6 +111,8 @@ bool lumen_host_remove(void *host, const char *node);
 void lumen_host_stop(void *host);
 // Release the connected reference once, after all media callbacks have finished.
 bool lumen_video_refresh(const void *media, bool check_ack);
+// Whether the viewer has shown every picture and none waits. Before that, the same picture again would hold up a letter.
+bool lumen_video_shown(const void *media);
 // How many pictures a second the screen gives at most. 60 if never called.
 void lumen_video_pictures(const void *media, uint32_t per_second);
 // Width << 16 | height the viewer shows the pictures at, unchecked. 0 until it says so.
