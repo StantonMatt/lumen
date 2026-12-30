@@ -21,6 +21,11 @@ const INITIAL: u64 = 96 * 1024;
 const BURST: u64 = 48 * 1024;
 /// From here on, silence is a standstill. Even at 1 Mbps an ACK comes about every 20 ms.
 const STANDSTILL: Duration = Duration::from_millis(60);
+/// On a link of at most `HOME` that is proven fast, less is one too: there Wi-Fi often stops for 50 to 200 ms and then lets
+/// everything through at once. A single packet's ACK comes 25 ms late.
+const JAM: Duration = Duration::from_millis(30);
+const LONG_JAM: Duration = Duration::from_millis(400);
+const HOME: Duration = Duration::from_millis(15);
 
 /// Packets that leave this close together count as one row, also with the pauses of 13 Mbps in between. A timer may make
 /// 3 ms out of 2.
@@ -87,6 +92,16 @@ pub fn resumed(connection: &Connection) -> Option<Instant> {
 	window(connection)?.resumed
 }
 
+/// When a short standstill of a fast link at home last ended. Packets that came late show it. Lost ones don't.
+pub fn jammed(connection: &Connection) -> Option<Instant> {
+	window(connection)?.jammed
+}
+
+/// Whether a fast link at home may be standing still right now: no ACK for a while, and none since the last picture `left`.
+pub fn silent(connection: &Connection, left: Instant) -> bool {
+	window(connection).is_some_and(|w| w.stands(left, Instant::now()))
+}
+
 impl ControllerFactory for Media {
 	fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
 		Box::new(Window::new(now, mtu))
@@ -121,6 +136,7 @@ struct Window {
 	cwnd: u64,
 	last_ack: Instant,
 	resumed: Option<Instant>,
+	jammed: Option<Instant>,
 	outstanding: u64,
 	since: Instant,
 	acked: u64,
@@ -147,6 +163,7 @@ impl Window {
 			cwnd: INITIAL,
 			last_ack: now,
 			resumed: None,
+			jammed: None,
 			outstanding: 0,
 			since: now,
 			acked: 0,
@@ -166,8 +183,23 @@ impl Window {
 		}
 	}
 
+	/// How long a fast link at home has been silent.
+	fn silent(&self, now: Instant) -> Duration {
+		let near = self.min_rtt <= HOME && self.proven.load(Ordering::Relaxed) > 0;
+		if near {
+			now.saturating_duration_since(self.last_ack)
+		} else {
+			Duration::ZERO
+		}
+	}
+
+	fn stands(&self, left: Instant, now: Instant) -> bool {
+		self.last_ack < left && (JAM..LONG_JAM).contains(&self.silent(now))
+	}
+
 	fn long_row(&self) -> Option<Carried> {
-		self.carried.filter(|row| self.resumed.is_none_or(|at| row.start > at))
+		self.carried
+			.filter(|row| self.resumed.max(self.jammed).is_none_or(|at| row.start > at))
 	}
 
 	fn in_a_row(&mut self, now: Instant, sent: Instant, bytes: u64) {
@@ -246,6 +278,15 @@ impl Window {
 		if now.duration_since(self.last_ack) >= STANDSTILL && rtt >= self.min_rtt.saturating_add(STANDSTILL) {
 			self.resumed = Some(now);
 		}
+		// A link that has really become slower does the same again and again. But the last packet before a standstill can
+		// look like a short one of its own.
+		let (silent, since) = (self.silent(now), |at| now.duration_since(at));
+		let alone = self
+			.jammed
+			.is_none_or(|at| since(at) >= LONG_JAM || 2 * silent >= since(at));
+		if alone && silent >= JAM && rtt >= self.min_rtt.saturating_add(JAM) {
+			self.jammed = Some(now);
+		}
 		// A Tailscale route can change without reconnecting. Age out both the
 		// previous path's low RTT and its peak delivery rate after two halves.
 		let age = now.duration_since(self.rotate);
@@ -304,6 +345,7 @@ impl Controller for Window {
 			*self = Self {
 				cwnd: 4 * u64::from(self.mtu),
 				resumed: self.resumed,
+				jammed: self.jammed,
 				proven: self.proven.clone(),
 				filled: self.filled,
 				..Self::new(now, self.mtu)
@@ -541,6 +583,75 @@ mod tests {
 			w.on_end_acks(now + ms(100), 0, false, None);
 			w.delivered(now + ms(100 + silent), 1200, ms(rtt));
 			assert_eq!(w.resumed.is_some(), held, "{silent} ms");
+		}
+	}
+
+	#[test]
+	fn a_short_standstill_shows_when_late_packets_come_and_a_slower_link_does_not() {
+		// Two packets every 1.2 ms, 16 Mbps, for 2 s. The link stands still from the first number on for so long, then takes
+		// `each` us for two. From `drops` on it carries 5.5 Mbps, with a buffer of so many ms. When do standstills end?
+		let none = (2_000, 0);
+		for (way, fast, stops, each, drops, ends) in [
+			(3, true, &[(500, 100)][..], 0, none, &[600][..]),
+			(3, true, &[(500, 100)], 200, none, &[600]), // The held ones come at the link's own pace.
+			(3, true, &[(500, 60)], 200, none, &[560]),
+			(3, true, &[(500, 190)], 200, none, &[690]),
+			(3, true, &[(500, 25)], 200, none, &[]), // As late as the ACK of a single packet.
+			(3, true, &[], 200, (500, 150), &[]),
+			(3, true, &[], 200, (500, 20), &[]),
+			(3, true, &[(500, 100)], 200, (600, 150), &[600]), // Only the rate control can tell what comes after it.
+			(3, false, &[(500, 100)], 200, none, &[]),         // Nothing is proven, so it may be a slow link.
+			(20, true, &[(500, 100)], 200, none, &[]),
+			(3, true, &[(500, 100), (1_100, 100)], 200, none, &[600, 1_200]),
+			(3, true, &[(500, 60), (680, 50)], 200, none, &[560]), // Again and again is a bad link.
+		] {
+			let (t, us) = (Instant::now(), |n: u64| Duration::from_micros(n));
+			let mut w = Window::new(t, 1200);
+			w.proven.store(u64::from(fast) * 5_000_000, Ordering::Relaxed);
+			let (mut free, mut seen) = (0, vec![]);
+			for sent in (0..2_000_000).step_by(1_200) {
+				let start = free.max(sent);
+				if sent >= drops.0 * 1_000 && start - sent > drops.1 * 1_000 {
+					continue; // The buffer is full.
+				}
+				let stop = stops
+					.iter()
+					.find(|s| (s.0 * 1_000..(s.0 + s.1) * 1_000).contains(&start));
+				let start = stop.map_or(start, |s| (s.0 + s.1) * 1_000);
+				free = start + if sent >= drops.0 * 1_000 { 3_490 } else { each };
+				let now = t + us(free + 2_000 * way);
+				let before = w.jammed;
+				w.delivered(now, 2_400, now - (t + us(sent)));
+				w.on_end_acks(now, 0, false, None);
+				if w.jammed != before {
+					seen.push((free / 1_000) as i64);
+				}
+			}
+			let same = seen.len() == ends.len() && seen.iter().zip(ends).all(|(a, b)| (a - b).abs() <= 2);
+			assert!(
+				same,
+				"{seen:?} instead of {ends:?}, {way} ms, {fast}, {stops:?}, {each}, {drops:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn only_a_picture_without_any_answer_can_be_held_up() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		// The last picture left so many ms after the last ACK, or before it, and now it's so many ms after that ACK.
+		for (left, now, fast, stands) in [
+			(10, 130, true, true),
+			(10, 25, true, false),
+			(10, 130, false, false),
+			(10, 450, true, false),  // Too long for a short one.
+			(-20, 130, true, false), // Something has come since. So the link works, and what is missing is lost.
+		] {
+			let mut w = Window::new(t, 1200);
+			w.proven.store(u64::from(fast) * 5_000_000, Ordering::Relaxed);
+			w.delivered(t, 1200, ms(7));
+			w.on_end_acks(t + ms(100), 0, false, None);
+			let left = t + ms((100 + left) as u64);
+			assert_eq!(w.stands(left, t + ms(100 + now)), stands, "{now} {fast}");
 		}
 	}
 

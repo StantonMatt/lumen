@@ -571,7 +571,7 @@ impl Encoding {
 
 	fn rate_ready(&self, now: Instant) -> MutexGuard<'_, AdaptiveRate> {
 		let mut rate = lock_rate(&self.adaptive);
-		rate.passed(self.connection.rtt(), lumen_protocol::carried(&self.connection), now);
+		learn_from(&mut rate, &self.connection, now);
 		rate.recover(now);
 		rate
 	}
@@ -877,6 +877,7 @@ impl Encoding {
 			Command::Path(rtt, queue, fec) => {
 				let mut rate = lock_rate(&self.adaptive);
 				rate.peer_fec = fec;
+				rate.fast.jammed = lumen_protocol::jammed(&self.connection);
 				rate.report_path(rtt, queue, Instant::now());
 				self.telemetry.sync_rate(rate.snapshot());
 			},
@@ -918,7 +919,7 @@ impl Encoding {
 				{
 					// The ACKs already show whether the link has just become slow.
 					let mut rate = lock_rate(&self.adaptive);
-					rate.passed(self.connection.rtt(), lumen_protocol::carried(&self.connection), now);
+					learn_from(&mut rate, &self.connection, now);
 					rate.report_frame_loss(now);
 					rate.note_invalidation(now, false);
 				}
@@ -961,6 +962,12 @@ fn block_on<F: Future>(future: F) -> F::Output {
 	}
 }
 
+/// The rate control learns what the ACKs show about the link.
+fn learn_from(rate: &mut AdaptiveRate, connection: &quinn::Connection, now: Instant) {
+	rate.fast.jammed = lumen_protocol::jammed(connection);
+	rate.passed(connection.rtt(), lumen_protocol::carried(connection), now);
+}
+
 /// The send thread: waits for each frame's bitstream and paces QUIC datagrams to the client.
 fn run_sender(
 	frames: mpsc::Receiver<Submitted>,
@@ -977,6 +984,7 @@ fn run_sender(
 	let mut again = None;
 
 	let mut static_refine = StaticRefine::opening(Instant::now());
+	let mut left = Instant::now(); // When the last picture did.
 	loop {
 		let deadline = static_refine.deadline(last_sent.saturating_sub(native.ack()));
 		let frame = if let Some(at) = deadline {
@@ -986,11 +994,7 @@ fn run_sender(
 					let now = Instant::now();
 					if now >= static_refine.due {
 						let mut rate = lock_rate(&adaptive);
-						rate.passed(
-							native.connection.rtt(),
-							lumen_protocol::carried(&native.connection),
-							now,
-						);
+						learn_from(&mut rate, &native.connection, now);
 						if rate.fast.unsure(now) {
 							static_refine.due = now + Duration::from_millis(4);
 						}
@@ -998,6 +1002,10 @@ fn run_sender(
 					static_refine.pause(native.telemetry.priority.borrow().pause(now));
 					if now >= static_refine.due && !lock_rate(&adaptive).has_room(native.ack(), now) {
 						static_refine.due = now + Duration::from_millis(4);
+					}
+					// While a fast link stands still, no answer doesn't mean that something is lost.
+					if lumen_protocol::silent(&native.connection, left) {
+						static_refine.ack_due = static_refine.ack_due.max(now + Duration::from_millis(10));
 					}
 					if let Some(command) = static_refine.on_timeout(native.ack(), last_sent, now) {
 						let _ = commands.send(command);
@@ -1046,11 +1054,7 @@ fn run_sender(
 		static_refine.encoded(frame_number, capture, recovery.then_some(base));
 		let budget = {
 			let mut rate = lock_rate(&adaptive);
-			rate.passed(
-				native.connection.rtt(),
-				lumen_protocol::carried(&native.connection),
-				encoded_at,
-			);
+			learn_from(&mut rate, &native.connection, encoded_at);
 			// The fast rate is four fifths of what the link has carried.
 			let proven = rate.fast.rate(encoded_at).unwrap_or(0) * 5 / 4;
 			lumen_protocol::proven(&native.connection, proven);
@@ -1102,7 +1106,7 @@ fn run_sender(
 			}
 		}
 		static_refine.pause(t.priority.borrow().pause(now));
-		last_sent = frame_number;
+		(last_sent, left) = (frame_number, now);
 		if sent_ok { &t.sent } else { &t.timeouts }.fetch_add(1, Ordering::Relaxed);
 		let pr = {
 			let rate = lock_rate(&adaptive);

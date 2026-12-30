@@ -34,6 +34,10 @@ const MOVED: Duration = Duration::from_millis(40);
 const BUNDLED: Duration = Duration::from_millis(5);
 /// A question that was too much for the link shows it within this time and a round trip.
 const ANSWERED: Duration = Duration::from_millis(300);
+/// So long after a standstill, reports still tell of pictures from before it.
+const SETTLES: Duration = Duration::from_millis(50);
+/// And so long it may go on after that without a sign that the link is as fast as before.
+const PROOF: Duration = Duration::from_millis(400);
 /// Jitter hardly ever lasts this long.
 const LASTS: Duration = Duration::from_millis(200);
 /// Two losses this close together aren't chance.
@@ -100,6 +104,11 @@ pub(super) struct Fast {
 	fast: Duration,
 	most: u64,
 	ends: [u32; 4],
+	/// When the link last let everything through again after a standstill. What comes right after that tells nothing about its
+	/// pace.
+	pub(super) jammed: Option<Instant>,
+	/// The standstill that would have ended the fast rate, until the link shows that it's still fast.
+	trial: Option<Instant>,
 	/// The last row, and how many before it came back slower than they left.
 	last: Option<Carried>,
 	behind: u32,
@@ -148,6 +157,8 @@ impl Fast {
 			fast: Duration::ZERO,
 			most: 0,
 			ends: [0; 4],
+			jammed: None,
+			trial: None,
 			last: None,
 			behind: 0,
 			row: None,
@@ -268,6 +279,14 @@ impl Fast {
 		} else {
 			End::Queue
 		};
+		if self.trial.is_some_and(|at| now.saturating_duration_since(at) >= PROOF) {
+			// Who has hardly sent anything couldn't show it either. Then it's like any other rest.
+			if matches!(why, End::Queue) {
+				self.jammed = None; // Another one doesn't give it more time.
+				return self.falls(why, now);
+			}
+			self.trial = None;
+		}
 		rtt > self.way + MOVED && self.falls(why, now)
 	}
 
@@ -283,6 +302,12 @@ impl Fast {
 			return self.falls(End::Slow, now);
 		}
 		self.at = self.at.max(row.start);
+		if self
+			.rate(now)
+			.is_some_and(|rate| row.bps(row.left.max(row.came)) >= rate / 2)
+		{
+			self.trial = None;
+		}
 		// A slow local network. The viewer reports a queue only with the next picture, as it measures at the first packet.
 		if self.near == Some(true)
 			&& self.carried == HINT
@@ -369,6 +394,9 @@ impl Fast {
 			_ => now,
 		};
 		self.waits = Some((since, now));
+		if queue < RISING && ours && !self.settles(now) {
+			self.trial = None;
+		}
 		if queue < QUEUE {
 			self.waits = None;
 		} else if ours || now.saturating_duration_since(since) >= LASTS {
@@ -384,6 +412,9 @@ impl Fast {
 	/// A picture got lost while the queue was `queue` ms long. On Wi-Fi a packet gets lost now and then without any reason
 	/// to send much less. True if a fast rate ends with that.
 	pub fn loses(&mut self, queue: u32, now: Instant) -> bool {
+		if self.settles(now) {
+			return self.falls(End::Loss, now);
+		}
 		let again = self
 			.lost
 			.replace(now)
@@ -412,7 +443,20 @@ impl Fast {
 		self.proven.is_some_and(|way| self.way <= way.saturating_add(MOVED))
 	}
 
+	/// The link stood still a moment ago. That says nothing about what it carries.
+	fn settles(&self, now: Instant) -> bool {
+		self.rate(now).is_some()
+			&& self
+				.jammed
+				.is_some_and(|at| now.saturating_duration_since(at) < SETTLES)
+	}
+
 	fn falls(&mut self, why: End, now: Instant) -> bool {
+		if self.settles(now) {
+			self.trial = self.trial.or(self.jammed);
+			return false;
+		}
+		self.trial = None;
 		if !matches!(why, End::Route) {
 			self.near = Some(false);
 		}
@@ -732,6 +776,97 @@ mod tests {
 				assert!(seen[0] == seen[1], "{how} {n}: {:?} {:?}", seen[0], seen[1]);
 			}
 		}
+	}
+
+	#[test]
+	fn a_standstill_leaves_the_rate_alone_unless_the_link_is_slower_after_it() {
+		// A picture every 16 ms. The link stands still for 100 ms and `queue` tells how long a picture has waited that comes so
+		// many ms after the end. `lost`: a picture got lost with it. After how many ms is the fast rate over, if at all?
+		type Queue = fn(u32) -> u32;
+		let (gone, slower): (Queue, Queue) = (|ms| 100u32.saturating_sub(ms * 10), |ms| 100 + ms);
+		let rested: Queue = |ms| if ms < 20 { 100 } else { 15 };
+		for (known, queue, lost, rows, over) in [
+			(true, gone, false, false, None),
+			(true, (|ms| 100u32.saturating_sub(ms * 3)) as Queue, false, false, None), // They come one after the other.
+			(true, gone, true, false, None),
+			(false, gone, false, false, Some(0..=0)),
+			(true, slower, false, false, Some(48..=64)),
+			(true, rested, false, false, Some(400..=416)), // Hardly anything shows the drop, and nothing the opposite.
+			(true, rested, false, true, None),
+		] {
+			let ms = |n: u32| Duration::from_millis(u64::from(n));
+			let (mut rate, now) = proven();
+			rate.fast.jammed = known.then_some(now);
+			let mut ended = None;
+			let picture = |rate: &mut AdaptiveRate, t| {
+				rate.expect(120_000, t);
+				rate.plan_native_frame((110, 130_000), |_| 130_000, (false, false, false), None, [0; 3], t);
+			};
+			(1..=6).rev().for_each(|n| picture(&mut rate, now - ms(16 * n)));
+			for at in (0..800).step_by(16) {
+				let t = now + ms(at);
+				let row = (rows && at == 208).then(|| row(t - ms(20), 100, 10));
+				rate.passed(ms(12), row, t);
+				picture(&mut rate, t);
+				if lost && at == 0 {
+					rate.report_frame_loss(t);
+				}
+				rate.report_path(12, queue(at), t);
+				if rate.fast.rate(t).is_none() {
+					ended = ended.or(Some(at));
+				}
+			}
+			let right = over
+				.as_ref()
+				.map_or(ended.is_none(), |over| ended.is_some_and(|at| over.contains(&at)));
+			assert!(
+				right,
+				"{ended:?} instead of {over:?}, {known} {} {lost} {rows}",
+				queue(32)
+			);
+		}
+	}
+
+	#[test]
+	fn a_letter_long_after_a_standstill_leaves_as_without_one() {
+		let ms = Duration::from_millis;
+		let seen = [false, true].map(|stood| {
+			let (mut rate, now) = proven();
+			let picture = |rate: &mut AdaptiveRate, bytes: usize, t| {
+				rate.passed(ms(12), None, t);
+				rate.expect(bytes, t);
+				let plan = rate.plan_native_frame(
+					(bytes.div_ceil(1200), bytes),
+					|_| bytes,
+					(false, false, false),
+					None,
+					[0; 3],
+					t,
+				);
+				(plan.0, plan.1, plan.2.0, plan.2.1 - t)
+			};
+			(1..=6)
+				.rev()
+				.for_each(|n| _ = picture(&mut rate, 130_000, now - ms(16 * n)));
+			rate.fast.jammed = stood.then_some(now);
+			rate.report_path(12, if stood { 100 } else { 0 }, now);
+			// Nothing has followed that could show whether the link is still fast.
+			assert_eq!(rate.fast.trial.is_some(), stood);
+			let t = now + ms(3_000);
+			let letter = picture(&mut rate, 900, t);
+			(
+				letter,
+				rate.encoder_bps(t),
+				rate.snapshot(),
+				rate.congested_burst(t),
+				rate.fast.ends,
+			)
+		});
+		assert_eq!(seen[0].0, seen[1].0);
+		assert_eq!(
+			(seen[0].1, seen[0].2.0, seen[0].3, seen[0].4),
+			(seen[1].1, seen[1].2.0, seen[1].3, seen[1].4)
+		);
 	}
 
 	#[test]
