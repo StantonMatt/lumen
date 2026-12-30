@@ -129,7 +129,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         val whole = path.joinToString(" › "); val first = path.first(); val last = path.last()
         val between = if (path.size > 2) " … " else " › "
         val text = if (room <= 1f || path.size == 1) first else listOf(whole,"$first › … › $last".takeIf { path.size > 2 },first+between+last).firstOrNull { it != null && wide(it) <= room }
-            ?: (cut(first,max(room-wide(between+last),min(wide(first),5*wide("n"))))+between).let { it+cut(last,room-wide(it)) }
+            ?: (cut(first,max(room-wide(between+last),min(wide(first),6*wide("n"))))+between).let { it+cut(last,room-wide(it)) }
         if (host.text.toString() != text) host.text = text
         host.contentDescription = whole
     }
