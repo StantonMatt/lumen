@@ -309,6 +309,12 @@ do {
     }
     check(host.apply(3, 30, 1, 0) == 1 && posted.last!.flags.contains(.maskControl))
     check(host.apply(5, 0, 0, 0) == 0)
+    // Beside a phone's part, half a pixel is enough to reach another window.
+    host.sees(CGRect(x: 40.5, y: 0, width: 30, height: 50))
+    for (at, x) in [(UInt16(0), -59.5), (26_800, -59.5), (30_000, -100 + 30_000 * 99.0 / 65535), (.max, -29.51)] {
+        check(host.apply(1, at, 0, 0) == 0 && abs(posted.last!.location.x - x) < 0.001)
+    }
+    host.sees(nil)
     // Keys that can scroll announce a movement for as long as they're held. Letters, text and the wheel don't.
     for (inputs, expected) in [
         ([(4, 0, 0, 0)], "never"), ([(3, 30, 1, 0), (3, 30, 0, 0), (3, 57, 0, 2)], "never"),
@@ -776,6 +782,20 @@ do {
                            (left, CGRect(x: 0, y: 40, width: 1512, height: 942))] {
         check(HostApps.fit(window, from: left, into: right) == came)
     }
+    // A phone's shape in the corner above the Dock, larger for a window that can't be so narrow, never larger than the room.
+    let room = CGRect(x: 0, y: 34, width: 1710, height: 993), phone = CGSize(width: 540, height: 882)
+    for (least, place) in [(CGSize.zero, CGRect(x: 1170, y: 145, width: 540, height: 882)), (CGSize(width: 594, height: 400), CGRect(x: 1116, y: 56.8, width: 594, height: 970.2)),
+                           (CGSize(width: 1080, height: 400), CGRect(x: 630, y: 34, width: 1080, height: 993))] {
+        let corner = HostApps.corner(phone, least: least, in: room)
+        check(abs(corner.minX - place.minX) + abs(corner.minY - place.minY) + abs(corner.width - place.width) + abs(corner.height - place.height) < 0.01)
+    }
+    // The same in the pixels of the pictures: even, and never beyond the screen's edge.
+    let told = (width: 1920, height: 1242), whole = CGRect(x: 0, y: 0, width: 1710, height: 1107)
+    for part in [CGRect(x: 1170, y: 145, width: 540, height: 882), CGRect(x: 1169.6, y: 224.7, width: 540.4, height: 882.3), CGRect(x: 0, y: 0, width: 1710, height: 1107)] {
+        let cut = HostApps.cut(part, whole, of: told), scale = 1920.0 / 1710
+        check(cut.width % 2 == 0 && cut.height % 2 == 0 && cut.x + cut.width <= told.width && cut.y + cut.height <= told.height)
+        check(abs(cut.points.minX - part.minX) < 1.5 && abs(cut.points.maxY - part.maxY) < 2.5 && abs(Double(cut.width) - part.width * scale) <= 1)
+    }
     let icon = HostApps.icon(URL(filePath: "/System/Library/CoreServices/Finder.app"))!
     check(icon.prefix(4) == Data([0x89, 0x50, 0x4e, 0x47]) && Array(icon[16..<24]) == [0, 0, 0, 96, 0, 0, 0, 96] && icon.count < 65000)
 }
@@ -791,13 +811,13 @@ do {
         return [(1, right), (2, left)]
     },
                         open: { opened.append($0); finish = $1 }, permitted: { allowed.load(ordering: .relaxed) })
-    func ask(_ kind: UInt32, _ id: UInt16 = 0) -> Data? {
+    func ask(_ kind: UInt32, _ id: UInt32 = 0) -> Data? {
         nonisolated(unsafe) var answer: Data?
         apps.ask(kind, id, wanted: { wanted.load(ordering: .relaxed) }) { answer = $0 }
         apps.finish()
         return answer
     }
-    let programs = [UInt8](ask(4)!), first = UInt16(programs[0]) << 8 | UInt16(programs[1])
+    let programs = [UInt8](ask(4)!), first = UInt32(programs[0]) << 8 | UInt32(programs[1])
     check(programs.count > 3 && ask(2, 9999) == Data([3]) && opened.isEmpty)
     // Disconnect or a closed list while the request still waits, and a locked Mac.
     wanted.store(false, ordering: .relaxed)
@@ -805,7 +825,9 @@ do {
     wanted.store(true, ordering: .relaxed)
     allowed.store(false, ordering: .relaxed)
     check(ask(2, first) == Data([3]) && ask(0) == Data([1]) && opened.isEmpty)
+    check(ask(6) == Data([3]))
     allowed.store(true, ordering: .relaxed)
+    check(ask(6) == Data([3])) // No window, so no key may go anywhere.
     // The Mac gets locked while the answer is prepared.
     for kind in [UInt32(3), 4] {
         let asked = Atomic(0), late = HostApps(1, permitted: { asked.add(1, ordering: .relaxed).newValue < (kind == 3 ? 5 : 2) })

@@ -96,6 +96,7 @@ impl Sender {
 	/// The next key picture has another shape. Until the viewer has seen it, a click would land somewhere else.
 	pub fn turned(&self) {
 		self.turn.store(u32::MAX, Ordering::Relaxed);
+		self.force.store(true, Ordering::Relaxed);
 	}
 
 	pub fn settled(&self) -> bool {
