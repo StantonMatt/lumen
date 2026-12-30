@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::OnceLock};
 
 /// So many pictures may be on their way from the capture to the link: one is encoded while the last one leaves.
 const MOST: usize = 2;
@@ -74,7 +74,9 @@ pub(crate) struct Sender {
 	recovery: AtomicU32,
 	force: AtomicBool,
 	turn: AtomicU32,
-	near: AtomicBool,
+	/// The viewer has an address as in the same house. When the round trip has shown that it's near, and whether that was news.
+	at_home: AtomicBool,
+	near: OnceLock<(Duration, bool)>,
 }
 
 impl Sender {
@@ -94,7 +96,8 @@ impl Sender {
 			recovery: AtomicU32::new(0),
 			force: AtomicBool::new(true),
 			turn: AtomicU32::new(0),
-			near: AtomicBool::new(false),
+			at_home: AtomicBool::new(false),
+			near: OnceLock::new(),
 		}
 	}
 
@@ -103,9 +106,20 @@ impl Sender {
 		let n = &self.native;
 		let session = crate::native::summary(&n.connection, &n.telemetry, self.start.elapsed());
 		let fast = lock_rate(&self.rate).summary(Instant::now());
-		let (near, parts) = (self.near.load(Ordering::Relaxed), self.parts.lock().unwrap());
+		let near = match self.near.get() {
+			None => "false".into(),
+			Some((after, news)) => {
+				let then = match lock_rate(&self.rate).fast.near {
+					_ if !news => "_already_fast",
+					Some(false) => "_bad_answer",
+					_ => "",
+				};
+				format!("{}ms{then}", after.as_millis())
+			},
+		};
+		let (at_home, parts) = (self.at_home.load(Ordering::Relaxed), self.parts.lock().unwrap());
 		let (count, waited) = (parts.count, parts.waited);
-		format!("{session} | {fast} near={near} | parts={count} waited={waited}")
+		format!("{session} | {fast} at_home={at_home} near={near} | parts={count} waited={waited}")
 	}
 
 	pub fn started(&self) -> bool {
@@ -130,10 +144,9 @@ impl Sender {
 		self.native.telemetry.sync_rate(rate.snapshot());
 	}
 
-	/// The viewer is in the same local network.
+	/// The viewer has an address as in the same house. If the round trip is short as well, it's near.
 	pub fn near(&self) {
-		self.near.store(true, Ordering::Relaxed);
-		lock_rate(&self.rate).fast.near();
+		self.at_home.store(true, Ordering::Relaxed);
 	}
 
 	/// So many pictures a second at most come from the screen.
@@ -143,6 +156,12 @@ impl Sender {
 
 	fn look(&self, rate: &mut AdaptiveRate, now: Instant) {
 		let connection = &self.native.connection;
+		if self.at_home.load(Ordering::Relaxed)
+			&& self.near.get().is_none()
+			&& connection.stats().path.min_rtt <= lumen_protocol::HOME
+		{
+			let _ = self.near.set((self.start.elapsed(), rate.fast.near(now)));
+		}
 		rate.fast.jammed = lumen_protocol::jammed(connection);
 		rate.passed(connection.rtt(), lumen_protocol::carried(connection), now);
 		rate.filled(lumen_protocol::filled(connection));
@@ -205,6 +224,13 @@ impl Sender {
 			self.force.store(true, Ordering::Relaxed);
 		}
 		self.force.load(Ordering::Relaxed)
+	}
+
+	/// Whether the viewer has shown everything and nothing queues, so that the same picture again would hold up no letter.
+	pub fn shown(&self) -> bool {
+		self.asked.lock().unwrap().is_empty()
+			&& self.native.ack() >= self.native.sent.load(Ordering::Relaxed)
+			&& !lock_rate(&self.rate).congested_burst(Instant::now())
 	}
 
 	pub fn budget(&self) -> u32 {

@@ -214,6 +214,8 @@ final class HostInput {
     private var edge: CGPoint?, moved: CGPoint?, pushes: DispatchWorkItem?
     /// When a key that can scroll was last down. Never over while one is held, as macOS repeats it.
     let paged = Atomic(0.0)
+    /// The last key or click.
+    let typed = Atomic(0.0)
     private static let paging: Set<UInt16> = [57, 102, 103, 104, 105, 106, 107, 108, 109] // Space, Home to Page Down
     var dock = { CFPreferencesCopyAppValue("orientation" as CFString, "com.apple.dock" as CFString) as? String }
 
@@ -324,6 +326,7 @@ final class HostInput {
 
     private func act(_ kind: UInt32, _ a: UInt16, _ b: UInt16, _ c: UInt16) -> Int32 {
         let old = point, held = !keys.isDisjoint(with: Self.paging)
+        if [2, 3, 6].contains(kind) { typed.store(CACurrentMediaTime(), ordering: .relaxed) }
         if kind == 1 || kind == 2 {
             point = CGPoint(x: rect.minX + CGFloat(a) * (rect.width - 1) / 65535,
                             y: rect.minY + CGFloat(b) * (rect.height - 1) / 65535)

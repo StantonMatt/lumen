@@ -58,10 +58,15 @@ impl Streams {
 		if cfg!(target_os = "macos") {
 			let media = Arc::downgrade(&media);
 			tokio::spawn(async move {
-				if tailnet::near(viewer).await
-					&& let Some(media) = media.upgrade()
-				{
-					media.video.near();
+				// After a rest, Tailscale begins with a relay and finds the straight way a moment later.
+				for _ in 0..4 {
+					let near = tailnet::near(viewer).await;
+					match media.upgrade() {
+						Some(media) if near => return media.video.near(),
+						Some(_) => {},
+						None => return,
+					}
+					tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 				}
 			});
 		}
@@ -184,6 +189,13 @@ impl Media {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_video_refresh(media: &Media, check_ack: bool) -> bool {
 	!media.stop.is_shutdown_triggered() && media.video.needs_key(check_ack)
+}
+
+/// # Safety
+/// The app must hold the session reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_shown(media: &Media) -> bool {
+	media.video.shown()
 }
 
 /// The phone was turned, and the next picture is a key picture in the new shape.
@@ -592,6 +604,16 @@ mod tests {
 				assert!(input[2..].iter().all(|i| *i == (5, vec![0; 6])), "{input:?}");
 
 				assert_eq!(shown(), if menu { 2065 << 16 | 1335 } else { 0 });
+				// An address as in the same house counts from the next picture on, if the round trip is as short.
+				let near = || unsafe { (*(app_side as *const Media)).video.summary() };
+				assert!(near().contains(" at_home=false near=false "));
+				unsafe { (*(app_side as *const Media)).video.near() };
+				assert!(near().contains(" at_home=true near=false "));
+				ask(app_side, 0);
+				let summary = near();
+				let trip = summary.split(" min_rtt_ms=").nth(1).unwrap().split(' ').next().unwrap();
+				let short = trip.parse::<u128>().unwrap() < lumen_protocol::HOME.as_millis();
+				assert_eq!(summary.contains(" at_home=true near=false "), !short, "{summary}");
 				unsafe { lumen_media_end(&*(app_side as *const Media), menu) };
 				assert_eq!(ask(app_side, 1).0, -1);
 				unsafe { lumen_media_release(app_side as *const Media) };
