@@ -70,6 +70,9 @@ private:
     void disable(int feature);
     QString warning() const;
     void showName();
+    QStringList path() const;
+    QString shortPath(const QFontMetrics &metrics, int room) const;
+    void tellHost();
     void cursor(const QByteArray &data);
     QString key(const char *name) const { return (phone ? "phone-" : "") + QString(name); }
     QSize normalSize() const { return settings.value(key("size"), phone ? QSize(430, 900) : QSize(1280, 750)).toSize(); }
@@ -88,6 +91,9 @@ private:
     QTimer retry, grace, deadline, watchdog, hideMenu, hideToast, wait;
     std::function<void()> news; // The latency value that waits for a good moment.
     Pairing device;
+    QString further; // What that computer shows in front itself, by its own word: names, one per line.
+    QLocalSocket teller; // To this desktop's own host, which passes on what is in front here.
+    QString told;
     std::unique_ptr<Link> link;
     std::unique_ptr<Input> input;
     QDateTime started, dropped;

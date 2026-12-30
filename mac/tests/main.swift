@@ -522,6 +522,16 @@ for (rtt, loss, time, band) in [(20, 0.0, 0.0, 0), (150, 0, 1, nil), (60, 0, 2, 
                                 (10, 0.06, 5.5, nil), (10, 0, 6, nil), (10, 0, 9, 0)] {
     check(quality.update(rtt: rtt, loss: loss, at: time) == band)
 }
+do { // The way in the title bar: the name that is verified always comes first, and the last one stays readable.
+    let font = NSFont.titleBarFont(ofSize: 0), long = String(repeating: "m", count: 63)
+    check(shortPath(["studio"], 10, font) == "studio" && shortPath(["studio", "macbook"], 400, font) == "studio › macbook")
+    check(shortPath(["studio", "macbook", "den"], 120, font) == "studio › … › den")
+    check(shortPath(["studio", long, "den"], 300, font) == "studio › … › den")
+    check(shortPath(["studio", "macbook", "den"], ("studio … den" as NSString).size(withAttributes: [.font: font]).width + 1, font) == "studio … den" && shortPath(["studio", "den"], 60, font).hasSuffix(" › den"))
+    let first = shortPath([long, "den"], 200, font), last = shortPath(["studio", long], 200, font)
+    check(first.hasPrefix("mm") && first.hasSuffix(" › den") && first.contains("…") && last.hasPrefix("studio › mm") && last.contains("…"))
+    for text in [first, last] { check((text as NSString).size(withAttributes: [.font: font]).width <= 200) }
+}
 check([0, 1, 2, 3, 4, 11, 12].map(Status.init) == [.ready, .unknown, .silent, .busy(pairing: false), .refused,
                                                    .busy(pairing: true), .offline])
 for (failure, code, phone, expected) in [(2, 12, true, true), (2, 2, false, true), (2, 2, true, false), (2, 0, false, true),

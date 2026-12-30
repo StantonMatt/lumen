@@ -89,6 +89,7 @@ public:
     std::function<void()> cancel, changed; // Changed: somebody has begun or ended controlling this desktop.
     bool visited() const { return !guest.isEmpty(); }
     void open();
+    static QString socketPath(); // Of this desktop's own host.
     void finished(int reason = 0);
     void connected(const QSize &size);
     void outcome(QString summary, QDateTime end);

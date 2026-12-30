@@ -4,6 +4,7 @@
 #include <QDBusConnection>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QVBoxLayout>
 #include <QtEndian>
@@ -35,7 +36,10 @@ Stream::Stream(Home &home) : home(home)
 {
     home.start = [this](Pairing pairing, bool takeover) { begin(std::move(pairing), takeover); };
     home.cancel = [this] { finish(); };
-    home.changed = [this] { if (isFullScreen() && (folded || bar->isHidden())) fold(true); };
+    home.changed = [this] {
+        if (isFullScreen() && (folded || bar->isHidden())) fold(true);
+        if (link && teller.state() == QLocalSocket::UnconnectedState) teller.connectToServer(Home::socketPath()); // The host here may be back.
+    };
     setMinimumSize(480, 300);
     resize(settings.value("size", QSize(1280, 750)).toSize());
     screen = new Screen(this);
@@ -152,6 +156,11 @@ Stream::Stream(Home &home) : home(home)
         screen->setFocus();
         showBar();
     };
+    connect(&teller, &QLocalSocket::connected, this, [this] {
+        teller.write("V");
+        told.clear();
+        tellHost();
+    });
     toast = new QLabel(this);
     toast->setStyleSheet("color:white;background:rgba(20,26,32,216);border-radius:9px;padding:10px 16px");
     toast->setTextFormat(Qt::PlainText); // It can name a program of the other computer.
@@ -197,6 +206,8 @@ void Stream::begin(Pairing pairing, bool takeover)
     launcher->setIcon(monitor(shape, Look::Lit, false, device.face));
     lost->setPixmap(monitor(shape, Look::Lost, false, device.face, true));
     offerApps(settings.value(deviceId(device.token) + "/apps").toBool());
+    // Once: an older host hangs up at once, and none may be there.
+    if (teller.state() == QLocalSocket::UnconnectedState) teller.connectToServer(Home::socketPath());
     attempt(takeover);
 }
 
@@ -222,6 +233,8 @@ void Stream::stop()
     watchdog.stop();
     wait.stop();
     news = {};
+    further.clear();
+    tellHost();
     disabled.clear();
     band = nextBand = -1;
     status->hide();
@@ -372,6 +385,7 @@ void Stream::resume()
         if (control) link->send(kind, a, b, c);
     }, phone);
     screen->setFocus();
+    tellHost();
     if ((offered & 1) && !disabled.contains(1)) link->sound();
     if (control && (offered & 2) && !disabled.contains(2) && !link->send(9)) disable(2);
     frames = 0;
@@ -454,6 +468,11 @@ void Stream::receive(int kind, uint32_t seq, QByteArray data, std::shared_ptr<AV
         offerApps(seq & 1, seq & 7);
         break;
     case 20: apps->receive(int(seq), data); break;
+    case 24:
+        further = QString::fromLatin1(data);
+        showName();
+        tellHost();
+        break;
     case 15: {
         if (data.size() != 32) return finish(2);
         auto dialog = home.question("Disconnect the other viewer?",
@@ -530,6 +549,7 @@ void Stream::tell()
 // latency goes first, until the next one comes.
 void Stream::showName()
 {
+    launcher->setAccessibleName(path().join(" › ")); // All of it, however little is shown.
     launcher->ensurePolished();
     const auto metrics = launcher->fontMetrics();
     const int least = metrics.averageCharWidth() * 7;
@@ -541,7 +561,7 @@ void Stream::showName()
     launcher->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     if (folded) {
         status->hide();
-        return launcher->setText(metrics.elidedText(windowTitle(), Qt::ElideMiddle, 240));
+        return launcher->setText(shortPath(metrics, 240));
     }
     const auto measure = [&] {
         room = bar->width() - 34 - (launcher->toolButtonStyle() == Qt::ToolButtonTextOnly ? 0 : 32); // Margins and the picture.
@@ -553,7 +573,41 @@ void Stream::showName()
     if (!measure()) wide->hide();
     if (!measure()) launcher->setToolButtonStyle(Qt::ToolButtonTextOnly);
     measure();
-    launcher->setText(metrics.elidedText(windowTitle(), Qt::ElideMiddle, qMax(least, room)));
+    launcher->setText(shortPath(metrics, qMax(least, room)));
+}
+
+// The computer that has proved who it is, and after it what it only says: which one its own viewer shows, and so on.
+QStringList Stream::path() const
+{
+    return QStringList{windowTitle()} + further.split('\n', Qt::SkipEmptyParts);
+}
+
+// Where it doesn't fit, the ones in the middle go first. The one that is verified never goes, and the last one stays readable,
+// because the keys go there.
+QString Stream::shortPath(const QFontMetrics &metrics, int room) const
+{
+    const QString arrow = " › ";
+    auto names = path();
+    if (names.size() > 2 && metrics.horizontalAdvance(names.join(arrow)) > room) names = {names.first(), "…", names.last()};
+    const auto first = names.takeFirst();
+    const auto rest = names.isEmpty() ? QString() : arrow + names.join(arrow);
+    const int left = room - metrics.horizontalAdvance(rest);
+    const int least = qMin(metrics.horizontalAdvance(first), metrics.averageCharWidth() * 5);
+    if (left >= least) return metrics.elidedText(first, Qt::ElideMiddle, left) + rest;
+    return metrics.elidedText(first, Qt::ElideMiddle, least) + metrics.elidedText(rest, Qt::ElideMiddle, qMax(0, room - least));
+}
+
+// The host here tells its own viewers which computer is in front on this screen. Nothing while it isn't, or can't be used.
+// The layout of protocol/src/way.rs.
+void Stream::tellHost()
+{
+    if (teller.state() != QLocalSocket::ConnectedState) return;
+    static const QRegularExpression plain("^[A-Za-z0-9-]{1,63}$"); // Not an address from an old pairing.
+    auto names = input && isVisible() && isActiveWindow() && plain.match(windowTitle()).hasMatch() ? path() : QStringList{};
+    while (names.size() > 4) names.removeLast();
+    const auto now = names.join('\n');
+    if (now == std::exchange(told, now)) return;
+    teller.write(QByteArray(1, char(now.size())) + now.toLatin1());
 }
 
 void Stream::toggle()
@@ -613,6 +667,7 @@ void Stream::changeEvent(QEvent *event)
 {
     if (event->type() == QEvent::WindowStateChange && phone) QTimer::singleShot(200, this, &Stream::fit);
     QWidget::changeEvent(event);
+    if (event->type() == QEvent::ActivationChange) tellHost();
     if (event->type() == QEvent::ActivationChange && !isActiveWindow()) apps->dismiss(); // With another app in front the titles must be gone.
     if (event->type() == QEvent::PaletteChange) { // Style sheets and icons keep the old colours otherwise.
         bar->setStyleSheet({});

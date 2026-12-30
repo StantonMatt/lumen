@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
-use lumen_protocol::{Identity, Listener, pair, tailnet};
+use lumen_protocol::{Identity, Listener, pair, tailnet, way};
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -297,6 +297,17 @@ async fn run(
 						while windows.try_join_next().is_some() {}
 						windows.spawn(report(cli, desktop.viewer()));
 					},
+					Ok(Ok(way::VIEWER)) => {
+						while windows.try_join_next().is_some() {}
+						let (lock, open) = watch::channel(false);
+						let way = desktop.way.clone();
+						windows.spawn(async {
+							tokio::select! {
+								() = hear(cli, way, open) => {},
+								() = crate::follow::unlocked(lock) => {},
+							}
+						});
+					},
 					Ok(Ok(b'A')) => forward_approval(cli, binding.get(), &mut remote).await,
 					Ok(Ok(op @ (b'U' | b'R'))) => {
 						let mut id = Vec::new();
@@ -355,6 +366,58 @@ async fn report(mut window: UnixStream, mut viewer: watch::Receiver<String>) {
 			_ = window.read_u8() => return,
 			changed = viewer.changed() => if changed.is_err() { return },
 		}
+	}
+}
+
+/// Lumen's own viewer says which computer it shows in front, until it closes. Behind the lock screen nobody hears it.
+async fn hear(mut viewer: UnixStream, way: watch::Sender<String>, mut open: watch::Receiver<bool>) {
+	let (says, mut said) = watch::channel(String::new());
+	let mut front = Front(way, String::new());
+	let read = async {
+		while let Ok(names) = way::read(&mut viewer).await {
+			says.send_replace(names);
+		}
+	};
+	let show = async {
+		loop {
+			let names = said.borrow_and_update().clone();
+			front.show(if *open.borrow_and_update() {
+				names
+			} else {
+				String::new()
+			});
+			tokio::select! {
+				Ok(()) = said.changed() => {},
+				Ok(()) = open.changed() => {},
+				else => break,
+			}
+		}
+	};
+	tokio::select! {
+		() = read => {},
+		() = show => {},
+	}
+}
+
+/// What one viewer has said. It goes with the viewer, however that ends, but not what another one has said since.
+struct Front(watch::Sender<String>, String);
+
+impl Front {
+	fn show(&mut self, names: String) {
+		let before = std::mem::replace(&mut self.1, names);
+		self.0.send_if_modified(|now| {
+			let change = *now != self.1 && (!self.1.is_empty() || *now == before);
+			if change {
+				now.clone_from(&self.1);
+			}
+			change
+		});
+	}
+}
+
+impl Drop for Front {
+	fn drop(&mut self) {
+		self.show(String::new());
 	}
 }
 
@@ -549,6 +612,55 @@ mod tests {
 		assert_eq!(&name, b"\x0eAnother device");
 		drop(window);
 		task.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn the_viewer_says_what_it_shows_until_it_closes() {
+		let desktop = Desktop::default();
+		let (mut viewer, host) = UnixStream::pair().unwrap();
+		let (_lock, open) = watch::channel(true);
+		let task = tokio::spawn(hear(host, desktop.way.clone(), open));
+		let mut heard = desktop.way.subscribe();
+		for names in ["macbook\nden", "", "attic"] {
+			way::write(&mut viewer, names).await.unwrap();
+			heard.changed().await.unwrap();
+			assert_eq!(*heard.borrow_and_update(), names);
+		}
+		way::write(&mut viewer, "not a name").await.unwrap();
+		task.await.unwrap();
+		assert_eq!(*desktop.way.borrow(), "");
+	}
+
+	#[tokio::test]
+	async fn what_a_viewer_shows_goes_with_the_lock_and_with_the_viewer() {
+		let desktop = Desktop::default();
+		let mut heard = desktop.way.subscribe();
+		let (mut viewer, host) = UnixStream::pair().unwrap();
+		let (lock, open) = watch::channel(false); // Nobody knows yet.
+		let task = tokio::spawn(hear(host, desktop.way.clone(), open));
+		way::write(&mut viewer, "macbook").await.unwrap();
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert_eq!(*heard.borrow(), "");
+		for (unlocked, names) in [(true, "macbook"), (false, ""), (true, "macbook")] {
+			lock.send_replace(unlocked);
+			heard.changed().await.unwrap();
+			assert_eq!(*heard.borrow_and_update(), names);
+		}
+		// Another window comes to the front, and only then this one says that it isn't there any more.
+		let (mut other, host) = UnixStream::pair().unwrap();
+		let (_lock, open) = watch::channel(true);
+		let mut windows = JoinSet::new();
+		windows.spawn(hear(host, desktop.way.clone(), open));
+		way::write(&mut other, "den").await.unwrap();
+		heard.changed().await.unwrap();
+		way::write(&mut viewer, "").await.unwrap();
+		drop(viewer);
+		task.await.unwrap();
+		assert_eq!(*heard.borrow_and_update(), "den");
+		// The listener is torn down in the middle of it.
+		drop(windows);
+		heard.changed().await.unwrap();
+		assert_eq!(*heard.borrow(), "");
 	}
 
 	#[test]

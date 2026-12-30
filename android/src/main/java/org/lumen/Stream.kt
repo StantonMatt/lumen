@@ -113,9 +113,24 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     val mark = ImageView(context)
     private val quality = label("").apply { fixed(14f); isSingleLine = true }
     fun header(name: String, milliseconds: Int?) {
-        host.text = name
         ping = milliseconds
         tell()
+        if (path.first() != name) { path = listOf(name); showPath() }
+    }
+    private var path = listOf("")
+    /** What that computer shows in front itself, by its own word: names, one per line. They come after the one that is verified. */
+    fun way(names: String) { path = path.take(1)+names.split('\n').filter { it.isNotEmpty() }; showPath() }
+    /** Where it doesn't fit, the ones in the middle go first. The one that is verified never goes, and the last one stays readable, because the keys go there. */
+    private fun showPath() {
+        val paint = host.paint; val room = host.width.toFloat()
+        fun wide(s: String) = paint.measureText(s)
+        fun cut(s: String, room: Float) = TextUtils.ellipsize(s,paint,max(0f,room),TextUtils.TruncateAt.MIDDLE).toString()
+        val whole = path.joinToString(" › "); val first = path.first(); val last = path.last()
+        val between = if (path.size > 2) " … " else " › "
+        val text = if (room <= 1f || path.size == 1) first else listOf(whole,"$first › … › $last".takeIf { path.size > 2 },first+between+last).firstOrNull { it != null && wide(it) <= room }
+            ?: (cut(first,max(room-wide(between+last),min(wide(first),5*wide("n"))))+between).let { it+cut(last,room-wide(it)) }
+        if (host.text.toString() != text) host.text = text
+        host.contentDescription = whole
     }
     private var ping: Int? = null
     /** The dot is green while the picture is live. */
@@ -433,6 +448,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             quality.place(button+wide,0,max(1,to-dp(20)-button-wide),line)
             reach.set(button,0,button+wide,dp(REACH))
         }
+        if (path.size > 1) showPath() // For the room there is now.
     }
     /** Text that runs upwards. Without any width each new value would lay out the whole screen. */
     private fun up(v: TextView, x: Int, y: Int, w: Int, length: Int, gravity: Int) {

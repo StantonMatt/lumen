@@ -292,6 +292,30 @@ func outdated(_ failure: UInt32?, by code: UInt32, phone: Bool) -> Bool {
     }
 }
 
+/// "studio › macbook". Where it doesn't fit, the ones in the middle go first. The one that is verified never goes, and the last
+/// one stays readable, because the keys go there. A single name is left to its field.
+func shortPath(_ names: [String], _ room: CGFloat, _ font: NSFont) -> String {
+    func wide(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
+    func cut(_ text: String, _ room: CGFloat) -> String {
+        if text.count < 5 { return text } // Nothing gained.
+        var (head, tail) = (text[...], Substring())
+        while wide("\(head)…\(tail)") > room, head.count + tail.count > 2 {
+            if tail.isEmpty { (head, tail) = (text.prefix(text.count / 2), text.suffix(text.count - text.count / 2 - 1)) }
+            else if head.count > tail.count { head.removeLast() } else { tail.removeFirst() }
+        }
+        return "\(head)…\(tail)"
+    }
+    guard names.count > 1, let first = names.first, let last = names.last else { return names.first ?? "" }
+    let whole = names.joined(separator: " › ")
+    if wide(whole) <= room { return whole }
+    if names.count > 2, wide(first + " › … › " + last) <= room { return first + " › … › " + last }
+    let arrow = names.count > 2 ? " … " : " › ", rest = arrow + last
+    if wide(first + rest) <= room { return first + rest }
+    let left = max(room - wide(rest), min(wide(first), wide("nnnnnn")))
+    let start = wide(first) <= left ? first : cut(first, left)
+    return wide(start + rest) <= room ? start + rest : start + arrow + cut(last, room - wide(start + arrow))
+}
+
 /// Found hosts stay until they miss two refreshes. New ones go at the end.
 func merge(_ found: [(Candidate, Int)], _ snapshot: [Candidate]) -> [(Candidate, Int)] {
     let seen = Dictionary(snapshot.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })

@@ -10,6 +10,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
+#[cfg(not(target_os = "android"))]
+use lumen_protocol::way;
 use lumen_protocol::{
 	HOST_DISCONNECTED, Listener, Request,
 	clipboard::{Order, Step},
@@ -243,7 +245,7 @@ pub(crate) async fn sessions(
 				&mut streams,
 				(started, stats),
 				&node,
-				(windows.as_ref().map(|(_, windows)| windows), &mut *lending),
+				(windows.as_ref().map(|(_, windows)| windows), &mut *lending, desktop),
 			);
 			let rates = log_rates(&connection, &telemetry);
 			tokio::pin!(media, rates, disconnect);
@@ -446,8 +448,8 @@ async fn stream(
 	streams: &mut Streams,
 	(started, telemetry): (Instant, Arc<video::NativeTelemetry>),
 	_node: &str,
-	// Both outlive a session.
-	(windows, lending): (Option<&follow::Follow>, &mut Lending),
+	// They outlive a session.
+	(windows, lending, desktop): (Option<&follow::Follow>, &mut Lending, &Desktop),
 ) -> io::Result<()> {
 	#[cfg(target_os = "linux")]
 	let context = {
@@ -532,7 +534,7 @@ async fn stream(
 	#[cfg(target_os = "linux")]
 	let (pointers, others, clipboard, extras) = (
 		send_cursors(connection, shapes),
-		sort_streams(connection, opened, windows, (&video, &telemetry.view)),
+		sort_streams(connection, opened, windows, (&video, &telemetry.view), &desktop.way),
 		wayland::host(connection, text, applied),
 		config.input,
 	);
@@ -541,7 +543,7 @@ async fn stream(
 		drop(applied);
 		(
 			std::future::pending::<()>(),
-			answer(connection, &video, windows),
+			answer(connection, &video, windows, desktop),
 			std::future::pending::<io::Result<()>>(),
 			false,
 		)
@@ -805,7 +807,7 @@ async fn stream(
 
 /// A phone as host offers nothing here.
 #[cfg(target_os = "android")]
-async fn answer(connection: &Connection, video: &Media, _: Option<&follow::Follow>) {
+async fn answer(connection: &Connection, video: &Media, _: Option<&follow::Follow>, _: &Desktop) {
 	while let Ok((output, mut input)) = connection.accept_bi().await {
 		if input.read_u8().await.ok() == Some(features::QUESTION)
 			&& let Ok(question) = features::answer(output, input, &[]).await
@@ -819,11 +821,11 @@ async fn answer(connection: &Connection, video: &Media, _: Option<&follow::Follo
 
 /// Pictures in the viewer's size and the list of open windows. Each stream is read by itself.
 #[cfg(target_os = "macos")]
-async fn answer(connection: &Connection, video: &Media, windows: Option<&follow::Follow>) {
+async fn answer(connection: &Connection, video: &Media, windows: Option<&follow::Follow>, desktop: &Desktop) {
 	const LIST: u8 = apps::WINDOWS | apps::STARTS | apps::ICONS;
 	let offer: &[u8] = match windows {
-		Some(_) => &[features::SIZE, 1, 1, features::APPS, 1, LIST],
-		None => &[features::SIZE, 1, 1],
+		Some(_) => &[features::SIZE, 1, 1, features::WAY, 1, 1, features::APPS, 1, LIST],
+		None => &[features::SIZE, 1, 1, features::WAY, 1, 1],
 	};
 	let read = async |(output, mut input): (_, quinn::RecvStream)| match input.read_u8().await.ok()? {
 		features::QUESTION => {
@@ -835,6 +837,10 @@ async fn answer(connection: &Connection, video: &Media, windows: Option<&follow:
 			None
 		},
 		apps::STREAM => Some((output, input)),
+		way::STREAM => {
+			let _ = way::serve(output, desktop.way.subscribe()).await;
+			None
+		},
 		_ => None,
 	};
 	let mut open = FuturesUnordered::new();
@@ -871,6 +877,7 @@ async fn sort_streams(
 	clipboard: oneshot::Sender<wayland::Streams>,
 	windows: Option<&follow::Follow>,
 	video: (&video::VideoStreamHandle, &watch::Sender<video::View>),
+	shown: &watch::Sender<String>,
 ) {
 	let programs = crate::apps::Programs::new();
 	let mut clipboard = Some(clipboard);
@@ -878,7 +885,7 @@ async fn sort_streams(
 	loop {
 		tokio::select! {
 			streams = connection.accept_bi() => match streams {
-				Ok(streams) => open.push(serve_stream(streams, windows, &programs, video)),
+				Ok(streams) => open.push(serve_stream(streams, windows, &programs, video, shown)),
 				Err(_) => std::future::pending().await, // The session is ending.
 			},
 			Some(text) = open.next() => {
@@ -897,6 +904,7 @@ async fn serve_stream(
 	windows: Option<&follow::Follow>,
 	programs: &crate::apps::Programs,
 	video: (&video::VideoStreamHandle, &watch::Sender<video::View>),
+	shown: &watch::Sender<String>,
 ) -> Option<wayland::Streams> {
 	match (input.read_u8().await.ok()?, windows) {
 		(b'C', _) => return Some((output, input)),
@@ -906,19 +914,15 @@ async fn serve_stream(
 				Some(windows) => windows.shape([0; 2]).await,
 				None => false,
 			};
-			let offer: &[u8] = if ready {
-				&[
-					features::APPS,
-					1,
-					apps::WINDOWS | apps::STARTS | apps::ICONS,
-					features::PART,
-					1,
-					1,
-				]
-			} else {
-				&[]
-			};
-			let _ = features::answer(output, input, offer).await;
+			let mut offer = vec![features::WAY, 1, 1];
+			if ready {
+				let list = apps::WINDOWS | apps::STARTS | apps::ICONS;
+				offer.extend([features::APPS, 1, list, features::PART, 1, 1]);
+			}
+			let _ = features::answer(output, input, &offer).await;
+		},
+		(way::STREAM, _) => {
+			let _ = way::serve(output, shown.subscribe()).await;
 		},
 		(apps::STREAM, Some(windows)) => {
 			let _ = crate::apps::show(windows, programs, output, input).await;

@@ -23,13 +23,15 @@
 // 0 while waiting (queried again), or negative to decline before staging.
 // 19 what the desktop offers (seq 1 its open windows, 2 starting programs, 4 icons, 8 a part of the
 // monitor in the viewer's shape, added together), once.
-// None from an older desktop. 20 from the list of windows while it is open (seq 1 windows, 2 programs,
+// 0 if nothing, as from an older desktop. 20 from the list of windows while it is open (seq 1 windows, 2 programs,
 // 3 icon, 4 result, 0 ended by the desktop), checked, in the layout of protocol/src/apps.rs.
 // After an ended list, a later seq 1 means that it's open again.
 // Titles are private. Never log or persist them.
 // 21 what the pictures show from now on: x, y, width and height on the monitor in pixels, 2 bytes each,
 // big-endian. It can also change unasked. Older pictures can still follow, so take the size from the picture
 // itself. The first one of the new size is a key frame. Drop touches until that one is on the screen.
+// 24 which computer that one's own viewer shows in front, then the one shown there, and so on: names, one per line, empty if
+// none. It is that computer's word, never verified: show it after the name you know, and never decide by it.
 // Return zero to accept video submission (4) or authorize the pairing commit (11).
 // Return 9 on Keychain failure to abort before the host changes the pairing.
 // After accepting 11, wait for 2 or 7 before stopping.
@@ -106,6 +108,8 @@ bool lumen_host_wanted(const void *reply);
 void *lumen_host_start(uint16_t width, uint16_t height, const uint8_t *key, size_t keyLen, const uint8_t *pins, size_t pinsLen,
                        LumenEvent event, LumenConnected connected, LumenAsk ask, void *context);
 void lumen_host_answer(void *host, uint32_t request, bool allow);
+// Which computer this Mac's own viewer shows in front, and the names that one has told (event 24). No name: none.
+void lumen_host_way(const void *host, const uint8_t *next, size_t nextLen, const uint8_t *further, size_t furtherLen);
 void lumen_host_dismiss(void *host, uint32_t request);
 bool lumen_host_remove(void *host, const char *node);
 void lumen_host_stop(void *host);

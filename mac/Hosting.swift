@@ -129,6 +129,7 @@ import ServiceManagement
         do {
             devices = try worker.start()
             face = worker.face
+            app.tellHost()
         } catch { storageFailure() }
     }
 
@@ -232,6 +233,13 @@ import ServiceManagement
             guard let self, capture === old else { return }
             begin(media, run, after: old)
         }
+    }
+
+    /// What this Mac's own viewer shows in front, for whoever controls this Mac.
+    func tell(_ next: String, _ further: String) {
+        guard let handle = run?.handle else { return }
+        let (next, further) = (Array(next.utf8), Array(further.utf8))
+        lumen_host_way(handle, next, next.count, further, further.count)
     }
 
     func disconnected() {

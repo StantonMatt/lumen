@@ -105,6 +105,8 @@ pub struct Host {
 	remove: mpsc::UnboundedSender<String>,
 	answer: Arc<Answer>,
 	shape: Arc<AtomicU64>,
+	#[cfg(target_os = "macos")]
+	way: watch::Sender<String>,
 	#[cfg(target_os = "android")]
 	tunnel: tailnet::Tunnel,
 }
@@ -290,6 +292,7 @@ async fn serve(
 	stop: &ShutdownManager<()>,
 	answer: &Answer,
 	remove: mpsc::UnboundedReceiver<String>,
+	desktop: Desktop,
 ) -> io::Result<()> {
 	#[cfg(target_os = "macos")]
 	let (ip, detached) = {
@@ -316,7 +319,6 @@ async fn serve(
 	let tcp = pair::bind(local)?;
 	let mut quic = Listener::bind(local, host, ip, None)?;
 	pins.clone().apply(&mut quic, host, None)?;
-	let desktop = Desktop::default();
 	let (updates, mut rx) = mpsc::channel(1);
 	let mut enrollment = Enrollment {
 		host,
@@ -405,6 +407,9 @@ unsafe fn start(
 	let (cancel, prompt, current) = (stop.clone(), answer.clone(), shape.clone());
 	#[cfg(target_os = "android")]
 	let tunnel = phone.tunnel.clone();
+	let desktop = Desktop::default();
+	#[cfg(target_os = "macos")]
+	let way = desktop.way.clone();
 	let worker = thread::Builder::new().spawn(move || {
 		#[cfg(target_os = "android")]
 		let phone = phone;
@@ -423,7 +428,7 @@ unsafe fn start(
 			let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 			let mut host = identity(&bytes, &config.sink)?;
 			drop(bytes);
-			let serve = serve(&config, &host, pins, &cancel, &prompt, rx);
+			let serve = serve(&config, &host, pins, &cancel, &prompt, rx, desktop);
 			#[cfg(target_os = "android")]
 			let serve = tailnet::with_vpn(
 				move |fd, protocol| unsafe { (phone.bind)(phone.network, fd, protocol) == 0 },
@@ -444,6 +449,8 @@ unsafe fn start(
 		remove,
 		answer,
 		shape,
+		#[cfg(target_os = "macos")]
+		way,
 		#[cfg(target_os = "android")]
 		tunnel,
 	}))
@@ -536,6 +543,20 @@ pub unsafe extern "C" fn lumen_android_host_tunnel(host: &Host, index: u32) -> b
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_host_shape(host: &Host, width: u16, height: u16, input: bool) {
 	host.shape.store(shape(width, height, input), Ordering::Relaxed);
+}
+
+/// Which computer this Mac's own viewer shows in front, and what that one says itself (event 24, empty if nothing). No name: none.
+/// # Safety
+/// Both are readable for their lengths. The host must be live.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_way(host: &Host, next: *const u8, n: usize, further: *const u8, len: usize) {
+	let text = |bytes, count| match count {
+		0 => "",
+		_ => std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, count) }).unwrap_or_default(),
+	};
+	host.way
+		.send_replace(lumen_protocol::way::on(text(next, n), text(further, len)));
 }
 
 /// # Safety
