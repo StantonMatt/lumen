@@ -30,21 +30,24 @@ public:
         const bool code = !about[2].isEmpty();
         title = text("Allow " + name + " to control this desktop?", 16, true);
         info = text(code ? "Only if the code matches on " + name + "." : "Only if you are pairing it right now.", 13);
+        auto beside = info; // The time stands with the digits, or with this sentence.
+        if (code) {
+            beside = text(QString(about[2]).insert(3, ' '), 36, true);
+            beside->setFixedHeight(60);
+        }
+        layout()->removeWidget(beside);
         auto line = new QHBoxLayout;
         line->setSpacing(0);
-        auto digits = text(code ? QString(about[2]).insert(3, ' ') : QString(), 36, true);
-        digits->setFixedHeight(code ? 60 : 24);
-        layout()->removeWidget(digits);
         left = new QLabel;
         left->setFixedWidth(44);
         left->setForegroundRole(QPalette::PlaceholderText);
         left->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         line->addSpacing(44);
-        line->addWidget(digits, 1);
+        line->addWidget(beside, 1);
         line->addWidget(left);
         box->addLayout(line);
-        rights = text("It can then see and control this desktop, hear its sound and share the clipboard."
-                      + QString(about[3] == "1" ? " This replaces its previous approval." : ""), 13);
+        rights = text("It can then see and control this desktop,\nhear its sound and share the clipboard."
+                      + QString(about[3] == "1" ? "\nThis replaces its previous approval." : ""), 13);
         rights->setForegroundRole(QPalette::PlaceholderText);
         auto row = new QHBoxLayout;
         row->setContentsMargins(20, 12, 20, 0);

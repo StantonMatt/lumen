@@ -605,10 +605,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case let .offer(ticket):
             guard case let .connect(desktop) = sender.request, network != nil, ticket.count == 32 else { return cancel() }
             let alert = NSAlert()
-            alert.messageText = "Disconnect the other viewer?"
-            alert.informativeText = "Taking over \(desktop.address) will end its current stream immediately. Both devices stay paired."
+            alert.messageText = "Take over \(desktop.address)?"
+            alert.informativeText = "This disconnects the device that is connected now."
             let back = alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: "Disconnect and Take Over").hasDestructiveAction = true
+            alert.addButton(withTitle: "Take Over").hasDestructiveAction = true
             back.keyEquivalent = "\r"
             alert.window.contentView?.addSubview(CancelOnEscape())
             confirmation = alert.window
@@ -1054,7 +1054,7 @@ func issue(_ reason: UInt32) -> (String, String) {
     case 8: ("Can’t decode the video", "")
     case 9: ("Keychain unavailable", "Check access to your login keychain.")
     case 10: ("Can’t show the video", "")
-    default: ("Device unreachable", "Check Lumen and Tailscale there.")
+    default: ("Device unreachable", "Check Lumen, Tailscale and sharing there.")
     }
 }
 

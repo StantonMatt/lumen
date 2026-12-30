@@ -40,7 +40,7 @@ QString hint(int code)
 {
     switch (code) {
     case 1: return "Connect to Tailscale, then retry.";
-    case 2: return "Check Lumen and Tailscale there.";
+    case 2: return "Check Lumen, Tailscale and sharing there.";
     case 4: return "Pair again only if you expected this change.";
     case 5: return "No pairing was saved.";
     case 6: return "Make sure the other device is unlocked, then retry.";
@@ -266,6 +266,7 @@ Home::Home()
     auto layout = new QVBoxLayout(this);
     layout->setContentsMargins(16, 10, 16, 10);
     list = new QListWidget;
+    list->setFixedWidth(568);
     list->setSelectionMode(QAbstractItemView::SingleSelection);
     list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -293,7 +294,7 @@ Home::Home()
         }
     });
     list->setContextMenuPolicy(Qt::CustomContextMenu);
-    layout->addWidget(list);
+    layout->addWidget(list, 0, Qt::AlignHCenter); // Maximized, everything stays together in the middle.
     connect(list, &QListWidget::currentItemChanged, this, [this](auto *item) {
         if (item) { selected = item->data(Qt::UserRole).toString(); select(); }
     });
@@ -324,22 +325,23 @@ Home::Home()
     connect(&timer, &QTimer::timeout, this, &Home::refresh);
 }
 
-Home::~Home() { host.disconnect(); delete approval; halt(); }
+Home::~Home()
+{
+    host.disconnect();
+    for (auto line : findChildren<QLocalSocket *>()) { // What is still being asked must not answer a window that is going.
+        line->disconnect();
+        delete line;
+    }
+    delete approval;
+    halt();
+}
 
 void Home::open()
 {
     halt();
-    paired.clear();
-    QList<Pairing> devices;
-    locked = !vault.load(devices);
-    for (const auto &device : devices) {
-        QString id = deviceId(device.token);
-        if (id.isEmpty()) { locked = true; break; }
-        paired[id] = device;
-        paired[id].face = lumen_face(reinterpret_cast<const uint8_t *>(device.credentials.constData()), device.credentials.size());
-    }
-    if (locked)
-        paired.clear();
+    if (paired.isEmpty()) remember();
+    load();
+    known = settings.value("allowed").toBool();
     // Its card must not push the others down a moment later. The answer comes at once, if there is a host.
     trouble.clear();
     ask();
@@ -347,6 +349,48 @@ void Home::open()
     render();
     show();
     refresh();
+}
+
+// What it has shown before, until the wallet has their keys. So nothing moves when it answers.
+void Home::remember()
+{
+    for (const QString &id : settings.childGroups())
+        if (const auto name = settings.value(id + "/name").toString(); !name.isEmpty())
+            paired[id] = {name, {}, qBound(-1, settings.value(id + "/face", -1).toInt(), 23)};
+}
+
+// Somebody may still be typing the password. But KDE never answers after a "Cancel" in the window that makes a new wallet, so
+// then it can be asked again.
+bool Home::mayAsk() const { return !waits.isValid() || waits.elapsed() > patience; }
+
+void Home::load()
+{
+    if (waits.isValid() && !mayAsk()) return; // It's still being asked.
+    waits.start();
+    for (int later : {300, patience + 10}) QTimer::singleShot(later, Qt::PreciseTimer, this, [this] { if (waits.isValid() && isVisible()) render(); });
+    vault.load(this, [this](bool ok, const QList<Pairing> &devices) {
+        waits.invalidate();
+        QMap<QString, Pairing> fresh;
+        for (const auto &device : devices) {
+            const auto id = deviceId(device.token);
+            ok = ok && !id.isEmpty();
+            fresh[id] = device;
+            fresh[id].face = lumen_face(reinterpret_cast<const uint8_t *>(device.credentials.constData()), device.credentials.size());
+        }
+        locked = !ok;
+        if (locked) for (auto &device : paired) device.credentials.clear();
+        else {
+            for (const auto &id : paired.keys()) if (!fresh.contains(id)) settings.remove(id + "/name");
+            for (const auto &[id, device] : fresh.asKeyValueRange()) {
+                settings.setValue(id + "/name", device.token.section('/', 0, 0));
+                settings.setValue(id + "/face", device.face);
+            }
+            paired = fresh;
+        }
+        if (!isVisible()) return;
+        render();
+        refresh();
+    });
 }
 
 void Home::refresh()
@@ -359,7 +403,7 @@ void Home::refresh()
         return;
     inspect({});
     for (const auto &[id, device] : paired.asKeyValueRange())
-        if (!offline && !settings.value(id + "/refused").toBool())
+        if (!offline && !device.credentials.isEmpty() && !settings.value(id + "/refused").toBool())
             inspect(device);
 }
 
@@ -405,6 +449,7 @@ void Home::hear()
     heard += host.readAll();
     const int from = older ? 0 : 1;
     const auto before = std::pair{guest, sharing};
+    const bool news = !answered;
     while (heard.size() > from && heard.size() > from + uchar(heard[from])) {
         const bool on = older || heard[0] != 0;
         guest = QString::fromUtf8(heard.mid(from + 1, uchar(heard[from])));
@@ -419,6 +464,7 @@ void Home::hear()
         trouble.clear();
         withdraw(); // It asked about something else.
     }
+    if (news || before != std::pair{guest, sharing}) count();
     if (changed) changed();
     if (isVisible()) render();
 }
@@ -438,6 +484,22 @@ void Home::change(const QByteArray &what, const QString &failed)
     tell(what, [this, failed](const QByteArray &answer) {
         trouble = answer == "Y" ? QString() : failed;
         if (isVisible()) render();
+        count();
+    });
+}
+
+// Whether the host has said all of it: a line for every device and an empty one.
+static bool whole(const QByteArray &list) { return list == "\n" || list.endsWith("\n\n"); }
+
+// Whether anybody is allowed yet. Until then the window says how to get there.
+void Home::count()
+{
+    if (older) return;
+    tell("L", [this](const QByteArray &list) {
+        if (!whole(list)) return;
+        const bool any = list != "\n";
+        settings.setValue("allowed", any);
+        if (std::exchange(known, any) != any && isVisible()) render();
     });
 }
 
@@ -459,6 +521,7 @@ void Home::allowed(QPoint position)
     tell("L", [this, position](const QByteArray &list) {
         auto options = new QMenu(this);
         options->setAttribute(Qt::WA_DeleteOnClose);
+        if (whole(list) && list != "\n") options->addAction("Allowed devices")->setEnabled(false);
         for (const auto &line : QString::fromUtf8(list).split('\n', Qt::SkipEmptyParts))
             options->addAction("Remove " + line.section('\t', 1) + "…", this, [this, line] {
                 if (asking) return;
@@ -468,7 +531,7 @@ void Home::allowed(QPoint position)
                 connect(asking, &QDialog::accepted, this, [this, line] { change("X" + sized(line.section('\t', 0, 0).toUtf8()), "Device not removed"); });
                 asking->open();
             });
-        if (options->isEmpty()) options->addAction("No allowed devices")->setEnabled(false);
+        if (options->isEmpty()) options->addAction(whole(list) ? "No allowed devices" : "Not available")->setEnabled(false);
         options->popup(position);
     });
 }
@@ -587,30 +650,33 @@ void Home::render()
             available[id] = token;
         }
     }
-    if (locked) devices.clear();
+    if (locked && paired.isEmpty()) devices.clear();
+    const bool asks = waits.isValid() && waits.elapsed() >= 300; // The wallet. Usually it answers at once.
     list->setVisible(shared || !devices.isEmpty());
     list->setMaximumHeight(devices.isEmpty() ? 89 : QWIDGETSIZE_MAX); // This desktop alone, above what is to be said.
     if (devices.isEmpty()) {
         banner = new QWidget;
         auto box = new QVBoxLayout(banner);
         box->setAlignment(Qt::AlignCenter);
-        const bool searches = !locked && !offline;
+        const bool searches = !locked && !offline, first = searches && shared && !older;
         box->addWidget(::devices(Kind::Desktop, searches ? Look::Found : Look::Off, false, searches), 0, Qt::AlignCenter);
         box->addSpacing(8);
-        box->addWidget(label(locked ? issue(9) : offline ? "Tailscale is off" : "Start Lumen on the other device", 17, true),
+        box->addWidget(label(locked ? issue(9) : offline ? "Tailscale is off" : first ? "Open Lumen on your other device" : "Start Lumen on the other device", 17, true),
                        0, Qt::AlignCenter);
         if (locked || !offline)
-            box->addWidget(label(locked ? "Unlock your wallet and allow Lumen access." : "Looking for devices on Tailscale…", 13),
+            box->addWidget(label(locked ? hint(9) : first ? "Then choose this desktop there." : "Looking for devices on Tailscale…", 13),
                            0, Qt::AlignCenter);
         if (locked || offline) {
             auto retry = button("Retry", true);
             retry->setObjectName("retry");
             retry->setFocusPolicy(Qt::TabFocus);
+            retry->setEnabled(!locked || !asks || mayAsk());
             box->addSpacing(8);
             box->addWidget(retry, 0, Qt::AlignCenter);
             connect(retry, &QPushButton::clicked, this, &Home::open);
         }
         layout()->addWidget(banner);
+        for (auto w : banner->findChildren<QWidget *>()) w->setHidden(first && known); // Then it only keeps the card at the top.
         banner->show(); // Before the keyboard comes back to its button.
     }
     auto tinted = [this](QColor color, int percent) {
@@ -642,7 +708,8 @@ void Home::render()
         line->setContentsMargins(12, 4, 8, 4);
         line->setSpacing(12);
         auto icon = new QLabel;
-        icon->setPixmap(monitor(Kind::Desktop, !guest.isEmpty() ? Look::Used : sharing ? Look::Lit : Look::Off, true, own()));
+        const bool cut = offline && sharing && guest.isEmpty(); // Nobody can reach it.
+        icon->setPixmap(monitor(Kind::Desktop, !guest.isEmpty() ? Look::Used : sharing && !cut ? Look::Lit : Look::Off, true, own()));
         line->addWidget(icon);
         auto side = new QVBoxLayout;
         side->setSpacing(2);
@@ -651,9 +718,9 @@ void Home::render()
         title->setText(title->fontMetrics().elidedText(guest.isEmpty() ? "Control from my devices" : guest, Qt::ElideMiddle, older ? 440 : guest.isEmpty() ? 360 : 270));
         title->setToolTip(guest);
         side->addWidget(title);
-        auto status = label(!guest.isEmpty() ? "Connected" : sharing ? "On" : "Off", 13);
+        auto status = label(!guest.isEmpty() ? "Connected" : cut ? "Tailscale is off" : sharing ? "On" : "Off", 13);
         if (!trouble.isEmpty()) status->setText(status->text() + "   ·   " + trouble);
-        if (!guest.isEmpty()) {
+        if (!guest.isEmpty() || cut) {
             status->setForegroundRole(QPalette::WindowText);
             status->setStyleSheet("color:" + amber);
         }
@@ -698,6 +765,9 @@ void Home::render()
         }
     }
     QListWidgetItem *choice = nullptr;
+    auto font = this->font();
+    font.setPixelSize(13);
+    const int widest = qMax(104, QFontMetrics(font).horizontalAdvance("Open wallet…") + 24);
     for (int i = 0; i < devices.size(); i++) {
         auto id = devices[i];
         const bool saved = paired.contains(id);
@@ -739,7 +809,11 @@ void Home::render()
         auto action = !saved ? QString("Pair…") : failedForget.contains(id) ? QString("Forget…") : QString("Connect");
         bool enabled = (!offline || failedForget.contains(id)) && target.isEmpty();
         auto look = saved ? Look::Unknown : Look::Found;
-        if (target == id && approval && approval->pending()) {
+        if (locked || (asks && (!saved || paired[id].credentials.isEmpty()))) {
+            if (saved) text = asks ? QString("Waiting for KDE Wallet") : issue(9);
+            action = "Open wallet…";
+            enabled = !asks || mayAsk();
+        } else if (target == id && approval && approval->pending()) {
             qint64 seconds = approval->remaining();
             text = "Pairing…";
             if (seconds) { // The other device asks somebody now.
@@ -767,7 +841,7 @@ void Home::render()
                 look = Look::Off;
             }
         }
-        const QString help = target == id ? QString() : phone && errors.value(id) == 2
+        const QString help = target == id ? QString() : locked && saved && !asks ? hint(9) : phone && errors.value(id) == 2
                 ? "Open Lumen on the phone and tap Share." : hint(errors.value(id));
         // One or two computers get room for their landscape.
         const bool card = saved && paired.size() <= 2, alone = card && paired.size() == 1;
@@ -817,7 +891,7 @@ void Home::render()
         auto act = button(action);
         act->setParent(row);
         act->setObjectName("act");
-        act->setMinimumWidth(104); // Wide enough for all its names, so that it never moves.
+        act->setMinimumWidth(widest); // Wide enough for all its names, so that it never moves.
         act->setFocusPolicy(Qt::TabFocus);
         act->setEnabled(enabled);
         connect(act, &QPushButton::clicked, this, [this, id] { selected = id; activate(id); });
@@ -949,7 +1023,8 @@ void Home::activate(QString id)
         if (id == target && !approval && begun.elapsed() >= qMax(500, QApplication::doubleClickInterval())) cancel();
         return;
     }
-    if (locked || id.isEmpty()) return;
+    if (locked || (waits.isValid() && paired.value(id).credentials.isEmpty())) return open();
+    if (id.isEmpty()) return;
     if (failedForget.contains(id)) return forget(id);
     if (offline)
         return;
@@ -961,7 +1036,7 @@ void Home::activate(QString id)
 
 void Home::connectTo(QString id, bool takeover)
 {
-    if (offline || !target.isEmpty() || !paired.contains(id) || settings.value(id + "/refused").toBool())
+    if (offline || !target.isEmpty() || paired.value(id).credentials.isEmpty() || settings.value(id + "/refused").toBool())
         return;
     failedForget.remove(id);
     halt();
@@ -1017,10 +1092,11 @@ void Home::menu(const QString &id, QPoint position)
     auto options = new QMenu(this);
     options->setAttribute(Qt::WA_DeleteOnClose);
     auto connectAction = options->addAction("Connect", this, [this, id] { connectTo(id); });
-    connectAction->setEnabled(!offline && target.isEmpty() && !settings.value(id + "/refused").toBool());
+    const bool open = !paired[id].credentials.isEmpty(); // The wallet
+    connectAction->setEnabled(open && !offline && target.isEmpty() && !settings.value(id + "/refused").toBool());
     options->addSeparator();
-    options->addAction("Pair Again…", this, [this, id] { pair(id); })->setEnabled(!offline && target.isEmpty());
-    options->addAction("Forget…", this, [this, id] { forget(id); })->setEnabled(target != id);
+    options->addAction("Pair Again…", this, [this, id] { pair(id); })->setEnabled(open && !offline && target.isEmpty());
+    options->addAction("Forget…", this, [this, id] { forget(id); })->setEnabled(open && target != id);
     options->popup(position);
 }
 
@@ -1063,19 +1139,22 @@ void Home::forget(const QString &id)
         monitor(kind(id), Look::Lit, false, paired[id].face));
     connect(dialog, &QDialog::accepted, this, [this, id] {
         delete checks.take(id);
-        QList<Pairing> fresh;
-        if ((!failedForget.contains(id) || vault.load(fresh)) && vault.forget(id)) {
-            failedForget.remove(id);
-            paired.remove(id);
-            settings.remove(id);
-            statuses.remove(id);
-            errors.remove(id);
-        } else {
-            failedForget.insert(id);
-            errors[id] = 9;
-        }
-        render();
-        refresh();
+        auto forgotten = [this, id](bool ok) {
+            if (ok) {
+                failedForget.remove(id);
+                paired.remove(id);
+                settings.remove(id);
+                statuses.remove(id);
+                errors.remove(id);
+            } else {
+                failedForget.insert(id);
+                errors[id] = 9;
+            }
+            render();
+            refresh();
+        };
+        if (!failedForget.contains(id)) return forgotten(vault.forget(id));
+        vault.load(this, [this, id, forgotten](bool ok, const QList<Pairing> &) { forgotten(ok && vault.forget(id)); });
     });
     dialog->open();
 }

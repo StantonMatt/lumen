@@ -497,7 +497,10 @@ fn invoke(target: Option<&str>) -> io::Result<()> {
 	let deadline = std::time::Instant::now() + Duration::from_secs(120);
 	let mut waiting = false;
 	let mut cli = loop {
-		let mut cli = std::os::unix::net::UnixStream::connect(&path)?;
+		let mut cli = std::os::unix::net::UnixStream::connect(&path).map_err(|e| match e.kind() {
+			ErrorKind::NotFound | ErrorKind::ConnectionRefused => Error::other("Lumen isn't running."),
+			_ => e,
+		})?;
 		match target {
 			Some("") => cli.write_all(b"U")?,
 			Some(id) => {
@@ -571,6 +574,10 @@ pub fn paired() -> ExitCode {
 		let pin = load(&path, None)?;
 		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 		let online = runtime.block_on(tailnet::Network::read()).map(|n| n.peers);
+		if pin.devices.is_empty() {
+			println!("No paired devices.");
+			return Ok(());
+		}
 		row("Name", "Node ID", "Address", "Paired");
 		for g in &pin.devices {
 			let peer = online.iter().flatten().find(|p| p.id == g.node);
