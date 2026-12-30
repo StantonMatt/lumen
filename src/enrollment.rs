@@ -536,7 +536,7 @@ fn invoke(target: Option<&str>) -> io::Result<()> {
 			return Err(ErrorKind::InvalidData.into());
 		}
 		eprintln!(
-			"Allow {} to view and control your desktop, hear audio and share clipboard text? Type yes to pair and replace only this device’s previous approval.",
+			"Allow {} to view and control your desktop, hear its sound and share copied text? Type yes to pair and replace only this device’s previous approval.",
 			String::from_utf8_lossy(&name)
 		);
 		// The command exits on cancellation or expiry even while waiting for input.

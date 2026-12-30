@@ -89,7 +89,7 @@ private:
     bool reload = false, committing = false;
     QDeadlineTimer deadline;
     QTimer choice;
-    void pause();
+    void pause(), refused();
     void compare();
     void say(const QString &sentence);
     QPointer<QLabel> left; // The time beside the digits.

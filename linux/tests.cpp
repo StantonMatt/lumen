@@ -1053,20 +1053,20 @@ static void approvalTest(Home &home)
     // After a real "Deny" the other device doesn't answer for a minute. So nothing is asked meanwhile, also not from a new window.
     pending->send(7, 5); // An older one doesn't say whether that was a no.
     settle();
-    CHECK(main()->isEnabled() && main()->text() == "Retry");
+    CHECK(main()->isEnabled() && main()->text() == "Try Again");
     QTest::qWait(550);
     main()->click();
     CHECK(pending);
     pending->send(7, 15);
     settle();
-    CHECK(!main()->isEnabled() && main()->text().startsWith("Retry in "));
+    CHECK(!main()->isEnabled() && main()->text().startsWith("Try Again in "));
     QTest::keyClick(sheet(), Qt::Key_Escape);
     settle();
     const int before = requests;
     QTest::qWait(550);
     QTest::keyClick(&home, Qt::Key_Return);
     settle();
-    CHECK(requests == before && words(*sheet()).contains(issue(5)) && main()->text().startsWith("Retry in "));
+    CHECK(requests == before && words(*sheet()).contains("Pairing declined") && main()->text().startsWith("Try Again in "));
     QTest::keyClick(sheet(), Qt::Key_Escape);
 }
 
@@ -1135,7 +1135,7 @@ int main(int argc, char **argv)
         settle();
         CHECK(!pending && stored.isEmpty());
     }
-    // A double click on Retry, and the digits come between its two clicks. Nobody has compared them.
+    // A double click on Try Again, and the digits come between its two clicks. Nobody has compared them.
     key(Qt::Key_Return);
     pending->send(7, 6);
     settle();
@@ -1151,7 +1151,7 @@ int main(int argc, char **argv)
             settle();
         };
         QTest::qWait(700);
-        CHECK(last()->text() == "Retry");
+        CHECK(last()->text() == "Try Again");
         press();
         CHECK(pending);
         pending->send(1, 0, "012345");
@@ -1179,7 +1179,7 @@ int main(int argc, char **argv)
     };
     for (auto [type, wait, decides] : {std::tuple{QEvent::MouseButtonDblClick, 600, 0}, {QEvent::MouseButtonDblClick, 850, 1},
                                        {QEvent::MouseButtonPress, 700, 1}}) {
-        last()->click(); // Retry
+        last()->click(); // Try Again
         pending->send(1, 0, "012345");
         settle();
         QTest::qWait(wait);
@@ -1413,7 +1413,7 @@ int main(int argc, char **argv)
     {
         QPointer menu = QApplication::activePopupWidget();
         const auto devices = menu->actions();
-        CHECK(devices.size() == 3 && !devices[0]->isEnabled() && devices[2]->text() == "Remove macbook…");
+        CHECK(devices.size() == 5 && !devices[0]->isEnabled() && devices[2]->text() == "Remove macbook…" && devices.last()->text().startsWith("Lumen "));
         devices[2]->trigger();
         if (menu) menu->close();
         CHECK(asks() && quiet());

@@ -132,12 +132,12 @@ Stream::Stream(Home &home) : home(home)
     auto panel = new QWidget(shade);
     panel->setObjectName("panel");
     (new QVBoxLayout(shade))->addWidget(panel, 0, Qt::AlignCenter);
-    auto layout = new QVBoxLayout(panel);
-    layout->setContentsMargins(24, 20, 24, 20);
+    auto layout = new QHBoxLayout(panel);
+    layout->setContentsMargins(16, 14, 16, 14);
     layout->setSpacing(12);
     lost = new QLabel;
     title = new QLabel;
-    title->setStyleSheet("font-size:16px;font-weight:600");
+    title->setStyleSheet("font-size:14px;font-weight:600");
     title->setWordWrap(true);
     title->setTextFormat(Qt::PlainText);
     title->setAlignment(Qt::AlignCenter);
@@ -641,7 +641,11 @@ void Stream::resizeEvent(QResizeEvent *event)
     keys->setGeometry(0, height() - bottom, width(), bottom);
     screen->setGeometry(0, top, width(), height() - top - bottom);
     title->ensurePolished();
-    title->setFixedWidth(qMin(title->fontMetrics().horizontalAdvance(title->text()) + 4, qMin(560, width() - 72)));
+    // One low strip. In a window as narrow as a phone its three parts stand one below the other.
+    auto strip = static_cast<QBoxLayout *>(title->parentWidget()->layout());
+    const int beside = width() - 80 - strip->itemAt(0)->sizeHint().width() - strip->itemAt(2)->sizeHint().width();
+    strip->setDirection(beside < 160 ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    title->setFixedWidth(qMin(title->fontMetrics().horizontalAdvance(title->text()) + 4, beside < 160 ? width() - 56 : beside));
     shade->setGeometry(screen->geometry());
     toast->move((width() - toast->width()) / 2, 50);
     full->setText(over ? "Exit Full Screen\tCtrl+Alt+Shift+F" : "Enter Full Screen\tCtrl+Alt+Shift+F");

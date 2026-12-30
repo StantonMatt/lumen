@@ -46,7 +46,7 @@ public:
         line->addWidget(beside, 1);
         line->addWidget(left);
         box->addLayout(line);
-        rights = text("It can then see and control this desktop,\nhear its sound and share the clipboard."
+        rights = text("It can then see and control this desktop,\nhear its sound and share copied text."
                       + QString(about[3] == "1" ? "\nThis replaces its previous approval." : ""), 13);
         rights->setForegroundRole(QPalette::PlaceholderText);
         auto row = new QHBoxLayout;

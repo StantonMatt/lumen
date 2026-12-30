@@ -267,7 +267,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func render() {
         if loadFailed {
             home.center("Keychain unavailable", detail: "Check access to your login keychain.", spin: false,
-                        button: "Retry", action: #selector(showHome))
+                        button: "Try Again", action: #selector(showHome))
             return
         }
         let desktops = paired
@@ -589,8 +589,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func codesMatch(_ button: NSButton) {
         guard button.window === sheet, settled.now, let link, case .pair = link.request else { return }
-        guard link.comparison.confirm() else { return }
-        waits(button)
+        if link.comparison.confirm() { drawAgain?() }
     }
 
     @objc func approve(_ button: NSButton) {
@@ -654,7 +653,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             render()
             if binding.count == 6 {
-                page(candidate, "Pair with \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",
+                page(candidate, "Compare codes on \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",
                             digits: String(decoding: binding, as: UTF8.self), "Codes Match", #selector(codesMatch(_:)))
                 return
             }
@@ -1032,10 +1031,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// After a no the other device answers nothing for a minute.
     private func pause(_ candidate: Candidate) {
-        let retry = page(candidate, "Pair with \(candidate.name)", "No pairing was saved.", problem: issue(5).0, "Retry", #selector(retryPair(_:)), key: true)
+        let retry = page(candidate, "Pair with \(candidate.name)", "It was declined on \(candidate.name).", problem: "Pairing declined", "Try Again", #selector(retryPair(_:)), key: true)
         let show = { [weak self] in
             let left = Int((self?.declined[String(candidate.id)]?.timeIntervalSinceNow ?? 0).rounded(.up))
-            (retry.isEnabled, retry.title) = (left <= 0, left > 0 ? String(format: "Retry in %d:%02d", left / 60, left % 60) : "Retry")
+            (retry.isEnabled, retry.title) = (left <= 0, left > 0 ? String(format: "Try Again in %d:%02d", left / 60, left % 60) : "Try Again")
             if left <= 0 { self?.countdown?.invalidate() }
         }
         countdown?.invalidate()
@@ -1067,8 +1066,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return pause(candidate)
             }
             let (title, hint) = issue(reason)
-            page(candidate, "Pair with \(candidate.name)", reason == 5 ? "No pairing was saved." : hint, problem: title,
-                 "Retry", #selector(retryPair(_:)), key: true)
+            page(candidate, "Pair with \(candidate.name)", reason == 5 || reason == 6 ? "Unlock \(candidate.name), then try again." : hint, problem: title,
+                 "Try Again", #selector(retryPair(_:)), key: true)
         case let .connect(desktop):
             if reason == 3 && !asked { // In use since the last check. Now ask. Nobody has clicked again.
                 let click = begun
@@ -1091,14 +1090,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 func issue(_ reason: UInt32) -> (String, String) {
     switch reason {
-    case 1: ("Tailscale unavailable", "Connect to Tailscale, then retry.")
+    case 1: ("Tailscale unavailable", "Connect to Tailscale, then try again.")
     case 3: ("In use by another device", "")
     case 13: ("Taken over by another device", "")
     case 14: ("In use", "")
     case 11: ("Pairing in progress", "Finish or cancel pairing on the other device.")
     case 4: ("Device identity changed", "Pair again only if you expected this change.")
-    case 5: ("Pairing declined", "")
-    case 6: ("Pairing expired", "Make sure the other device is unlocked, then retry.")
+    case 5, 6: ("Pairing didn’t finish", "")
     case 7: ("Display unavailable", "Check the monitor there.")
     case 17: ("Disconnected on the other device", "")
     case 8: ("Can’t decode the video", "")

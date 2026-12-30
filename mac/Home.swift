@@ -33,13 +33,6 @@ private func text(_ parts: [(String, NSFont, NSColor)], truncate: NSLineBreakMod
     return field
 }
 
-private func symbol(_ name: String, _ tint: NSColor, size: CGFloat) -> NSImageView {
-    let view = NSImageView(image: NSImage(systemSymbolName: name, accessibilityDescription: nil)!
-        .withSymbolConfiguration(.init(pointSize: size, weight: .semibold))!)
-    view.contentTintColor = tint
-    return view
-}
-
 final class RowView: Flipped {
     let id: String
     weak var app: App?
@@ -432,31 +425,29 @@ final class Home: Flipped {
             last = [text([(hint, .systemFont(ofSize: 12), .secondaryLabelColor)])]
             last[0].frame = NSRect(x: x, y: below, width: width, height: 16)
         } else if let end = row.last {
-            let (icon, color): (String, NSColor) = switch end.kind {
-            case .you: ("checkmark.circle", .secondaryLabelColor)
-            case .failed: ("exclamationmark.triangle.fill", .systemRed)
-            case .stopped: ("exclamationmark.triangle.fill", .systemOrange)
-            case .ended: ("xmark.circle.fill", .systemRed)
-            case .inUse: ("circle.fill", .inUse)
+            let color: NSColor = switch end.kind {
+            case .you: .secondaryLabelColor
+            case .failed, .ended: .systemRed
+            case .stopped: .systemOrange
+            case .inUse: .inUse
             }
             // Only what went wrong, and only today.
-            let tint = Calendar.current.isDateInToday(end.at) && end.reason != ending(17) ? color : .secondaryLabelColor
+            let loud = Calendar.current.isDateInToday(end.at) && end.kind != .you && end.reason != ending(17)
             // What doesn't fit whole is left out, from the end. The tooltip has it all.
             var parts = end.detail().components(separatedBy: " · ")
             func line() -> NSTextField {
-                text([(end.title, .systemFont(ofSize: 12, weight: end.kind == .inUse ? .regular : .semibold), tint),
+                text([(end.title, .systemFont(ofSize: 12, weight: loud && end.kind != .inUse ? .semibold : .regular), loud ? color : .secondaryLabelColor),
                       (parts.joined(separator: " · "), .systemFont(ofSize: 12), .secondaryLabelColor)])
             }
             var history = line()
             let all = history.toolTip
-            while history.intrinsicContentSize.width > width - 16, parts.count > 1 {
+            while history.intrinsicContentSize.width > width, parts.count > 1 {
                 parts.removeLast()
                 history = line()
             }
             history.toolTip = all
-            history.frame = NSRect(x: x + 16, y: below, width: width - 16, height: 16)
-            last = [history, symbol(icon, tint, size: 10)]
-            last[1].frame = NSRect(x: x - 1, y: below + 1.5, width: 13, height: 13)
+            history.frame = NSRect(x: x, y: below, width: width, height: 16)
+            last = [history]
         }
         for line in [name, state] + last {
             line.autoresizingMask = .width

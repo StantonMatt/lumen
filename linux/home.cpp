@@ -24,8 +24,8 @@ QString issue(int code)
     case 13: return "Taken over by another device";
     case 14: return "In use · Timed out";
     case 4: return "Device identity changed";
-    case 5: return "Pairing declined";
-    case 6: return "Pairing expired";
+    case 5:
+    case 6: return "Pairing didn’t finish";
     case 7: return "Display unavailable";
     case 17: return "Disconnected on the other device";
     case 8: return "Can’t decode the video";
@@ -39,11 +39,9 @@ QString issue(int code)
 QString hint(int code)
 {
     switch (code) {
-    case 1: return "Connect to Tailscale, then retry.";
+    case 1: return "Connect to Tailscale, then try again.";
     case 2: return "Check Lumen, Tailscale and sharing there.";
     case 4: return "Pair again only if you expected this change.";
-    case 5: return "No pairing was saved.";
-    case 6: return "Make sure the other device is unlocked, then retry.";
     case 7: return "Check the monitor there.";
     case 9: return "Unlock your wallet and allow Lumen access.";
     case 11: return "Finish or cancel pairing on the other device.";
@@ -532,6 +530,8 @@ void Home::allowed(QPoint position)
                 asking->open();
             });
         if (options->isEmpty()) options->addAction(whole(list) ? "No allowed devices" : "Not available")->setEnabled(false);
+        options->addSeparator();
+        options->addAction("Lumen " LUMEN_VERSION)->setEnabled(false);
         options->popup(position);
     });
 }
@@ -667,7 +667,7 @@ void Home::render()
             box->addWidget(label(locked ? hint(9) : first ? "Then choose this desktop there." : "Looking for devices on Tailscale…", 13),
                            0, Qt::AlignCenter);
         if (locked || offline) {
-            auto retry = button("Retry", true);
+            auto retry = button("Try Again", true);
             retry->setObjectName("retry");
             retry->setFocusPolicy(Qt::TabFocus);
             retry->setEnabled(!locked || !asks || mayAsk());
@@ -782,7 +782,7 @@ void Home::render()
                 off->setForegroundRole(QPalette::WindowText);
                 off->setStyleSheet("color:" + amber);
                 line->addWidget(off);
-                auto retry = new QPushButton("Retry");
+                auto retry = new QPushButton("Try Again");
                 retry->setFlat(true);
                 retry->setFocusPolicy(Qt::TabFocus);
                 retry->setObjectName("retry");

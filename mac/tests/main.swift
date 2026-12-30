@@ -498,7 +498,7 @@ func press(_ at: Double, _ key: UInt16? = nil, held: Bool = false, clicks: Int =
     return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: at, windowNumber: 0, context: nil,
                             characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: key)!
 }
-// A double click on Retry, and the digits come between its two clicks.
+// A double click on Try Again, and the digits come between its two clicks.
 check(sheet.takes(press(101)))
 sheet.front = 101.1
 check([nil, 36, 49, 76].allSatisfy { !sheet.takes(press(101.3, $0)) && sheet.takes(press(101.7, $0)) })

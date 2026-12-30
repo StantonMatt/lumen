@@ -116,7 +116,7 @@ async fn notice(name: &str, replacing: bool, code: Option<[u8; 6]>, able: watch:
 		},
 		None => format!("Allow pairing with {name}?"),
 	};
-	body.push_str("This device will be able to view and control your desktop, hear audio and share clipboard text.");
+	body.push_str("This device will be able to view and control your desktop, hear its sound and share copied text.");
 	if replacing {
 		body.push_str(" This replaces this device’s previous approval.");
 	}

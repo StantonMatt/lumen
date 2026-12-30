@@ -327,7 +327,8 @@ extension App {
             self?.page(candidate, title, detail, problem: problem, digits: digits, scope: scope, warning: warning, busy: busy, cancel: cancel, name, action, key: key)
         }
         // It keeps the reason to itself. The question comes there as soon as it can.
-        let detail = later ? "\(candidate.name) can’t ask right now. It asks as soon as nobody is connected there and its screen is unlocked." : detail
+        let detail = later ? "\(candidate.name) can’t ask right now. It asks as soon as nobody is connected there and its screen is unlocked."
+            : digits != nil && compared ? "Waiting for approval on \(candidate.name)…" : detail
         settled.again() // The button in this place means something else now.
         sheet.makeFirstResponder(nil)
         sheet.defaultButtonCell = nil
@@ -337,26 +338,20 @@ extension App {
         let next = NSButton(title: name ?? "", target: self, action: action)
         next.cell?.representedObject = candidate
         let approves = action == #selector(approve(_:))
-        (next.isEnabled, next.isHidden) = (action != nil && (!approves || proof != nil) && !(digits != nil && later), name == nil)
+        (next.isEnabled, next.isHidden) = (action != nil && (!approves || proof != nil) && !(digits != nil && (later || compared)), name == nil)
         if approves { next.toolTip = "With this Mac’s SSH access" }
         // Return confirms only a retry.
         if key { next.keyEquivalent = "\r" } else if next.isEnabled { next.bezelColor = .controlAccentColor }
-        if digits != nil, compared { waits(next) }
         remaining.stringValue = timeLeft
         sheet.contentView = pairingPage(link(.laptop, candidate.phone ? .phone : .desktop), candidate.name, title, detail, problem: problem, digits: digits,
                                         remaining: digits == nil ? nil : remaining, scope: scope, warning: warning, busy: busy, back, next)
         return next
     }
 
-    /// This side has confirmed.
-    func waits(_ button: NSButton) {
-        (button.title, button.isEnabled, button.bezelColor) = ("Waiting…", false, nil) // White on pale blue can't be read.
-    }
-
     /// All of it stands there from the start. Only the button lights up later.
     func waitThere(_ candidate: Candidate, replacing: Bool, ssh: Bool) {
-        let scope = replacing ? "This Mac will replace the paired device and gain control, audio and clipboard access."
-                              : "This Mac can view and control the desktop, hear audio and sync clipboard text."
+        let scope = replacing ? "This Mac will replace the paired device and gain control, sound and copied text."
+                              : "This Mac can view and control the desktop, hear its sound and share copied text."
         page(candidate, "Pair with \(candidate.name)", "Click Allow on \(candidate.name).", scope: scope, warning: replacing,
              ssh ? "Approve from This Mac" : nil, #selector(approve(_:)))
     }

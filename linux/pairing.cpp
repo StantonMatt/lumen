@@ -105,12 +105,18 @@ void Approval::count()
     if (!request && declined.contains(token)) pause();
 }
 
+void Approval::refused()
+{
+    page("Pair with " + name, "Pairing declined", "Try Again", "It was declined on " + name + ".", true);
+    pause();
+}
+
 // The other device answers nothing for a minute after its "Deny".
 void Approval::pause()
 {
     const auto wait = seconds(declined[token]);
     if (!wait) declined.remove(token);
-    main->setText(wait ? "Retry in " + clockTime(wait) : "Retry");
+    main->setText(wait ? "Try Again in " + clockTime(wait) : "Try Again");
     main->setEnabled(!wait);
 }
 
@@ -130,8 +136,7 @@ void Approval::start()
         });
     }
     if (!declined.value(token).hasExpired()) {
-        page("Pair with " + name, issue(5), "Retry", hint(5), true);
-        return pause();
+        return refused();
     }
     page("Pair with " + name, "Connecting…");
     request = std::make_unique<Request>(Pairing{token, {}}, false,
@@ -149,8 +154,8 @@ void Approval::receive(int kind, int code, QByteArray payload)
         }
         if (payload.size() == 32) proof = payload;
         page("Pair with " + name, "Click Allow on " + name + ".", "Approve from This Device",
-             code ? "This device will replace the paired device and gain\ncontrol, audio and clipboard access."
-                  : "This device can view and control the desktop,\nhear audio and sync clipboard text.", code && !proof.isEmpty());
+             code ? "This device will replace the paired device and gain\ncontrol, sound and copied text."
+                  : "This device can view and control the desktop,\nhear its sound and share copied text.", code && !proof.isEmpty());
         main->setEnabled(false);
         main->setToolTip("With this device’s SSH access");
         if (proof.isEmpty()) return;
@@ -170,8 +175,10 @@ void Approval::receive(int kind, int code, QByteArray payload)
         page("Pair with " + name, "Saving…");
     } else if (kind == 2 || kind == 7) {
         stop();
-        const bool denied = code == 15; // Somebody has said no. Before, no device told that apart from other reasons.
-        if (denied) code = 5;
+        if (code == 15) { // Somebody has said no.
+            declined[token] = QDeadlineTimer(60000);
+            return refused();
+        }
         if (kind == 2) {
             if (vault.commit(deviceId(token), {token, payload}))
                 return accept();
@@ -179,8 +186,8 @@ void Approval::receive(int kind, int code, QByteArray payload)
             code = 9;
         }
         reload = code == 9;
-        page("Pair with " + name, issue(code), "Retry", hint(code), true);
-        if (denied) { declined[token] = QDeadlineTimer(60000); pause(); }
+        page("Pair with " + name, issue(code), "Try Again",
+             code == 5 || code == 6 ? "Unlock " + name + ", then try again." : hint(code), true);
     }
 }
 
@@ -194,7 +201,7 @@ static void fit(QLabel *label, const QString &style, int size)
 // The digits, to be confirmed while the other device shows them too.
 void Approval::compare()
 {
-    page("Pair with " + name, digits, later ? QString() : "Codes Match", "Confirm only if all six digits match on " + name + ".");
+    page("Compare codes on " + name, digits, later ? QString() : "Codes Match", "Confirm only if all six digits match on " + name + ".");
 }
 
 void Approval::say(const QString &sentence)
@@ -249,7 +256,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
     auto cancel = button("Cancel");
     cancel->setEnabled(!committing);
     connect(cancel, &QPushButton::clicked, this, &Approval::reject);
-    auto act = button(!action.isEmpty() ? action : title.startsWith("Pair") ? "Codes Match" : "Approve from This Device");
+    auto act = button(!action.isEmpty() ? action : title.startsWith("Pair") || comparing ? "Codes Match" : "Approve from This Device");
     act->setEnabled(!action.isEmpty());
     main = act;
     if (comparing) {
@@ -257,7 +264,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         if (!action.isEmpty()) act->setStyleSheet("QPushButton{background:#1976b8;border-color:#21699b;color:white} QPushButton:hover{background:#135d94}");
         connect(act, &QPushButton::clicked, request.get(), [this, detail] {
             if (!comparing || !settled(this) || !request->comparison.confirm()) return;
-            page("Pair with " + name, detail, {}, "Waiting for approval on " + name + "…");
+            page("Compare codes on " + name, detail, {}, "Waiting for approval on " + name + "…");
         });
     } else {
         connect(act, &QPushButton::clicked, this, proof.isEmpty() ? &Approval::start : &Approval::approve);

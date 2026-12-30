@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
 project(Lumen LANGUAGES CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ../Cargo.toml)
+file(STRINGS ../Cargo.toml version REGEX "^version = " LIMIT_COUNT 1) # The host's and this window's.
+string(REGEX MATCH "[0-9]+[.][0-9]+" version "${version}")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets DBus Network OpenGLWidgets)
@@ -7,6 +10,7 @@ add_library(parts STATIC parts.cpp)
 target_link_libraries(parts PUBLIC Qt6::Widgets)
 add_library(home STATIC home.cpp pairing.cpp vault.cpp)
 target_link_libraries(home PUBLIC parts Qt6::DBus Qt6::Network)
+target_compile_definitions(home PRIVATE LUMEN_VERSION="${version}")
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(Media REQUIRED IMPORTED_TARGET libavcodec libavutil libpipewire-0.3>=0.3.50 opus)
