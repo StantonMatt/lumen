@@ -17,8 +17,10 @@ permissions:
 
 jobs:
   mac:
-    runs-on: macos-26
+    # The version that the released apps are built with. Xcode 26 can't compile all of the app.
+    runs-on: xcode-27
     steps:
+      - run: sudo xcode-select -s /Applications/Xcode_27.2.app
       - uses: actions/checkout@v6
       - run: brew install pkg-config opus
       - run: ./mac/build.sh
