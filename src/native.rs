@@ -65,6 +65,8 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 	let Ok(delay) = shutdown.delay_shutdown_token() else {
 		return Err(());
 	};
+	let mut desktop = desktop;
+	desktop.screen = config.output.as_str().into();
 	tokio::spawn(async move {
 		let _delay = delay;
 		let mut reported = None;

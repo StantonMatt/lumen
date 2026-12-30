@@ -7,7 +7,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use lumen_protocol::{Identity, Listener, pair, tailnet, way};
@@ -195,6 +195,7 @@ async fn run(
 				let mut pin = load(path, allowed)?;
 				let replacing = pin.devices.iter().any(|g| g.node == peer.id);
 				let mut reservation = None;
+				let until = Instant::now() + pair::WINDOW;
 				pair::request(
 					tcp,
 					host,
@@ -224,16 +225,18 @@ async fn run(
 							let yes = cli.read_u8().await? == b'Y';
 							Ok::<_, Error>(yes.then_some(cli))
 						};
+						let mut asked = None;
 						let input = tokio::select! {
 							biased;
 							_ = viewers.changed(), if alone => return Ok(None),
-							answer = crate::notice::approve(&peer.name, replacing, digits) => {
+							(answer, window) = crate::notice::approve(&peer.name, replacing, digits, (&desktop.screen, until)) => {
 								if answer == Some(false) {
 									let _ = refused.set(addr.ip());
 								}
 								if answer != Some(true) {
 									return Ok(None);
 								}
+								asked = window;
 								None
 							}
 							cli = terminal, if !code => match cli? {
@@ -257,6 +260,8 @@ async fn run(
 						Ok(Some(async move {
 							if let Some(mut cli) = input {
 								let _ = cli.read_u8().await;
+							} else if let Some(mut window) = asked {
+								window.withdrawn().await; // Until then it says who it waits for.
 							} else {
 								std::future::pending().await
 							}

@@ -165,10 +165,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         delete item;
     }
     // All of it, whatever the name: broken at its hyphens, inside a part only if that is too long for a line, and smaller until it fits.
-    auto parts = name.split('-');
-    for (auto &part : parts)
-        if (part.size() > 28) for (auto i = part.size() - 18; i > 0; i -= 18) part.insert(i, QChar(0x200b));
-    const QString wrapped = parts.join("-\u200b"); // Before a digit Qt doesn't break by itself.
+    const QString wrapped = breakable(name);
     auto label = [&](QString text, int size, int height, bool red = false) {
         auto l = new QLabel(text.replace(name, wrapped));
         l->setTextFormat(Qt::PlainText);

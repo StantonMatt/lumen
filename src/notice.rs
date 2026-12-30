@@ -5,11 +5,82 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use zbus::{Proxy, connection::Builder, fdo::DBusProxy, zvariant::Value};
 
-/// Whether the user allowed it, or `None` if the prompt went away without an answer from them.
-pub(crate) async fn approve(name: &str, replacing: bool, code: Option<[u8; 6]>) -> Option<bool> {
+use crate::question::{self, Question};
+
+/// Whether the user allowed it, or `None` if the question went away without an answer from them. It's asked in a window, which
+/// then waits for the other side as long as it lives. If the window doesn't come, or somebody has the screen read aloud, in a notice.
+pub(crate) async fn approve(
+	name: &str,
+	replacing: bool,
+	code: Option<[u8; 6]>,
+	(screen, deadline): (&str, Instant),
+) -> (Option<bool>, Option<Question>) {
+	if let Some(program) = question::program()
+		&& !read_aloud().await
+	{
+		let digits = code.map(|digits| String::from_utf8_lossy(&digits).into_owned());
+		let digits = digits.unwrap_or_default();
+		let (lock, mut open) = watch::channel(false);
+		let asked = async {
+			// Never on a lock screen, and not if nobody can say whether it's there.
+			let unlocked = tokio::time::timeout(Duration::from_secs(5), until(&mut open, true));
+			if !unlocked.await.unwrap_or(false) {
+				return pending().await;
+			}
+			let left = deadline.saturating_duration_since(Instant::now());
+			let (again, seconds) = (u8::from(replacing), left.as_secs());
+			let about = format!("{screen}\n{name}\n{digits}\n{again}\n{seconds}\n");
+			tokio::select! {
+				biased;
+				_ = until(&mut open, false) => pending().await,
+				asked = question::ask(&program, &about, left) => asked,
+			}
+		};
+		let asked = tokio::select! {
+			biased;
+			() = crate::follow::unlocked(lock) => None,
+			asked = asked => asked,
+		};
+		if let Some((answer, window)) = asked {
+			return (answer, Some(window));
+		}
+	}
+	(notice(name, replacing, code).await, None)
+}
+
+/// Whether it has come to that.
+async fn until(open: &mut watch::Receiver<bool>, wanted: bool) -> bool {
+	open.wait_for(|open| *open == wanted).await.is_ok()
+}
+
+/// Whether a screen reader is running. It wouldn't read a window that never has the keyboard.
+async fn read_aloud() -> bool {
+	const STATUS: &str = "org.a11y.Status";
+	let ask = async {
+		let bus = Builder::session()?.build().await?;
+		// Asking must not start that service.
+		if !DBusProxy::new(&bus)
+			.await?
+			.name_has_owner("org.a11y.Bus".try_into()?)
+			.await?
+		{
+			return Ok(false);
+		}
+		let properties = Some("org.freedesktop.DBus.Properties");
+		let name = (STATUS, "ScreenReaderEnabled");
+		let answer = bus
+			.call_method(Some("org.a11y.Bus"), "/org/a11y/bus", properties, "Get", &name)
+			.await?;
+		bool::try_from(answer.body().deserialize::<Value>()?).map_err(Into::into)
+	};
+	let answer: Result<zbus::Result<bool>, _> = tokio::time::timeout(Duration::from_secs(1), ask).await;
+	matches!(answer, Ok(Ok(true)))
+}
+
+async fn notice(name: &str, replacing: bool, code: Option<[u8; 6]>) -> Option<bool> {
 	let mut body = String::new();
 	let title = match code {
 		Some(digits) => {

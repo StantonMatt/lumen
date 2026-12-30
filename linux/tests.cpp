@@ -859,6 +859,43 @@ static void phoneTest(Home &home)
     end();
 }
 
+// The host's question never comes as a window that could have the keyboard, and never without the whole name.
+static void askTest()
+{
+    const QFont font = [] { QFont f; f.setPixelSize(16); f.setBold(true); return f; }();
+    auto shown = [&](const QString &name) {
+        QLabel l("Allow " + breakable(name) + " to control this desktop?");
+        l.setFont(font);
+        l.setWordWrap(true);
+        l.resize(436, l.heightForWidth(436));
+        CHECK(l.fontMetrics().boundingRect(QRect(0, 0, 436, 999), Qt::TextWordWrap, l.text()).width() <= 436);
+        return l.grab().toImage();
+    };
+    for (const QString &name : {QString(61, 'W'), QString("workstation").repeated(5) + "123456"})
+        CHECK(shown(name + "01") != shown(name + "02"));
+#ifdef LUMEN_ASK
+    for (const char *platform : {"xcb", "offscreen"}) {
+        int line[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, line));
+        QProcess ask;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.remove("WAYLAND_DISPLAY");
+        environment.insert("QT_QPA_PLATFORM", platform);
+        ask.setProcessEnvironment(environment);
+        ask.setChildProcessModifier([&] { dup2(line[1], 0); });
+        ask.start(LUMEN_ASK, QStringList{});
+        CHECK(ask.waitForStarted());
+        ::close(line[1]);
+        const QByteArray about = "Virtual-0\ngalaxy\n492071\n0\n5\n";
+        CHECK(::write(line[0], about.constData(), about.size()) == about.size());
+        CHECK(ask.waitForFinished(4000) && ask.exitStatus() == QProcess::NormalExit && ask.exitCode() == 1);
+        char said;
+        CHECK(::read(line[0], &said, 1) <= 0);
+        ::close(line[0]);
+    }
+#endif
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -1233,6 +1270,7 @@ int main(int argc, char **argv)
     server.close();
     delete host;
     CHECK(QTest::qWaitFor([&] { return !shows("This desktop"); }));
+    askTest();
     sessionTest(home);
     appsTest(home);
     phoneTest(home);

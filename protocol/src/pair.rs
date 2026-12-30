@@ -20,7 +20,8 @@ const CODE: &[u8] = b"lumen-compare/1";
 const COMPARE: &[u8] = b"EXPORTER-Lumen display comparison";
 const EXPORTER: &[u8] = b"EXPORTER-Lumen SSH approval";
 pub type Binding = [u8; 32];
-const WINDOW: Duration = Duration::from_secs(120);
+/// How long pairing may take in all.
+pub const WINDOW: Duration = Duration::from_secs(120);
 const MAX_CERT: usize = 4096;
 const PENDING: u8 = 1;
 const DECLINED: u8 = 2;
