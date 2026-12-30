@@ -13,7 +13,7 @@ use tokio::time::timeout;
 /// How long the window may take until it's on the screen.
 const COMES: Duration = Duration::from_millis(1500);
 /// It opens where somebody may be clicking just now. An answer this early is none.
-const EARLY: Duration = Duration::from_secs(1);
+pub(crate) const EARLY: Duration = Duration::from_secs(1);
 
 /// The window stays as long as this lives.
 pub(crate) struct Question {
@@ -22,9 +22,9 @@ pub(crate) struct Question {
 }
 
 impl Question {
-	/// Somebody has changed their mind after "Allow", or the window has gone.
-	pub async fn withdrawn(&mut self) {
-		let _ = self.line.read_u8().await;
+	/// Whether somebody has changed their mind after "Allow". Otherwise the window has gone.
+	pub async fn withdrawn(&mut self) -> bool {
+		self.line.read_u8().await.is_ok_and(|said| said == b'N')
 	}
 }
 
@@ -34,8 +34,13 @@ pub(crate) fn program() -> Option<PathBuf> {
 	beside.exists().then_some(beside)
 }
 
-/// What somebody has answered, if anything. `None` if the window didn't come. Then it's gone for good.
-pub(crate) async fn ask(program: &Path, about: &str, lasts: Duration) -> Option<(Option<bool>, Question)> {
+/// What somebody has answered, if anything. `seen` is called once the window is there. `None` if the window didn't come. Then it's gone for good.
+pub(crate) async fn ask(
+	program: &Path,
+	about: &str,
+	lasts: Duration,
+	seen: impl FnOnce(),
+) -> Option<(Option<bool>, Question)> {
 	let mut question = start(program)?;
 	let comes = async {
 		question.line.write_all(about.as_bytes()).await?;
@@ -45,6 +50,7 @@ pub(crate) async fn ask(program: &Path, about: &str, lasts: Duration) -> Option<
 		let _ = question.child.kill().await; // It has ended when this returns.
 		return None;
 	}
+	seen();
 	let shown = Instant::now();
 	let answer = match timeout(lasts, question.line.read_u8()).await {
 		_ if shown.elapsed() < EARLY => None,
@@ -137,7 +143,7 @@ mod tests {
 			)
 			.unwrap();
 			fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-			let outcome = ask(&program, "galaxy\n", lasts).await;
+			let outcome = ask(&program, "galaxy\n", lasts, || {}).await;
 			let pid = fs::read_to_string(&pid).unwrap();
 			if name == "comes just then" {
 				// Either way is right, but never a window and a notice.
@@ -160,7 +166,7 @@ mod tests {
 			assert!(gone(&pid), "{name}: the window outlives its question");
 		};
 		futures_util::future::join_all(cases.map(check)).await;
-		assert!(ask(&dir.join("none"), "galaxy\n", long).await.is_none());
+		assert!(ask(&dir.join("none"), "galaxy\n", long, || {}).await.is_none());
 		fs::remove_dir_all(dir).unwrap();
 	}
 }

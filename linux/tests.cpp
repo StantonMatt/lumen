@@ -957,9 +957,20 @@ static void approvalTest(Home &home)
     settle();
     const auto said = words(*sheet());
     CHECK(said.contains("Click Allow on studio.") && !main()->isEnabled());
+    pending->send(25, 1); // It can't ask right now, and then it can.
+    settle();
+    CHECK(words(*sheet()).join(' ').contains("studio can’t ask right now.") && !words(*sheet()).contains("Click Allow on studio."));
+    pending->send(25, 0);
+    settle();
     CHECK(QTest::qWaitFor([&] { return main()->isEnabled(); }) && words(*sheet()) == said);
-    // After "Deny" the other device doesn't answer for a minute. So nothing is asked meanwhile, also not from a new window.
-    pending->send(7, 5);
+    // After a real "Deny" the other device doesn't answer for a minute. So nothing is asked meanwhile, also not from a new window.
+    pending->send(7, 5); // An older one doesn't say whether that was a no.
+    settle();
+    CHECK(main()->isEnabled() && main()->text() == "Retry");
+    QTest::qWait(550);
+    main()->click();
+    CHECK(pending);
+    pending->send(7, 15);
     settle();
     CHECK(!main()->isEnabled() && main()->text().startsWith("Retry in "));
     QTest::keyClick(sheet(), Qt::Key_Escape);

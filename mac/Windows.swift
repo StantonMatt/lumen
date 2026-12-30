@@ -15,10 +15,11 @@ func link(_ left: DeviceIcon, _ right: DeviceIcon, viewing: Bool = true, other: 
     lock.frame = NSRect(x: 82, y: 13, width: 16, height: 16)
     if other == nil { view.addSubview(lock) }
     let now = CACurrentMediaTime()
-    for (i, x) in (other == nil ? [63, 69, 75, 103, 109, 115] : [65, 77, 89, 101, 113]).enumerated() {
+    let dots: [CGFloat] = other == nil ? [63, 69, 75, 103, 109, 115] : [65, 77, 89, 101, 113]
+    for (i, x) in dots.enumerated() {
         let dot = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)!.withSymbolConfiguration(.init(pointSize: 2, weight: .regular))!)
         dot.contentTintColor = .secondaryLabelColor
-        dot.frame = NSRect(x: CGFloat(x), y: 19, width: 3, height: 3)
+        dot.frame = NSRect(x: x, y: 19, width: 3, height: 3)
         if other == .found, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             dot.wantsLayer = true
             let wave = CAKeyframeAnimation(keyPath: "opacity")
@@ -254,8 +255,14 @@ extension App {
         stream.setFrameAutosaveName(name)
     }
 
+    @discardableResult
     func page(_ candidate: Candidate, _ title: String, _ detail: String, problem: String? = nil, digits: String? = nil, scope: String? = nil, warning: Bool = false,
-              busy: Bool = false, cancel: Bool = true, _ name: String? = "Codes match", _ action: Selector? = nil, key: Bool = false) {
+              busy: Bool = false, cancel: Bool = true, _ name: String? = "Codes match", _ action: Selector? = nil, key: Bool = false) -> NSButton {
+        drawAgain = { [weak self] in
+            self?.page(candidate, title, detail, problem: problem, digits: digits, scope: scope, warning: warning, busy: busy, cancel: cancel, name, action, key: key)
+        }
+        // It keeps the reason to itself. The question comes there as soon as it can.
+        let detail = later ? "\(candidate.name) can’t ask right now. It asks as soon as nobody is connected there and its screen is unlocked." : detail
         settled.again() // The button in this place means something else now.
         sheet.makeFirstResponder(nil)
         sheet.defaultButtonCell = nil
@@ -267,9 +274,16 @@ extension App {
         (next.isEnabled, next.isHidden) = (action != nil, name == nil)
         // Return confirms only a retry.
         if key { next.keyEquivalent = "\r" } else if action != nil { next.bezelColor = .controlAccentColor }
+        if digits != nil, compared { waits(next) }
         remaining.stringValue = timeLeft
         sheet.contentView = pairingPage(link(.laptop, candidate.phone ? .phone : .desktop), candidate.name, title, detail, problem: problem, digits: digits,
                                         remaining: digits == nil ? nil : remaining, scope: scope, warning: warning, busy: busy, back, next)
+        return next
+    }
+
+    /// This side has confirmed.
+    func waits(_ button: NSButton) {
+        (button.title, button.isEnabled, button.bezelColor) = ("Waiting…", false, nil) // White on pale blue can't be read.
     }
 
     func remoteChoice(_ candidate: Candidate, replacing: Bool) {

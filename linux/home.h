@@ -63,15 +63,18 @@ private:
     void page(QString title, QString detail = {}, QString action = {}, QString scope = {}, bool warning = false);
     Vault &vault;
     const QString token, name;
+    QString usual; // What the sentence says when it can ask.
     std::unique_ptr<Request> request;
     QProcess *ssh = nullptr;
     QByteArray proof, confirmed;
-    bool comparing = false;
+    bool comparing = false, later = false; // Later: the other device can't ask anybody right now.
     bool reload = false, committing = false;
     QDeadlineTimer deadline;
     QTimer choice;
     void pause();
+    void say(const QString &sentence);
     QPointer<QLabel> left; // The time beside the digits.
+    QPointer<QLabel> line; // The sentence below the title.
     QPointer<QPushButton> main; // The button that isn't "Cancel"
 };
 

@@ -46,6 +46,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private(set) var selected: String?
     private var target: String?
     private var approval: Date?
+    private(set) var later = false // The other device can't ask anybody right now.
+    var drawAgain: (() -> Void)? // The page of the pairing sheet
+    var compared: Bool { link?.compared.load(ordering: .acquiring) == true }
+    private var declined = [String: Date]() // Somebody said no there. Until then it doesn't answer.
     private var tailnetOff = false, loadFailed = false, sheetOpen = false
     private(set) var session: Session?
     private var link: Link?
@@ -546,7 +550,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func start(_ request: Link.Request, takeover: Bool = false) {
         guard link == nil else { return }
-        if case let .pair(candidate) = request { page(candidate, "Pair with \(candidate.name)", "Connecting…", busy: true) }
+        later = false
+        if case let .pair(candidate) = request {
+            if let until = declined[String(candidate.id)], until > Date() { return pause(candidate) }
+            page(candidate, "Pair with \(candidate.name)", "Connecting…", busy: true)
+        }
         link = Link(request, vault: vault, takeover: takeover) { [weak self] sender, event in
             guard let self, self.link === sender else { return }
             self.receive(event, sender)
@@ -563,7 +571,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func codesMatch(_ button: NSButton) {
         guard button.window === sheet, settled.now, let link, case .pair = link.request else { return }
         link.compared.store(true, ordering: .releasing)
-        (button.title, button.isEnabled, button.bezelColor) = ("Waiting…", false, nil) // White on pale blue can't be read.
+        waits(button)
     }
 
     @objc func approve(_ button: NSButton) {
@@ -627,8 +635,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             render()
             if binding.count == 6 {
-                return page(candidate, "Pair with \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",
+                page(candidate, "Pair with \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",
                             digits: String(decoding: binding, as: UTF8.self), "Codes match", #selector(codesMatch(_:)))
+                return
             }
             page(candidate, "Approve on \(candidate.name)", "Click Allow for control, audio and clipboard access.", busy: true,
                  binding.isEmpty ? nil : "Approve from This Mac")
@@ -638,7 +647,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.remoteChoice(candidate, replacing: replacing)
                 }
             }
+        case .later(let now):
+            later = now
+            drawAgain?()
         case .committing:
+            later = false
             watchdog?.invalidate()
             proof = nil
             if case let .pair(candidate) = sender.request { page(candidate, "Pair with \(candidate.name)", "Saving…", busy: true, cancel: false) }
@@ -998,8 +1011,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         probe()
     }
 
+    /// After a no the other device answers nothing for a minute.
+    private func pause(_ candidate: Candidate) {
+        let retry = page(candidate, "Pair with \(candidate.name)", "No pairing was saved.", problem: issue(5).0, "Retry", #selector(retryPair(_:)), key: true)
+        let show = { [weak self] in
+            let left = Int((self?.declined[String(candidate.id)]?.timeIntervalSinceNow ?? 0).rounded(.up))
+            (retry.isEnabled, retry.title) = (left <= 0, left > 0 ? String(format: "Retry in %d:%02d", left / 60, left % 60) : "Retry")
+            if left <= 0 { self?.countdown?.invalidate() }
+        }
+        countdown?.invalidate()
+        countdown = after(1, repeats: true, show)
+        show()
+    }
+
     private func failure(_ reason: UInt32, request: Link.Request? = nil) {
         let attempt = request ?? link?.request
+        later = false
         if streaming {
             if let key = session?.desktop.key, reason == 3 || reason == 13 {
                 statuses[key] = (.busy(pairing: false), Date())
@@ -1016,6 +1043,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch attempt {
         case let .pair(candidate):
             render()
+            if reason == 15 {
+                declined[String(candidate.id)] = Date() + 60
+                return pause(candidate)
+            }
             let (title, hint) = issue(reason)
             page(candidate, "Pair with \(candidate.name)", reason == 5 ? "No pairing was saved." : hint, problem: title,
                  "Retry", #selector(retryPair(_:)), key: true)

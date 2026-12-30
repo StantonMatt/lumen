@@ -77,7 +77,7 @@ Approval::~Approval() { stop(); }
 
 void Approval::stop()
 {
-    committing = comparing = false;
+    committing = comparing = later = false;
     choice.stop();
     choice.disconnect();
     proof.clear();
@@ -155,7 +155,11 @@ void Approval::receive(int kind, int code, QByteArray payload)
         if (proof.isEmpty()) return;
         connect(&choice, &QTimer::timeout, this, [this] { main->setEnabled(true); settle(this); });
         choice.start(3000);
+    } else if (kind == 25) { // It keeps the reason to itself. The question comes there as soon as it can.
+        later = code;
+        say(usual);
     } else if (kind == 11) {
+        later = false;
         choice.stop();
         proof.clear();
         committing = true;
@@ -163,6 +167,8 @@ void Approval::receive(int kind, int code, QByteArray payload)
         page("Pair with " + name, "Saving…");
     } else if (kind == 2 || kind == 7) {
         stop();
+        const bool denied = code == 15; // Somebody has said no. Before, no device told that apart from other reasons.
+        if (denied) code = 5;
         if (kind == 2) {
             if (vault.commit(deviceId(token), {token, payload}))
                 return accept();
@@ -171,8 +177,22 @@ void Approval::receive(int kind, int code, QByteArray payload)
         }
         reload = code == 9;
         page("Pair with " + name, issue(code), "Retry", hint(code), true);
-        if (code == 5) { declined[token] = QDeadlineTimer(60000); pause(); }
+        if (denied) { declined[token] = QDeadlineTimer(60000); pause(); }
     }
+}
+
+// Smaller until it fits.
+static void fit(QLabel *label, const QString &style, int size)
+{
+    do label->setStyleSheet(style.arg(size));
+    while (label->heightForWidth(label->parentWidget()->width() - 32) > label->height() && --size > 9);
+}
+
+void Approval::say(const QString &sentence)
+{
+    line->setText(later ? breakable(name) + " can’t ask right now. It asks as soon as nobody is connected there and its screen is unlocked." : sentence);
+    line->setForegroundRole(later || comparing ? QPalette::WindowText : QPalette::PlaceholderText);
+    fit(line, "font-size:%1px;", 13);
 }
 
 // Every step in the same frame: devices, title, sentence, then the digits or what the device may do, then two buttons.
@@ -196,13 +216,14 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         const auto style = QString("font-size:%1px;%2%3").arg("%1", size < 16 ? "" : "font-weight:600;", red ? "color:#c53b42;" : "");
         layout()->addWidget(l);
         l->ensurePolished();
-        do l->setStyleSheet(style.arg(size));
-        while (l->heightForWidth(width() - 32) > height && --size > 9);
+        fit(l, style, size);
         return l;
     };
     static_cast<QVBoxLayout *>(layout())->addWidget(devices(kind(deviceId(token)), Look::Lit, true, action.isEmpty()), 0, Qt::AlignHCenter);
     label(title, 16, 46);
-    label(comparing ? scope : detail, 13, 40, warning && proof.isEmpty());
+    line = label(comparing ? scope : detail, 13, 40, warning && proof.isEmpty());
+    usual = line->text();
+    if (later) say(usual);
     auto digits = label(comparing ? detail : scope, comparing ? 36 : 13, 52, warning && !proof.isEmpty());
     if (comparing) { // The time left stands with them.
         auto beside = new QHBoxLayout(digits);
