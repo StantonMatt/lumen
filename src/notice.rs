@@ -196,7 +196,10 @@ async fn prompt(
 	if id == 0 {
 		return Ok(());
 	}
-	seen();
+	// If the screen has been locked meanwhile, nobody waits for it any more.
+	if !reply.is_closed() {
+		seen();
+	}
 
 	let action = async {
 		while let Some(signal) = signals.next().await {
