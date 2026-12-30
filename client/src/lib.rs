@@ -75,6 +75,9 @@ const PAIRING: u32 = 11;
 const OFFLINE: u32 = 12;
 #[cfg(not(target_os = "android"))]
 const OFFER_EXPIRED: u32 = 14;
+/// Declined, and that by somebody. The other device then ignores this one for a minute.
+#[cfg(not(target_os = "android"))]
+const DENIED: u32 = 15;
 const HOST_DISCONNECTED: u32 = 17;
 
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
@@ -796,6 +799,9 @@ async fn pair_device(
 		}
 		Ok(())
 	};
+	let later = |later: bool| {
+		sink.emit(25, later.into(), &[]);
+	};
 	let result = if compare {
 		pair::enroll_code(
 			tcp,
@@ -803,6 +809,7 @@ async fn pair_device(
 				pending = true;
 				sink.emit(1, 0, &digits);
 			},
+			later,
 			stage,
 		)
 		.await
@@ -813,6 +820,7 @@ async fn pair_device(
 				pending = true;
 				sink.emit(1, replacing.into(), binding.as_slice().as_flattened());
 			},
+			later,
 			stage,
 		)
 		.await
@@ -820,6 +828,7 @@ async fn pair_device(
 	let (identity, pin) = result.map_err(|e| match e.kind() {
 		ErrorKind::NetworkUnreachable => NO_TAILNET,
 		_ if failure.is_some() => failure.unwrap(),
+		ErrorKind::PermissionDenied if e.get_ref().is_some_and(|e| e.is::<pair::Denied>()) => DENIED,
 		ErrorKind::PermissionDenied | ErrorKind::ResourceBusy => DECLINED,
 		ErrorKind::TimedOut if pending => EXPIRED,
 		_ => LOST,
@@ -1498,7 +1507,7 @@ mod tests {
 			(vec![1], Ok(())),
 			(vec![0, 1], Ok(())),
 			(vec![-1], Err(DECLINED)),
-			(vec![], Err(DECLINED)),
+			(vec![], Err(DENIED)),
 		] {
 			let deny = decisions.is_empty();
 			let mut view = View {
@@ -1521,15 +1530,15 @@ mod tests {
 					&host,
 					false,
 					true,
-					async |proof| {
+					async |proof, _| {
 						let pair::Approval::Compare(code) = proof else { panic!() };
 						digits = code;
 						Ok(Some(async {
 							if deny {
 								waiting.notified().await;
-							} else {
-								std::future::pending().await
+								return true;
 							}
+							std::future::pending().await
 						}))
 					},
 					async || Ok(()),

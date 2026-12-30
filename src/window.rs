@@ -129,7 +129,8 @@ pub async fn list(mut window: UnixStream, list: PathBuf) {
 	let Ok(pin) = load(&list, None) else { return };
 	let online = tailnet::Network::read().await.map(|n| n.peers).unwrap_or_default();
 	let online = online.into_iter().map(|p| (p.id, p.name)).collect();
-	let _ = window.write_all(lines(&pin, &online, &list).as_bytes()).await;
+	// The empty line at the end says that this is all.
+	let _ = window.write_all((lines(&pin, &online, &list) + "\n").as_bytes()).await;
 }
 
 fn lines(pin: &Pin, online: &HashMap<String, String>, list: &Path) -> String {

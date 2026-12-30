@@ -109,6 +109,9 @@ has to lie in the same folder as `lumen`. If the name and code match,
 confirm **Codes match** on the phone and **Allow** on the desktop in either order.
 Cancel if either prompt is missing or the codes differ.
 After **Deny**, that device can ask again in a minute.
+A locked desktop asks once it is unlocked. While a viewer is connected, a device without a
+code and one that is already paired have to wait until the viewer has gone. Meanwhile the
+other device says that this desktop can’t ask right now, but never why.
 The digits help the desktop user identify the requesting
 phone and check that both screens show the same pairing session. They cannot
 authenticate a host on their own. Trust still depends on Tailscale, binding

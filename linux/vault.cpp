@@ -2,6 +2,7 @@
 
 #include <QCborArray>
 #include <QDBusConnection>
+#include <QDBusPendingCallWatcher>
 #include <QDBusReply>
 #include <QScopeGuard>
 
@@ -9,12 +10,27 @@ static const QString app = QStringLiteral("Lumen");
 static const QString pending = QStringLiteral("pending:");
 static const QString desktop = QStringLiteral("desktop:");
 
-static QDBusMessage call(const QString &method, const QVariantList &args, QDBus::CallMode mode = QDBus::Block)
+static QDBusMessage message(const QString &method, const QVariantList &args)
 {
     auto message = QDBusMessage::createMethodCall("org.kde.kwalletd6", "/modules/kwalletd6",
                                                   "org.kde.KWallet", method);
     message.setArguments(args);
-    return QDBusConnection::sessionBus().call(message, mode);
+    return message;
+}
+
+static QDBusMessage call(const QString &method, const QVariantList &args, QDBus::CallMode mode = QDBus::Block)
+{
+    return QDBusConnection::sessionBus().call(message(method, args), mode);
+}
+
+// However long it takes: somebody may be typing their password.
+static void ask(const QString &method, const QVariantList &args, QObject *owner, std::function<void(QDBusMessage)> done)
+{
+    auto reply = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message(method, args), INT_MAX), owner);
+    QObject::connect(reply, &QDBusPendingCallWatcher::finished, owner, [reply, done] {
+        reply->deleteLater();
+        done(reply->reply());
+    });
 }
 
 static QByteArray encode(const QString &id, const Pairing &pairing)
@@ -62,16 +78,23 @@ void Vault::close()
     handle = -1;
 }
 
-bool Vault::load(QList<Pairing> &out)
+void Vault::load(QObject *owner, Loaded done)
 {
-    close();
-    QDBusReply<QString> wallet = call("networkWallet", {});
-    if (wallet.value().isEmpty())
-        return false;
-    QDBusReply<int> opened = call("open", {wallet.value(), qint64(0), app});
-    if (!opened.isValid() || opened.value() < 0)
-        return false;
-    handle = opened.value();
+    if (QList<Pairing> out; read(out)) return done(true, out);
+    ask("networkWallet", {}, owner, [this, owner, done](const QDBusReply<QString> &wallet) {
+        if (wallet.value().isEmpty()) return done(false, {});
+        ask("open", {wallet.value(), qint64(0), app}, owner, [this, done](const QDBusReply<int> &opened) {
+            if (opened.isValid()) handle = opened.value();
+            QList<Pairing> out;
+            const bool ok = read(out);
+            done(ok, out);
+        });
+    });
+}
+
+bool Vault::read(QList<Pairing> &out)
+{
+    if (handle < 0) return false;
     auto cleanup = qScopeGuard([this] { close(); });
 
     QDBusReply<bool> exists = call("hasFolder", {handle, app, app});

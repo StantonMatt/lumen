@@ -13,6 +13,7 @@
 #include <QLocalSocket>
 #include <QPointer>
 #include <QProcess>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
 #include <QTimer>
@@ -62,20 +63,26 @@ private:
     void page(QString title, QString detail = {}, QString action = {}, QString scope = {}, bool warning = false);
     Vault &vault;
     const QString token, name;
+    QString usual; // What the sentence says when it can ask.
     std::unique_ptr<Request> request;
     QProcess *ssh = nullptr;
     QByteArray proof, confirmed;
-    bool comparing = false;
+    bool comparing = false, later = false; // Later: the other device can't ask anybody right now.
     bool reload = false, committing = false;
     QDeadlineTimer deadline;
     QTimer choice;
+    void pause();
+    void say(const QString &sentence);
     QPointer<QLabel> left; // The time beside the digits.
+    QPointer<QLabel> line; // The sentence below the title.
+    QPointer<QPushButton> main; // The button that isn't "Cancel"
 };
 
 class Home : public QWidget {
 public:
     Home();
     ~Home() override;
+    int patience = 20000; // How long KDE may take before it's asked again. See load().
     std::function<void(Pairing, bool)> start;
     std::function<void()> cancel, changed; // Changed: somebody has begun or ended controlling this desktop.
     bool visited() const { return !guest.isEmpty(); }
@@ -94,6 +101,9 @@ protected:
     bool eventFilter(QObject *, QEvent *) override;
 private:
     struct Status { int code; QDeadlineTimer expiry; };
+    void load();
+    bool mayAsk() const;
+    void remember();
     void refresh();
     void halt();
     void inspect(const Pairing &device);
@@ -114,6 +124,7 @@ private:
     void change(const QByteArray &what, const QString &failed);
     void share(bool on);
     void allowed(QPoint position);
+    void count();
     Vault vault;
     QSettings settings;
     QMap<QString, Pairing> paired;
@@ -134,7 +145,8 @@ private:
     bool asked = false; // Whether this attempt already asks to take over.
     QString typed;
     QDeadlineTimer typedUntil, still; // Still: the keyboard has just lost its button.
-    bool offline = false, locked = false;
+    bool offline = false, locked = false; // Locked: KDE's wallet has said no.
+    QElapsedTimer waits; // For the wallet's answer.
     // This desktop, if it can be controlled from other devices. Its host says who is connected.
     QLocalServer next; // Where a new start of Lumen asks.
     QLocalSocket host;
@@ -144,6 +156,7 @@ private:
     bool shared = false; // Whether there is a host.
     bool sharing = true; // Whether it lets anybody in.
     bool older = false, answered = false; // An older host only says who is connected.
+    bool known = false; // Whether a device is allowed to control it.
     Glow slide = {1, 1, 0}; // Its switch.
     QTimer gone; // It comes back at once after a change.
     QPointer<QDialog> asking;

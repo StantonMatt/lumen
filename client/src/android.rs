@@ -160,6 +160,9 @@ impl Operation {
 					let result = pair::enroll_code(
 						tcp,
 						|code| pending(sink, code, &mut shown),
+						|later| {
+							sink.emit(25, later.into(), &[]);
+						},
 						async |id, pin| {
 							super::wait_for_comparison(sink).await?;
 							stage(sink, id, pin, &mut failure)

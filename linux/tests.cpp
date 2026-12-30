@@ -24,7 +24,9 @@ static QByteArray staged;
 static bool locked, writable = true;
 static bool canForget = true;
 Vault::~Vault() = default;
-bool Vault::load(QList<Pairing> &out) { out = stored; return !locked; }
+static Vault::Loaded wallet; // Somebody hasn't answered KDE's question yet.
+static bool walletAsks;
+void Vault::load(QObject *, Loaded done) { if (walletAsks) wallet = done; else done(!locked, stored); }
 bool Vault::stage(const QString &, const Pairing &p) { staged = p.credentials; return writable; }
 bool Vault::commit(const QString &id, const Pairing &p)
 {
@@ -341,10 +343,15 @@ static void sessionTest(Home &home)
         home.open();
         // The start window asks about this desktop (H), the viewer says what it shows (V).
         auto accept = [&](char kind) {
-            CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }, 6000));
-            auto socket = server.nextPendingConnection();
-            CHECK(QTest::qWaitFor([&] { return socket->bytesAvailable() > 0; }) && socket->read(1) == QByteArray(1, kind));
-            return socket;
+            for (;;) {
+                CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }, 6000));
+                auto socket = server.nextPendingConnection();
+                CHECK(QTest::qWaitFor([&] { return socket->bytesAvailable() > 0; }));
+                const auto asked = socket->read(1);
+                if (asked == QByteArray(1, kind)) return socket;
+                CHECK(asked == "L"); // Who is allowed. It asks that with every change.
+                delete socket;
+            }
         };
         auto host = accept('H');
         auto says = [&](const QByteArray &name) { host->write(QByteArray(1, name.isEmpty() ? 1 : 2) + char(name.size()) + name); host->flush(); };
@@ -897,6 +904,85 @@ static void askTest()
 #endif
 }
 
+static QStringList words(QWidget &window)
+{
+    QStringList all;
+    for (auto l : window.findChildren<QLabel *>()) if (l->isVisible() && !l->text().isEmpty()) all << l->text();
+    return all;
+}
+
+// KDE asks for the wallet's password. The window is there at once, and nothing in it moves when the answer comes.
+static void walletTest()
+{
+    walletAsks = true;
+    Home home;
+    home.open();
+    auto act = [&] { return home.findChild<QPushButton *>("act"); };
+    settle();
+    CHECK(home.isVisible() && act() && bool(wallet));
+    auto where = [&] { return QRect(act()->mapTo(&home, QPoint()), act()->size()); };
+    const auto place = where();
+    QTest::qWait(350);
+    CHECK(words(home).contains("Waiting for KDE Wallet") && !act()->isEnabled() && where() == place);
+    std::exchange(wallet, {})(false, {});
+    settle();
+    CHECK(words(home).contains(issue(9)) && act()->isEnabled());
+    // A second question that KDE never answers. After a while it can be asked again.
+    home.patience = 600;
+    act()->click();
+    CHECK(bool(wallet));
+    QTest::qWait(350);
+    CHECK(words(home).contains("Waiting for KDE Wallet") && !act()->isEnabled() && where() == place);
+    wallet = {};
+    CHECK(QTest::qWaitFor([&] { return act()->isEnabled(); }, 1000) && !wallet);
+    act()->click();
+    CHECK(bool(wallet));
+    std::exchange(wallet, {})(true, stored);
+    settle();
+    CHECK(act()->text() == "Connect" && act()->isEnabled() && where() == place);
+    walletAsks = false;
+}
+
+static void approvalTest(Home &home)
+{
+    stored.clear();
+    snapshot = "studio/A/100.64.0.1";
+    home.open();
+    settle();
+    auto sheet = [] { return QApplication::activeModalWidget(); };
+    auto main = [&] { return sheet()->findChildren<QPushButton *>().last(); };
+    next(home);
+    // It says from the start what it asks for. After three seconds it can also be approved from here.
+    pending->send(1, 0, QByteArray(32, 'p'));
+    settle();
+    const auto said = words(*sheet());
+    CHECK(said.contains("Click Allow on studio.") && !main()->isEnabled());
+    pending->send(25, 1); // It can't ask right now, and then it can.
+    settle();
+    CHECK(words(*sheet()).join(' ').contains("studio can’t ask right now.") && !words(*sheet()).contains("Click Allow on studio."));
+    pending->send(25, 0);
+    settle();
+    CHECK(QTest::qWaitFor([&] { return main()->isEnabled(); }) && words(*sheet()) == said);
+    // After a real "Deny" the other device doesn't answer for a minute. So nothing is asked meanwhile, also not from a new window.
+    pending->send(7, 5); // An older one doesn't say whether that was a no.
+    settle();
+    CHECK(main()->isEnabled() && main()->text() == "Retry");
+    QTest::qWait(550);
+    main()->click();
+    CHECK(pending);
+    pending->send(7, 15);
+    settle();
+    CHECK(!main()->isEnabled() && main()->text().startsWith("Retry in "));
+    QTest::keyClick(sheet(), Qt::Key_Escape);
+    settle();
+    const int before = requests;
+    QTest::qWait(550);
+    QTest::keyClick(&home, Qt::Key_Return);
+    settle();
+    CHECK(requests == before && words(*sheet()).contains(issue(5)) && main()->text().startsWith("Retry in "));
+    QTest::keyClick(sheet(), Qt::Key_Escape);
+}
+
 int main(int argc, char **argv)
 {
     // Never on the screen somebody works at, and never with its host: only on the private one that ctest makes.
@@ -1166,11 +1252,31 @@ int main(int argc, char **argv)
     QLocalServer server;
     CHECK(server.listen(dir.path() + "/lumen-native.sock"));
     home.open();
+    QByteArray allows = "\n"; // The devices that the host here allows. The window asks for them with every change.
     auto accept = [&](const QByteArray &what) {
-        CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }));
-        auto socket = server.nextPendingConnection();
-        CHECK(QTest::qWaitFor([&] { return socket->bytesAvailable() >= what.size(); }) && socket->readAll() == what);
-        return socket;
+        for (;;) {
+            CHECK(QTest::qWaitFor([&] { return server.hasPendingConnections(); }));
+            auto socket = server.nextPendingConnection();
+            CHECK(QTest::qWaitFor([&] { return socket->bytesAvailable() > 0; }));
+            if (what == "L" || socket->peek(1) != "L") {
+                CHECK(QTest::qWaitFor([&] { return socket->bytesAvailable() >= what.size(); }) && socket->readAll() == what);
+                return socket;
+            }
+            socket->write(allows);
+            socket->disconnectFromServer();
+        }
+    };
+    auto quiet = [&] { // Nothing has been asked but that.
+        settle();
+        while (server.hasPendingConnections()) {
+            auto socket = server.nextPendingConnection();
+            CHECK(QTest::qWaitFor([&] { return socket->bytesAvailable() > 0; }));
+            if (socket->readAll() != "L") return false;
+            socket->write(allows);
+            socket->disconnectFromServer();
+            settle();
+        }
+        return true;
     };
     auto answer = [&](const QByteArray &what, const QByteArray &reply) {
         auto socket = accept(what);
@@ -1192,7 +1298,7 @@ int main(int argc, char **argv)
     };
     press("Disconnect"); // Nobody has read the name yet.
     settle();
-    CHECK(!server.hasPendingConnections());
+    CHECK(quiet());
     QTest::qWait(500);
     press("Disconnect");
     answer("D\6galaxy", "N");
@@ -1200,7 +1306,7 @@ int main(int argc, char **argv)
     // The switch says first what it does to the session, and moves only when the host has done it.
     press("Control from my devices");
     auto asks = [&] { return home.findChild<QDialog *>(); };
-    CHECK(asks() && asks()->isVisible() && !server.hasPendingConnections());
+    CHECK(asks() && asks()->isVisible() && quiet());
     host->write("\2\5attic");
     CHECK(says("attic") && QTest::qWaitFor([&] { return !asks(); })); // It asked about somebody else.
     press("Control from my devices");
@@ -1213,16 +1319,17 @@ int main(int argc, char **argv)
     CHECK(says("Off   ·   Not changed"));
     host->write(QByteArray("\1\0", 2));
     CHECK(says("On"));
+    CHECK(quiet());
     press("Allowed devices");
-    answer("L", "n1\tgalaxy\nn2\tmacbook\n");
+    answer("L", "n1\tgalaxy\nn2\tmacbook\n\n");
     CHECK(QTest::qWaitFor([&] { return QApplication::activePopupWidget(); }));
     {
         QPointer menu = QApplication::activePopupWidget();
         const auto devices = menu->actions();
-        CHECK(devices.size() == 2 && devices[1]->text() == "Remove macbook…");
-        devices[1]->trigger();
+        CHECK(devices.size() == 3 && !devices[0]->isEnabled() && devices[2]->text() == "Remove macbook…");
+        devices[2]->trigger();
         if (menu) menu->close();
-        CHECK(asks() && !server.hasPendingConnections());
+        CHECK(asks() && quiet());
         asks()->accept();
     }
     answer("X\2n2", "Y");
@@ -1281,7 +1388,7 @@ int main(int argc, char **argv)
         auto at = [&](const char *name) { return home.focusWidget()->objectName() == name && ring(); };
         auto visit = [&](const char *name, const QByteArray &state) { // From the window itself, with this said by the host.
             host->write(state);
-            CHECK(says(state.size() > 2 ? "Connected" : "On"));
+            CHECK(QTest::qWaitFor([&] { return state.size() > 2 ? shows("Connected") : shows("On") || shows("Tailscale is off"); }));
             home.setFocus();
             QTest::qWait(550);
             while (tab() != name) CHECK(home.focusWidget() != &home);
@@ -1296,7 +1403,7 @@ int main(int argc, char **argv)
             press(Qt::Key_Space);
             CHECK(!asks() && streams == streamed);
             answer("D\6galaxy", "Y");
-            CHECK(!server.hasPendingConnections());
+            CHECK(quiet());
         }
         { // The rows are made anew behind another window, behind a question, and after a session.
             visit("switch", used);
@@ -1343,7 +1450,7 @@ int main(int argc, char **argv)
             CHECK(at("switch"));
             QTest::qWait(1050);
             press(Qt::Key_S);
-            CHECK(home.focusWidget() == &home && !server.hasPendingConnections());
+            CHECK(home.focusWidget() == &home && quiet());
         }
         { // Held down.
             visit("more", free);
@@ -1351,7 +1458,7 @@ int main(int argc, char **argv)
                 QKeyEvent held(QEvent::KeyPress, key, {}, "\r", true);
                 QApplication::sendEvent(home.focusWidget(), &held);
                 settle();
-                CHECK(!server.hasPendingConnections());
+                CHECK(quiet());
             }
         }
         { // It has gone by itself.
@@ -1375,6 +1482,18 @@ int main(int argc, char **argv)
             visit("retry", free);
             host->write(used);
             CHECK(says("Connected") && at("retry"));
+            host->write(free);
+            CHECK(QTest::qWaitFor([&] { return !shows("Connected"); }) && shows("Tailscale is off") && !shows("On"));
+            // The way to the first device is shown until one is allowed.
+            snapshot = "";
+            home.open();
+            CHECK(says("On") && words(home).contains("Open Lumen on your other device"));
+            allows = "n1\tgalaxy\n\n";
+            host->write(used);
+            CHECK(says("Connected") && QTest::qWaitFor([&] { quiet(); return !words(home).contains("Open Lumen on your other device"); }));
+            allows = ""; // No answer isn't "nobody".
+            host->write(free);
+            CHECK(QTest::qWaitFor([&] { return shows("On"); }) && quiet() && !words(home).contains("Open Lumen on your other device"));
             stored = all;
             snapshot = devices;
             home.open();
@@ -1437,9 +1556,11 @@ int main(int argc, char **argv)
     server.close();
     delete host;
     CHECK(QTest::qWaitFor([&] { return !shows("This desktop"); }));
+    walletTest();
     askTest();
     sessionTest(home);
     appsTest(home);
     phoneTest(home);
+    approvalTest(home);
     return 0;
 }

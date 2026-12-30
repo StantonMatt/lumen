@@ -57,6 +57,8 @@ int32_t Request::receiveEvent(void *context, uint32_t kind, uint32_t seq, const 
     return 0;
 }
 
+static QHash<QString, QDeadlineTimer> declined; // Until when, also for the next window.
+
 Approval::Approval(QWidget *parent, Vault &store, const QString &target)
     : QDialog(parent), vault(store), token(target), name(target.section('/', 0, 0))
 {
@@ -75,7 +77,7 @@ Approval::~Approval() { stop(); }
 
 void Approval::stop()
 {
-    committing = comparing = false;
+    committing = comparing = later = false;
     choice.stop();
     choice.disconnect();
     proof.clear();
@@ -94,22 +96,41 @@ void Approval::reject()
         QDialog::reject();
 }
 
-qint64 Approval::remaining() const { return (deadline.remainingTime() + 999) / 1000; }
-void Approval::count() { if (left) left->setText(clockTime(remaining())); }
+static qint64 seconds(const QDeadlineTimer &until) { return (until.remainingTime() + 999) / 1000; }
+qint64 Approval::remaining() const { return seconds(deadline); }
+void Approval::count()
+{
+    if (left) left->setText(clockTime(remaining()));
+    if (!request && declined.contains(token)) pause();
+}
+
+// The other device answers nothing for a minute after its "Deny".
+void Approval::pause()
+{
+    const auto wait = seconds(declined[token]);
+    if (!wait) declined.remove(token);
+    main->setText(wait ? "Retry in " + clockTime(wait) : "Retry");
+    main->setEnabled(!wait);
+}
 
 void Approval::start()
 {
     if (reload) {
-        QList<Pairing> devices;
-        if (!vault.load(devices)) return;
-        reload = false;
-        if (!confirmed.isEmpty()) {
+        return vault.load(this, [this](bool ok, const QList<Pairing> &) {
+            if (!ok || !reload) return;
             const QString id = deviceId(token);
-            if (vault.stage(id, {token, confirmed}) && vault.commit(id, {token, confirmed}))
-                return accept();
-            reload = true;
-            return;
-        }
+            if (confirmed.isEmpty()) {
+                reload = false;
+                start();
+            } else if (vault.stage(id, {token, confirmed}) && vault.commit(id, {token, confirmed})) {
+                reload = false;
+                accept();
+            }
+        });
+    }
+    if (!declined.value(token).hasExpired()) {
+        page("Pair with " + name, issue(5), "Retry", hint(5), true);
+        return pause();
     }
     page("Pair with " + name, "Connecting…");
     request = std::make_unique<Request>(Pairing{token, {}}, false,
@@ -125,18 +146,20 @@ void Approval::receive(int kind, int code, QByteArray payload)
             auto digits = QString::fromLatin1(payload).insert(3, ' ');
             return page("Pair with " + name, digits, "Codes match", "Confirm only if all six digits match on " + name + ".");
         }
-        page("Approve on " + name, "Click Allow for control, audio and clipboard access.");
-        if (payload.size() == 32) {
-            connect(&choice, &QTimer::timeout, this, [this, payload, code] {
-                proof = payload;
-                page("Approve pairing with " + name,
-                     "Click Allow on the desktop or use this device’s SSH access.", "Approve from This Device",
-                     code ? "This device will replace the paired device and gain\ncontrol, audio and clipboard access."
-                          : "This device can view and control the desktop,\nhear audio and sync clipboard text.", code);
-            });
-            choice.start(3000);
-        }
+        if (payload.size() == 32) proof = payload;
+        page("Pair with " + name, "Click Allow on " + name + ".", "Approve from This Device",
+             code ? "This device will replace the paired device and gain\ncontrol, audio and clipboard access."
+                  : "This device can view and control the desktop,\nhear audio and sync clipboard text.", code && !proof.isEmpty());
+        main->setEnabled(false);
+        main->setToolTip("With this device’s SSH access");
+        if (proof.isEmpty()) return;
+        connect(&choice, &QTimer::timeout, this, [this] { main->setEnabled(true); settle(this); });
+        choice.start(3000);
+    } else if (kind == 25) { // It keeps the reason to itself. The question comes there as soon as it can.
+        later = code;
+        say(usual);
     } else if (kind == 11) {
+        later = false;
         choice.stop();
         proof.clear();
         committing = true;
@@ -144,6 +167,8 @@ void Approval::receive(int kind, int code, QByteArray payload)
         page("Pair with " + name, "Saving…");
     } else if (kind == 2 || kind == 7) {
         stop();
+        const bool denied = code == 15; // Somebody has said no. Before, no device told that apart from other reasons.
+        if (denied) code = 5;
         if (kind == 2) {
             if (vault.commit(deviceId(token), {token, payload}))
                 return accept();
@@ -152,7 +177,22 @@ void Approval::receive(int kind, int code, QByteArray payload)
         }
         reload = code == 9;
         page("Pair with " + name, issue(code), "Retry", hint(code), true);
+        if (denied) { declined[token] = QDeadlineTimer(60000); pause(); }
     }
+}
+
+// Smaller until it fits.
+static void fit(QLabel *label, const QString &style, int size)
+{
+    do label->setStyleSheet(style.arg(size));
+    while (label->heightForWidth(label->parentWidget()->width() - 32) > label->height() && --size > 9);
+}
+
+void Approval::say(const QString &sentence)
+{
+    line->setText(later ? breakable(name) + " can’t ask right now. It asks as soon as nobody is connected there and its screen is unlocked." : sentence);
+    line->setForegroundRole(later || comparing ? QPalette::WindowText : QPalette::PlaceholderText);
+    fit(line, "font-size:%1px;", 13);
 }
 
 // Every step in the same frame: devices, title, sentence, then the digits or what the device may do, then two buttons.
@@ -176,13 +216,14 @@ void Approval::page(QString title, QString detail, QString action, QString scope
         const auto style = QString("font-size:%1px;%2%3").arg("%1", size < 16 ? "" : "font-weight:600;", red ? "color:#c53b42;" : "");
         layout()->addWidget(l);
         l->ensurePolished();
-        do l->setStyleSheet(style.arg(size));
-        while (l->heightForWidth(width() - 32) > height && --size > 9);
+        fit(l, style, size);
         return l;
     };
     static_cast<QVBoxLayout *>(layout())->addWidget(devices(kind(deviceId(token)), Look::Lit, true, action.isEmpty()), 0, Qt::AlignHCenter);
     label(title, 16, 46);
-    label(comparing ? scope : detail, 13, 40, warning && proof.isEmpty());
+    line = label(comparing ? scope : detail, 13, 40, warning && proof.isEmpty());
+    usual = line->text();
+    if (later) say(usual);
     auto digits = label(comparing ? detail : scope, comparing ? 36 : 13, 52, warning && !proof.isEmpty());
     if (comparing) { // The time left stands with them.
         auto beside = new QHBoxLayout(digits);
@@ -201,6 +242,7 @@ void Approval::page(QString title, QString detail, QString action, QString scope
     connect(cancel, &QPushButton::clicked, this, &Approval::reject);
     auto act = button(!action.isEmpty() ? action : title.startsWith("Pair") ? "Codes match" : "Approve from This Device");
     act->setEnabled(!action.isEmpty());
+    main = act;
     if (comparing) {
         // The main button by its colour only. Return must not confirm.
         if (!action.isEmpty()) act->setStyleSheet("QPushButton{background:#1976b8;border-color:#21699b;color:white} QPushButton:hover{background:#135d94}");

@@ -12,47 +12,72 @@ use crate::question::{self, Question};
 
 /// Whether the user allowed it, or `None` if the question went away without an answer from them. It's asked in a window, which
 /// then waits for the other side as long as it lives. If the window doesn't come, or somebody has the screen read aloud, in a notice.
+/// Never on a lock screen, and not if nobody can say whether it's there. `able` says whether the question can be seen. As long
+/// as it can't, this tries again.
 pub(crate) async fn approve(
 	name: &str,
 	replacing: bool,
 	code: Option<[u8; 6]>,
 	(screen, deadline): (&str, Instant),
+	able: &watch::Sender<bool>,
 ) -> (Option<bool>, Option<Question>) {
-	if let Some(program) = question::program()
-		&& !read_aloud().await
-	{
-		let digits = code.map(|digits| String::from_utf8_lossy(&digits).into_owned());
-		let digits = digits.unwrap_or_default();
-		let (lock, mut open) = watch::channel(false);
-		let asked = async {
-			// Never on a lock screen, and not if nobody can say whether it's there.
-			let unlocked = tokio::time::timeout(Duration::from_secs(5), until(&mut open, true));
-			if !unlocked.await.unwrap_or(false) {
-				return pending().await;
+	let (lock, open) = watch::channel(false);
+	let digits = code.map(|digits| String::from_utf8_lossy(&digits).into_owned());
+	let digits = digits.unwrap_or_default();
+	let question = async {
+		loop {
+			// The first word about the lock takes a moment.
+			let unlocked = || until(open.clone(), true);
+			if !tokio::time::timeout(Duration::from_secs(1), unlocked())
+				.await
+				.unwrap_or(false)
+			{
+				able.send_replace(false);
+				if !unlocked().await {
+					pending::<()>().await;
+				}
 			}
-			let left = deadline.saturating_duration_since(Instant::now());
-			let (again, seconds) = (u8::from(replacing), left.as_secs());
-			let about = format!("{screen}\n{name}\n{digits}\n{again}\n{seconds}\n");
+			let ask = async {
+				if let Some(program) = question::program()
+					&& !read_aloud().await
+				{
+					let left = deadline.saturating_duration_since(Instant::now());
+					let (again, seconds) = (u8::from(replacing), left.as_secs());
+					let about = format!("{screen}\n{name}\n{digits}\n{again}\n{seconds}\n");
+					let asked = question::ask(&program, &about, left, || asking(able)).await;
+					if let Some((answer, window)) = asked {
+						return Some((answer, Some(window)));
+					}
+				}
+				let answer = notice(name, replacing, code, able.clone()).await;
+				answer.map(|answer| (answer, None))
+			};
 			tokio::select! {
 				biased;
-				_ = until(&mut open, false) => pending().await,
-				asked = question::ask(&program, &about, left) => asked,
+				_ = until(open.clone(), false) => {},
+				asked = ask => match asked {
+					Some(answer) => return answer,
+					None => {
+						able.send_replace(false);
+						tokio::time::sleep(Duration::from_secs(5)).await;
+					},
+				}
 			}
-		};
-		let asked = tokio::select! {
-			biased;
-			() = crate::follow::unlocked(lock) => None,
-			asked = asked => asked,
-		};
-		if let Some((answer, window)) = asked {
-			return (answer, Some(window));
 		}
+	};
+	tokio::select! {
+		biased;
+		() = crate::follow::unlocked(lock) => pending().await,
+		answer = question => answer,
 	}
-	(notice(name, replacing, code).await, None)
+}
+
+fn asking(able: &watch::Sender<bool>) {
+	able.send_if_modified(|able| !std::mem::replace(able, true));
 }
 
 /// Whether it has come to that.
-async fn until(open: &mut watch::Receiver<bool>, wanted: bool) -> bool {
+async fn until(mut open: watch::Receiver<bool>, wanted: bool) -> bool {
 	open.wait_for(|open| *open == wanted).await.is_ok()
 }
 
@@ -80,7 +105,8 @@ async fn read_aloud() -> bool {
 	matches!(answer, Ok(Ok(true)))
 }
 
-async fn notice(name: &str, replacing: bool, code: Option<[u8; 6]>) -> Option<bool> {
+/// `None` if it can't be seen, or not any more.
+async fn notice(name: &str, replacing: bool, code: Option<[u8; 6]>, able: watch::Sender<bool>) -> Option<Option<bool>> {
 	let mut body = String::new();
 	let title = match code {
 		Some(digits) => {
@@ -94,7 +120,8 @@ async fn notice(name: &str, replacing: bool, code: Option<[u8; 6]>) -> Option<bo
 	if replacing {
 		body.push_str(" This replaces this device’s previous approval.");
 	}
-	ask(title, body, &["deny", "Deny", "allow", "Allow"], 120_000).await
+	let actions = &["deny", "Deny", "allow", "Allow"];
+	ask(title, body, actions, 120_000, question::EARLY, move || asking(&able)).await
 }
 
 /// Says that another device has taken over, until somebody presses its Disconnect. Without one before it, never.
@@ -102,32 +129,39 @@ pub(crate) async fn taken_over(name: &str, before: Option<String>) {
 	if let Some(before) = before {
 		let title = format!("{} is connected now", crate::window::label(name));
 		let body = format!("It took over from {}.", crate::window::label(&before));
-		if ask(title, body, &["allow", "Disconnect"], 10_000).await == Some(true) {
+		let early = Duration::from_millis(500);
+		if ask(title, body, &["allow", "Disconnect"], 10_000, early, || {}).await == Some(Some(true)) {
 			return;
 		}
 	}
 	pending().await
 }
 
-async fn ask(title: String, body: String, actions: &'static [&'static str], ms: i32) -> Option<bool> {
+/// `None` if it can't be seen, or not any more. `shown` is called once it can.
+async fn ask(
+	title: String,
+	body: String,
+	actions: &'static [&'static str],
+	ms: i32,
+	early: Duration,
+	shown: impl FnOnce() + Send + 'static,
+) -> Option<Option<bool>> {
 	let (reply, decision) = oneshot::channel();
 	// If cancelled during Notify, finish reading the ID so we can still dismiss it.
 	tokio::spawn(async move {
-		if let Err(error) = prompt(&title, body, actions, ms, reply).await {
+		if let Err(error) = prompt(&title, body, actions, (ms, early), shown, reply).await {
 			tracing::warn!("Desktop notice unavailable: {error}");
 		}
 	});
-	match decision.await {
-		Ok(answer) => answer,
-		Err(_) => pending().await, // Keep the independent CLI approval available.
-	}
+	decision.await.ok()
 }
 
 async fn prompt(
 	title: &str,
 	body: String,
 	actions: &[&str],
-	ms: i32,
+	(ms, early): (i32, Duration),
+	seen: impl FnOnce(),
 	mut reply: oneshot::Sender<Option<bool>>,
 ) -> zbus::Result<()> {
 	const SCREEN: &str = "org.freedesktop.ScreenSaver";
@@ -162,6 +196,7 @@ async fn prompt(
 	if id == 0 {
 		return Ok(());
 	}
+	seen();
 
 	let action = async {
 		while let Some(signal) = signals.next().await {
@@ -172,7 +207,7 @@ async fn prompt(
 				Some("ActionInvoked") => {
 					let (which, key) = signal.body().deserialize::<(u32, String)>().ok()?;
 					if which == id {
-						let answer = pressed(&key, shown.elapsed());
+						let answer = pressed(&key, shown.elapsed(), early);
 						if answer != Some(true) {
 							return Some(answer);
 						}
@@ -207,8 +242,8 @@ async fn prompt(
 
 /// What a button says. "Allow" right after the prompt came was the second click on an earlier one in the same place:
 /// no answer, because nobody has read this one yet.
-fn pressed(key: &str, after: Duration) -> Option<bool> {
-	(key != "allow" || after >= Duration::from_millis(500)).then_some(key == "allow")
+fn pressed(key: &str, after: Duration, early: Duration) -> Option<bool> {
+	(key != "allow" || after >= early).then_some(key == "allow")
 }
 
 /// What a closed prompt says. Only the user's own dismissal (2) is a "no". Expired (1), closed by a
@@ -224,12 +259,12 @@ mod tests {
 	#[test]
 	fn a_second_click_does_not_allow() {
 		for (key, after, answer) in [
-			("allow", 499, None),
-			("allow", 500, Some(true)),
+			("allow", 999, None),
+			("allow", 1000, Some(true)),
 			("deny", 0, Some(false)),
 		] {
 			assert_eq!(
-				super::pressed(key, Duration::from_millis(after)),
+				super::pressed(key, Duration::from_millis(after), super::question::EARLY),
 				answer,
 				"{key} {after}"
 			);

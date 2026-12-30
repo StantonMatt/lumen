@@ -201,12 +201,13 @@ async fn run(
 					host,
 					replacing,
 					code,
-					async |proof| {
+					async |proof, able| {
 						// A viewer must not allow these in its own stream. An unanswered request gives way
 						// to a paired viewer, or any device on the account could keep them all out.
 						let alone = !code || replacing;
 						let mut viewers = desktop.changes();
-						if alone {
+						if alone && *viewers.borrow_and_update() == Some(Activity::Streaming) {
+							able.send_replace(false);
 							let _ = viewers.wait_for(|a| *a != Some(Activity::Streaming)).await;
 						}
 						let (tx, rx) = oneshot::channel::<UnixStream>();
@@ -225,16 +226,19 @@ async fn run(
 							let yes = cli.read_u8().await? == b'Y';
 							Ok::<_, Error>(yes.then_some(cli))
 						};
+						let gone = || Err(ErrorKind::TimedOut.into()); // Nobody has said no.
 						let mut asked = None;
 						let input = tokio::select! {
 							biased;
-							_ = viewers.changed(), if alone => return Ok(None),
-							(answer, window) = crate::notice::approve(&peer.name, replacing, digits, (&desktop.screen, until)) => {
-								if answer == Some(false) {
-									let _ = refused.set(addr.ip());
-								}
-								if answer != Some(true) {
-									return Ok(None);
+							_ = viewers.changed(), if alone => return gone(),
+							(answer, window) = crate::notice::approve(&peer.name, replacing, digits, (&desktop.screen, until), &able) => {
+								match answer {
+									Some(true) => {},
+									Some(false) => {
+										let _ = refused.set(addr.ip());
+										return Ok(None);
+									},
+									None => return gone(),
 								}
 								asked = window;
 								None
@@ -255,13 +259,19 @@ async fn run(
 						});
 						reservation = desktop.reserve(Activity::Pairing).ok();
 						if alone && reservation.is_none() {
-							return Ok(None);
+							return gone();
 						}
+						let refused = &refused;
 						Ok(Some(async move {
 							if let Some(mut cli) = input {
 								let _ = cli.read_u8().await;
+								false
 							} else if let Some(mut window) = asked {
-								window.withdrawn().await; // Until then it says who it waits for.
+								let denied = window.withdrawn().await; // Until then it says who it waits for.
+								if denied {
+									let _ = refused.set(addr.ip());
+								}
+								denied
 							} else {
 								std::future::pending().await
 							}
@@ -497,7 +507,10 @@ fn invoke(target: Option<&str>) -> io::Result<()> {
 	let deadline = std::time::Instant::now() + Duration::from_secs(120);
 	let mut waiting = false;
 	let mut cli = loop {
-		let mut cli = std::os::unix::net::UnixStream::connect(&path)?;
+		let mut cli = std::os::unix::net::UnixStream::connect(&path).map_err(|e| match e.kind() {
+			ErrorKind::NotFound | ErrorKind::ConnectionRefused => Error::other("Lumen isn't running."),
+			_ => e,
+		})?;
 		match target {
 			Some("") => cli.write_all(b"U")?,
 			Some(id) => {
@@ -571,6 +584,10 @@ pub fn paired() -> ExitCode {
 		let pin = load(&path, None)?;
 		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 		let online = runtime.block_on(tailnet::Network::read()).map(|n| n.peers);
+		if pin.devices.is_empty() {
+			println!("No paired devices.");
+			return Ok(());
+		}
 		row("Name", "Node ID", "Address", "Paired");
 		for g in &pin.devices {
 			let peer = online.iter().flatten().find(|p| p.id == g.node);

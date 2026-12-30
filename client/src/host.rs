@@ -192,15 +192,17 @@ impl Enrollment<'_> {
 			self.host,
 			replacing,
 			true,
-			async |proof| {
+			async |proof, able| {
 				let pair::Approval::Compare(code) = proof else {
 					return Ok(None);
 				};
 				// A viewer must not allow a replacement in its own stream. An unanswered request gives way
 				// to a paired viewer, or any device on the account could keep them all out.
 				let mut viewers = desktop.changes();
-				if alone {
+				if alone && *viewers.borrow() == Some(Activity::Streaming) {
+					able.send_replace(false);
 					let _ = viewers.wait_for(|a| *a != Some(Activity::Streaming)).await;
+					able.send_replace(true);
 				}
 				let mut rx = answer.prompt(number);
 				let icon = match device.os.as_str() {
@@ -210,22 +212,26 @@ impl Enrollment<'_> {
 					_ => 0,
 				};
 				let prompt = [code.as_slice(), &[icon], device.name.as_bytes()].concat();
+				let gone = || Err(ErrorKind::TimedOut.into()); // Nobody has said no.
 				if sink.emit(3, number, &prompt) != 0 {
-					return Ok(None);
+					return gone();
 				}
-				tokio::select! {
+				let answer = tokio::select! {
 					biased;
-					_ = viewers.changed(), if alone => return Ok(None),
-					answered = rx.changed() => if answered.is_err() || *rx.borrow_and_update() != Some(true) {
-						return Ok(None);
-					},
+					_ = viewers.changed(), if alone => None,
+					answered = rx.changed() => answered.ok().and_then(|()| *rx.borrow_and_update()),
+				};
+				match answer {
+					Some(true) => {},
+					Some(false) => return Ok(None),
+					None => return gone(),
 				}
 				reservation = desktop.reserve(Activity::Pairing).ok();
 				if alone && reservation.is_none() {
-					return Ok(None);
+					return gone();
 				}
 				Ok(Some(async move {
-					let _ = rx.changed().await;
+					rx.changed().await.is_ok() && *rx.borrow() == Some(false)
 				}))
 			},
 			async || {

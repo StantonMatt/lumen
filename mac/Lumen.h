@@ -32,11 +32,13 @@
 // itself. The first one of the new size is a key frame. Drop touches until that one is on the screen.
 // 24 which computer that one's own viewer shows in front, then the one shown there, and so on: names, one per line, empty if
 // none. It is that computer's word, never verified: show it after the name you know, and never decide by it.
+// 25 the other device can't ask anybody right now (seq 1), or it asks after all (0). It keeps the reason to itself.
 // Return zero to accept video submission (4) or authorize the pairing commit (11).
 // Return 9 on Keychain failure to abort before the host changes the pairing.
 // After accepting 11, wait for 2 or 7 before stopping.
 // Reasons 1 no tailnet, 2 unreachable/session lost, 3 busy, 4 identity/revoked,
 // 5 declined, 6 expired, 7 display unavailable, 11 pairing in progress, 12 offline, 13 taken over.
+// 15 declined, and that by somebody. That device then answers nothing for a minute. 5 is any other end without a yes.
 // During an offer, 0 means the desktop became free and 14 means the offer expired.
 // 17 means the user disconnected at the host.
 // Never log the exporter or credentials.
