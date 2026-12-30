@@ -631,9 +631,10 @@ async fn stream(
 	// Records that act next, before the stream brings more. One copy can bring several.
 	let mut due = VecDeque::new();
 	let mut given_back = false;
-	let refuse = || {
-		let _ = try_send(connection, media::REFUSED.to_vec());
+	let refuse = |why: &[u8]| {
+		let _ = try_send(connection, why.to_vec());
 	};
+	let mut reason = media::REFUSED;
 	#[cfg(target_os = "linux")]
 	let mut views = telemetry.view.subscribe();
 	#[cfg(target_os = "macos")]
@@ -650,7 +651,7 @@ async fn stream(
 			let pid = injector.as_ref().map_or(0, Injector::picky_process);
 			steps = lending.order(Some(std::mem::take(&mut ignored.0)), pid);
 			if steps.is_none() {
-				refuse();
+				refuse(media::REFUSED);
 			}
 		}
 		tokio::select! {
@@ -658,10 +659,11 @@ async fn stream(
 			step = async { steps.as_mut().unwrap().recv().await }, if steps.is_some() => match step {
 				Some(Step::Paste(pressed)) => {
 					// By now something may lie over the window a phone shows, or it may show another.
-					let mut there = true;
-					if let Some(windows) = windows {
-						there = windows.uncover().await.is_some();
-					}
+					reason = match windows {
+						Some(windows) if windows.uncover().await.is_none() => media::ELSEWHERE,
+						_ => media::REFUSED,
+					};
+					let there = reason == media::REFUSED;
 					let _ = pressed.send(injector.as_mut().filter(|_| there).and_then(Injector::paste));
 				},
 				// The character is still needed, and the paste that waits would repeat it or take its place. Drop that.
@@ -673,7 +675,7 @@ async fn stream(
 					steps = None;
 					// Only a character can be refused, not the user's copy on its way back.
 					if !given_back && !matches!(taken, Some(Step::Done(true))) {
-						refuse();
+						refuse(std::mem::replace(&mut reason, media::REFUSED));
 					}
 				},
 			},
@@ -783,7 +785,7 @@ async fn stream(
 						_ => Some(false),
 					};
 					if key && covered.is_none() {
-						refuse();
+						refuse(media::ELSEWHERE);
 					} else if touch && covered != Some(false) {
 						// Nothing under the finger gets this one.
 					} else if record[4] == 4 {

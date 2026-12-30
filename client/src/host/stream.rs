@@ -722,6 +722,8 @@ mod tests {
 				sleep(Duration::from_millis(50)).await;
 				let late =
 					|reply| unsafe { crate::host::apps::lumen_host_reply(Box::from_raw(reply), [0].as_ptr(), 1) };
+				let wanted =
+					|reply: *mut crate::host::apps::Reply| unsafe { crate::host::apps::lumen_host_wanted(&*reply) };
 				covered.store(true, Ordering::Relaxed);
 				// It may not have come back, or nobody knows: no key lands in the other window, and the phone hears it. Only
 				// letting go does, without a question. After that it's back: a tap has done just that, and a key lands.
@@ -745,23 +747,26 @@ mod tests {
 						keys.write_all(&record(seq, sent.0, sent.1, sent.2, sent.3))
 							.await
 							.unwrap();
-						app.waits.take().map(late);
 						let lets_go = sent == (3, 30, 0, 0);
 						while !lets_go && app.asked.borrow().is_empty() {
 							sleep(Duration::from_millis(1)).await;
 						}
 						let asked = if lets_go { vec![] } else { vec![(6, 0)] };
 						assert_eq!(app.asked.take(), asked);
+						if let Some(reply) = app.waits.take() {
+							while wanted(reply) {
+								sleep(Duration::from_millis(1)).await;
+							}
+							late(reply); // Only after nobody waits for it any more.
+						}
 						let landed = [sent.1, sent.2, sent.3].map(u16::to_be_bytes).as_flattened().to_vec();
 						if sent.0 != 2 && !lands && !lets_go {
-							while conn.read_datagram().await.unwrap().as_ref() != media::REFUSED {}
-							app.waits.take().map(late);
+							while conn.read_datagram().await.unwrap().as_ref() != media::ELSEWHERE {}
 							assert!(app.input.take().iter().all(|i| i.0 == 5), "{front:?} {sent:?}");
 						} else if sent.0 != 2 {
 							while !app.input.borrow().contains(&(sent.0.into(), landed.clone())) {
 								sleep(Duration::from_millis(1)).await;
 							}
-							app.waits.take().map(late);
 							let clicked = app.input.take().iter().any(|i| i.0 == 2);
 							assert_eq!(clicked, tap && sent == (3, 30, 1, 0), "{front:?} {sent:?}");
 						}
