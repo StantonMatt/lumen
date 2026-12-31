@@ -1163,9 +1163,6 @@ async fn stream(
 	}
 }
 
-/// Whether this viewer's decoder has been tried with a Mac's small repairs. A phone's hasn't yet.
-const REPAIRS: bool = cfg!(not(target_os = "android"));
-
 /// Event 19 says what the desktop offers, 0 if nothing, as an older one. lumen_send then refuses kinds 11 and 12.
 async fn extras(
 	conn: &Connection,
@@ -1180,7 +1177,9 @@ async fn extras(
 		_ => {
 			let size = size.load(Ordering::Relaxed);
 			let size = (size != 0).then_some([(size >> 16) as u16, size as u16]);
-			features::ask(conn, size, REPAIRS).await.unwrap_or_default()
+			// Every viewer's decoder has been tried with a Mac's small repairs: the Mac's own, Intel's and NVIDIA's on the desktop,
+			// and Qualcomm's on a phone.
+			features::ask(conn, size, true).await.unwrap_or_default()
 		},
 	};
 	let offered = |kind| {
