@@ -3,7 +3,6 @@ use std::sync::{
 	Arc, Mutex,
 	atomic::{AtomicU32, Ordering},
 };
-use std::time::Duration;
 
 use super::{Config, Sink, io};
 use crate::session::{
@@ -66,7 +65,7 @@ impl Streams {
 				while near && let Some(media) = media.upgrade() {
 					media.video.probe().await;
 					drop(media);
-					tokio::time::sleep(Duration::from_millis(50)).await;
+					tokio::time::sleep(video::LOOK).await;
 				}
 			});
 		}
@@ -398,6 +397,7 @@ mod tests {
 	use lumen_protocol::{Listener, connect, features, media, pair::generate_identity};
 	use std::cell::{Cell, RefCell};
 	use std::ffi::c_void;
+	use std::time::Duration;
 	use tokio::time::{sleep, timeout};
 
 	/// Stands in for the app.

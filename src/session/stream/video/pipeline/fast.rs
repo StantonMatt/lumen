@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 
 use lumen_protocol::Carried;
 
-/// So long after the last picture, the next one of a film would have come.
-const CALM: Duration = Duration::from_millis(40);
+/// A question of its own needs about this long, until the next picture begins to be encoded. A picture that comes later than
+/// `APART` may be the start of a movement.
+const NEEDS: Duration = Duration::from_millis(30);
+const APART: Duration = Duration::from_millis(100);
 /// A viewer that hasn't been near for so long has left the house.
 const LEFT: Duration = Duration::from_secs(3);
 /// Below this, a link gets the usual rates.
@@ -133,6 +135,8 @@ pub(super) struct Fast {
 	rising: u32,
 	/// What was sent lately, fading, as of then.
 	load: (Instant, f64),
+	/// The last picture, and how long it came after the one before.
+	drew: (Instant, Duration),
 	/// The same for only the pictures that are large enough to show what the link carries.
 	large: (Instant, f64),
 	/// Since when there has been a queue and the last report of it, when the rate last went down a little, and when a picture last got lost.
@@ -177,6 +181,7 @@ impl Fast {
 			since: now,
 			rising: 0,
 			load: (now, 0.0),
+			drew: (now, Duration::ZERO),
 			large: (now, 0.0),
 			waits: None,
 			lowered: now,
@@ -239,12 +244,18 @@ impl Fast {
 	}
 
 	/// The pace of a question that goes out by itself, with data that the viewer throws away. Only at home, so that the link is
-	/// known to be fast before something large comes. Not while a film runs, as its next picture would cut it off, and not any
-	/// more after a few that were too much or showed nothing new, until a picture has asked.
+	/// known to be fast before something large comes. Not any more after a few that were too much or showed nothing new, until a
+	/// picture has asked.
 	pub fn probe(&self, now: Instant) -> Option<u64> {
 		let most = if self.first.is_some() { 5 } else { 2 };
 		let waits = if self.hopes(now) { 4 * AGAIN } else { AGAIN };
-		let calm = now.saturating_duration_since(self.load.0) >= CALM;
+		// Between two pictures of an animation, or once it has ended. The next one would cut it off.
+		let (since, gap) = (now.saturating_duration_since(self.drew.0), self.drew.1);
+		let calm = if gap > APART {
+			since >= APART - NEEDS
+		} else {
+			since + NEEDS <= gap || since >= gap + NEEDS
+		};
 		let open = (HINT..2 * FAST).contains(&self.carried) && self.wait <= waits;
 		let open = open && calm && self.near.is_some_and(|bad| bad < most);
 		self.ask(now).filter(|_| open)
@@ -432,6 +443,10 @@ impl Fast {
 			(self.carried, self.since, self.row) = (bps, row.start, None);
 		}
 		false
+	}
+
+	pub fn drew(&mut self, now: Instant) {
+		self.drew = (now, now.saturating_duration_since(self.drew.0));
 	}
 
 	pub fn sent(&mut self, bytes: usize, now: Instant) {
@@ -936,6 +951,29 @@ mod tests {
 			link.asked(t);
 			link.loses(0, t + ms(after));
 			assert_eq!(link.near, Some(bad), "{after} ms");
+		}
+	}
+
+	#[test]
+	fn a_probe_finds_its_place_between_two_pictures_or_waits_until_they_have_ended() {
+		// Pictures come this far apart. How long after the last one a probe may begin, and no sooner than when if none follows.
+		for (apart, room, ended) in [
+			(100, 70, 130),
+			(59, 29, 89),
+			(33, 3, 63),
+			(17, 0, 47),
+			(143, 0, 70),
+			(5_000, 0, 70),
+		] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut link = Fast::new(44_000_000, t);
+			(link.app, link.first) = (Some(24_000_000), Some(ms(500)));
+			assert!(link.near(t));
+			let last = t + ms(20 * apart);
+			(1..=20).for_each(|n| link.drew(t + ms(n * apart)));
+			let may: Vec<_> = (1..200).filter(|&at| link.probe(last + ms(at)).is_some()).collect();
+			let all: Vec<_> = (1..=room).chain(ended..200).collect();
+			assert_eq!(may, all, "{apart} ms apart");
 		}
 	}
 

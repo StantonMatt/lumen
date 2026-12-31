@@ -980,10 +980,10 @@ async fn stay_fast(native: std::sync::Weak<Native>, rate: Arc<Mutex<AdaptiveRate
 			lumen_protocol::proven(connection, rate.fast.rate(now).unwrap_or(0) * 5 / 4);
 			near
 		};
-		let calm = || !home.paused.load(Ordering::Relaxed);
+		let calm = || !home.paused.load(Ordering::Relaxed) && !home.leaving.load(Ordering::Relaxed);
 		native.probe(&rate, look, calm).await;
 		drop(native);
-		tokio::time::sleep(Duration::from_millis(50)).await;
+		tokio::time::sleep(super::LOOK).await;
 	}
 }
 
@@ -1110,9 +1110,11 @@ fn run_sender(
 			data: &packet.data,
 			sent_ms: epoch.get_or_insert(encoded_at).elapsed().as_millis() as u32,
 		};
+		t.home.leaving.store(true, Ordering::Relaxed);
 		native.sent.store(frame_number, Ordering::Relaxed);
 		let kind = (frame.refine, frame.burst, !frame.arm_refresh);
 		let result = native.transmit(picture, kind, frame.motion, &adaptive);
+		t.home.leaving.store(false, Ordering::Relaxed);
 		if !frame.arm_refresh {
 			t.priority
 				.send_modify(|p| p.finish_optional(!matches!(result, Ok(true))));
