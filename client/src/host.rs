@@ -109,6 +109,7 @@ pub struct Host {
 	remove: mpsc::UnboundedSender<String>,
 	answer: Arc<Answer>,
 	shape: Arc<AtomicU64>,
+	shared: watch::Sender<bool>,
 	#[cfg(target_os = "macos")]
 	covered: Arc<std::sync::atomic::AtomicBool>,
 	#[cfg(target_os = "macos")]
@@ -366,9 +367,7 @@ async fn serve(
 		}
 		result.unwrap_or(Ok(()))
 	};
-	// The Mac's app waits for the end of the host on its main thread.
-	#[cfg(target_os = "android")]
-	quic.finish().await;
+	quic.finish().await; // Up to 0.3 s. The app may be about to quit, and then nobody else tells the viewer.
 	result
 }
 
@@ -427,6 +426,7 @@ unsafe fn start(
 	#[cfg(target_os = "android")]
 	let tunnel = phone.tunnel.clone();
 	let desktop = Desktop::default();
+	let shared = desktop.shared.clone();
 	#[cfg(target_os = "macos")]
 	let way = desktop.way.clone();
 	let worker = thread::Builder::new().spawn(move || {
@@ -470,6 +470,7 @@ unsafe fn start(
 		remove,
 		answer,
 		shape,
+		shared,
 		#[cfg(target_os = "macos")]
 		covered,
 		#[cfg(target_os = "macos")]
@@ -617,10 +618,11 @@ pub unsafe extern "C" fn lumen_host_remove(host: &Host, id: *const std::ffi::c_c
 }
 
 /// # Safety
-/// Consume the handle exactly once, outside a callback.
+/// Consume the handle exactly once, outside a callback. `ended`: somebody has ended it, so the viewer doesn't try again.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lumen_host_stop(handle: *mut Host) {
+pub unsafe extern "C" fn lumen_host_stop(handle: *mut Host, ended: bool) {
 	let host = unsafe { Box::from_raw(handle) };
+	host.shared.send_replace(!ended);
 	let _ = host.stop.trigger_shutdown(());
 	let _ = host.worker.join();
 }

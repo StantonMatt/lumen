@@ -301,12 +301,14 @@ pub(crate) async fn sessions(
 			loop {
 				break tokio::select! {
 					biased;
-					// Someone stopped sharing on the phone. Anywhere else the host may come back, and the viewer should try.
-					_ = shutdown.wait_shutdown_triggered(), if cfg!(target_os = "android") => {
-						message = HOST_DISCONNECTED;
-						2
+					// Somebody has ended it. Otherwise the host may come back, and the viewer should try.
+					_ = shutdown.wait_shutdown_triggered() => {
+						if !*desktop.shared.borrow() {
+							message = HOST_DISCONNECTED;
+							break 2;
+						}
+						0
 					},
-					_ = shutdown.wait_shutdown_triggered() => 0,
 					update = pins.recv() => {
 						if let Some((grants, applied)) = update {
 							if grants.devices.iter().any(|g| g.ip == ip && g.node == node && g.certificate == pin.as_ref()) {

@@ -117,7 +117,8 @@ void lumen_host_answer(void *host, uint32_t request, bool allow);
 void lumen_host_way(const void *host, const uint8_t *next, size_t nextLen, const uint8_t *further, size_t furtherLen);
 void lumen_host_dismiss(void *host, uint32_t request);
 bool lumen_host_remove(void *host, const char *node);
-void lumen_host_stop(void *host);
+// Waits until a viewer has been told, usually 0.1 s, and 1.3 s at most. ended: by somebody, so it doesn't try again.
+void lumen_host_stop(void *host, bool ended);
 // Release the connected reference once, after all media callbacks have finished.
 bool lumen_video_refresh(const void *media, bool check_ack);
 // Whether the viewer has shown every picture and none waits. Before that, the same picture again would hold up a letter.

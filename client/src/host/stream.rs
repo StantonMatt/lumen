@@ -889,7 +889,13 @@ mod tests {
 			assert_eq!(app.input.take(), [(3, press[6..].to_vec()), release.clone(), release]);
 			drop(tell);
 			lost.join().unwrap();
+			// Somebody quits the app, or turns its sharing off.
+			let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
+			let app_side = opened().await;
+			desktop.shared.send_replace(false);
 			shutdown.trigger_shutdown(()).unwrap();
+			assert_eq!(close_reason(&conn.closed().await), HOST_DISCONNECTED);
+			end(app_side, false);
 		};
 		let both = async { tokio::join!(sessions, play) };
 		timeout(Duration::from_secs(20), both).await.unwrap();

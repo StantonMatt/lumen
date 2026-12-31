@@ -69,7 +69,7 @@ bool lumen_android_host_tunnel(void *host, uint32_t index);
 void lumen_host_shape(void *host, uint16_t width, uint16_t height, bool input);
 void lumen_host_answer(void *host, uint32_t request, bool allow);
 bool lumen_host_remove(void *host, const char *node);
-void lumen_host_stop(void *host);
+void lumen_host_stop(void *host, bool ended);
 bool lumen_video_refresh(const void *media, bool check_ack);
 uint32_t lumen_video_budget(const void *media);
 void lumen_video_turned(const void *media);

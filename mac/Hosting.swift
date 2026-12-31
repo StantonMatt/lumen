@@ -195,10 +195,12 @@ import ServiceManagement
     @objc private func pause() { suspended = true; reset(); power(); if enabled { show("Paused") } }
     @objc private func resume() { suspended = false; retry = .distantPast; check() }
 
-    @objc private func reset() {
+    @objc private func reset() { close(ended: false) }
+    /// [ended]: somebody has turned it off or quits. Otherwise this Mac may be back at once, and a viewer tries by itself.
+    private func close(ended: Bool) {
         guard let old = run else { return }
         run = nil
-        old.stop()
+        old.stop(ended: ended)
         _ = finishRemovals()
         if let request { dismiss(request.0) }
         if status == "On" { status = "Starting…" } // Nobody can reach it now.
@@ -220,7 +222,7 @@ import ServiceManagement
         monitor?.cancel()
         monitor = nil
         path = nil
-        reset()
+        close(ended: true)
         power()
         if let item { NSStatusBar.system.removeStatusItem(item); self.item = nil }
     }

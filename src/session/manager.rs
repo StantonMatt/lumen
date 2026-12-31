@@ -23,8 +23,7 @@ pub(crate) struct Desktop {
 	/// The monitor that is shared.
 	#[cfg(target_os = "linux")]
 	pub screen: std::sync::Arc<str>,
-	/// Whether anybody may connect.
-	#[cfg(target_os = "linux")]
+	/// Whether anybody may connect. An app as host says no before it stops for good.
 	pub shared: watch::Sender<bool>,
 	/// Somebody has pressed Disconnect in Lumen's own window.
 	#[cfg(target_os = "linux")]
@@ -42,7 +41,6 @@ impl Default for Desktop {
 			viewer: watch::Sender::default(),
 			#[cfg(target_os = "linux")]
 			screen: Default::default(),
-			#[cfg(target_os = "linux")]
 			shared: watch::Sender::new(true),
 			#[cfg(target_os = "linux")]
 			ending: Default::default(),

@@ -97,9 +97,9 @@ final class HostRun {
         return Int(id[0] % 3) << 3 | Int(id[1] % 8)
     }
 
-    func stop() {
+    func stop(ended: Bool) {
         guard let handle else { return }
-        lumen_host_stop(handle)
+        lumen_host_stop(handle, ended)
         self.handle = nil
         apps.finish()
     }

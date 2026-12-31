@@ -328,7 +328,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_lumen_Host_remove(JNIEnv* env, jo
 }
 extern "C" JNIEXPORT void JNICALL Java_org_lumen_Host_stop(JNIEnv* env, jobject, jlong h) {
     std::unique_ptr<Session> s(reinterpret_cast<Session*>(h));
-    lumen_host_stop(s->core);
+    lumen_host_stop(s->core, true);
     env->DeleteGlobalRef(s->callbacks);
 }
 extern "C" JNIEXPORT jint JNICALL Java_org_lumen_Host_budget(JNIEnv*, jobject, jlong m) {
