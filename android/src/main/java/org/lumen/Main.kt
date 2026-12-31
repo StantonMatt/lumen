@@ -141,6 +141,8 @@ class Main : Activity() {
     // Checks run side by side, again after 15 s or a network change, while the list is on screen.
     private val checks = mutableListOf<Call>()
     private var listed = false
+    private var drawn: List<Any?>? = null // What the page was drawn from. Null: something has changed it since.
+    private var left = 0L // When the list was last in front.
     private var banner: Triple<Device?, Int, Boolean> = Triple(null, 0, false)
     private var lost: Pair<Device, Mark?>? = null // A session that broke off, and the window it showed. Until the next tap.
     private var mark: Mark? = null
@@ -172,8 +174,6 @@ class Main : Activity() {
     private val connecting = Runnable { call?.run { progress(host) } }
     // Android's line would lie over ours for as long as the first picture takes. A quick one doesn't pay the 6 ms for that.
     private val late = Runnable { if (stream != null) window.insetsController?.hide(WindowInsets.Type.statusBars()) }
-    // A quick answer brings its own sheet. This one would only come and shrink.
-    private val looking = Runnable { call?.let { pairing(it, "Requesting pairing…") } }
     private val show = Runnable {
         stream?.dim(true)
         if (sign != null) return@Runnable
@@ -222,7 +222,10 @@ class Main : Activity() {
         main.removeCallbacks(look)
         focused = true // It comes a little later, but taps land here from now on.
         shown = this
-        if (away) call!!.back() else if (call?.staging != true) home()
+        if (away) call!!.back() else if (call?.staging != true) {
+            outdate()
+            home()
+        }
         if (call != null) shared() // A request may have come meanwhile. The list asks by itself.
     }
     @Volatile private var focused = false
@@ -231,6 +234,7 @@ class Main : Activity() {
     internal fun focus(on: Boolean) { if (on) focused = true else main.postDelayed(look, 300) }
     override fun onStop() {
         running = false
+        if (stream == null) left = SystemClock.elapsedRealtime()
         if (shown === this) shown = null
         compare(null)
         Share.current?.run { ask(request) } // An open question goes on as a notice.
@@ -251,6 +255,9 @@ class Main : Activity() {
         if (focus) call?.clips?.poll()
     }
 
+    /** After more than a minute without the list, what it says is too old to go on showing it. Except about the computer that was there meanwhile. */
+    private fun outdate() { if (SystemClock.elapsedRealtime() - left > 60_000) states.keys.retainAll { it == call?.device?.id } }
+
     /** [sheet]: the one of a pairing stays, its next step follows at once. */
     private fun clear(sheet: Boolean = false) {
         generation++
@@ -258,8 +265,9 @@ class Main : Activity() {
             dialog?.dismiss()
             dialog = null
         }
+        if (stream != null) outdate()
         val old = call
-        for (task in listOf(show, hide, expire, recheck, leaveFor, connecting, late, looking)) main.removeCallbacks(task)
+        for (task in listOf(show, hide, expire, recheck, leaveFor, connecting, late)) main.removeCallbacks(task)
         checks.forEach { it.close() }
         checks.clear()
         lostAt = 0L
@@ -281,14 +289,24 @@ class Main : Activity() {
         window.insetsController?.show(WindowInsets.Type.systemBars())
     }
 
-    /** [open]: a computer just paired. It opens as if tapped. */
+    /** Everything a page shows. The same again means that it can stay. */
+    private fun facts(device: Device? = null, reason: Int = 0, taken: Boolean = false) = Share.current.let {
+        listOf(device, reason, taken, devices, devices.map(::kind), states.toMap(), viewers, lost, it != null, it?.viewer, Share.trouble, Configuration(resources.configuration))
+    }
+
+    private fun fresh(device: Device? = null, reason: Int = 0, taken: Boolean = false) {
+        if (!listed || drawn != facts(device, reason, taken)) list(device, reason, taken)
+    }
+
+    /** The page stays until the new one is there, and each computer keeps its last state until a check says otherwise.
+     *  [open]: a computer just paired. It opens as if tapped. */
     private fun home(forget: String? = null, open: String? = null) {
         clear()
         if (!running) return
         val token = generation
-        editing = false
-        states.clear()
-        page()
+        (forget ?: open)?.let(states::remove) // Paired again it has the same id.
+        if (forget != null) devices = devices.filter { it.id != forget }
+        if (devices.isNotEmpty()) fresh() else if (forget != null) entry() else if (cover == null) page()
         storage.execute {
             val list = runCatching {
                 if (forget != null) { vault.forget(forget); laptops.edit().remove(forget).remove("$forget apps").remove("$forget size").apply() }
@@ -300,8 +318,9 @@ class Main : Activity() {
                 if (list == null) return@post problem()
                 devices = list
                 viewers = allowed
-                if (list.isEmpty()) return@post entry()
-                list()
+                compare(Share.current?.request)
+                if (list.isEmpty()) { if (!editing || drawn != facts()) entry(); return@post }
+                fresh()
                 if (open == null) check() else cover!!.doOnLayout { it.post { if (token == generation) it.findViewWithTag<View>(open)?.performClick() } }
             }
         }
@@ -323,10 +342,11 @@ class Main : Activity() {
         checks.remove(c)
         c.close()
         val d = c.device!!
-        if (states.put(d.id, result) == result || !listed || dialog != null) return
+        val same = states.put(d.id, result) == result
+        if (!listed || dialog != null) return
         // A check clears the reasons a check can give. Other problems stay until the user acts.
         val (about, reason, taken) = banner
-        if (about == d && (result == 4 || reason in listOf(1, 2, 3, 11, 12))) list() else list(about, reason, taken = taken)
+        if (!same && about == d && (result == 4 || reason in listOf(1, 2, 3, 11, 12))) fresh() else fresh(about, reason, taken)
     }
 
     private fun start(op: Int, host: String, d: Device? = null) {
@@ -340,7 +360,7 @@ class Main : Activity() {
         lost = null
         mark = null
         when (op) {
-            1 -> main.postDelayed(looking, 300)
+            1 -> pairing(c, "Requesting pairing…")
             2 -> main.postDelayed(connecting, 500)
         }
         c.begin(before)
@@ -570,6 +590,7 @@ class Main : Activity() {
 
         private fun live() {
             if (video == null) return
+            states[device!!.id] = 0
             stream!!.live()
             if (opening != null) {
                 root.removeView(opening)
@@ -663,6 +684,8 @@ class Main : Activity() {
         /** The session's page, right after the tap. It is ready before the computer answers, and until then the landscape covers it. */
         fun open() {
             if (stream != null) return
+            drawn = null // The landscape leaves the list.
+            left = SystemClock.elapsedRealtime()
             main.removeCallbacks(connecting)
             dialog?.dismiss()
             dialog = null
@@ -879,6 +902,7 @@ class Main : Activity() {
     private fun entry() {
         editing = true
         val content = page()
+        drawn = facts()
         val field = EditText(this).apply {
             hint = "Its name in Tailscale"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -975,6 +999,7 @@ class Main : Activity() {
         }
         listed = true
         banner = Triple(device, reason, taken)
+        drawn = facts(device, reason, taken)
         // Below the list, so that nothing in it moves. The computer's row says what it is, this only what to do.
         fun note(color: Int, build: LinearLayout.() -> Unit) {
             notes.setPadding(16.dp, 0, 16.dp, 16.dp)
@@ -1040,6 +1065,7 @@ class Main : Activity() {
                 if (stuck) return@setOnClickListener menu(d)
                 // It answers at once. The page for it comes only if this takes a while.
                 items.forEach { it.isClickable = false }
+                drawn = null
                 item.findViewWithTag<TextView>("status").apply { text = "Connecting…"; setTextColor(fg) }
                 item.contentDescription = "${d.name}, Connecting…"
                 item.findViewWithTag<ImageView>("face")?.setImageDrawable(face(d, Look.WAITING))
@@ -1086,8 +1112,7 @@ class Main : Activity() {
         // Over a session it comes only after a tap on the notice, unless there can be none.
         val here = running && (call == null || !getSystemService(NotificationManager::class.java).areNotificationsEnabled())
         compare(Share.current?.request?.takeIf { here || it === question?.first })
-        sign()
-        if (stale) main.post { if (stale) home() }
+        if (stale) main.post { if (stale) home() else sign() } else sign() // Together with the card.
         return question != null
     }
     // The card is on the list, and on the first page as long as no computer is paired. A sheet ends in the list anyway.
@@ -1127,7 +1152,7 @@ class Main : Activity() {
                 put(when {
                     share != null -> button("Stop", danger) { share.end() }
                     Share.trouble == Share.UNREADABLE -> button("Reset…", neutral) { reset() }
-                    else -> button("Share", neutral) {}.apply { setOnClickListener { if (!networks.tailnet()) unconnected() else { isEnabled = false; alpha = .45f; offer() } } }
+                    else -> button("Share", neutral) {}.apply { setOnClickListener { if (!networks.tailnet()) unconnected() else { isEnabled = false; alpha = .45f; drawn = null; offer() } } }
                 }, width = WRAP_CONTENT)
                 put(if (viewers.isNotEmpty()) more("this $handheld", ::access) else Space(this@Main).apply { minimumWidth = 9.dp }, width = WRAP_CONTENT)
             })
@@ -1137,7 +1162,8 @@ class Main : Activity() {
 
     /** Nothing works without Tailscale, so the way there is one tap. */
     private fun unconnected(step: Boolean = false) = issue(1).let { (title, message) -> sheet(title, step = step) {
-        put(text(message, color = sub), 14)
+        if (step) devices(phone, face(null, Look.OFF), over = true)
+        put(text(message, color = sub), 15)
         put(answers(button("Cancel", neutral) { home() }, tailscale()), 22)
     } }
     private val installed get() = packageManager.getLaunchIntentForPackage(TAILSCALE)
@@ -1229,10 +1255,14 @@ class Main : Activity() {
 
     private inner class Sheet : Dialog(this@Main) {
         private var settled = Settled()
+        private var body: View? = null
         init { requestWindowFeature(Window.FEATURE_NO_TITLE) }
         /** Shows this now. Whatever it is, it takes only what begins half a second after it could be seen. */
         fun turn(body: View, cancel: () -> Unit) {
             settle(body)
+            // The next step may need less room. A window that shrinks would come off the bottom edge.
+            body.minimumHeight = this.body?.height ?: 0
+            this.body = body
             setContentView(body)
             setOnCancelListener { cancel() }
         }
@@ -1339,12 +1369,12 @@ class Main : Activity() {
     }.apply { gravity = CENTER_VERTICAL; addView(no); addView(yes) }
     private fun View.ready(on: Boolean) { isEnabled = on; alpha = if (on) 1f else .45f }
 
-    /** Above the title the two devices of a pairing, with a lock between them. In a low window the words need the room. */
-    private fun LinearLayout.devices(left: Face, right: Face, lock: Boolean = true) {
+    /** Above the title the two devices of a pairing, with a lock between them. In a low window the words need the room. [over]: nothing is awaited any more. */
+    private fun LinearLayout.devices(left: Face, right: Face, lock: Boolean = true, over: Boolean = false) {
         if (resources.configuration.screenHeightDp < 500) return
         addView(box(true).apply {
             setPadding(if (left.kind == Kind.PHONE) -12.dp else -3.dp, 0, 0, 14.dp) // The drawing begins at the title's edge.
-            fun dots() = text("···", 17, sub, true).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+            fun dots() = text("···", 17, sub, true).apply { if (over) visibility = View.INVISIBLE; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
             fun image(d: Drawable) = ImageView(this@Main).apply { setImageDrawable(d) }
             for (v in listOfNotNull(image(left), dots(), if (lock) image(icon(this@Main, padlock, sub, 18)) else null, dots().takeIf { lock }, image(right)))
                 addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = 9.dp })
@@ -1385,7 +1415,6 @@ class Main : Activity() {
     /** One step after the request: everything stands where it will stay. Without a [code] there is nothing to confirm. */
     private fun pairing(pending: Call, title: String, code: String? = null) {
         fun cancel() { if (call === pending && !pending.staging) home() }
-        main.removeCallbacks(looking) // The digits can come before it, and it would cover them.
         sheet(title, ::cancel, step = true) {
             devices(phone, face(null))
             val time = text("", 14, sub)
@@ -1436,14 +1465,15 @@ class Main : Activity() {
         dialog!!.setCancelable(!pending.staging)
     }
 
-    /** Why a pairing came to nothing, in the same place. */
+    /** Why a pairing came to nothing, in the same place: only the words change, and they stand where the digits were. */
     private fun stopped(host: String, d: Device?, reason: Int) {
         if (reason == 1) return unconnected(step = true)
         val (title, message) = issue(reason, host, d)
         sheet(title, step = true) {
-            put(text(if (reason == 2 && d == null) message.replace("Check", "Check the name, and") else message, color = sub), 14)
+            devices(phone, face(null, Look.LOST), over = true)
+            put(text(if (reason == 2 && d == null) message.replace("Check", "Check the name, and") else message, color = sub), 15)
             // Unconfirmed, the desktop may have paired this phone. The list then offers "Pair again".
-            if (reason == 13) return@sheet put(button("Back to devices") { home() }, 22)
+            if (reason == 13) return@sheet put(box(true).apply { put(button("Back to devices") { home() }) }, 22) // In a line, so that it stands at the bottom.
             val again = button("Try again") { start(1, host, d) }.apply { fontFeatureSettings = "tnum" }
             put(answers(button("Cancel", neutral) { home() }, again), 22)
             fun tick() {
@@ -1563,6 +1593,7 @@ class Main : Activity() {
     /** This phone can't read what it has saved. */
     private fun problem() {
         editing = false
+        devices = emptyList()
         val (title, message) = issue(15)
         page().apply {
             gravity = CENTER_HORIZONTAL

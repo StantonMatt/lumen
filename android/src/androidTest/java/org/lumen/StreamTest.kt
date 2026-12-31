@@ -613,6 +613,59 @@ class StreamTest {
             test()
         } finally { app.finish() }
     }
+    @Test fun theListStaysAndKeepsWhatItKnowsButNotFromLongAgo() {
+        app = runner.startActivitySync(Intent(runner.targetContext,Main::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as Main
+        val share = Share::class.java.getDeclaredField("current").apply { isAccessible = true }
+        try {
+            until("no start page") { field("editing").getBoolean(app) || field("listed").getBoolean(app) }
+            main {
+                fun views(v: View): List<View> = listOf(v)+if (v is ViewGroup) (0 until v.childCount).flatMap { views(v.getChildAt(it)) } else emptyList()
+                fun rows() = views(field("cover").get(app) as View).filter { it.tag == "status" }.map { (it as android.widget.TextView).text.toString() }.take(2)
+                fun home() { Main::class.java.getDeclaredMethod("home",String::class.java,String::class.java).apply { isAccessible = true }.invoke(app,null,null) }
+                field("devices").set(app,listOf(Device("00000a","studio",false),Device("01020b","workstation",false)))
+                @Suppress("UNCHECKED_CAST") (field("states").get(app) as MutableMap<String,Int>).putAll(listOf("00000a" to 0,"01020b" to 2))
+                val known = listOf("Ready","No answer")
+                home()
+                val page = field("cover").get(app)
+                assertEquals(known,rows())
+                home()
+                assertSame("nothing has changed",page,field("cover").get(app))
+                share.set(null,Share())
+                home()
+                assertNotSame("sharing is on",page,field("cover").get(app))
+                assertEquals(known,rows())
+                share.set(null,null)
+                for ((gone,expected) in listOf(1_000 to known,61_000 to listOf("Checking…","Checking…"))) {
+                    runner.callActivityOnStop(app)
+                    field("left").setLong(app,SystemClock.elapsedRealtime()-gone)
+                    runner.callActivityOnStart(app)
+                    assertEquals("back after $gone ms",expected,rows())
+                }
+            }
+        } finally { share.set(null,null); app.finish() }
+    }
+    /** The new pairing has the id of the old one. */
+    @Test fun aBlockedComputerPairedAgainOpens() {
+        val grant = java.nio.ByteBuffer.allocate(15).putInt(1).put(1).putInt(1).put(4).putInt(1).put(9).array()
+        val id = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(byteArrayOf(9)))
+        val vault = Vault(runner.targetContext)
+        fun pair() { vault.stage("blocked-test",id,grant); vault.commit(id,grant) }
+        app = runner.startActivitySync(Intent(runner.targetContext,Main::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as Main
+        fun home(forget: String?, open: String?) { Main::class.java.getDeclaredMethod("home",String::class.java,String::class.java).apply { isAccessible = true }.invoke(app,forget,open) }
+        @Suppress("UNCHECKED_CAST") fun known() = (field("devices").get(app) as List<Device>).any { it.id == id }
+        try {
+            until("no start page") { field("editing").getBoolean(app) || field("listed").getBoolean(app) }
+            pair(); main { home(null,null) }
+            until("not in the list") { known() }
+            @Suppress("UNCHECKED_CAST") main { (field("states").get(app) as MutableMap<String,Int>)[id] = 4; home(id,null) }
+            assertFalse("a forgotten one can still be tapped",main { known() })
+            until("not forgotten") { vault.all().none { it.id == id } }
+            pair(); main { home(null,id) }
+            // Without a network the attempt ends at once, and its reason stands in the list.
+            until("nothing opens") { field("stream").get(app) != null || (field("banner").get(app) as Triple<*,*,*>).first != null }
+            assertNull("its menu opens",main { field("dialog").get(app) })
+        } finally { app.finish(); runCatching { vault.forget(id) } }
+    }
     @Test fun aLostConnectionTakesTheWayOnWithIt() = inTheApp {
         fun name() = main { (Stream::class.java.getDeclaredField("host").apply { isAccessible = true }.get(stream) as android.widget.TextView).contentDescription }
         main { stream.way("macbook") }
