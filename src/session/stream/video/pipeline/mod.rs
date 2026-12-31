@@ -25,7 +25,7 @@ use pixelforge::{DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext
 use tokio::sync::watch;
 
 use super::refine::{REFINE_START, StaticRefine};
-use super::{ANSWER, AdaptiveRate, Native, NativeTelemetry, Priority, View, fast::Fast, lock_rate};
+use super::{ANSWER, AdaptiveRate, Home, Native, NativeTelemetry, Priority, View, fast::Fast, lock_rate};
 use crate::capture::{self, Buffer, Screencast};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
@@ -195,6 +195,8 @@ pub(super) fn run(
 	let adaptive = Arc::new(Mutex::new(rate_init));
 	let (frames_tx, frames_rx) = mpsc::sync_channel(QUEUE_CAPACITY);
 	let (commands, runtime) = (commands_tx.clone(), destination.runtime.clone());
+	let destination = Arc::new(destination);
+	runtime.spawn(stay_fast(Arc::downgrade(&destination), adaptive.clone()));
 	let sender = std::thread::Builder::new()
 		.name("video-send".to_string())
 		.spawn({
@@ -571,7 +573,7 @@ impl Encoding {
 
 	fn rate_ready(&self, now: Instant) -> MutexGuard<'_, AdaptiveRate> {
 		let mut rate = lock_rate(&self.adaptive);
-		learn_from(&mut rate, &self.connection, now);
+		learn_from(&mut rate, &self.connection, &self.telemetry.home, now);
 		rate.recover(now);
 		rate
 	}
@@ -919,7 +921,7 @@ impl Encoding {
 				{
 					// The ACKs already show whether the link has just become slow.
 					let mut rate = lock_rate(&self.adaptive);
-					learn_from(&mut rate, &self.connection, now);
+					learn_from(&mut rate, &self.connection, &self.telemetry.home, now);
 					rate.report_frame_loss(now);
 					rate.note_invalidation(now, false);
 				}
@@ -962,18 +964,43 @@ fn block_on<F: Future>(future: F) -> F::Output {
 	}
 }
 
-/// The rate control learns what the ACKs show about the link.
-fn learn_from(rate: &mut AdaptiveRate, connection: &quinn::Connection, now: Instant) {
+/// Lets a link at home find back to its fast rate by itself, also while the screen is calm.
+async fn stay_fast(native: std::sync::Weak<Native>, rate: Arc<Mutex<AdaptiveRate>>) {
+	let Some(viewer) = native.upgrade().map(|n| n.connection.remote_address().ip()) else {
+		return;
+	};
+	if !super::at_home(viewer).await {
+		return;
+	}
+	while let Some(native) = native.upgrade() {
+		let (connection, home) = (&native.connection, &native.telemetry.home);
+		home.here.store(true, Ordering::Relaxed);
+		let look = |rate: &mut AdaptiveRate, now| {
+			let near = learn_from(rate, connection, home, now);
+			lumen_protocol::proven(connection, rate.fast.rate(now).unwrap_or(0) * 5 / 4);
+			near
+		};
+		let calm = || !home.paused.load(Ordering::Relaxed);
+		native.probe(&rate, look, calm).await;
+		drop(native);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+}
+
+/// The rate control learns what the ACKs show about the link. Returns whether the viewer is near right now.
+fn learn_from(rate: &mut AdaptiveRate, connection: &quinn::Connection, home: &Home, now: Instant) -> bool {
+	let near = home.look(connection, rate, now);
 	// First the round trip, or one of a standstill could come without the standstill itself.
 	let trip = connection.rtt();
 	rate.fast.jammed = lumen_protocol::jammed(connection);
 	rate.passed(trip, lumen_protocol::carried(connection), now);
+	near
 }
 
 /// The send thread: waits for each frame's bitstream and paces QUIC datagrams to the client.
 fn run_sender(
 	frames: mpsc::Receiver<Submitted>,
-	native: Native,
+	native: Arc<Native>,
 	commands: pw::channel::Sender<Command>,
 	adaptive: Arc<Mutex<AdaptiveRate>>,
 	stop: ShutdownManager<SessionShutdownReason>,
@@ -996,7 +1023,7 @@ fn run_sender(
 					let now = Instant::now();
 					if now >= static_refine.due {
 						let mut rate = lock_rate(&adaptive);
-						learn_from(&mut rate, &native.connection, now);
+						learn_from(&mut rate, &native.connection, &native.telemetry.home, now);
 						if rate.fast.unsure(now) {
 							static_refine.due = now + Duration::from_millis(4);
 						}
@@ -1056,7 +1083,7 @@ fn run_sender(
 		static_refine.encoded(frame_number, capture, recovery.then_some(base));
 		let budget = {
 			let mut rate = lock_rate(&adaptive);
-			learn_from(&mut rate, &native.connection, encoded_at);
+			learn_from(&mut rate, &native.connection, &t.home, encoded_at);
 			// The fast rate is four fifths of what the link has carried.
 			let proven = rate.fast.rate(encoded_at).unwrap_or(0) * 5 / 4;
 			lumen_protocol::proven(&native.connection, proven);
@@ -1137,10 +1164,11 @@ fn run_sender(
 		);
 	}
 	{
-		let ((f, ratio), (most, full), (more, asked), fast) = {
+		let ((f, ratio), (most, full), (more, asked), fast, home) = {
 			let rate = lock_rate(&adaptive);
 			let fast = rate.summary(Instant::now());
-			(rate.fec_telemetry(), rate.link_seen, rate.movements, fast)
+			let home = native.telemetry.home.summary(&rate);
+			(rate.fec_telemetry(), rate.link_seen, rate.movements, fast, home)
 		};
 		let ovh_pm = f.parity_wire.saturating_mul(1000).checked_div(f.data_wire).unwrap_or(0);
 		tracing::info!(
@@ -1150,7 +1178,7 @@ fn run_sender(
 		);
 		// Zero means never measured, or never full.
 		tracing::info!(target: "lumen::native", "Native link summary: most_carried_kbps={} last_full_kbps={} movements={more}/{asked}", most / 1000, full / 1000);
-		tracing::info!(target: "lumen::native", "Native fast link summary: {fast}");
+		tracing::info!(target: "lumen::native", "Native fast link summary: {fast} {home}");
 	}
 	tracing::debug!("Video send thread stopped.");
 }

@@ -754,6 +754,7 @@ async fn stream(
 				};
 				if let Some(paused) = paused {
 					tracing::info!("Viewer {}", if paused { "paused" } else { "resumed" });
+					telemetry.home.paused.store(paused, Ordering::Relaxed);
 					streams.pause(paused);
 					record[6..8].fill(0); // Everything held is released either way.
 				}

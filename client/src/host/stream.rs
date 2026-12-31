@@ -5,7 +5,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use super::{Config, Sink, io, tailnet};
+use super::{Config, Sink, io};
 use crate::session::{
 	manager::SessionShutdownReason,
 	stream::{audio, video},
@@ -59,24 +59,14 @@ impl Streams {
 		if cfg!(target_os = "macos") {
 			let media = Arc::downgrade(&media);
 			tokio::spawn(async move {
-				// After a rest, Tailscale begins with a relay and finds the straight way a moment later.
-				let (mut near, pause) = (false, tokio::time::sleep);
-				for _ in 0..4 {
-					near = tailnet::near(viewer).await;
-					match media.upgrade() {
-						Some(media) if near => media.video.near(),
-						Some(_) => {},
-						None => return,
-					}
-					if near {
-						break;
-					}
-					pause(Duration::from_secs(1)).await;
+				let near = video::at_home(viewer).await;
+				if let Some(media) = media.upgrade().filter(|_| near) {
+					media.video.near();
 				}
 				while near && let Some(media) = media.upgrade() {
 					media.video.probe().await;
 					drop(media);
-					pause(Duration::from_millis(50)).await;
+					tokio::time::sleep(Duration::from_millis(50)).await;
 				}
 			});
 		}

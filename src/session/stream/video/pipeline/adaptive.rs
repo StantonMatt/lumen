@@ -289,7 +289,9 @@ impl AdaptiveRate {
 			self.slow_down(now);
 		}
 		if let Some(row) = row
-			&& (self.fast.rate(now).is_some() || self.known(now).is_none_or(|c| c.full.is_none()))
+			// Sharpening may have found it full since. But a question asked after that wants its answer.
+			&& (self.fast.rate(now).is_some()
+				|| self.known(now).is_none_or(|c| c.full.is_none() || self.fast.answers(&row, c.at)))
 			&& self.fast.learn(row, now)
 		{
 			self.slow_down(now);
@@ -528,7 +530,6 @@ impl AdaptiveRate {
 	}
 
 	/// The pace of a question that goes out by itself, if one is due.
-	#[cfg_attr(target_os = "linux", allow(dead_code))]
 	pub fn probe(&self, now: Instant) -> Option<u64> {
 		self.fast
 			.probe(now)
@@ -536,7 +537,6 @@ impl AdaptiveRate {
 	}
 
 	/// So many bytes of it have left from `start` on. If something came in between too soon, it has asked nothing.
-	#[cfg_attr(target_os = "linux", allow(dead_code))]
 	pub fn probed(&mut self, bytes: usize, start: Instant, now: Instant) {
 		if bytes >= super::fast::SMALLEST {
 			self.fast.asked(start);
@@ -672,7 +672,9 @@ impl AdaptiveRate {
 				.unwrap_or(self.fast.rate(now).unwrap_or(0).max(usual))
 		};
 		let may = self.fast.app.is_some() && !recovery && !refine && !optional && self.fresh_qdelay(now) < 12;
-		let asks = self.question(now).filter(|&bps| may && self.fast.fits(bps, data_wire));
+		let asks = self
+			.question(now)
+			.filter(|&bps| may && self.fast.fits(bps, data_wire, now));
 		let extra = motion.or(asks).or_else(|| refine.then(sharpen));
 		let cap_bps = extra.unwrap_or(self.target(now));
 		let cost = |b: usize| Duration::from_secs_f64((b as f64 * 8.0) / cap_bps as f64);
@@ -1533,6 +1535,41 @@ mod tests {
 			let result = (known.full.is_some(), known.bps / 100_000 * 100, known.at == then);
 			assert_eq!(result, (full, kbps, counts), "{id}");
 			assert_eq!(r.slowest(then).map(|bps| bps / 100_000 * 100), slowest, "{id}");
+		}
+	}
+
+	#[test]
+	fn a_question_after_a_full_link_gets_its_answer() {
+		let ms = Duration::from_millis;
+		// How much longer the ACKs of a probe take than it does itself.
+		for (late, fast, bad) in [(1, true, 0), (60, false, 1)] {
+			let t = Instant::now();
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			r.fast = Fast::new(100_000_000, t);
+			assert!(r.fast.near(t));
+			// A sharpening burst finds it full.
+			r.begin_optional(1, t);
+			r.charge_optional((50_000, 50), (50_000, 50), (13_000_000, t));
+			r.begin_optional(2, t + ms(30));
+			r.learn(2, 40, 0, t + ms(80));
+			assert!(r.known(t + ms(80)).unwrap().full.is_some());
+			// Then it's calm, and only probes go out.
+			let mut last = None;
+			for n in 1..=3 {
+				let at = t + ms(11_000 + 100 * n);
+				r.passed(ms(6), last, at);
+				let Some(bps) = r.probe(at) else { break };
+				r.probed(48_000, at, at + ms(13));
+				let left = Duration::from_secs_f64(43_200.0 * 8.0 / bps as f64);
+				last = Some(lumen_protocol::Carried {
+					start: at,
+					bytes: 43_200,
+					left,
+					came: left + ms(late),
+				});
+			}
+			assert_eq!(r.fast.rate(t + ms(12_000)).is_some(), fast, "{late} ms");
+			assert_eq!(r.fast.near, Some(bad), "{late} ms");
 		}
 	}
 
