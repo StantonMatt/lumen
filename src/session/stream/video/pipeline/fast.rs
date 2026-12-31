@@ -7,6 +7,8 @@ use lumen_protocol::Carried;
 
 /// So long after the last picture, the next one of a film would have come.
 const CALM: Duration = Duration::from_millis(40);
+/// A viewer that hasn't been near for so long has left the house.
+const LEFT: Duration = Duration::from_secs(3);
 /// Below this, a link gets the usual rates.
 pub(super) const FAST: u64 = 20_000_000;
 /// What sharpening at its usual pace of 13 Mbps shows only on a link with room to spare.
@@ -82,6 +84,8 @@ pub(super) struct Fast {
 	pub(super) part: bool,
 	/// Once somebody has said that the viewer is in the same house: how many questions in a row were too much there.
 	pub(super) near: Option<u32>,
+	/// Since when it has been elsewhere.
+	away: Option<Instant>,
 	/// There, a row that came back too slowly after a question. A single one can be late by chance.
 	tardy: Option<Instant>,
 	/// What the link has carried, and when a row of packets last came through.
@@ -145,6 +149,7 @@ impl Fast {
 			useless: false,
 			part: false,
 			near: None,
+			away: None,
 			tardy: None,
 			carried: 0,
 			at: now,
@@ -182,10 +187,10 @@ impl Fast {
 	/// The viewer is in the same house. So the next large picture asks at once, and again after each end once the wait is over:
 	/// on a calm screen nothing else would. A link there that has never been fast is only asked twice. What was before the first
 	/// time says nothing: a relay may have carried it. True if that's news.
-	#[cfg_attr(target_os = "linux", allow(dead_code))] // Only an app asks for it.
 	pub fn near(&mut self, now: Instant) -> bool {
 		let news = self.near.is_none() && self.carried < HINT;
 		let bad = *self.near.get_or_insert(0);
+		self.away = None;
 		if self.carried < HINT && (bad < 2 || self.first.is_some()) {
 			(self.carried, self.since, self.asked, self.row, self.tardy) = (HINT, now, None, None, None);
 		}
@@ -195,6 +200,19 @@ impl Fast {
 			self.fell = (None, AGAIN);
 		}
 		news
+	}
+
+	/// The viewer isn't near right now. Once it has left the house, a hint that only `near` has given doesn't count any more.
+	pub fn away(&mut self, now: Instant) {
+		self.away.get_or_insert(now);
+		if self.near.is_some() && !self.is_home(now) && self.carried == HINT {
+			self.carried = 0;
+		}
+	}
+
+	/// Whether the rules for a link at home count. A disturbance there makes the way longer too, but not for long.
+	fn is_home(&self, now: Instant) -> bool {
+		self.near.is_some() && self.away.is_none_or(|at| now.saturating_duration_since(at) < LEFT)
 	}
 
 	/// The rate for everything on a fast link. A fifth stays free for others.
@@ -225,16 +243,21 @@ impl Fast {
 	/// more after a few that were too much or showed nothing new, until a picture has asked.
 	pub fn probe(&self, now: Instant) -> Option<u64> {
 		let most = if self.first.is_some() { 5 } else { 2 };
-		let waits = if self.hopes() { 4 * AGAIN } else { AGAIN };
+		let waits = if self.hopes(now) { 4 * AGAIN } else { AGAIN };
 		let calm = now.saturating_duration_since(self.load.0) >= CALM;
 		let open = (HINT..2 * FAST).contains(&self.carried) && self.wait <= waits;
 		let open = open && calm && self.near.is_some_and(|bad| bad < most);
 		self.ask(now).filter(|_| open)
 	}
 
+	/// Whether `row` tells something about a question asked after `at`.
+	pub fn answers(&self, row: &Carried, at: Instant) -> bool {
+		self.asked.is_some_and(|(asked, _)| asked > at && row.start >= asked)
+	}
+
 	/// Near, and not known to be fast.
-	fn hopes(&self) -> bool {
-		self.near.is_some() && (HINT..FAST).contains(&self.carried)
+	fn hopes(&self, now: Instant) -> bool {
+		self.is_home(now) && (HINT..FAST).contains(&self.carried)
 	}
 
 	/// The pace of a sharpening picture that asks whether the link carries more: first a little, then twice as much.
@@ -262,9 +285,11 @@ impl Fast {
 	}
 
 	/// Whether an app's picture of `bytes` may ask at `bps`.
-	pub fn fits(&self, bps: u64, bytes: usize) -> bool {
+	pub fn fits(&self, bps: u64, bytes: usize, now: Instant) -> bool {
 		let small = bytes <= SMALL_BYTES;
-		bytes >= SMALLEST && (bps > SMALL && (small || self.near.is_none_or(|bad| bad == 0)) || self.part && small)
+		bytes >= SMALLEST
+			&& (bps > SMALL && (small || (self.near.is_none_or(|bad| bad == 0) || !self.is_home(now)))
+				|| self.part && small)
 	}
 
 	/// A sharpening burst has found the link full at `bps`. One that is full below `FAST` gets no question for a while: it
@@ -283,7 +308,13 @@ impl Fast {
 			return; // Still the same queue.
 		}
 		let again = within(self.full.replace(now), LONGEST);
-		self.wait_until = self.wait_until.max(now + if again { LONGEST } else { LONGER });
+		// At home a link that was fast is rather disturbed.
+		let wait = match again {
+			_ if self.is_home(now) && self.first.is_some() => AGAIN,
+			true => LONGEST,
+			false => LONGER,
+		};
+		self.wait_until = self.wait_until.max(now + wait);
 		self.next = self.next.max(self.wait_until);
 	}
 
@@ -320,7 +351,9 @@ impl Fast {
 			}
 			self.trial = None;
 		}
-		rtt > self.way + MOVED && self.falls(why, now)
+		// It's an average, so after a standstill it stays longer for a while.
+		let stood = self.jammed.is_some_and(|at| now.saturating_duration_since(at) < LASTS);
+		rtt > self.way + MOVED && !stood && self.falls(why, now)
 	}
 
 	/// A row of packets has passed the link. The same one can come again with more of its packets. True if it ends a fast
@@ -344,7 +377,7 @@ impl Fast {
 		// A slow local network. The viewer reports a queue only with the next picture, as it measures at the first packet. Wi-Fi
 		// can hold up a short row by as much, but hardly two.
 		let answers = self.asked.is_some_and(|(at, _)| row.start >= at) && row.bps(row.left) >= HINT;
-		if self.hopes() && answers {
+		if self.hopes(now) && answers {
 			let tardy = (row.bps(row.came) < HINT).then_some(row.start);
 			let last = std::mem::replace(&mut self.tardy, tardy);
 			if tardy.is_some() && (late || last.is_some_and(|at| at != row.start)) {
@@ -493,17 +526,17 @@ impl Fast {
 			return false;
 		}
 		self.trial = None;
-		let tried = self.hopes() && !matches!(why, End::Route);
+		// Only what follows a question soon is an answer to it. Anything else must not make it wait, or wait longer.
+		let answered = ANSWERED.saturating_add(self.way);
+		let answer = |(t, _)| now.saturating_duration_since(t) <= answered;
+		let tried = self.hopes(now) && !matches!(why, End::Route);
 		if tried {
-			// Nothing has been tried yet, so it was no answer.
-			if self.asked.is_none() {
+			// Nothing has been tried yet, or Wi-Fi has lost something long after it, so it was no answer.
+			if self.asked.is_none() || matches!(why, End::Loss) && !self.asked.is_some_and(answer) {
 				return false;
 			}
 			self.near = self.near.map(|bad| bad + 1);
 		}
-		// Only what follows a question soon is an answer to it. Anything else must not make it wait, or wait longer.
-		let answered = ANSWERED.saturating_add(self.way);
-		let answer = |(t, _)| now.saturating_duration_since(t) <= answered;
 		if self.carried < HINT && !self.asked.is_some_and(answer) {
 			return false;
 		}
@@ -522,21 +555,25 @@ impl Fast {
 		// After three questions in vain it's minutes, as the letters behind them come late. But no burst of a slow link looks
 		// like twice `FAST`: a rate on one that has carried that much was only disturbed, however soon it ended.
 		// At home it's hardly ever the link either.
-		let real = was && (self.is_proven() || self.near.is_some());
+		let home = self.is_home(now);
+		let real = was && (self.is_proven() || home);
 		let short = !real && (!was || now.saturating_duration_since(self.began) < WRONG);
 		let (least, most, more) = if short && !matches!(why, End::Route) {
 			(LONGER, 4 * LONGEST, 3)
 		} else {
 			(AGAIN, LONGEST, 2)
 		};
-		let bad = self.near.filter(|_| tried).unwrap_or(0);
-		let wait = match self.fell {
-			// There only bad answers in a row make it wait longer.
-			_ if bad > 0 => (AGAIN * (1 << (bad - 1).min(5))).min(LONGEST),
-			(Some(at), wait) if now.saturating_duration_since(at) < 2 * wait.max(LONGEST) => wait.max(least).min(most),
-			_ => least,
+		// At home only bad answers in a row make it wait longer, and Wi-Fi loses something every now and then.
+		let (wait, later) = match (self.near.filter(|_| tried), self.fell) {
+			(Some(bad), (_, later)) => ((AGAIN * (1 << (bad - 1).min(5))).min(LONGEST), later),
+			(_, (_, later)) if home && was && matches!(why, End::Loss) => (AGAIN, later),
+			(_, (Some(at), wait)) if now.saturating_duration_since(at) < 2 * wait.max(LONGEST) => {
+				let wait = wait.max(least).min(most);
+				(wait, (wait * more).min(most))
+			},
+			_ => (least, (least * more).min(most)),
 		};
-		self.fell = (Some(now), if bad > 0 { self.fell.1 } else { (wait * more).min(most) });
+		self.fell = (Some(now), later);
 		self.wait_until = self.wait_until.max(now + wait);
 		(self.next, self.wait, self.vain) = (self.wait_until, AGAIN, 0);
 		if was {
@@ -830,6 +867,79 @@ mod tests {
 	}
 
 	#[test]
+	fn sharpening_that_finds_a_link_full_puts_the_question_off_for_less_at_home() {
+		for (near, fast, waits) in [(true, true, [2, 2]), (true, false, [10, 60]), (false, true, [10, 60])] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut link = Fast::new(100_000_000, t);
+			link.first = fast.then_some(ms(500));
+			assert!(!near || link.near(t));
+			let waits_for = [1_000, 30_000].map(|at| {
+				let now = t + ms(at);
+				link.full(6_000_000, now);
+				(link.wait_until - now).as_secs()
+			});
+			assert_eq!(waits_for, waits, "near: {near}, fast before: {fast}");
+		}
+	}
+
+	#[test]
+	fn losses_at_home_put_the_question_off_for_two_seconds() {
+		for (near, waits) in [(true, [2, 2, 2, 2]), (false, [2, 4, 8, 16])] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut link = Fast::new(100_000_000, t);
+			(link.proven, link.way) = (Some(ms(6)), ms(6));
+			assert!(!near || link.near(t));
+			let waits_for = [1, 2, 3, 4].map(|n| {
+				let now = t + ms(20_000 * n);
+				(link.carried, link.first, link.began) = (50_000_000, Some(ms(500)), now - ms(10_000));
+				link.lost = Some(now - ms(100));
+				assert!(link.loses(0, now));
+				(link.wait_until - now).as_secs()
+			});
+			assert_eq!(waits_for, waits, "near: {near}");
+		}
+		// It takes nothing from the waits after a queue. And once the viewer has left the house, they're as they always were.
+		for (away, waits) in [
+			(None, [2, 4, 2, 8]),
+			(Some(2_000), [2, 4, 2, 8]),
+			(Some(4_000), [2, 4, 8, 16]),
+		] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut link = Fast::new(100_000_000, t);
+			(link.proven, link.way) = (Some(ms(6)), ms(6));
+			assert!(link.near(t));
+			let waits_for = [End::Queue, End::Queue, End::Loss, End::Queue].map(|why| {
+				let now = link.began + ms(20_000);
+				(link.carried, link.first, link.began) = (50_000_000, Some(ms(500)), now);
+				link.away = away.map(|away| now - ms(away));
+				assert!(link.falls(why, now));
+				(link.wait_until - now).as_secs()
+			});
+			assert_eq!(waits_for, waits, "away for {away:?} ms");
+		}
+		// Then a hint only counts if the link itself has shown it.
+		for (hint, after, left) in [(HINT, 2_000, HINT), (HINT, 3_000, 0), (HINT + 1, 3_000, HINT + 1)] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut link = Fast::new(100_000_000, t);
+			assert!(link.near(t));
+			link.carried = hint;
+			link.away(t);
+			link.away(t + ms(after));
+			assert_eq!(link.carried, left, "{hint}, away for {after} ms");
+		}
+		// One long after a question is no answer to it.
+		for (after, bad) in [(100, 1), (5_000, 0)] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut link = Fast::new(100_000_000, t);
+			(link.first, link.way) = (Some(ms(500)), ms(6));
+			assert!(link.near(t));
+			link.asked(t);
+			link.loses(0, t + ms(after));
+			assert_eq!(link.near, Some(bad), "{after} ms");
+		}
+	}
+
+	#[test]
 	fn one_late_row_is_no_answer_at_home() {
 		for (late, bad) in [(&[12, 12][..], 1), (&[12, 0, 12], 0), (&[40], 1)] {
 			let (t, ms) = (Instant::now(), Duration::from_millis);
@@ -1002,6 +1112,22 @@ mod tests {
 				"{ended:?} instead of {over:?}, {known} {} {lost} {rows}",
 				queue(32)
 			);
+		}
+	}
+
+	#[test]
+	fn the_round_trips_of_a_standstill_are_no_other_route() {
+		// Only the sound goes on. The average takes a while to come down again, or stays as it is on another route.
+		for (route, over) in [(false, None), (true, Some(208))] {
+			let ms = Duration::from_millis;
+			let (mut rate, now) = proven();
+			rate.fast.jammed = Some(now);
+			let ended = (0..800).step_by(16).find(|&at| {
+				let trip = if route { 80 } else { 80 - at.min(200) / 3 };
+				rate.passed(ms(trip), None, now + ms(at));
+				rate.fast.rate(now + ms(at)).is_none()
+			});
+			assert_eq!(ended, over);
 		}
 	}
 

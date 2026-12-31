@@ -24,7 +24,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     private let audio = DispatchQueue(label: "org.lumen.sound", qos: .userInteractive)
     @MainActor private var stream: SCStream?
     @MainActor private var stopped = false
-    private var encoder: HostEncoder?
+    private var encoder: HostEncoder?, spare: HostEncoder?, preparing = false
     private var latest: CVPixelBuffer?
     private var underway = 0, pending = false, movement = Movement()
     private lazy var page = Page(width: size.width, height: size.height)
@@ -37,6 +37,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
     private static let patience = 2.0
     private let stuck: Stuck, left = Atomic(false)
     private var granted = 0 // Pictures that Rust still waits for. Only on the sender queue.
+    private let repairs = Mutex(Repairs())
 
     /// After another capture that got stuck, with its size: a picture never changes it within a session.
     init(_ media: HostMedia, run: HostRun, after old: Capture? = nil, showing part: CGRect? = nil, stuck: @escaping @Sendable () -> Void = {}) {
@@ -111,7 +112,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         stream?.stopCapture(completionHandler: nil)
         stream = nil
         // Invalidate on the submission queue, never from a VideoToolbox callback.
-        video.async { self.encoder = nil; self.latest = nil; self.page.close() }
+        video.async { self.encoder = nil; self.spare = nil; self.latest = nil; self.page.close() }
     }
 
     /// The encoder is stuck, and with it the video queue. Another capture goes on with the session, so Rust gets an empty packet
@@ -155,8 +156,31 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         submit()
     }
 
+    /// The viewer may say that it takes small repairs only once the encoder has been made, and no encoder can be told later. So
+    /// another one is made beside it, and takes over with the next key picture that is due anyway. Nothing waits for it, as that now
+    /// and then takes 2 s. Its first picture leads nowhere: until that is back, no encoder may be told anything.
+    private func prepare() {
+        guard let encoder, !encoder.repairs, !preparing, encoded.count > 0, lumen_video_repairs(media.pointer) else { return }
+        preparing = true
+        nonisolated(unsafe) let image = latest
+        let (size, perSecond, video) = (size, perSecond, video)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let image, let made = try? HostEncoder(width: size.width, height: size.height, bitrate: 4_400_000, lowLatency: true,
+                                                         perSecond: perSecond, repairs: true) else { return }
+            let done = DispatchSemaphore(value: 0), good = Atomic(false)
+            try? made.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: true) { status, _ in
+                good.store(status == noErr, ordering: .relaxed)
+                done.signal()
+            }
+            guard done.wait(timeout: .now() + 5) == .success, good.load(ordering: .relaxed) else { return }
+            nonisolated(unsafe) let next = made
+            video.async { [weak self] in if self?.encoder != nil { self?.spare = next } }
+        }
+    }
+
     // Loss can arrive after ScreenCaptureKit has stopped delivering changes.
     private func refresh() {
+        prepare()
         // The encoder left the last one out.
         if underway == 0 && !page.open && (pending || movement.again(at: CACurrentMediaTime()) && lumen_video_shown(media.pointer)) { submit() }
         if underway == 0 && latest != nil && DispatchTime.now() >= retryAfter {
@@ -195,6 +219,7 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         }
         let bitrate = Int(next.bits_per_second)
         let fresh = !repair && large && movement.page(sinceInput: min(sinceInput, sinceKey), at: start)
+        let (token, mends) = repairs.withLock { ($0.seen(next.seen), next.repair && $0.ready) }, key = next.key && !mends
         var image = latest, expected = 0.0
         if repair {
             image = page.composed(latest)
@@ -209,11 +234,19 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             image = page.whole(latest)
         }
         do {
+            if key, let encoder, let spare {
+                let number = stuck.out("change", within: Self.patience)
+                // The old one's pictures have to be on the sender queue before this one, which is the first of the new numbers.
+                VTCompressionSessionCompleteFrames(encoder.session, untilPresentationTimeStamp: .invalid)
+                (self.encoder, self.spare) = (spare, nil)
+                stuck.back("change", number)
+            }
             let codec: HostEncoder
             if let encoder { codec = encoder }
             else {
                 let made = stuck.out("creation", within: 5) // Now and then this alone takes 2 s.
-                codec = try HostEncoder(width: size.width, height: size.height, bitrate: bitrate, lowLatency: true, perSecond: perSecond)
+                codec = try HostEncoder(width: size.width, height: size.height, bitrate: bitrate, lowLatency: true, perSecond: perSecond,
+                                        repairs: lumen_video_repairs(media.pointer))
                 stuck.back("creation", made)
                 encoder = codec
             }
@@ -221,34 +254,49 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
             defer { stuck.back("call", number) }
             // The same screen again may take half as much more. It then gets sharp in half the time, and still leaves in about 20 ms.
             try codec.update(again && bitrate > 8_000_000 ? bitrate * 3 / 2 : bitrate)
-            let finest: Int, moves: Bool
+            var finest: Int, moves: Bool
             if part || page.open || fresh && bitrate <= 8_000_000 {
                 (finest, moves) = (repair ? 1 : movement.part(bitrate: bitrate, at: start), false)
             } else { (finest, moves) = movement.next(new: pending, sinceInput: sinceInput, sinceKey: sinceKey, bitrate: bitrate, at: start) }
-            let before = movement.quantizer, sent = movement.sending(finest, whole: next.key || large && !part)
+            if mends { finest = Repairs.limit(finest, moves: moves, last: movement.quantizer) }
+            let before = movement.quantizer, sent = movement.sending(finest, whole: key || large && !part)
             // No limit on a new encoder until its first picture has come back. One once got stuck there.
             if encoded.count > 0 { codec.limit(finest) }
-            if next.key { movement.sharpen(at: start, lost: true) }
+            let owed = next.key, moved = moves, repairable = codec.repairs // For the queues that go on from here.
+            if key { movement.sharpen(at: start, lost: true) }
             underway += 1
             pending = pending && repair
             checkAck = nil
             defer { ask() }
-            try codec.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: next.key) { [weak self] status, frame in
+            try codec.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: key, repair: mends, shown: token) { [weak self] status, frame in
                 guard let self else { return }
                 stuck.back("answer", number)
                 guard status == noErr else { return end() }
                 let elapsed = CACurrentMediaTime() - start
                 let picture = frame.flatMap(HostEncoder.picture)
                 if frame != nil && picture == nil { return end() }
-                video.async { self.movement.drawn(picture == nil ? before : picture?.quantizer, number: sent) }
+                video.async { self.movement.drawn(picture == nil ? before : picture?.head?.quantizer, number: sent) }
                 if again, let picture { video.async { self.movement.repeated(picture.data.count) } }
-                if moves, let picture { video.async { self.movement.took(Double(picture.data.count * 8) / Double(bitrate), asked: start) } }
-                if let picture, !picture.key { video.async { self.page.took(picture.data.count, expected: expected) } }
+                if moved, let picture { video.async { self.movement.took(Double(picture.data.count * 8) / Double(bitrate), asked: start) } }
+                if let picture, !owed, !picture.key { video.async { self.page.took(picture.data.count, expected: expected) } }
+                // As coarse as a key picture, so it goes the same way from there.
+                if mends, let drawn = picture?.head?.quantizer, drawn > 33 {
+                    video.async { self.movement.sharpen(at: CACurrentMediaTime(), lost: true) }
+                }
                 sender.async {
                     guard !self.left.load(ordering: .relaxed) else { return }
                     self.granted -= 1
+                    // Its own head says what a repair builds on, so one on a picture that the viewer lacks never leaves.
+                    let far = picture.map { !$0.key && (mends || repairable && $0.head.map { $0.back > 1 } ?? false) } ?? false
+                    let base = far ? self.repairs.withLock { $0.base(picture?.head) } ?? .max : 0
                     let live = (picture?.data ?? Data()).withUnsafeBytes {
-                        lumen_video_packet(self.media.pointer, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, picture?.key ?? false)
+                        let data = $0.bindMemory(to: UInt8.self).baseAddress
+                        return far ? lumen_video_repair(self.media.pointer, data, $0.count, base)
+                            : lumen_video_packet(self.media.pointer, data, $0.count, picture?.key ?? false)
+                    }
+                    if let picture {
+                        let id = lumen_video_sent(self.media.pointer)
+                        self.repairs.withLock { $0.left(id, picture.head, token: picture.token) }
                     }
                     if live { self.video.async { self.finished(picture == nil ? nil : elapsed, recovery, step: again && bitrate <= 8_000_000) } }
                 }

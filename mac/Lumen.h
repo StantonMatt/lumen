@@ -132,7 +132,9 @@ uint32_t lumen_video_size(const void *media);
 bool lumen_video_view(const void *media, uint16_t x, uint16_t y, uint16_t width, uint16_t height);
 typedef struct {
     uint32_t bits_per_second;
+    uint32_t seen; // The newest picture that the viewer has shown, 0 for none.
     bool key;
+    bool repair; // Instead of the key picture, one that builds on a picture the viewer has shown will do.
 } LumenPicture;
 // 1: encode the next picture now, 0: once lumen_video_packet has returned, -1: the session is over.
 // changed is 0 for the same screen again, UINT32_MAX if unknown. Every 1 needs one packet, with size 0 if the encoder left it out.
@@ -140,6 +142,13 @@ int32_t lumen_video_next(const void *media, uint32_t changed, LumenPicture *pict
 // The same for the next part of a page. After a 0, ask again a few milliseconds later.
 int32_t lumen_video_part(const void *media, LumenPicture *picture);
 bool lumen_video_packet(const void *media, const uint8_t *data, size_t size, bool key);
+// The same for such a repair. base is the picture it builds on, UINT32_MAX if unknown. If the viewer hasn't shown that one, nothing
+// leaves, and the next picture is a key picture.
+bool lumen_video_repair(const void *media, const uint8_t *data, size_t size, uint32_t base);
+// Whether the viewer has said that its decoder takes such repairs.
+bool lumen_video_repairs(const void *media);
+// The number of the last picture that left. For the queue that sends them.
+uint32_t lumen_video_sent(const void *media);
 void lumen_audio_packet(const void *media, const float *stereo, size_t frames);
 // At the end of a session, for the log. Returns the length. Nothing private, not terminated.
 size_t lumen_media_summary(const void *media, uint8_t *buffer, size_t capacity);

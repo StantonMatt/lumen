@@ -754,6 +754,7 @@ async fn stream(
 				};
 				if let Some(paused) = paused {
 					tracing::info!("Viewer {}", if paused { "paused" } else { "resumed" });
+					telemetry.home.paused.store(paused, Ordering::Relaxed);
 					streams.pause(paused);
 					record[6..8].fill(0); // Everything held is released either way.
 				}
@@ -910,10 +911,13 @@ async fn answer(connection: &Connection, video: &Media, windows: Option<&follow:
 	};
 	let read = async |(output, mut input): (_, quinn::RecvStream)| match input.read_u8().await.ok()? {
 		features::QUESTION => {
-			if let Ok(question) = features::answer(output, input, offer).await
-				&& let Some([width, height]) = features::size(&question)
-			{
-				video.wish(u32::from(width) << 16 | u32::from(height));
+			if let Ok(question) = features::answer(output, input, offer).await {
+				if question.contains_key(&features::REPAIRS) {
+					video.mends();
+				}
+				if let Some([width, height]) = features::size(&question) {
+					video.wish(u32::from(width) << 16 | u32::from(height));
+				}
 			}
 			None
 		},

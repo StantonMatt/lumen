@@ -1,5 +1,5 @@
 use super::*;
-use std::{collections::VecDeque, sync::OnceLock};
+use std::collections::VecDeque;
 
 /// So many pictures may be on their way from the capture to the link: one is encoded while the last one leaves.
 const MOST: usize = 2;
@@ -13,16 +13,13 @@ const MOST_BPS: u64 = 24_000_000;
 /// wait for both.
 const PART_AHEAD: Duration = Duration::from_millis(20);
 
-/// A question of its own to a link at home, large enough that the time of its ACKs hardly depends on how Wi-Fi bundles them,
-/// and how long the last input has to be ago. Whatever comes meanwhile ends it.
-const PROBE: usize = 44_000;
-const IDLE: Duration = Duration::from_secs(1);
-
 /// A picture the app was told to encode.
 #[derive(Clone, Copy)]
 pub(crate) struct Asked {
 	pub bps: u32,
 	pub key: bool,
+	/// A small repair will do in the place of the key picture.
+	pub repair: bool,
 	/// Its size is known and in the pace.
 	leaving: bool,
 	/// It goes on with a page.
@@ -76,13 +73,16 @@ pub(crate) struct Sender {
 	asked: Mutex<VecDeque<Asked>>,
 	parts: Mutex<Parts>,
 	start: Instant,
+	/// The last key picture or small repair, and the last key picture.
 	recovery: AtomicU32,
+	keyed: AtomicU32,
 	force: AtomicBool,
+	/// Only a key picture will do.
+	whole: AtomicBool,
+	/// The viewer's decoder takes small repairs.
+	mends: AtomicBool,
+	repairs: AtomicU32,
 	turn: AtomicU32,
-	/// The viewer has an address as in the same house. When the round trip has shown that it's near, and whether that was news.
-	at_home: AtomicBool,
-	near: OnceLock<(Duration, bool)>,
-	probes: AtomicU32,
 }
 
 impl Sender {
@@ -100,11 +100,12 @@ impl Sender {
 			parts: Mutex::default(),
 			start,
 			recovery: AtomicU32::new(0),
+			keyed: AtomicU32::new(0),
 			force: AtomicBool::new(true),
+			whole: AtomicBool::new(true),
+			mends: AtomicBool::new(false),
+			repairs: AtomicU32::new(0),
 			turn: AtomicU32::new(0),
-			at_home: AtomicBool::new(false),
-			near: OnceLock::new(),
-			probes: AtomicU32::new(0),
 		}
 	}
 
@@ -113,21 +114,10 @@ impl Sender {
 		let n = &self.native;
 		let session = crate::native::summary(&n.connection, &n.telemetry, self.start.elapsed());
 		let fast = lock_rate(&self.rate).summary(Instant::now());
-		let near = match self.near.get() {
-			None => "false".into(),
-			Some((after, news)) => {
-				let then = match lock_rate(&self.rate).fast.near {
-					_ if !news => "_already_fast",
-					Some(1..) => "_bad_answer",
-					_ => "",
-				};
-				format!("{}ms{then}", after.as_millis())
-			},
-		};
-		let (at_home, parts) = (self.at_home.load(Ordering::Relaxed), self.parts.lock().unwrap());
-		let (count, waited) = (parts.count, parts.waited);
-		let probes = self.probes.load(Ordering::Relaxed);
-		format!("{session} | {fast} at_home={at_home} near={near} probes={probes} | parts={count} waited={waited}")
+		let near = n.telemetry.home.summary(&lock_rate(&self.rate));
+		let parts = self.parts.lock().unwrap();
+		let (count, waited, repairs) = (parts.count, parts.waited, self.repairs.load(Ordering::Relaxed));
+		format!("{session} | {fast} {near} | parts={count} waited={waited} repairs={repairs}")
 	}
 
 	pub fn started(&self) -> bool {
@@ -137,6 +127,7 @@ impl Sender {
 	/// The next key picture has another shape. Until the viewer has seen it, a click would land somewhere else.
 	pub fn turned(&self) {
 		self.turn.store(u32::MAX, Ordering::Relaxed);
+		self.whole.store(true, Ordering::Relaxed);
 		self.force.store(true, Ordering::Relaxed);
 	}
 
@@ -152,47 +143,33 @@ impl Sender {
 		self.native.telemetry.sync_rate(rate.snapshot());
 	}
 
-	/// The viewer has an address as in the same house. If the round trip is short as well, it's near.
-	pub fn near(&self) {
-		self.at_home.store(true, Ordering::Relaxed);
+	#[cfg(target_os = "macos")]
+	pub fn mends(&self) {
+		self.mends.store(true, Ordering::Relaxed);
 	}
 
-	/// While nothing happens, asks a link at home whether it's fast, so that the next large picture finds it so. It's sent as the
-	/// picture that the viewer has shown last: every viewer throws away what comes again.
+	pub fn takes_repairs(&self) -> bool {
+		self.mends.load(Ordering::Relaxed)
+	}
+
+	/// The newest picture that the viewer has shown, and the last one that left.
+	pub fn seen(&self) -> u32 {
+		self.native.ack()
+	}
+
+	pub fn sent(&self) -> u32 {
+		self.native.sent.load(Ordering::Relaxed)
+	}
+
+	/// The viewer has an address as in the same house. If the round trip is short as well, it's near.
+	pub fn near(&self) {
+		self.native.telemetry.home.here.store(true, Ordering::Relaxed);
+	}
+
 	pub async fn probe(&self) {
-		let n = &self.native;
-		let sent = || n.sent.load(Ordering::Relaxed);
-		let idle = || {
-			let old = |at: Instant| at.elapsed() >= IDLE;
-			let calm = n.telemetry.priority.borrow().received.is_none_or(old);
-			calm && self.started() && n.ack() >= sent() && self.asked.lock().unwrap().is_empty()
-		};
-		let Some(mtu) = n.connection.max_datagram_size().filter(|size| *size >= 600 && idle()) else {
-			return;
-		};
-		let id = n.ack();
-		let picture = lumen_protocol::media::Picture {
-			id,
-			base: id - 1,
-			data: &[0; PROBE],
-			sent_ms: 0,
-		};
-		let start = Instant::now();
-		let bps = {
-			let mut rate = lock_rate(&self.rate);
-			if self.look(&mut rate, start) {
-				rate.probe(start)
-			} else {
-				None
-			}
-		};
-		let (audio, mut handed) = ((n.datagram_capacity, n.audio), (0, 0));
-		if let Some(bps) = bps {
-			let send = picture.send_paced_fec(&n.connection, (mtu, 0), Some((bps, 4_800)), audio, &mut handed, idle);
-			let _ = tokio::time::timeout(Duration::from_millis(200), send).await;
-			lock_rate(&self.rate).probed(handed.0, start, Instant::now());
-			self.probes.fetch_add(1, Ordering::Relaxed);
-		}
+		let near = |rate: &mut AdaptiveRate, now| self.look(rate, now);
+		let calm = || self.asked.lock().unwrap().is_empty();
+		self.native.probe(&self.rate, near, calm).await;
 	}
 
 	/// So many pictures a second at most come from the screen.
@@ -203,17 +180,11 @@ impl Sender {
 	/// Returns whether the viewer is near right now.
 	fn look(&self, rate: &mut AdaptiveRate, now: Instant) -> bool {
 		let connection = &self.native.connection;
-		let path = connection.stats().path;
-		// The shortest one is the whole session's. Meanwhile the way may have become another one.
-		let near = self.at_home.load(Ordering::Relaxed)
-			&& path.min_rtt <= lumen_protocol::HOME
-			&& path.rtt <= 2 * lumen_protocol::HOME;
-		if near {
-			let news = rate.fast.near(now);
-			self.near.get_or_init(|| (self.start.elapsed(), news));
-		}
+		let near = self.native.telemetry.home.look(connection, rate, now);
+		// First the round trip, or one of a standstill could come without the standstill itself.
+		let trip = connection.rtt();
 		rate.fast.jammed = lumen_protocol::jammed(connection);
-		rate.passed(connection.rtt(), lumen_protocol::carried(connection), now);
+		rate.passed(trip, lumen_protocol::carried(connection), now);
 		rate.filled(lumen_protocol::filled(connection));
 		// The fast rate is four fifths of what the link has carried.
 		lumen_protocol::proven(connection, rate.fast.rate(now).unwrap_or(0) * 5 / 4);
@@ -250,6 +221,7 @@ impl Sender {
 		let next = Asked {
 			bps,
 			key,
+			repair: key && self.takes_repairs() && !self.whole.load(Ordering::Relaxed),
 			leaving: false,
 			part,
 		};
@@ -260,7 +232,13 @@ impl Sender {
 	pub fn loss(&self, first: u32, last: u32) {
 		let now = Instant::now();
 		let mut rate = lock_rate(&self.rate);
-		let covered = last <= self.native.ack() || last < self.recovery.load(Ordering::Relaxed);
+		// From the very first on: the viewer's decoder has failed, and only a key picture helps.
+		let whole = first == 1;
+		let answer = if whole { &self.keyed } else { &self.recovery };
+		// The answer itself may be the viewer's latest: still arriving while an older picture is through. Only the next one shows
+		// that it got lost.
+		let covered = last <= self.native.ack() || last < answer.load(Ordering::Relaxed) + u32::from(!whole);
+		self.whole.fetch_or(whole && !covered, Ordering::Relaxed);
 		rate.note_invalidation(now, covered);
 		if first <= last && !covered && !self.force.swap(true, Ordering::Relaxed) {
 			// The ACKs already show whether the link has just become slow.
@@ -293,8 +271,9 @@ impl Sender {
 		bps | (u32::from(self.force.load(Ordering::Relaxed)) << 31)
 	}
 
-	/// The next picture that was asked for has come back. Without data, the encoder left it out.
-	pub fn send(&self, data: &[u8], key: bool) -> bool {
+	/// The next picture that was asked for has come back. Without data, the encoder left it out. `base` is 0 for a key picture
+	/// and the one that a small repair builds on.
+	pub fn send(&self, data: &[u8], base: Option<u32>) -> bool {
 		let asked = self.asked.lock().unwrap().front().copied();
 		if let Some(asked) = asked.filter(|_| !data.is_empty()) {
 			let (mut rate, now) = (lock_rate(&self.rate), Instant::now());
@@ -302,7 +281,7 @@ impl Sender {
 			let share = rate.share(asked.bps);
 			rate.expect(share, now);
 			rate.fast.part = asked.part;
-			rate.fast.useless = !key && self.force.load(Ordering::Relaxed);
+			rate.fast.useless = base.is_none() && self.force.load(Ordering::Relaxed);
 			if asked.part {
 				let id = self.native.sent.load(Ordering::Relaxed) + 1;
 				self.parts.lock().unwrap().sent(id, self.native.ack());
@@ -311,22 +290,36 @@ impl Sender {
 		if let Some(asked) = self.asked.lock().unwrap().front_mut() {
 			asked.leaving = true;
 		}
-		let live = data.is_empty() || self.transmit(data, key);
+		let live = data.is_empty() || self.transmit(data, base);
 		self.asked.lock().unwrap().pop_front();
 		live
 	}
 
-	fn transmit(&self, data: &[u8], key: bool) -> bool {
+	fn transmit(&self, data: &[u8], base: Option<u32>) -> bool {
 		let n = &self.native;
 		let t = &n.telemetry;
 		let id = n.sent.fetch_add(1, Ordering::Relaxed) + 1;
+		let key = base == Some(0);
 		if id == 1 && !key {
 			return false;
+		}
+		if let Some(base) = base.filter(|_| !key) {
+			if !(self.keyed.load(Ordering::Relaxed)..=n.ack()).contains(&base) {
+				// Its number stays missing, so the viewer won't take what builds on it.
+				self.whole.store(true, Ordering::Relaxed);
+				self.force.store(true, Ordering::Relaxed);
+				return true;
+			}
+			self.recovery.store(id, Ordering::Relaxed);
+			self.force.store(self.whole.load(Ordering::Relaxed), Ordering::Relaxed);
+			self.repairs.fetch_add(1, Ordering::Relaxed);
 		}
 		t.encoded.fetch_add(1, Ordering::Relaxed);
 		t.payload.fetch_add(data.len() as u64, Ordering::Relaxed);
 		if key {
 			self.recovery.store(id, Ordering::Relaxed);
+			self.keyed.store(id, Ordering::Relaxed);
+			self.whole.store(false, Ordering::Relaxed);
 			let _ = self
 				.turn
 				.compare_exchange(u32::MAX, id, Ordering::Relaxed, Ordering::Relaxed);
@@ -335,11 +328,12 @@ impl Sender {
 		}
 		let picture = lumen_protocol::media::Picture {
 			id,
-			base: if key { 0 } else { id - 1 },
+			base: base.unwrap_or(id - 1),
 			data,
 			sent_ms: self.start.elapsed().as_millis() as u32,
 		};
-		let pace = key.then(|| lock_rate(&self.rate).key_pace(Instant::now())).flatten();
+		// A repair can be nearly as large.
+		let pace = base.and_then(|_| lock_rate(&self.rate).key_pace(Instant::now()));
 		match n.transmit(picture, (false, false, false), pace, &self.rate) {
 			Ok(true) => {
 				t.sent.fetch_add(1, Ordering::Relaxed);

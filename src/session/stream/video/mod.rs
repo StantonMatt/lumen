@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -29,6 +29,83 @@ fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
 	rate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A question of its own to a link at home, large enough that the time of its ACKs hardly depends on how Wi-Fi bundles them,
+/// and how long the last input has to be ago. Whatever comes meanwhile ends it.
+const PROBE: usize = 44_000;
+const IDLE: Duration = Duration::from_secs(1);
+
+/// Whether the viewer is in the same house, and what came of that.
+pub(crate) struct Home {
+	start: Instant,
+	/// The viewer has an address as in the same house.
+	pub here: AtomicBool,
+	/// When the round trip has shown that it's near, and whether that was news.
+	near: OnceLock<(Duration, bool)>,
+	probes: AtomicU32,
+	/// The viewer has stopped the pictures for a while.
+	pub paused: AtomicBool,
+}
+
+impl Default for Home {
+	fn default() -> Self {
+		Self {
+			start: Instant::now(),
+			here: AtomicBool::new(false),
+			near: OnceLock::new(),
+			probes: AtomicU32::new(0),
+			paused: AtomicBool::new(false),
+		}
+	}
+}
+
+impl Home {
+	/// Whether the viewer is near right now. The rate control hears of it.
+	fn look(&self, connection: &quinn::Connection, rate: &mut AdaptiveRate, now: Instant) -> bool {
+		let path = connection.stats().path;
+		// The shortest one is the whole session's. Meanwhile the way may have become another one.
+		let near = self.here.load(Ordering::Relaxed)
+			&& path.min_rtt <= lumen_protocol::HOME
+			&& path.rtt <= 2 * lumen_protocol::HOME;
+		if near {
+			let news = rate.fast.near(now);
+			self.near.get_or_init(|| (self.start.elapsed(), news));
+		} else {
+			rate.fast.away(now);
+		}
+		near
+	}
+
+	/// For the session log.
+	fn summary(&self, rate: &AdaptiveRate) -> String {
+		let near = match self.near.get() {
+			None => "false".into(),
+			Some((after, news)) => {
+				let then = match rate.fast.near {
+					_ if !news => "_already_fast",
+					Some(1..) => "_bad_answer",
+					_ => "",
+				};
+				format!("{}ms{then}", after.as_millis())
+			},
+		};
+		let (here, probes) = (self.here.load(Ordering::Relaxed), self.probes.load(Ordering::Relaxed));
+		format!("at_home={here} near={near} probes={probes}")
+	}
+}
+
+/// Whether the viewer is in the same house. After a rest, Tailscale begins with a relay and finds the straight way a moment
+/// later.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) async fn at_home(viewer: std::net::IpAddr) -> bool {
+	for _ in 0..4 {
+		if lumen_protocol::tailnet::near(viewer).await {
+			return true;
+		}
+		tokio::time::sleep(Duration::from_secs(1)).await;
+	}
+	false
+}
+
 /// Session-local counters shared by the capture, sender and logging tasks.
 #[derive(Default)]
 pub(crate) struct NativeTelemetry {
@@ -52,6 +129,7 @@ pub(crate) struct NativeTelemetry {
 	pub estimated_video: AtomicU64,
 	pub encoder: AtomicU64,
 	pub queue_ms: AtomicU64,
+	pub home: Home,
 	/// Whether the last input was the wheel.
 	pub scrolled: AtomicBool,
 }
@@ -221,6 +299,52 @@ pub(crate) struct Native {
 impl Native {
 	fn ack(&self) -> u32 {
 		self.decoded.load(Ordering::Relaxed)
+	}
+
+	/// While nothing happens, asks a link at home whether it's fast, so that the next large picture finds it so. It's sent as the
+	/// picture that the viewer has shown last: every viewer throws away what comes again. `look` says whether it's near right
+	/// now, and `calm` whether the next picture isn't on its way yet.
+	async fn probe(
+		&self,
+		rate: &Mutex<AdaptiveRate>,
+		look: impl Fn(&mut AdaptiveRate, Instant) -> bool,
+		calm: impl Fn() -> bool,
+	) {
+		let idle = || {
+			let old = |at: Instant| at.elapsed() >= IDLE;
+			let (id, quiet) = (self.ack(), self.telemetry.priority.borrow().received.is_none_or(old));
+			quiet && id > 0 && id >= self.sent.load(Ordering::Relaxed) && calm()
+		};
+		let Some(mtu) = self
+			.connection
+			.max_datagram_size()
+			.filter(|size| *size >= 600 && idle())
+		else {
+			return;
+		};
+		let id = self.ack();
+		let picture = lumen_protocol::media::Picture {
+			id,
+			base: id - 1,
+			data: &[0; PROBE],
+			sent_ms: 0,
+		};
+		let start = Instant::now();
+		let bps = {
+			let mut rate = lock_rate(rate);
+			if look(&mut rate, start) {
+				rate.probe(start)
+			} else {
+				None
+			}
+		};
+		let (audio, mut handed) = ((self.datagram_capacity, self.audio), (0, 0));
+		if let Some(bps) = bps {
+			let send = picture.send_paced_fec(&self.connection, (mtu, 0), Some((bps, 4_800)), audio, &mut handed, idle);
+			let _ = tokio::time::timeout(Duration::from_millis(200), send).await;
+			lock_rate(rate).probed(handed.0, start, Instant::now());
+			self.telemetry.home.probes.fetch_add(1, Ordering::Relaxed);
+		}
 	}
 
 	fn transmit(

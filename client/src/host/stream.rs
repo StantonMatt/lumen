@@ -5,7 +5,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use super::{Config, Sink, io, tailnet};
+use super::{Config, Sink, io};
 use crate::session::{
 	manager::SessionShutdownReason,
 	stream::{audio, video},
@@ -59,24 +59,14 @@ impl Streams {
 		if cfg!(target_os = "macos") {
 			let media = Arc::downgrade(&media);
 			tokio::spawn(async move {
-				// After a rest, Tailscale begins with a relay and finds the straight way a moment later.
-				let (mut near, pause) = (false, tokio::time::sleep);
-				for _ in 0..4 {
-					near = tailnet::near(viewer).await;
-					match media.upgrade() {
-						Some(media) if near => media.video.near(),
-						Some(_) => {},
-						None => return,
-					}
-					if near {
-						break;
-					}
-					pause(Duration::from_secs(1)).await;
+				let near = video::at_home(viewer).await;
+				if let Some(media) = media.upgrade().filter(|_| near) {
+					media.video.near();
 				}
 				while near && let Some(media) = media.upgrade() {
 					media.video.probe().await;
 					drop(media);
-					pause(Duration::from_millis(50)).await;
+					tokio::time::sleep(Duration::from_millis(50)).await;
 				}
 			});
 		}
@@ -184,6 +174,12 @@ impl Media {
 		};
 		(place(a, x, width, w), place(b, y, height, h))
 	}
+	/// The viewer takes small repairs.
+	#[cfg(target_os = "macos")]
+	pub fn mends(&self) {
+		self.video.mends();
+	}
+
 	pub fn wish(&self, size: u32) {
 		self.wish.store(size, Ordering::Relaxed);
 	}
@@ -263,7 +259,11 @@ pub unsafe extern "C" fn lumen_video_size(media: &Media) -> u32 {
 #[repr(C)]
 pub struct LumenPicture {
 	bits_per_second: u32,
+	/// The newest picture that the viewer has shown, 0 for none.
+	seen: u32,
 	key: bool,
+	/// Instead of the key picture, one that builds on a picture the viewer has shown will do.
+	repair: bool,
 }
 
 /// What `lumen_video_budget` says, for an app that encodes the next picture while the last one leaves. 1: encode it now,
@@ -294,7 +294,9 @@ fn next(media: &Media, changed: u32, part: bool, picture: &mut LumenPicture) -> 
 	};
 	*picture = LumenPicture {
 		bits_per_second: next.bps,
+		seen: media.video.seen(),
 		key: next.key,
+		repair: next.repair,
 	};
 	1
 }
@@ -303,6 +305,35 @@ fn next(media: &Media, changed: u32, part: bool, picture: &mut LumenPicture) -> 
 /// Submit in display order on the serial sender queue. Bytes must remain readable for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_video_packet(media: &Media, data: *const u8, n: usize, key: bool) -> bool {
+	unsafe { packet(media, data, n, key.then_some(0)) }
+}
+
+/// The same for a small repair. `base` is the picture it builds on, or `u32::MAX` if the app can't tell. If the viewer
+/// hasn't shown that one, nothing leaves and a key picture has to follow.
+/// # Safety
+/// As for `lumen_video_packet`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_repair(media: &Media, data: *const u8, n: usize, base: u32) -> bool {
+	unsafe { packet(media, data, n, Some(base)) }
+}
+
+/// Whether the viewer has said that its decoder takes small repairs.
+/// # Safety
+/// The app must hold the session reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_repairs(media: &Media) -> bool {
+	media.video.takes_repairs()
+}
+
+/// The number of the last picture that left, 0 before the first.
+/// # Safety
+/// Use one live session on the serial sender queue.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_video_sent(media: &Media) -> u32 {
+	media.video.sent()
+}
+
+unsafe fn packet(media: &Media, data: *const u8, n: usize, base: Option<u32>) -> bool {
 	let Ok(_delay) = media.stop.delay_shutdown_token() else {
 		return false;
 	};
@@ -311,7 +342,7 @@ pub unsafe extern "C" fn lumen_video_packet(media: &Media, data: *const u8, n: u
 	} else {
 		&[]
 	};
-	if !media.video.send(picture, key) {
+	if !media.video.send(picture, base) {
 		let _ = media.stop.trigger_shutdown(SessionShutdownReason::VideoStopped);
 		return false;
 	}
@@ -506,7 +537,9 @@ mod tests {
 		let ask = |app_side: usize, changed| {
 			let mut next = LumenPicture {
 				bits_per_second: 0,
+				seen: 0,
 				key: false,
+				repair: false,
 			};
 			let answer = unsafe { lumen_video_next(&*(app_side as *const Media), changed, &mut next) };
 			(answer, next.key)
@@ -514,7 +547,9 @@ mod tests {
 		let part = |app_side: usize| {
 			let mut next = LumenPicture {
 				bits_per_second: 0,
+				seen: 0,
 				key: false,
+				repair: false,
 			};
 			unsafe { lumen_video_part(&*(app_side as *const Media), &mut next) }
 		};
@@ -653,10 +688,11 @@ mod tests {
 			let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
 			let (_, width, height, flags) = media::Receiver::start(&conn).await.unwrap();
 			assert_eq!((width, height, flags), (480, 640, 1 | media::FEC | features::ASK));
-			let mut offers: Vec<_> = features::ask(&conn, None).await.unwrap().into_keys().collect();
+			let mut offers: Vec<_> = features::ask(&conn, None, false).await.unwrap().into_keys().collect();
 			offers.sort();
 			assert_eq!(offers, [features::SIZE, features::WAY]);
 			let app_side = opened().await;
+			assert!(!unsafe { lumen_video_repairs(&*(app_side as *const Media)) }); // It hasn't said so, as a phone.
 			picture(app_side).await;
 			let mut keys = conn.open_uni().await.unwrap();
 			keys.write_all(&[b"I", &record(1, 3, 30, 1, 0)[..]].concat())
@@ -667,6 +703,87 @@ mod tests {
 			conn.closed().await;
 			assert!(app.input.take().is_empty());
 			config.shape.store(shape(640, 480, true), Ordering::Relaxed);
+
+			// After a loss, a viewer whose decoder takes them gets a small repair on a picture it has shown. If the app's one builds
+			// on anything else, or the decoder itself has failed, a key picture has to follow.
+			let conn = connect(ip, &viewer, addr, &host.certificate).await.unwrap();
+			media::Receiver::start(&conn).await.unwrap();
+			features::ask(&conn, None, true).await.unwrap();
+			let app_side = opened().await;
+			let next = || {
+				let mut next = LumenPicture {
+					bits_per_second: 0,
+					seen: 0,
+					key: false,
+					repair: false,
+				};
+				assert_eq!(
+					unsafe { lumen_video_next(&*(app_side as *const Media), 1, &mut next) },
+					1
+				);
+				(next.seen, next.key, next.repair)
+			};
+			assert!(unsafe { lumen_video_repairs(&*(app_side as *const Media)) });
+			let send = async |base: Option<u32>| {
+				let send = move || unsafe {
+					let (media, data) = (&*(app_side as *const Media), [7; 3000]);
+					assert!(match base {
+						Some(base) if base > 0 => lumen_video_repair(media, data.as_ptr(), 3000, base),
+						key => lumen_video_packet(media, data.as_ptr(), 3000, key.is_some()),
+					});
+					lumen_video_sent(media)
+				};
+				tokio::task::spawn_blocking(send).await.unwrap()
+			};
+			let owes = || unsafe { lumen_video_refresh(&*(app_side as *const Media), false) };
+			let report = |decoded: u32, lost: u32, latest: u32| {
+				let numbers = [decoded, lost, latest, 0].map(u32::to_be_bytes).concat();
+				conn.send_datagram([&[0x93][..], &numbers].concat().into()).unwrap();
+			};
+			let says = async |decoded: u32, lost: u32, latest: u32| {
+				report(decoded, lost, latest);
+				while lost > 0 && !owes()
+					|| lost == 0 && unsafe { (*(app_side as *const Media)).video.seen() } < decoded
+				{
+					sleep(Duration::from_millis(1)).await;
+				}
+			};
+			assert_eq!((next(), send(Some(0)).await), ((0, true, false), 1));
+			for id in [2, 3] {
+				assert_eq!((next(), send(None).await), ((0, false, false), id));
+			}
+			says(1, 0, 3).await;
+			assert_eq!((next(), send(None).await), ((1, false, false), 4));
+			says(1, 4, 4).await;
+			assert_eq!((next(), send(Some(1)).await, owes()), ((1, true, true), 5, false));
+			// An older picture is through while the repair is still arriving, so the loss is in that report too. It's no news.
+			report(2, 4, 5);
+			says(3, 0, 5).await;
+			assert!(!owes());
+			assert_eq!((next(), send(None).await), ((3, false, false), 6));
+			says(3, 4, 6).await; // Lost as well.
+			assert_eq!((next(), send(Some(4)).await, owes()), ((3, true, true), 7, true));
+			assert_eq!((next(), send(Some(0)).await, owes()), ((3, true, false), 8, false));
+			says(8, 0, 8).await;
+			assert_eq!((next(), send(None).await), ((8, false, false), 9));
+			says(8, 1, 9).await;
+			assert_eq!((next(), send(Some(0)).await), ((8, true, false), 10));
+			let mut bases = std::collections::BTreeMap::new();
+			while !bases.contains_key(&10) {
+				let packet = conn.read_datagram().await.unwrap();
+				if let [1 | 2, id @ .., _] = &packet[..packet.len().min(10)]
+					&& id.len() == 8
+				{
+					let [id, base] = [0, 4].map(|at| u32::from_be_bytes(id[at..at + 4].try_into().unwrap()));
+					bases.insert(id, base);
+				}
+			}
+			assert_eq!(
+				bases,
+				[(1, 0), (2, 1), (3, 2), (4, 3), (5, 1), (6, 5), (8, 0), (9, 8), (10, 0)].into()
+			);
+			end(app_side, false);
+			conn.closed().await;
 
 			// The list lives as long as its stream. The windows wait a little for a viewer that comes back.
 			#[cfg(target_os = "macos")]

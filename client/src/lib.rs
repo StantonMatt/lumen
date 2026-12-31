@@ -1177,7 +1177,9 @@ async fn extras(
 		_ => {
 			let size = size.load(Ordering::Relaxed);
 			let size = (size != 0).then_some([(size >> 16) as u16, size as u16]);
-			features::ask(conn, size).await.unwrap_or_default()
+			// Every viewer's decoder has been tried with a Mac's small repairs: the Mac's own, Intel's and NVIDIA's on the desktop,
+			// and Qualcomm's on a phone.
+			features::ask(conn, size, true).await.unwrap_or_default()
 		},
 	};
 	let offered = |kind| {
