@@ -335,6 +335,31 @@ software fallback on any sampled frame and record one hash per binary.
   after onset and merges detections within 10 ms. It cannot detect every
   audible distortion.
 
+## The LAN rows with the viewer at home
+
+A host has rules of its own for a viewer in the same house. It asks Tailscale
+whether that's so, and the desktop's Tailscale doesn't know the lab's address.
+So no row of the card has these rules on, and none would show harm from them.
+Use a copy of the card's directory with only `build.json`, `audio.json`,
+`build`, `base` and `candidate`. In the directory itself, rejected runs and the
+status would end up in the card's record.
+
+```bash
+python3 bench/home.py "$copy" --base "$BASE_CHECKOUT"
+```
+
+This measures the three LAN rows again with a stand-in for Tailscale's service.
+Only the measured host sees it, and the host has no switch for tests. A run
+counts only if the candidate's own log says that the viewer was at home. The
+link, the scoring, the noise table and the rule are those of the card, with at
+least two pairs a row. **A row that regresses here stops the release like one of
+the card.** Allow about 13 minutes. It waits for a quiet desktop by itself, so
+run it without `heavy`.
+
+The noise table was measured without these rules. After a change to them, run
+once with `--itself`: the candidate in both places. Any regression there means
+that the table doesn't hold at home.
+
 ## Supplemental Kubuntu viewer measurement
 
 On the trusted Linux machine, install the [viewer dependencies](../README.md#kubuntu-viewer),
