@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use lumen_protocol::Carried;
 
+/// So long after the last picture, the next one of a film would have come.
+const CALM: Duration = Duration::from_millis(40);
 /// Below this, a link gets the usual rates.
 pub(super) const FAST: u64 = 20_000_000;
 /// What sharpening at its usual pace of 13 Mbps shows only on a link with room to spare.
@@ -14,7 +16,7 @@ const HINT: u64 = 11_000_000;
 const SMALL: u64 = 13_000_000;
 const SMALL_BYTES: usize = 50_000;
 /// A smaller picture gets no answer: headers and the first and last packets don't count for a row.
-const SMALLEST: usize = lumen_protocol::ROW + 3_500;
+pub(super) const SMALLEST: usize = lumen_protocol::ROW + 3_500;
 /// The pace of the first question, so far above `FAST` that bundled ACKs don't hide the answer.
 const FIRST: u64 = 30_000_000;
 /// No question with sharpening takes longer than this at its own pace, until twice `FAST` is proven. A link of 12 to 14 Mbps
@@ -78,8 +80,10 @@ pub(super) struct Fast {
 	pub(super) useless: bool,
 	/// The app's next picture goes on with a page.
 	pub(super) part: bool,
-	/// Whether the viewer is in the same house, once somebody has said so. No after a bad answer.
-	pub(super) near: Option<bool>,
+	/// Once somebody has said that the viewer is in the same house: how many questions in a row were too much there.
+	pub(super) near: Option<u32>,
+	/// There, a row that came back too slowly after a question. A single one can be late by chance.
+	tardy: Option<Instant>,
 	/// What the link has carried, and when a row of packets last came through.
 	pub(super) carried: u64,
 	at: Instant,
@@ -141,6 +145,7 @@ impl Fast {
 			useless: false,
 			part: false,
 			near: None,
+			tardy: None,
 			carried: 0,
 			at: now,
 			next: now,
@@ -174,18 +179,22 @@ impl Fast {
 		}
 	}
 
-	/// The viewer is in the same house. So the next large picture asks at once. What was before that says nothing: a relay may
-	/// have carried it. False if the link has already shown as much, or if it isn't the first time.
+	/// The viewer is in the same house. So the next large picture asks at once, and again after each end once the wait is over:
+	/// on a calm screen nothing else would. A link there that has never been fast is only asked twice. What was before the first
+	/// time says nothing: a relay may have carried it. True if that's news.
 	#[cfg_attr(target_os = "linux", allow(dead_code))] // Only an app asks for it.
 	pub fn near(&mut self, now: Instant) -> bool {
-		if self.near.is_some() || self.carried >= HINT {
-			return false;
+		let news = self.near.is_none() && self.carried < HINT;
+		let bad = *self.near.get_or_insert(0);
+		if self.carried < HINT && (bad < 2 || self.first.is_some()) {
+			(self.carried, self.since, self.asked, self.row, self.tardy) = (HINT, now, None, None, None);
 		}
-		(self.near, self.carried, self.since) = (Some(true), HINT, now);
-		(self.asked, self.row, self.waits, self.lost) = (None, None, None, None);
-		(self.next, self.wait_until, self.wait, self.vain) = (now, now, AGAIN, 0);
-		self.fell = (None, AGAIN);
-		true
+		if news {
+			(self.waits, self.lost) = (None, None);
+			(self.next, self.wait_until, self.wait, self.vain) = (now, now, AGAIN, 0);
+			self.fell = (None, AGAIN);
+		}
+		news
 	}
 
 	/// The rate for everything on a fast link. A fifth stays free for others.
@@ -209,6 +218,23 @@ impl Fast {
 	pub fn unsure(&self, now: Instant) -> bool {
 		let most = (CAREFUL as f64 / 8.0 * self.way.as_secs_f64()).max(UNSURE);
 		self.carried >= FAST && self.rested(now) && self.decayed(self.large, now) >= most
+	}
+
+	/// The pace of a question that goes out by itself, with data that the viewer throws away. Only at home, so that the link is
+	/// known to be fast before something large comes. Not while a film runs, as its next picture would cut it off, and not any
+	/// more after a few that were too much or showed nothing new, until a picture has asked.
+	pub fn probe(&self, now: Instant) -> Option<u64> {
+		let most = if self.first.is_some() { 5 } else { 2 };
+		let waits = if self.hopes() { 4 * AGAIN } else { AGAIN };
+		let calm = now.saturating_duration_since(self.load.0) >= CALM;
+		let open = (HINT..2 * FAST).contains(&self.carried) && self.wait <= waits;
+		let open = open && calm && self.near.is_some_and(|bad| bad < most);
+		self.ask(now).filter(|_| open)
+	}
+
+	/// Near, and not known to be fast.
+	fn hopes(&self) -> bool {
+		self.near.is_some() && (HINT..FAST).contains(&self.carried)
 	}
 
 	/// The pace of a sharpening picture that asks whether the link carries more: first a little, then twice as much.
@@ -237,7 +263,8 @@ impl Fast {
 
 	/// Whether an app's picture of `bytes` may ask at `bps`.
 	pub fn fits(&self, bps: u64, bytes: usize) -> bool {
-		bytes >= SMALLEST && (bps > SMALL || self.part && bytes <= SMALL_BYTES)
+		let small = bytes <= SMALL_BYTES;
+		bytes >= SMALLEST && (bps > SMALL && (small || self.near.is_none_or(|bad| bad == 0)) || self.part && small)
 	}
 
 	/// A sharpening burst has found the link full at `bps`. One that is full below `FAST` gets no question for a while: it
@@ -314,13 +341,15 @@ impl Fast {
 		{
 			self.trial = None;
 		}
-		// A slow local network. The viewer reports a queue only with the next picture, as it measures at the first packet.
-		if self.near == Some(true)
-			&& self.carried == HINT
-			&& self.asked.is_some_and(|(at, _)| row.start >= at)
-			&& row.bps(row.left.max(row.came)) < HINT
-		{
-			return self.falls(End::Slow, now);
+		// A slow local network. The viewer reports a queue only with the next picture, as it measures at the first packet. Wi-Fi
+		// can hold up a short row by as much, but hardly two.
+		let answers = self.asked.is_some_and(|(at, _)| row.start >= at) && row.bps(row.left) >= HINT;
+		if self.hopes() && answers {
+			let tardy = (row.bps(row.came) < HINT).then_some(row.start);
+			let last = std::mem::replace(&mut self.tardy, tardy);
+			if tardy.is_some() && (late || last.is_some_and(|at| at != row.start)) {
+				return self.falls(End::Slow, now);
+			}
 		}
 		// Row after row came back slower than it left: the link carries less than was proven, and the next pictures would wait.
 		// ACKs that come bundled can make a link look faster than it is.
@@ -360,6 +389,7 @@ impl Fast {
 			if self.carried < FAST && bps >= FAST {
 				self.began = now;
 				self.first.get_or_insert(now - self.new);
+				self.near = self.near.map(|_| 0);
 				tracing::debug!(target: "lumen::native", "Fast link: {} kbps", bps / 1000);
 			}
 			// It answers the last question, so the next one may follow at once. The first sign of room answers nothing.
@@ -463,12 +493,13 @@ impl Fast {
 			return false;
 		}
 		self.trial = None;
-		if self.near == Some(true) && self.carried == HINT && !matches!(why, End::Route) {
+		let tried = self.hopes() && !matches!(why, End::Route);
+		if tried {
 			// Nothing has been tried yet, so it was no answer.
 			if self.asked.is_none() {
 				return false;
 			}
-			self.near = Some(false);
+			self.near = self.near.map(|bad| bad + 1);
 		}
 		// Only what follows a question soon is an answer to it. Anything else must not make it wait, or wait longer.
 		let answered = ANSWERED.saturating_add(self.way);
@@ -481,7 +512,7 @@ impl Fast {
 		// What is still on its way was sent too fast to say anything.
 		(self.carried, self.since, self.row, self.rising, self.waits) = (0, now, None, 0, None);
 		(self.last, self.behind) = (None, 0);
-		if !(self.asked.take().is_some_and(answer) || was) {
+		if !(self.asked.take().is_some_and(answer) || was || tried) {
 			if matches!(why, End::Route) {
 				(self.next, self.wait_until, self.wait, self.vain) = (now, now, AGAIN, 0);
 			}
@@ -490,18 +521,22 @@ impl Fast {
 		// A link that was fast for a while may be asked again soon, unless it often ends. One that never was gets more time.
 		// After three questions in vain it's minutes, as the letters behind them come late. But no burst of a slow link looks
 		// like twice `FAST`: a rate on one that has carried that much was only disturbed, however soon it ended.
-		let real = was && self.is_proven();
+		// At home it's hardly ever the link either.
+		let real = was && (self.is_proven() || self.near.is_some());
 		let short = !real && (!was || now.saturating_duration_since(self.began) < WRONG);
 		let (least, most, more) = if short && !matches!(why, End::Route) {
 			(LONGER, 4 * LONGEST, 3)
 		} else {
 			(AGAIN, LONGEST, 2)
 		};
+		let bad = self.near.filter(|_| tried).unwrap_or(0);
 		let wait = match self.fell {
+			// There only bad answers in a row make it wait longer.
+			_ if bad > 0 => (AGAIN * (1 << (bad - 1).min(5))).min(LONGEST),
 			(Some(at), wait) if now.saturating_duration_since(at) < 2 * wait.max(LONGEST) => wait.max(least).min(most),
 			_ => least,
 		};
-		self.fell = (Some(now), (wait * more).min(most));
+		self.fell = (Some(now), if bad > 0 { self.fell.1 } else { (wait * more).min(most) });
 		self.wait_until = self.wait_until.max(now + wait);
 		(self.next, self.wait, self.vain) = (self.wait_until, AGAIN, 0);
 		if was {
@@ -730,7 +765,92 @@ mod tests {
 				}
 			}
 			assert_eq!(asked, asks, "{before} | {after}");
-			assert_eq!(rate.fast.near, Some(near), "{before} | {after}");
+			assert_eq!(rate.fast.near, Some(u32::from(!near)), "{before} | {after}");
+		}
+	}
+
+	#[test]
+	fn a_calm_link_at_home_is_asked_again_after_an_end_and_left_alone_if_it_has_become_slow() {
+		// Whether the viewer is near, whether the link was fast before the end, how long the ACKs of the questions after it take
+		// longer than those leave, how many questions go out within 5 minutes, and whether it's fast then.
+		for (near, fast, late, asks, again) in [
+			(true, true, 2, 2, true),
+			(true, true, 60, 5, false),
+			(true, false, 60, 2, false),
+			(false, true, 2, 0, false),
+		] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut rate = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			rate.fast = Fast::new(44_000_000, t);
+			(rate.fast.app, rate.fast.way) = (Some(24_000_000), ms(6));
+			assert!(!near || rate.fast.near(t));
+			if fast {
+				(rate.fast.carried, rate.fast.first) = (44_000_000, Some(ms(500)));
+				rate.report_path(6, 0, t);
+				rate.fast.sent(200_000, t);
+				rate.report_path(6, 132, t);
+				assert!(rate.fast.rate(t).is_none() && rate.fast.over_by_queue());
+			}
+			let (mut last, mut times, mut cut) = (None, vec![], 0);
+			for n in 1..3_000 {
+				let now = t + ms(100 * n);
+				if near {
+					rate.fast.near(now);
+				}
+				rate.passed(ms(6), last, now);
+				if let Some(bps) = rate.probe(now) {
+					// The next picture has cut the first ones off. They haven't asked anything.
+					if cut < 20 {
+						cut += 1;
+						rate.probed(20_000, now, now + ms(6));
+						continue;
+					}
+					rate.probed(48_000, now, now + ms(13));
+					times.push(n);
+					let left = Duration::from_secs_f64(43_200.0 * 8.0 / bps as f64);
+					last = Some(Carried {
+						start: now,
+						bytes: 43_200,
+						left,
+						came: left + ms(late),
+					});
+				}
+			}
+			let case = format!("near: {near}, fast: {fast}, {late} ms late: {times:?}");
+			assert_eq!(rate.fast.rate(t + ms(300_000)).is_some(), again, "{case}");
+			assert!(times.len() == asks || again && times.len() >= asks, "{case}");
+			assert!(!fast || times.first().is_none_or(|&n| n == 40), "{case}");
+			// The next large picture asks, unless the link was never fast.
+			let kind = (false, false, false);
+			let now = t + ms(300_000);
+			rate.plan_native_frame((30, 35_000), |_| 35_000, kind, None, [0; 3], now);
+			let asked = rate.fast.asked.is_some_and(|(at, _)| at == now);
+			assert_eq!(asked, near && fast, "{case}");
+		}
+	}
+
+	#[test]
+	fn one_late_row_is_no_answer_at_home() {
+		for (late, bad) in [(&[12, 12][..], 1), (&[12, 0, 12], 0), (&[40], 1)] {
+			let (t, ms) = (Instant::now(), Duration::from_millis);
+			let mut fast = Fast::new(44_000_000, t);
+			(fast.app, fast.way) = (Some(24_000_000), ms(6));
+			assert!(fast.near(t));
+			for (n, late) in late.iter().enumerate() {
+				let now = t + ms(100 * n as u64 + 100);
+				fast.asked(now);
+				// 12 Mbps on time, as anything faster would already be an answer.
+				let row = Carried {
+					start: now,
+					bytes: 21_000,
+					left: ms(14),
+					came: ms(14 + late),
+				};
+				fast.learn(row, now + ms(50));
+				// The same one, with one more packet.
+				fast.learn(Carried { bytes: 21_100, ..row }, now + ms(60));
+			}
+			assert_eq!(fast.near, Some(bad), "{late:?} ms");
 		}
 	}
 

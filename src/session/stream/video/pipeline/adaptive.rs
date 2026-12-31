@@ -527,6 +527,23 @@ impl AdaptiveRate {
 			.filter(|_| self.slowest(now).is_none() && self.fec.estimate().0 < 0.01)
 	}
 
+	/// The pace of a question that goes out by itself, if one is due.
+	#[cfg_attr(target_os = "linux", allow(dead_code))]
+	pub fn probe(&self, now: Instant) -> Option<u64> {
+		self.fast
+			.probe(now)
+			.filter(|_| self.question(now).is_some() && self.fresh_qdelay(now) < 12)
+	}
+
+	/// So many bytes of it have left from `start` on. If something came in between too soon, it has asked nothing.
+	#[cfg_attr(target_os = "linux", allow(dead_code))]
+	pub fn probed(&mut self, bytes: usize, start: Instant, now: Instant) {
+		if bytes >= super::fast::SMALLEST {
+			self.fast.asked(start);
+		}
+		self.fast.sent(bytes, now);
+	}
+
 	/// Spare-capacity wire rate for static refinement/burst, decaying stale queue once quiet.
 	/// An `optional` picture may ask a full link for more.
 	fn refine_wire_bps(&self, now: Instant, max_q: u32, optional: bool) -> Option<u64> {

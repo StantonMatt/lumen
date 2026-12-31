@@ -3,6 +3,7 @@ use std::sync::{
 	Arc, Mutex,
 	atomic::{AtomicU32, Ordering},
 };
+use std::time::Duration;
 
 use super::{Config, Sink, io, tailnet};
 use crate::session::{
@@ -59,14 +60,23 @@ impl Streams {
 			let media = Arc::downgrade(&media);
 			tokio::spawn(async move {
 				// After a rest, Tailscale begins with a relay and finds the straight way a moment later.
+				let (mut near, pause) = (false, tokio::time::sleep);
 				for _ in 0..4 {
-					let near = tailnet::near(viewer).await;
+					near = tailnet::near(viewer).await;
 					match media.upgrade() {
-						Some(media) if near => return media.video.near(),
+						Some(media) if near => media.video.near(),
 						Some(_) => {},
 						None => return,
 					}
-					tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+					if near {
+						break;
+					}
+					pause(Duration::from_secs(1)).await;
+				}
+				while near && let Some(media) = media.upgrade() {
+					media.video.probe().await;
+					drop(media);
+					pause(Duration::from_millis(50)).await;
 				}
 			});
 		}
@@ -357,7 +367,6 @@ mod tests {
 	use lumen_protocol::{Listener, connect, features, media, pair::generate_identity};
 	use std::cell::{Cell, RefCell};
 	use std::ffi::c_void;
-	use std::time::Duration;
 	use tokio::time::{sleep, timeout};
 
 	/// Stands in for the app.
@@ -482,7 +491,7 @@ mod tests {
 			let n = lumen_media_summary(&*(media as *const Media), line.as_mut_ptr(), line.len());
 			let text = str::from_utf8(&line[..n]).unwrap();
 			assert!(
-				text.contains(" near=false | parts=") && text.contains(" | sound packets="),
+				text.contains(" near=false probes=0 | parts=") && text.contains(" | sound packets="),
 				"{text}"
 			);
 			assert!(!text.contains("127.0.0.1") && !text.contains(" cap="), "{text}");
@@ -614,6 +623,24 @@ mod tests {
 				let trip = summary.split(" min_rtt_ms=").nth(1).unwrap().split(' ').next().unwrap();
 				let short = trip.parse::<u128>().unwrap() < lumen_protocol::HOME.as_millis();
 				assert_eq!(summary.contains(" at_home=true near=false "), !short, "{summary}");
+				// While nothing happens, it asks the link by itself, with the last picture's number and nothing in it.
+				if menu && short {
+					let shown = [&[0x93][..], &[0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]].concat();
+					conn.send_datagram(shown.into()).unwrap();
+					let probe = async {
+						while near().contains(" probes=0 ") {
+							unsafe { (*(app_side as *const Media)).video.probe().await };
+							sleep(Duration::from_millis(20)).await;
+						}
+						loop {
+							let packet = conn.read_datagram().await.unwrap();
+							if packet[..5] == [1, 0, 0, 0, 2] && packet[21..].iter().all(|b| *b == 0) {
+								break;
+							}
+						}
+					};
+					timeout(Duration::from_secs(5), probe).await.unwrap();
+				}
 				unsafe { lumen_media_end(&*(app_side as *const Media), menu) };
 				assert_eq!(ask(app_side, 1).0, -1);
 				unsafe { lumen_media_release(app_side as *const Media) };
