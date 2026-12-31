@@ -111,10 +111,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func showHome() {
         if NSApp.activationPolicy() == .accessory { NSApp.setActivationPolicy(.regular) } // After ⌘Q.
+        showList()
+        probe()
+    }
+
+    private func showList() {
         load()
+        if link == nil, !streaming { statuses = statuses.filter { Date().timeIntervalSince($0.value.1) <= 15 } } // The others are asked again right away.
         small.makeKeyAndOrderFront(nil)
         render()
-        probe()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -917,7 +922,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func stop() {
+    /// [first]: comes before the sound output and the network, which hold up the main thread until they have ended.
+    private func stop(_ first: () -> Void = {}) {
         stopOffer()
         if let ssh, ssh.isRunning { ssh.terminate() }
         ssh = nil
@@ -932,8 +938,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showNames()
         tellHost()
         screen.setCursor(Data())
-        audio?.stop()
-        audio = nil
         poll?.invalidate()
         poll = nil
         clipboard = nil
@@ -947,9 +951,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         frames = 0
         lastFrame = nil
         deferredFrame = nil
-        link?.stop()
-        link = nil
         (target, approval) = (nil, nil)
+        let (sound, old) = (audio, link)
+        (audio, link) = (nil, nil)
+        first()
+        sound?.stop()
+        old?.stop()
     }
 
     // MARK: Drops, sleep and outcomes
@@ -1004,30 +1011,37 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Record how the session ended and close the stream. Returns whether a stream was open.
     @discardableResult
-    private func end(_ kind: Outcome.Kind, reason: UInt32? = nil) -> Bool {
+    private func end(_ kind: Outcome.Kind, reason: UInt32? = nil, home: Bool = false) -> Bool {
         if let session, let started = session.started {
             let at = kind == .you ? Date() : session.dropped ?? Date()
             let outcome = Outcome(kind: kind, at: at, duration: at.timeIntervalSince(started), drops: session.drops,
                                   reason: reason.map(ending))
             infos[session.desktop.key, default: Info()].last = outcome
             persist()
+            if kind == .you { statuses[session.desktop.key] = (.ready, at) }
         }
         (session, asleep) = (nil, false)
-        stop()
         endRecovery()
-        guard streaming else { return false }
-        streaming = false
-        closeItem.title = "Close"
-        MainActor.assumeIsolated { hosting.closing(stream) }
-        placeBehind() // Never alone on the screen.
-        stream.close()
-        screen.clearVideo()
-        return true
+        let shown = streaming
+        stop {
+            guard shown else { return }
+            streaming = false
+            closeItem.title = "Close"
+            MainActor.assumeIsolated { hosting.closing(stream) }
+            placeBehind() // Never alone on the screen.
+            stream.close()
+            screen.clearVideo()
+            guard home else { return }
+            showList()
+            CATransaction.flush()
+        }
+        return shown
     }
 
     @objc func cancel() {
         guard link?.mayCancel() != false else { return }
-        if end(session?.dropped == nil ? .you : .stopped) || !small.isVisible { return showHome() }
+        if end(session?.dropped == nil ? .you : .stopped, home: true) { return probe() }
+        if !small.isVisible { return showHome() }
         closeSheet()
         render()
         probe()
@@ -1054,8 +1068,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 statuses[key] = (.busy(pairing: false), Date())
             }
             if reason == 4, let key = session?.desktop.key { infos[key, default: Info()].refused = true }
-            end(Outcome.disconnected(reason, retrying: session?.dropped != nil), reason: reason)
-            showHome()
+            end(Outcome.disconnected(reason, retrying: session?.dropped != nil), reason: reason, home: true)
+            probe()
             if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
             return
         }
