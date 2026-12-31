@@ -142,9 +142,10 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private fun tell() {
         val waits = spot != null
         val text = if (waits) "Connecting…" else ping?.let { "$it ms" } ?: ""
-        quality.text = buildSpannedString {
-            if (!waits) color(if (live) LIVE else WAITS) { append("●  ") }
-            if (waits) append("Connecting") else if (live) append(text) else color(Color.TRANSPARENT) { append(text) } // An old number, but it keeps the dot in its place.
+        val word = waits && (quality.width == 0 || quality.paint.measureText("Connecting") <= quality.width) // Whole, or only the dot.
+        quality.text = if (word) "Connecting" else buildSpannedString {
+            color(if (live) LIVE else WAITS) { append(if (waits) "●" else "●  ") }
+            if (live) append(text) else if (!waits) color(Color.TRANSPARENT) { append(text) } // An old number, but it keeps the dot in its place.
         }
         quality.contentDescription = if (waits) text else if (!live) "Reconnecting" else listOf("Connected",text).filter { it.isNotEmpty() }.joinToString()
     }
@@ -421,8 +422,18 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     }
     fun live() { if (!closed) { spot = null; active = true; shown = true; connected(); keepScreenOn = true; settleTools(); teach(); invalidate(); point() } }
     private var dimmed = false
-    /** Whether the picture is old, because nothing arrives. */
-    fun dim(on: Boolean) { if (dimmed != on) { dimmed = on; invalidate() } }
+    private var dark = 0f
+    private var darkens: ValueAnimator? = null
+    /** Whether the picture is old, because nothing arrives. A new one is there at once. */
+    fun dim(on: Boolean) {
+        if (dimmed == on) return
+        dimmed = on
+        darkens?.cancel()
+        if (on) darkens = ValueAnimator.ofFloat(0f,1f).apply {
+            duration = 200; interpolator = PathInterpolator(.2f,.8f,.2f,1f)
+            addUpdateListener { dark = it.animatedValue as Float; invalidate() }; start()
+        } else invalidate()
+    }
     fun connected(on: Boolean = active) { live = on; tell() }
     /** Keep the last picture without control while the connection comes back. */
     fun hold() { release(); active = false; settled = true; connected(); teach(); point() }
@@ -529,6 +540,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             quality.place(button+wide,0,max(1,to-dp(20)-button-wide),line)
             reach.set(button,0,button+wide,dp(REACH))
         }
+        if (spot != null) tell()
         if (path.size > 1) showPath() // For the room there is now.
     }
     /** Text that runs upwards. Without any width each new value would lay out the whole screen. */
@@ -672,7 +684,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         }
         super.dispatchDraw(canvas)
         // The empty surface would be a black hole beside the background.
-        if (dimmed || spot != null) { paint.color = if (dimmed) 0x910c1014.toInt() else Opening.AROUND; paint.style = Paint.Style.FILL
+        if (dimmed || spot != null) { paint.color = if (dimmed) (0x91*dark).roundToInt() shl 24 or 0x0c1014 else Opening.AROUND; paint.style = Paint.Style.FILL
             canvas.withSave {
                 if (out) clipOutPath(Path().apply { tools.run { addRoundRect(left.toFloat(),top.toFloat(),right.toFloat(),bottom.toFloat(),ROUND*unitPx,ROUND*unitPx,Path.Direction.CW) } })
                 drawRect(frame,paint)
