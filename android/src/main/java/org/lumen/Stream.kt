@@ -90,7 +90,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     val signY get() = (frame.top+dp(12)).toFloat()
     /** Little picture is left above the keys. */
     val tight get() = keys && pad.height() < dp(72)
-    val noticeY get() = if (land || low) frame.top.toFloat() else if (part) (pad.bottom-dp(if (out) 60+PANEL+8 else 60)).toFloat() else (frame.bottom+dp(if (keys) 3 else 12)).toFloat()
+    val noticeY get() = if (land || low) frame.top.toFloat() else if (part || full) (pad.bottom-dp(if (out) 60+PANEL+8 else 60)).toFloat() else (frame.bottom+dp(if (keys) 3 else 12)).toFloat()
     /** Where the buttons or the keys begin. */
     val floor get() = if (out && tools.orientation == LinearLayout.HORIZONTAL) tools.top else row.top
     /** The buttons come or go, and a notice above them has another place. */
@@ -158,7 +158,9 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val once = context.getSharedPreferences("once",Context.MODE_PRIVATE)
     private var out = false
     /** Below the whole monitor upright they cover nothing, and stay there as the user left them. In half a screen the keys leave no room for that. */
-    private val covers get() = part || side || keys && !land && pad.height() < dp(2*(PANEL+8))
+    private val covers get() = part || side || full || keys && !land && pad.height() < dp(2*(PANEL+8))
+    /** Upright the picture has grown to where they are. */
+    private val full get() = zoom > 1 && !land && !keys && frame.height() > pad.height()-dp(PANEL+16)
     private val toggle = ImageView(context).apply {
         contentDescription = "Buttons"; scaleType = ImageView.ScaleType.CENTER; isFocusable = true
         setOnClickListener { if (spot == null) { input(); release(); show(!out); if (!covers) once.edit().putBoolean("buttons",out).apply() } }
@@ -204,7 +206,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         if (name == "Disconnect") setTextColor(0xffffafaa.toInt())
         tag = path
         compoundDrawablePadding = dp(6); ellipsize = TextUtils.TruncateAt.END; setLineSpacing(0f,.92f)
-        setOnClickListener { input(); release(); removeCallbacks(leaving); action(); if (covers && this !== magnify) show(false) }
+        setOnClickListener { input(); release(); removeCallbacks(leaving); action(); if (covers && this !== magnify && !filling) show(false) }
         tools.addView(this, LinearLayout.LayoutParams(-1,-1,1f))
     }
     private var apps: (() -> Unit)? = null
@@ -225,7 +227,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     /** Over the picture the names stand below their icons. In the keys' row, [wide] each, beside them and all in the same patch,
      *  or not at all where even smaller letters don't fit. */
     private fun TextView.dress(wide: Int) {
-        val on = this === keyboard && keys; val open = text == "Open apps"
+        val on = this === keyboard && keys || this === whole && slow; val open = text == "Open apps"
         val art = icon(context,tag as String,currentTextColor)
         if (inRow) {
             background = InsetDrawable(patch(if (on) 0xff265285.toInt() else if (open) 0xff1e3d63.toInt() else 0xff212c3a.toInt(),10),dp(3),dp(4),dp(3),dp(4))
@@ -255,12 +257,49 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private val plus = "M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6M7 10h6M10 7v6"
     private val fit = "M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4M7 9h10v6H7z"
     private val magnify: TextView = tool("Zoom",plus) {
-        zoom = if (zoom > 1) 1f else if (keys) near else 3f
+        zoom = if (zoom > 1) 1f else if (keys) near else tall
         if (keys) savedZoom = zoom // It lasts, also when the keyboard goes.
         viewport(true)
     }
+    /** Upright the whole monitor fills the height, and one slides along it. Three times where that is hardly more than it is anyway. */
+    private val tall get() = (pad.height()/view.height()/min(pad.width()/view.width(),pad.height()/view.height())).takeIf { !land && !part && it >= 1.5f } ?: 3f
+    private var fill: (() -> Unit)? = null
+    /** Whether the desktop can show one window in the phone's shape. [fill]: does that with the one in front, null until this connection can. */
+    fun fills(can: Boolean, fill: (() -> Unit)?) {
+        this.fill = fill
+        whole.visibility = if (can || part) VISIBLE else GONE
+        swap()
+    }
+    private var swapped = 0L
+    /** One place for the way to the window in front and the way back, so that nothing moves. */
     private val whole by lazy {
-        tool("Desktop","M4 4.5H20Q22 4.5 22 6.5V14.5Q22 16.5 20 16.5H4Q2 16.5 2 14.5V6.5Q2 4.5 4 4.5M8.5 20.5H15.5") { leave() }.apply { visibility = GONE; setTextColor(0xff5fe0cf.toInt()) }
+        tool("Fill screen","") {
+            // The second tap on what was there before must not lead back.
+            if (!filling && SystemClock.uptimeMillis()-swapped > 500) { if (part) leave() else fill?.invoke() }
+        }
+    }
+    private var filling = false
+    private var slow = false
+    private val waits = Runnable { slow = filling; whole.dress(whole.width) }
+    /** The desktop is asked for its window in front, or has answered. If that takes a while the button shows that it was pressed. */
+    fun filling(on: Boolean) {
+        val done = filling && !on
+        filling = on
+        removeCallbacks(waits)
+        if (on) postDelayed(waits,300) else if (slow) waits.run()
+        if (done && covers && !part) show(false) // The list has come instead, or a word why not.
+    }
+    private fun swap() = whole.run {
+        isEnabled = part || fill != null; alpha = if (isEnabled) 1f else .45f
+        val name = if (part) "Desktop" else "Fill screen"
+        if (contentDescription == name && tag != "") return@run
+        if (tag != "") swapped = SystemClock.uptimeMillis()
+        contentDescription = name; text = name
+        tag = if (part) "M4 4.5H20Q22 4.5 22 6.5V14.5Q22 16.5 20 16.5H4Q2 16.5 2 14.5V6.5Q2 4.5 4 4.5M8.5 20.5H15.5"
+            else "M7 3.5H17Q19 3.5 19 5.5V18.5Q19 20.5 17 20.5H7Q5 20.5 5 18.5V5.5Q5 3.5 7 3.5M12 7V17M9.5 9.5L12 7L14.5 9.5M9.5 14.5L12 17L14.5 14.5"
+        setTextColor(if (part) 0xff5fe0cf.toInt() else 0xffd9e3f2.toInt())
+        dress(width)
+        if (part && covers) show(false) // The window is there.
     }
     /** The shape of the free area, whatever covers it right now. 540 pixels across the narrow side is the smallest text that is still easy to read. */
     private fun free(): Point {
@@ -318,7 +357,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private fun settle() {
         if (closed || goal == wanted || !covered.contains(wanted)) return
         goal = wanted
-        whole.visibility = if (part) VISIBLE else GONE
+        if (part) whole.visibility = VISIBLE
+        swap()
         settleTools()
         glide?.cancel(); spring?.cancel(); spring = null; strain = 1f
         val from = RectF((frame.left-ox)/scale,(frame.top-oy)/scale,(frame.right-ox)/scale,(frame.bottom-oy)/scale); val to = RectF(wanted)
@@ -450,9 +490,9 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             dress(room)
         }
         if (inRow) tools.place(0,height-extra,width,extra) else tools.place(if (flat) pad.left+(pad.width()-across)/2 else if (mirrored) dp(8) else width-dp(8)-across,if (flat) pad.bottom-dp(8)-high else pad.top+dp(8),across,high)
-        settleTools()
         if (changed) turned()
         viewport(center && !restoring)
+        if (restoring && !pointerVisible) viewport(true) // It moved on while typing.
         teach()
     }
     private var low = false
@@ -514,7 +554,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         scale = (if (part && keys || low) fits else min(fits,pad.height()/view.height())) * zoom * give
         // Never empty, whatever part a desktop sends. The next zoom starts from here and divides by it.
         val fw = min(wide,max(1,(view.width()*scale).roundToInt()))
-        val fh = max(1,min((view.height()*scale).roundToInt(),if (land || part || low || zoom == 1f) pad.height() else max(pad.height()/2,(pad.height()*.84f).toInt()-dp(PANEL+16))))
+        val fh = max(1,min((view.height()*scale).roundToInt(),if (land || part || low || !keys || zoom == 1f) pad.height() else max(pad.height()/2,(pad.height()*.84f).toInt()-dp(PANEL+16))))
         val top = if (land) pad.centerY()-fh/2 else pad.top+(fh/give-fh).roundToInt()/2
         val left = pad.left+(wide-fw)/2
         frame.set(left,top,left+fw,top+fh)
@@ -530,6 +570,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             magnify.dress(magnify.width)
             teach()
         }
+        settleTools()
         spot?.invoke(frame)
         point(true)
         invalidate()
@@ -638,7 +679,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             } } // "Disconnect" still works.
         if (!active) return
         val drag = stroke == Stroke.DRAG
-        if (drag && !land && !part) {
+        if (drag && !land && !part && !full) {
             paint.color = Tone.LINK.of(true)
             canvas.drawText("Left button held",pad.exactCenterX(),(frame.bottom+pad.bottom)/2f+dp(5),paint)
         }
@@ -902,7 +943,8 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                     stroke = when {
                         abs(gap-span) >= slop -> Stroke.PINCH
                         hypot(dx,dy) < slop -> return true
-                        pan -> Stroke.PAN
+                        // Where the picture fills the height exactly, it can't go up or down. Then that scrolls, as below it.
+                        pan && (abs(dx) > abs(dy) || view.height()*scale > frame.height()+1) -> Stroke.PAN
                         abs(dy) >= abs(dx) -> Stroke.V
                         else -> Stroke.H
                     }
@@ -914,7 +956,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 }
                 if (stroke == Stroke.PINCH || stroke == Stroke.PAN) {
                     val all = zoom*strain*(gap/span)
-                    val next = if (stroke == Stroke.PAN) zoom else all.coerceIn(1f,4f)
+                    val next = if (stroke == Stroke.PAN) zoom else all.coerceIn(1f,maxOf(4f,tall,zoom))
                     if (part && stroke == Stroke.PINCH && ValueAnimator.areAnimatorsEnabled()) {
                         if (strain > .9f && all <= .9f) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         strain = min(all,1f)

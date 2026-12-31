@@ -72,6 +72,51 @@ class AppsTest {
         receive(1, windows(listOf(3, 3))) // Two of them: neither is certain.
         assertEquals(listOf(5 to 0, 0 to 0), sent)
     }
+    /** "Fill screen": which window comes. Each one: id, monitor, flags (1 minimized, 2 on another desktop, 4 active). */
+    @Test fun theWindowInFrontFillsTheScreen() {
+        for ((what, windows, expected) in listOf(
+            Triple("the active one, not the first", listOf(Triple(3, 0, 0), Triple(7, 0, 4)), 7),
+            Triple("none active: the one used last", listOf(Triple(2, 0, 1), Triple(3, 0, 0), Triple(7, 0, 0)), 3),
+            Triple("active on the other monitor", listOf(Triple(7, 1, 4), Triple(3, 0, 0)), 3),
+            Triple("only minimized or on another desktop", listOf(Triple(3, 0, 1), Triple(7, 0, 2)), null),
+            Triple("none", emptyList(), null),
+            Triple("locked", null, null))) {
+            val waits = mutableListOf<Boolean>()
+            main { apps.close(); sent.clear(); apps.filling = { waits += it }; apps.front() }
+            until { shown.none { it is ListView } }
+            receive(1, if (windows == null) byteArrayOf(1) else ByteArrayOutputStream().also { DataOutputStream(it).run {
+                write(byteArrayOf(0, 2, 0)); writeShort(1); writeShort(1); writeByte(1); writeBytes("F")
+                for ((id, monitor, flags) in windows) { writeShort(id); writeShort(1); writeByte(monitor); writeByte(flags); writeByte(1); writeBytes("W") }
+            } }.toByteArray())
+            assertEquals(what, listOf(5 to 0) + listOfNotNull(expected?.let { 1 to it }), sent.filter { it.first != 3 }) // 3 asks for an icon.
+            if (expected == null) until { shown.any { it is TextView && it.text == "Open apps" } } // The list says why.
+            else {
+                receive(1, windows(listOf(9))) // A second list on its way changes nothing.
+                receive(4, byteArrayOf(1, 0, expected.toByte(), 0))
+                assertEquals(what, (listOf(5 to 0, 1 to expected) + (0 to 0)), sent)
+                assertTrue(what, main { shown.none { it is ListView } })
+            }
+            assertEquals(what, listOf(true, false), waits)
+        }
+    }
+    /** Over a slow link: the window is on its way, and somebody opens the list instead. */
+    @Test fun theListOpensWhileAWindowIsStillOnItsWay() {
+        for ((what, ask) in listOf<Pair<String, () -> Unit>>("fill screen" to { apps.front() }, "after an outage" to { apps.bring(Mark("Files", "Window 3".hashCode())) })) {
+            var waits = false
+            main { apps.close(); sent.clear(); apps.filling = { waits = it }; ask() }
+            until { shown.none { it is ListView } }
+            receive(1, windows(listOf(3), here = 1))
+            main { apps.open() }
+            assertEquals(what, listOf(5 to 0, 1 to 3, 0 to 0, 5 to 0), sent)
+            assertFalse(what, waits)
+            receive(4, byteArrayOf(1, 0, 3, 0)) // The answer to the one that has ended.
+            receive(1, windows(listOf(3), here = 1))
+            until { shown.any { it is ListView } }
+            receive(4, byteArrayOf(1, 0, 3, 0))
+            assertTrue(what, main { shown.any { it is ListView } })
+        }
+    }
+    private fun until(done: () -> Boolean) { val end = android.os.SystemClock.uptimeMillis() + 5000; while (!main(done)) { assertTrue(android.os.SystemClock.uptimeMillis() < end); Thread.sleep(20) } }
     @After fun close() { if (::apps.isInitialized) main { apps.close() }; if (::activity.isInitialized) activity.finish() }
 
     /** A computer's card, against a plain one of Android's: the same touches count, only sooner. */
