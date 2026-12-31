@@ -167,12 +167,15 @@ final class Capture: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Send
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let image, let made = try? HostEncoder(width: size.width, height: size.height, bitrate: 4_400_000, lowLatency: true,
                                                          perSecond: perSecond, repairs: true) else { return }
-            let done = DispatchSemaphore(value: 0), good = Atomic(false)
-            try? made.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: true) { status, _ in
-                good.store(status == noErr, ordering: .relaxed)
-                done.signal()
+            let done = DispatchSemaphore(value: 0), good = Atomic(true)
+            for key in [true, false] { // It leaves out what follows a key picture. That mustn't be the one somebody waits for.
+                try? made.encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()), key: key) { status, _ in
+                    if status != noErr { good.store(false, ordering: .relaxed) }
+                    done.signal()
+                }
             }
-            guard done.wait(timeout: .now() + 5) == .success, good.load(ordering: .relaxed) else { return }
+            let end = DispatchTime.now() + 5
+            guard done.wait(timeout: end) == .success, done.wait(timeout: end) == .success, good.load(ordering: .relaxed) else { return }
             nonisolated(unsafe) let next = made
             video.async { [weak self] in if self?.encoder != nil { self?.spare = next } }
         }
