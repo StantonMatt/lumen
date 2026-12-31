@@ -944,6 +944,25 @@ static QStringList words(QWidget &window)
     return all;
 }
 
+// The real program. Whatever it is given, it answers before its window, the wallet and the settings.
+static void optionsTest()
+{
+    for (const auto &[option, code, out, error] : {std::tuple{"--version", 0, "Lumen " LUMEN_VERSION "\n", ""},
+             std::tuple{"--versoin", 2, "", "Lumen doesn't know \"--versoin\", only --version\n"},
+             std::tuple{"studio", 2, "", "Lumen doesn't know \"studio\", only --version\n"}}) {
+        QTemporaryDir own;
+        QProcess viewer;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("XDG_RUNTIME_DIR", own.path());
+        environment.insert("XDG_CONFIG_HOME", own.path());
+        viewer.setProcessEnvironment(environment);
+        viewer.start(LUMEN_VIEWER, {option});
+        CHECK(viewer.waitForFinished(5000) && viewer.exitStatus() == QProcess::NormalExit && viewer.exitCode() == code);
+        CHECK(viewer.readAllStandardOutput() == out && viewer.readAllStandardError().endsWith(error)); // Qt may complain about the locale first.
+        CHECK(QDir(own.path()).isEmpty(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot));
+    }
+}
+
 // KDE asks for the wallet's password. The window is there at once, and nothing in it moves when the answer comes.
 static void walletTest()
 {
@@ -1643,6 +1662,7 @@ int main(int argc, char **argv)
     server.close();
     delete host;
     CHECK(QTest::qWaitFor([&] { return !shows("This desktop"); }));
+    optionsTest();
     walletTest();
     askTest();
     waitingTest();
