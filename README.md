@@ -246,7 +246,7 @@ Use **Pair Again…** if the desktop’s saved pairing changes.
 
 ## Build on macOS
 
-On Apple silicon with macOS 26 or newer, install Xcode, Rust, pkg-config and Opus,
+On Apple silicon with macOS 26 or newer, install Xcode 27 or newer, Rust, pkg-config and Opus,
 then run this in the repository. It builds Lumen, puts it into Applications and
 opens it.
 
