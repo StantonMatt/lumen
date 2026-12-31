@@ -26,6 +26,8 @@ pub const WAY: u8 = 7;
 /// Type: the viewer's decoder takes the small repairs of a Mac's encoder, which build on an older picture than the last one.
 /// Without a value, and only from viewers.
 pub const REPAIRS: u8 = 8;
+/// Type: where one types, see `text`. The host's value is one byte, 1.
+pub const TEXT: u8 = 9;
 const LIMIT: usize = 1024;
 /// The host may first wait for a part of itself.
 const WAIT: Duration = Duration::from_secs(10);

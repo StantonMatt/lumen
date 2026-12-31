@@ -25,7 +25,7 @@ use pixelforge::{DmaBufImage, EncodeFuture, Frame, PixelForgeError, VideoContext
 use tokio::sync::watch;
 
 use super::refine::{REFINE_START, StaticRefine};
-use super::{ANSWER, AdaptiveRate, Home, Native, NativeTelemetry, Priority, View, fast::Fast, lock_rate};
+use super::{ANSWER, AdaptiveRate, Home, Native, NativeTelemetry, Priority, View, fast::Fast, lock_rate, text};
 use crate::capture::{self, Buffer, Screencast};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
@@ -253,6 +253,7 @@ pub(super) fn run(
 			copy: FrameCopy::new(&context, width, height)?,
 			hash: None,
 			known: Known::default(),
+			looked: 0,
 			held: None,
 			capturing: capturing.take(),
 			capture_pause: Duration::ZERO,
@@ -316,6 +317,8 @@ struct Encoding {
 	/// `None` before the first picture, or if it doesn't work.
 	hash: Option<TileHash>,
 	known: Known,
+	/// The number of the last picture whose tiles were looked up.
+	looked: u32,
 	/// The newest picture, if it had to wait.
 	held: Option<Picture>,
 	capturing: Option<mpsc::Sender<()>>,
@@ -540,6 +543,17 @@ impl Encoding {
 		match self.hash.as_mut().and_then(TileHash::finish) {
 			Some(Ok(tiles)) if sent => {
 				self.known.log.hashing.push(known::micros(start));
+				text::tell(&self.telemetry.text, || {
+					let [x, y, ..] = self.view.pixels;
+					text::Event::Picture(text::Picture {
+						id: self.submitted_count as u32,
+						captured_at,
+						area: [x, y, self.size.0 as u16, self.size.1 as u16],
+						before: self.looked,
+						tiles: self.known.changed(&tiles).unwrap_or_default(),
+					})
+				});
+				self.looked = self.submitted_count as u32;
 				let input = self.telemetry.priority.borrow().received;
 				let asked = input.is_some_and(|at| captured_at < at + Duration::from_millis(500));
 				self.known.log.scrolled = self.telemetry.scrolled.load(Ordering::Relaxed);
@@ -1128,6 +1142,9 @@ fn run_sender(
 				break;
 			},
 		};
+		if sent_ok {
+			text::tell(&t.text, || text::Event::Left(frame_number));
+		}
 		let now = Instant::now();
 		if frame.arm_refresh && Some(frame.captured_at) > static_refine.last_cap {
 			static_refine.capture_pause = frame.capture_pause;

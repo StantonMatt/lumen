@@ -820,6 +820,36 @@ class StreamTest {
         main { see(whole) }; settled(whole)
         main { assertEquals(1f,get("zoom")); assertEquals(fits,get("frame")) }
     }
+    @Test fun thePictureFollowsWhereOneTypesButNeverUnderAFinger() = inTheApp {
+        fun <T> get(name: String): T = Stream::class.java.getDeclaredField(name).apply { isAccessible = true }.get(stream).let { @Suppress("UNCHECKED_CAST") (it as T) }
+        fun at() = main { get<Float>("ox") to get<Float>("oy") }
+        fun seen(x: Int, y: Int) = get<Rect>("frame").contains((get<Float>("ox")+x*get<Float>("scale")).toInt(),(get<Float>("oy")+y*get<Float>("scale")).toInt())
+        fun typed(x: Int, y: Int) { main { stream.typed(x,y) }; Thread.sleep(800) } // It may have to wait, and then it moves.
+        fun move(dx: Float, dy: Float) = main { Stream::class.java.getDeclaredMethod("move",Float::class.java,Float::class.java).apply { isAccessible = true }.invoke(stream,dx,dy) }
+        main { see(Rect(0,0,2560,1440)) }; until("no whole monitor") { get<Rect>("goal") == Rect(0,0,2560,1440) }; Thread.sleep(400)
+        val fits = at(); typed(100,1400); assertEquals("without a keyboard",fits,at())
+        main { if (buttons() == "Hidden") find("Buttons").performClick(); find("Keyboard").performClick() }
+        until("no keyboard") { get("keys") }; Thread.sleep(800)
+        val still = at()
+        val (x, y) = main { val f = get<Rect>("frame"); val s = get<Float>("scale"); ((f.centerX()-still.first)/s).toInt() to ((f.centerY()-still.second)/s).toInt() }
+        typed(x,y); assertEquals("in the middle",still,at())
+        typed(100,1400); assertTrue("at the lower left",main { seen(100,1400) })
+        val first = get<Long>("slid")
+        main { stream.typed(2500,40); stream.typed(100,1400); stream.typed(2500,40) }; Thread.sleep(800)
+        assertTrue("at the upper right",main { seen(2500,40) })
+        val second = get<Long>("slid"); assertTrue("${second-first} ms apart",second-first >= 500)
+        main { stream.typed(100,1400) }; Thread.sleep(50); val soon = get<Long>("slid"); Thread.sleep(800); assertTrue(soon == second || soon-second >= 500)
+        val now = SystemClock.uptimeMillis(); val before = at()
+        main { touch(ACTION_DOWN,now,200,150) }; typed(2500,40); assertEquals("under a finger",before,at())
+        main { touch(ACTION_UP,now+900,200,150) }
+        main { touch(ACTION_DOWN,now+1000,100,20) } // On the name. Nothing takes it, so Android never says that the finger has gone.
+        typed(2500,40); assertTrue("after a touch that nothing took",main { seen(2500,40) }); typed(100,1400)
+        move(3000f,-2000f); val hand = at(); assertNotEquals(before,hand)
+        typed(100,1400); assertEquals("after a move by hand",hand,at())
+        typed(2500,40); typed(100,1400); assertTrue("once it was in view again",main { seen(100,1400) })
+        move(3000f,-2000f); main { see(Rect(0,0,2400,1400)) }; until("no other window") { get<Rect>("goal") == Rect(0,0,2400,1400) }; Thread.sleep(400)
+        typed(100,1300); assertTrue("in another window",main { seen(100,1300) })
+    }
     @Test fun keysInHalfAScreenPutTheButtonsAway() = inTheApp {
         main {
             see(Rect(0,0,2560,1440))

@@ -33,6 +33,7 @@
 // 24 which computer that one's own viewer shows in front, then the one shown there, and so on: names, one per line, empty if
 // none. It is that computer's word, never verified: show it after the name you know, and never decide by it.
 // 25 the other device can't ask anybody right now (seq 1), or it asks after all (0). It keeps the reason to itself.
+// 26 where one types: x and y on the monitor in pixels, 2 bytes each, big-endian, after a key that showed it. Never log it.
 // Return zero to accept video submission (4) or authorize the pairing commit (11).
 // Return 9 on Keychain failure to abort before the host changes the pairing.
 // After accepting 11, wait for 2 or 7 before stopping.
@@ -72,6 +73,7 @@ void *lumen_offer(const char *address, const uint8_t *credentials, size_t length
 // Until it's known, nothing is kept in hand for pauses of the connection.
 // 14 how large the app draws the whole monitor (a = width, b = height, in real pixels, at least 200 each). Any thread,
 // right after lumen_start. A host that can sends pictures of that size. Then they may be larger than event 3 says.
+// 15 whether the app's keyboard is open (a = 1 or 0). Until it closes, event 26 says where one types.
 // Empty data for other kinds.
 // Serialize kinds 1-7 on one thread.
 // If kind 7 fails, skip its paste shortcut. Only accepted copies count.
