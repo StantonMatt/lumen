@@ -101,11 +101,36 @@ for (shown, target) in [((2065, 1335), (2062, 1334)), ((2560, 1440), (2224, 1440
 }
 check(HostEncoder.size(1440, 900, shown: 2560 << 16 | 1440) == (1440, 900))
 
-// The start of a slice from VideoToolbox: a whole picture, one with a usual set of references, one with a list of them, one cut short.
-for (slice, quantizer) in [("2801af0b58271a730ddfb219e7f79abb", 37), ("0201d00dd310758271a2150848b5c598", 33),
-                           ("0201d01d067aaaa918816b04e2e42058", 37), ("0201d00dd310", nil)] as [(String, Int?)] {
-    let hex = Array(slice)
-    check(HostEncoder.quantizer(stride(from: 0, to: hex.count, by: 2).map { UInt8(String(hex[$0...$0 + 1]), radix: 16)! }) == quantizer)
+// The start of a slice from VideoToolbox: a whole picture, two with a usual set of references, one with a list of them, two small
+// repairs, and one cut short.
+for (slice, head) in [("2801af0b58271a730ddfb219e7f79abb", (0, 0, 37)), ("0201d00dd310758271a2150848b5c598", (13, 1, 33)),
+                      ("0201d021d3106582716fe568bd1641239b72ff3e6d1e2b37", (33, 1, 32)), ("0201d01d067aaaa918816b04e2e42058", (29, 1, 37)),
+                      ("0201d02204cbaaa98832c138d1d104784b224b1888c24702", (34, 5, 32)),
+                      ("0201d07e1c5e620ab04e39f734df972e4b9523a3c194b054", (126, 11, 31)), ("0201d00dd310", nil)] as [(String, (Int, Int, Int)?)] {
+    let hex = Array(slice), bytes = stride(from: 0, to: hex.count, by: 2).map { UInt8(String(hex[$0...$0 + 1]), radix: 16)! }
+    check(HostEncoder.head(bytes) == head.map { HostEncoder.Head(number: $0, back: $1, quantizer: $2) })
+}
+
+// Which picture a small repair builds on. Only one that the viewer has shown counts, and that the encoder has heard of in time.
+do {
+    func head(_ number: Int, _ back: Int = 1) -> HostEncoder.Head { .init(number: number & 2047, back: back, quantizer: 30) }
+    var r = Repairs()
+    r.left(1, head(0, 0), token: 101)
+    check(!r.ready && r.base(head(4, 4)) == nil)
+    for id in 2...40 {
+        r.left(UInt32(id), head(id - 1), token: 100 + id)
+        if id > 2 { check(r.seen(UInt32(id - 2)) == 98 + id && r.seen(UInt32(id - 2)) == nil) }
+    }
+    check(r.ready && r.base(head(42, 5)) == 38 && r.base(head(42, 4)) == nil && r.base(nil) == nil)
+    r.left(42, head(40), token: nil) // Number 41 never left, and this one can't be confirmed.
+    for id in 43...2_100 { r.left(UInt32(id), head(id - 2), token: 100 + id) }
+    check(r.seen(2_042) == nil && r.base(head(2_098, 2_061)) == 38) // Too late, so 38 stays the last one.
+    check(r.seen(2_092) == 2_192 && r.base(head(2_102, 12)) == 2_092) // The numbers have begun again meanwhile.
+    r.left(2_101, head(0, 0), token: 1)
+    check(!r.ready && r.base(head(2, 2)) == nil)
+    for (finest, moves, last, limit) in [(30, true, 30, 36), (1, false, 26, 26), (1, false, nil, 30), (40, false, 30, 40)] {
+        check(Repairs.limit(finest, moves: moves, last: last) == limit)
+    }
 }
 
 // The order of events decides how finely the next picture may be drawn, and how often the last one goes out again.

@@ -18,7 +18,7 @@ func sendStereo(_ buffers: UnsafeMutableAudioBufferListPointer, frames n: Int,
 }
 
 final class HostEncoder {
-    let session: VTCompressionSession
+    let session: VTCompressionSession, repairs: Bool
     private var bitrate: Int, finest = 1
     /// `shown` is the viewer's own size, as from `lumen_video_size`. It counts only at the start, when the window may
     /// still grow, so never less than 1920. More than 2226 takes too long to encode.
@@ -43,8 +43,11 @@ final class HostEncoder {
         finest = quantizer
     }
 
-    init(width: Int, height: Int, bitrate: Int, lowLatency: Bool, perSecond: Int = 60) throws {
-        self.bitrate = bitrate
+    /// With `repairs`, it keeps pictures for small repairs and gives them tokens. Any picture may name several older ones then, so
+    /// only for a viewer whose decoder has been tried with that. Told later, it would send pictures that no viewer can use after a
+    /// loss. An encoder that can't do it goes on without.
+    init(width: Int, height: Int, bitrate: Int, lowLatency: Bool, perSecond: Int = 60, repairs: Bool = false) throws {
+        (self.bitrate, self.repairs) = (bitrate, repairs)
         var encoder: VTCompressionSession?
         let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
                     kVTVideoEncoderSpecification_EnableLowLatencyRateControl: lowLatency]
@@ -60,6 +63,7 @@ final class HostEncoder {
             kVTCompressionPropertyKey_AllowFrameReordering: false, kVTCompressionPropertyKey_ExpectedFrameRate: perSecond,
             kVTCompressionPropertyKey_AverageBitRate: bitrate]
         try Self.check(VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary))
+        if repairs { VTSessionSetProperty(session, key: kVTCompressionPropertyKey_EnableLTR, value: kCFBooleanTrue) }
         try Self.check(VTCompressionSessionPrepareToEncodeFrames(session))
     }
 
@@ -69,20 +73,25 @@ final class HostEncoder {
         if status != noErr { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
     }
 
-    func encode(_ image: CVPixelBuffer, at pts: CMTime, key: Bool,
+    /// `shown` is the token of a picture that the viewer has. A `repair` builds on the last one of those.
+    func encode(_ image: CVPixelBuffer, at pts: CMTime, key: Bool, repair: Bool = false, shown: Int? = nil,
                 output: @escaping @Sendable (OSStatus, CMSampleBuffer?) -> Void) throws {
-        let props = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        var props = [CFString: Any]()
+        if key { props[kVTEncodeFrameOptionKey_ForceKeyFrame] = true }
+        if repair { props[kVTEncodeFrameOptionKey_ForceLTRRefresh] = true }
+        if let shown { props[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = [shown] } // With several it takes an older one.
         try Self.check(VTCompressionSessionEncodeFrame(session, imageBuffer: image, presentationTimeStamp: pts,
-            duration: .invalid, frameProperties: props, infoFlagsOut: nil) { status, _, frame in
+            duration: .invalid, frameProperties: props.isEmpty ? nil : props as CFDictionary, infoFlagsOut: nil) { status, _, frame in
                 output(status, frame)
             })
     }
 
     // VideoToolbox emits length-prefixed NALs. Each sync picture must carry its own parameter sets.
-    static func picture(_ frame: CMSampleBuffer) -> (data: Data, key: Bool, quantizer: Int?)? {
+    static func picture(_ frame: CMSampleBuffer) -> (data: Data, key: Bool, head: Head?, token: Int?)? {
         guard let block = frame.dataBuffer, let format = frame.formatDescription else { return nil }
         let attrs = CMSampleBufferGetSampleAttachmentsArray(frame, createIfNecessary: false) as? [[CFString: Any]]
         let sync = attrs?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true
+        let token = attrs?.first?[kVTSampleAttachmentKey_RequireLTRAcknowledgementToken] as? Int
         var bytes = Data()
         if sync {
             for i in 0..<3 {
@@ -97,7 +106,7 @@ final class HostEncoder {
         let start = bytes.count, count = CMBlockBufferGetDataLength(block)
         guard count >= 6 else { return nil }
         bytes.count += count
-        var quantizer: Int?
+        var head: Head?
         let valid = bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
             guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count,
                 destination: raw.baseAddress! + start) == noErr else { return false }
@@ -106,17 +115,21 @@ final class HostEncoder {
                 let n = Int(raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian)
                 guard n >= 2, n <= raw.count - offset - 4 else { return false }
                 raw.storeBytes(of: UInt32(1).bigEndian, toByteOffset: offset, as: UInt32.self)
-                quantizer = quantizer ?? Self.quantizer(Array(raw[(offset + 4)..<(offset + 4 + min(n, 16))]))
+                head = head ?? Self.head(Array(raw[(offset + 4)..<(offset + 4 + min(n, 24))]))
                 offset += n + 4
             }
             return offset == raw.count
         }
-        return valid ? (bytes, sync, quantizer) : nil
+        return valid ? (bytes, sync, head, token) : nil
     }
 
-    /// How finely the picture is drawn: the quantizer at the start of a slice as VideoToolbox writes it, with 11 bits for the
-    /// picture's number and 4 for its references. There is no other way to learn it. `nil` for anything else.
-    static func quantizer(_ slice: [UInt8]) -> Int? {
+    /// The picture's number, modulo 2048, how many before it the one is that it builds on (0 for a key picture), and how finely
+    /// it's drawn.
+    struct Head: Equatable { let number: Int, back: Int, quantizer: Int }
+
+    /// The start of a slice as VideoToolbox writes it, with 11 bits for the picture's number and 4 for its references. There is
+    /// no other way to learn any of it. `nil` for anything else.
+    static func head(_ slice: [UInt8]) -> Head? {
         var at = 16
         func bits(_ n: Int) -> Int {
             var value = 0
@@ -135,18 +148,25 @@ final class HostEncoder {
         guard slice.count > 8 else { return nil }
         let kind = slice[0] >> 1 & 63, key = kind == 19 || kind == 20
         guard key || kind == 1, bits(1) == 1, !key || bits(1) == 0, number() == 0, number() == (key ? 2 : 1) else { return nil }
+        var id = 0, back = 0
         if !key {
-            _ = bits(11)
-            if bits(1) == 1 { _ = bits(4) } else { // Its references, one of the usual sets or a list.
+            id = bits(11)
+            // Its references: a set of the usual ones, of which it builds on the picture right before it, or a list.
+            if bits(1) == 1 { (_, back) = (bits(4), 1) } else {
                 guard bits(1) == 0 else { return nil }
                 let count = number()
                 guard count < 17, number() == 0 else { return nil }
-                for _ in 0..<count { _ = (number(), bits(1)) }
+                var far = 0
+                for _ in 0..<count {
+                    far += number() + 1
+                    if bits(1) == 1 && back == 0 { back = far }
+                }
+                guard back > 0 else { return nil }
             }
             _ = bits(1)
         }
         guard bits(2) == 3, key || bits(1) == 0 && number() < 5 else { return nil }
         let k = number(), quantizer = 26 + (k % 2 == 0 ? -k / 2 : k / 2 + 1)
-        return (1...51).contains(quantizer) ? quantizer : nil
+        return (1...51).contains(quantizer) ? Head(number: id, back: back, quantizer: quantizer) : nil
     }
 }
