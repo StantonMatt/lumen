@@ -32,6 +32,8 @@ fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
 /// A question of its own to a link at home, large enough that the time of its ACKs hardly depends on how Wi-Fi bundles them,
 /// and how long the last input has to be ago. Whatever comes meanwhile ends it.
 const PROBE: usize = 44_000;
+/// So often somebody looks whether one is due. Not every 50 ms, or beside 20 pictures a second that's always the same moment.
+pub(crate) const LOOK: Duration = Duration::from_millis(47);
 const IDLE: Duration = Duration::from_secs(1);
 
 /// Whether the viewer is in the same house, and what came of that.
@@ -44,6 +46,9 @@ pub(crate) struct Home {
 	probes: AtomicU32,
 	/// The viewer has stopped the pictures for a while.
 	pub paused: AtomicBool,
+	/// A picture is on its way out.
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+	pub leaving: AtomicBool,
 }
 
 impl Default for Home {
@@ -54,6 +59,7 @@ impl Default for Home {
 			near: OnceLock::new(),
 			probes: AtomicU32::new(0),
 			paused: AtomicBool::new(false),
+			leaving: AtomicBool::new(false),
 		}
 	}
 }
@@ -310,11 +316,16 @@ impl Native {
 		look: impl Fn(&mut AdaptiveRate, Instant) -> bool,
 		calm: impl Fn() -> bool,
 	) {
+		let (id, last) = (self.ack(), self.sent.load(Ordering::Relaxed));
 		let idle = || {
 			let old = |at: Instant| at.elapsed() >= IDLE;
-			let (id, quiet) = (self.ack(), self.telemetry.priority.borrow().received.is_none_or(old));
-			quiet && id > 0 && id >= self.sent.load(Ordering::Relaxed) && calm()
+			let quiet = self.telemetry.priority.borrow().received.is_none_or(old);
+			quiet && self.sent.load(Ordering::Relaxed) == last && calm()
 		};
+		// Beside a film, the viewer's word on the last picture would come too late.
+		if id == 0 || id + 1 < last {
+			return;
+		}
 		let Some(mtu) = self
 			.connection
 			.max_datagram_size()
@@ -322,7 +333,6 @@ impl Native {
 		else {
 			return;
 		};
-		let id = self.ack();
 		let picture = lumen_protocol::media::Picture {
 			id,
 			base: id - 1,

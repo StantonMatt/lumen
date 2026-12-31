@@ -1032,6 +1032,7 @@ impl AdaptiveRate {
 		now: Instant,
 	) -> (u64, Instant) {
 		self.sent += wire_bytes as u64;
+		self.fast.drew(now);
 		self.fast.sent(wire_bytes, now);
 		// On a fast link the usual control goes on for the pictures that get its rate, as if there were no others.
 		let apart = std::mem::take(&mut self.apart) && extra.is_none();
