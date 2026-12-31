@@ -964,8 +964,10 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 /// The rate control learns what the ACKs show about the link.
 fn learn_from(rate: &mut AdaptiveRate, connection: &quinn::Connection, now: Instant) {
+	// First the round trip, or one of a standstill could come without the standstill itself.
+	let trip = connection.rtt();
 	rate.fast.jammed = lumen_protocol::jammed(connection);
-	rate.passed(connection.rtt(), lumen_protocol::carried(connection), now);
+	rate.passed(trip, lumen_protocol::carried(connection), now);
 }
 
 /// The send thread: waits for each frame's bitstream and paces QUIC datagrams to the client.

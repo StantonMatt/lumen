@@ -320,7 +320,9 @@ impl Fast {
 			}
 			self.trial = None;
 		}
-		rtt > self.way + MOVED && self.falls(why, now)
+		// It's an average, so after a standstill it stays longer for a while.
+		let stood = self.jammed.is_some_and(|at| now.saturating_duration_since(at) < LASTS);
+		rtt > self.way + MOVED && !stood && self.falls(why, now)
 	}
 
 	/// A row of packets has passed the link. The same one can come again with more of its packets. True if it ends a fast
@@ -1002,6 +1004,22 @@ mod tests {
 				"{ended:?} instead of {over:?}, {known} {} {lost} {rows}",
 				queue(32)
 			);
+		}
+	}
+
+	#[test]
+	fn the_round_trips_of_a_standstill_are_no_other_route() {
+		// Only the sound goes on. The average takes a while to come down again, or stays as it is on another route.
+		for (route, over) in [(false, None), (true, Some(208))] {
+			let ms = Duration::from_millis;
+			let (mut rate, now) = proven();
+			rate.fast.jammed = Some(now);
+			let ended = (0..800).step_by(16).find(|&at| {
+				let trip = if route { 80 } else { 80 - at.min(200) / 3 };
+				rate.passed(ms(trip), None, now + ms(at));
+				rate.fast.rate(now + ms(at)).is_none()
+			});
+			assert_eq!(ended, over);
 		}
 	}
 

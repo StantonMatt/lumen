@@ -245,8 +245,10 @@ impl Sender {
 			let news = rate.fast.near(now);
 			self.near.get_or_init(|| (self.start.elapsed(), news));
 		}
+		// First the round trip, or one of a standstill could come without the standstill itself.
+		let trip = connection.rtt();
 		rate.fast.jammed = lumen_protocol::jammed(connection);
-		rate.passed(connection.rtt(), lumen_protocol::carried(connection), now);
+		rate.passed(trip, lumen_protocol::carried(connection), now);
 		rate.filled(lumen_protocol::filled(connection));
 		// The fast rate is four fifths of what the link has carried.
 		lumen_protocol::proven(connection, rate.fast.rate(now).unwrap_or(0) * 5 / 4);
