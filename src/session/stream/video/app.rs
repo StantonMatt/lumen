@@ -13,6 +13,11 @@ const MOST_BPS: u64 = 24_000_000;
 /// wait for both.
 const PART_AHEAD: Duration = Duration::from_millis(20);
 
+/// A question of its own to a link at home, large enough that the time of its ACKs hardly depends on how Wi-Fi bundles them,
+/// and how long the last input has to be ago. Whatever comes meanwhile ends it.
+const PROBE: usize = 44_000;
+const IDLE: Duration = Duration::from_secs(1);
+
 /// A picture the app was told to encode.
 #[derive(Clone, Copy)]
 pub(crate) struct Asked {
@@ -77,6 +82,7 @@ pub(crate) struct Sender {
 	/// The viewer has an address as in the same house. When the round trip has shown that it's near, and whether that was news.
 	at_home: AtomicBool,
 	near: OnceLock<(Duration, bool)>,
+	probes: AtomicU32,
 }
 
 impl Sender {
@@ -98,6 +104,7 @@ impl Sender {
 			turn: AtomicU32::new(0),
 			at_home: AtomicBool::new(false),
 			near: OnceLock::new(),
+			probes: AtomicU32::new(0),
 		}
 	}
 
@@ -111,7 +118,7 @@ impl Sender {
 			Some((after, news)) => {
 				let then = match lock_rate(&self.rate).fast.near {
 					_ if !news => "_already_fast",
-					Some(false) => "_bad_answer",
+					Some(1..) => "_bad_answer",
 					_ => "",
 				};
 				format!("{}ms{then}", after.as_millis())
@@ -119,7 +126,8 @@ impl Sender {
 		};
 		let (at_home, parts) = (self.at_home.load(Ordering::Relaxed), self.parts.lock().unwrap());
 		let (count, waited) = (parts.count, parts.waited);
-		format!("{session} | {fast} at_home={at_home} near={near} | parts={count} waited={waited}")
+		let probes = self.probes.load(Ordering::Relaxed);
+		format!("{session} | {fast} at_home={at_home} near={near} probes={probes} | parts={count} waited={waited}")
 	}
 
 	pub fn started(&self) -> bool {
@@ -149,18 +157,60 @@ impl Sender {
 		self.at_home.store(true, Ordering::Relaxed);
 	}
 
+	/// While nothing happens, asks a link at home whether it's fast, so that the next large picture finds it so. It's sent as the
+	/// picture that the viewer has shown last: every viewer throws away what comes again.
+	pub async fn probe(&self) {
+		let n = &self.native;
+		let sent = || n.sent.load(Ordering::Relaxed);
+		let idle = || {
+			let old = |at: Instant| at.elapsed() >= IDLE;
+			let calm = n.telemetry.priority.borrow().received.is_none_or(old);
+			calm && self.started() && n.ack() >= sent() && self.asked.lock().unwrap().is_empty()
+		};
+		let Some(mtu) = n.connection.max_datagram_size().filter(|size| *size >= 600 && idle()) else {
+			return;
+		};
+		let id = n.ack();
+		let picture = lumen_protocol::media::Picture {
+			id,
+			base: id - 1,
+			data: &[0; PROBE],
+			sent_ms: 0,
+		};
+		let start = Instant::now();
+		let bps = {
+			let mut rate = lock_rate(&self.rate);
+			if self.look(&mut rate, start) {
+				rate.probe(start)
+			} else {
+				None
+			}
+		};
+		let (audio, mut handed) = ((n.datagram_capacity, n.audio), (0, 0));
+		if let Some(bps) = bps {
+			let send = picture.send_paced_fec(&n.connection, (mtu, 0), Some((bps, 4_800)), audio, &mut handed, idle);
+			let _ = tokio::time::timeout(Duration::from_millis(200), send).await;
+			lock_rate(&self.rate).probed(handed.0, start, Instant::now());
+			self.probes.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
 	/// So many pictures a second at most come from the screen.
 	pub fn pictures(&self, fps: u32) {
 		lock_rate(&self.rate).pictures(fps);
 	}
 
-	fn look(&self, rate: &mut AdaptiveRate, now: Instant) {
+	/// Returns whether the viewer is near right now.
+	fn look(&self, rate: &mut AdaptiveRate, now: Instant) -> bool {
 		let connection = &self.native.connection;
-		if self.at_home.load(Ordering::Relaxed)
-			&& self.near.get().is_none()
-			&& connection.stats().path.min_rtt <= lumen_protocol::HOME
-		{
-			let _ = self.near.set((self.start.elapsed(), rate.fast.near(now)));
+		let path = connection.stats().path;
+		// The shortest one is the whole session's. Meanwhile the way may have become another one.
+		let near = self.at_home.load(Ordering::Relaxed)
+			&& path.min_rtt <= lumen_protocol::HOME
+			&& path.rtt <= 2 * lumen_protocol::HOME;
+		if near {
+			let news = rate.fast.near(now);
+			self.near.get_or_init(|| (self.start.elapsed(), news));
 		}
 		rate.fast.jammed = lumen_protocol::jammed(connection);
 		rate.passed(connection.rtt(), lumen_protocol::carried(connection), now);
@@ -168,6 +218,7 @@ impl Sender {
 		// The fast rate is four fifths of what the link has carried.
 		lumen_protocol::proven(connection, rate.fast.rate(now).unwrap_or(0) * 5 / 4);
 		rate.recover(now);
+		near
 	}
 
 	/// The next picture, or none for now. `changed` is 0 for the same screen again. A `part` of a page also waits until the

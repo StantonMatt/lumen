@@ -633,6 +633,48 @@ mod tests {
 	}
 
 	#[test]
+	fn a_probe_changes_nothing() {
+		let probe = |id: u32, video: &mut Video, now: u32| {
+			let before = format!(
+				"{:?} {:?} {:?} {}",
+				video.status, video.current.data, video.current.seen, video.submitted
+			);
+			for index in [0u16, 1, 17, 38] {
+				let mut p = BytesMut::new();
+				for n in [id, id - 1, 0, 44_000] {
+					p.put_u32(n);
+				}
+				p.put_u16(1150);
+				p.put_u16(index);
+				p.extend_from_slice(&[0; 1150][..if index == 38 { 300 } else { 1150 }]);
+				assert!(video.push(p.freeze(), now).is_none());
+			}
+			let after = format!(
+				"{:?} {:?} {:?} {}",
+				video.status, video.current.data, video.current.seen, video.submitted
+			);
+			assert_eq!(before, after);
+		};
+		let mut video = Video::default();
+		for index in [1, 0] {
+			video.push(fragment(1, 0, index), 40);
+		}
+		assert_eq!((video.submitted, video.status.delay_ms), (1, 10));
+		probe(1, &mut video, 90_000);
+		// A picture begins, and the rest of the probe comes in the middle of it.
+		assert!(video.push(fragment(2, 1, 0), 43).is_none());
+		probe(1, &mut video, 90_001);
+		assert_eq!(video.push(fragment(2, 1, 1), 45), Some(2));
+		// The decoder has failed, or another one takes over.
+		video.status.lost = 1;
+		probe(2, &mut video, 90_002);
+		video.restart();
+		probe(2, &mut video, 90_003);
+		assert_eq!(video.stats.late_packets, 16);
+		assert_eq!(video.stats.bad_packets, 0);
+	}
+
+	#[test]
 	fn loss_skips_dependents_until_a_decodable_reference_arrives() {
 		let mut video = Video::default();
 		for index in [1, 1, 2] {
