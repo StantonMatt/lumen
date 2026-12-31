@@ -362,14 +362,67 @@ class StreamTest {
         assertEquals(-96f,commands.sumOf { it[2] }.toFloat(),1f)
         stream.close()
     }
+    /** Upright "Zoom" lets the whole monitor fill the height, whatever its shape, and the buttons go. */
+    @Test fun theDesktopFillsTheHeight() = runner.runOnMainSync {
+        runner.targetContext.getSharedPreferences("once",0).edit().remove("buttons").commit()
+        for ((width, height) in listOf(2560 to 1440, 3440 to 1440, 1920 to 1200, 5120 to 1440)) {
+            start(width = width,height = height); stream.live()
+            val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
+            fun seen() = Rect(picture.clipBounds).apply { offset(picture.left,picture.top) }
+            val fits = seen()
+            assertEquals("Shown",find("Buttons").stateDescription)
+            find("Zoom").performClick()
+            assertEquals("$width x $height",Rect(0,fits.top,stream.width,stream.height),seen())
+            assertEquals(stream.height-fits.top.toFloat(),picture.height.toFloat(),2f)
+            assertEquals("Hidden",find("Buttons").stateDescription)
+            commands.clear()
+            // Two fingers: sideways along the desktop, up and down as with a wheel.
+            fun two(x: Int, y: Int) { val left = picture.left
+                touch(ACTION_DOWN,0,150,400); touch(ACTION_POINTER_DOWN,10,150,400,second=250); for (i in 1..4) touch(ACTION_MOVE,20L+10*i,150+x*i,400+y*i,second=250+x*i)
+                touch(ACTION_POINTER_UP,70,150+4*x,400+4*y,second=250+4*x); touch(ACTION_UP,80,150+4*x,400+4*y); if (x != 0) assertTrue(picture.left > left) }
+            two(20,0); assertTrue("$commands",commands.isEmpty()); two(0,-20); assertEquals(setOf(4),kinds.toSet())
+            // At a slant it is what it was when the fingers left their place, however they go on.
+            val left = picture.left; commands.clear()
+            touch(ACTION_DOWN,0,150,400); touch(ACTION_POINTER_DOWN,10,150,400,second=250)
+            for ((x, y) in listOf(8 to 25,40 to 32,90 to 36)) touch(ACTION_MOVE,20,150-x,400-y,second=250-x)
+            touch(ACTION_POINTER_UP,70,60,364,second=160); touch(ACTION_UP,80,60,364)
+            assertEquals(left,picture.left); assertEquals(setOf(4),kinds.toSet())
+            find("Fit").performClick()
+            assertEquals(fits,seen()); assertEquals("Shown",find("Buttons").stateDescription)
+            stream.close()
+            // Turned with it, on a wide monitor it is nearer than two fingers get there. They take it from where it is.
+            fun zoom() = Stream::class.java.getDeclaredField("zoom").apply { isAccessible = true }
+            val tall = (stream.height-fits.top)/fits.height().toFloat()
+            start(true,width = width,height = height); stream.live(); zoom().setFloat(stream,tall)
+            touch(ACTION_DOWN,0,300); touch(ACTION_POINTER_DOWN,10,300,second=400); for (gap in listOf(120,140,160)) touch(ACTION_MOVE,20,300,second=300+gap)
+            touch(ACTION_POINTER_UP,30,300,second=460); touch(ACTION_UP,40,300)
+            assertTrue("$width x $height: $tall, then ${zoom().getFloat(stream)}",zoom().getFloat(stream) >= tall-.01f)
+            stream.close()
+        }
+    }
+    @Test fun oneButtonLeadsToTheWindowAndBack() {
+        var asked = 0
+        runner.runOnMainSync {
+            start(); stream.live(); stream.fills(true) { asked++; stream.filling(true) }
+            find("Fill screen").performClick(); find("Fill screen").performClick()
+            assertEquals(1,asked)
+            stream.show(Rect(400,0,900,1000)); stream.cover(Rect(400,0,900,1000),SurfaceControl.Transaction()); stream.filling(false)
+        }
+        until("no window") { (0 until stream.tools.childCount).any { stream.tools.getChildAt(it).contentDescription == "Desktop" } }
+        runner.runOnMainSync { commands.clear(); touched = true; find("Desktop").performClick(); assertTrue(commands.isEmpty()) } // The second tap of a quick two.
+        Thread.sleep(600)
+        runner.runOnMainSync { find("Desktop").performClick(); assertEquals(listOf(listOf(12,0,0,0)),commands); stream.close() }
+    }
     @Test fun zoomedPicturePansBeforePinching() = runner.runOnMainSync {
         for ((zoomed, y, pinch) in listOf(Triple(true,200,false), Triple(true,710,false),
             Triple(false,200,false), Triple(true,200,true))) {
             start(); stream.live()
             val picture = (0 until stream.childCount).map { stream.getChildAt(it) }.filterIsInstance<SurfaceView>().single()
-            if (zoomed) ArrayList<View>().also {
-                stream.findViewsWithText(it,"Zoom",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
-            }.single().performClick()
+            // By two fingers so far that there is still room below the picture.
+            if (zoomed) Stream::class.java.run {
+                getDeclaredField("zoom").apply { isAccessible = true }.setFloat(stream,2.5f)
+                getDeclaredMethod("viewport",Boolean::class.java).apply { isAccessible = true }.invoke(stream,true)
+            }
             fun begin(at: Int = y) { touch(ACTION_DOWN,0,100,at); touch(ACTION_POINTER_DOWN,20,100,at,200) }
             fun end(at: Int = y) { touch(ACTION_POINTER_UP,100,100,at,200); touch(ACTION_UP,110,100,at) }
             begin(); end()
@@ -689,6 +742,30 @@ class StreamTest {
         until("no window") { stream.part && get("goal") == Rect(0,0,2400,1100) }
         Thread.sleep(400) // Whatever moves has arrived.
         pointer("window")
+    }
+    @Test fun theFullHeightOutlastsTheKeyboardButNotAWindow() = inTheApp {
+        fun get(name: String) = Stream::class.java.getDeclaredField(name).apply { isAccessible = true }.get(stream)
+        val whole = Rect(0,0,2560,1440)
+        fun settled(part: Rect) { until("no $part") { get("goal") == part }; Thread.sleep(400) } // With the movement.
+        main { see(whole) }; settled(whole)
+        val fits = main { Rect(get("frame") as Rect) }
+        main { find("Zoom").performClick() }
+        val (tall, zoom) = main { Rect(get("frame") as Rect) to get("zoom") as Float }
+        assertTrue("$tall $fits",tall.height() > fits.height()*2)
+        for (moved in listOf(0f,900f)) {
+            main { find("Keyboard").performClick() }; until("no keyboard") { get("keys") == true }
+            main { Stream::class.java.getDeclaredMethod("move",Float::class.java,Float::class.java).apply { isAccessible = true }.invoke(stream,moved,0f); stream.back() }
+            until("the keyboard stays") { get("keys") == false }
+            main {
+                assertEquals(tall,get("frame")); assertEquals(zoom,get("zoom")); assertEquals("Hidden",buttons())
+                val x = get("ox") as Float+get("rx") as Float*get("scale") as Float
+                assertTrue("pointer at $x after $moved",x >= tall.left && x < tall.right)
+            }
+        }
+        val part = Rect(400,0,900,1000)
+        main { see(part) }; settled(part); main { assertEquals(1f,get("zoom")) }
+        main { see(whole) }; settled(whole)
+        main { assertEquals(1f,get("zoom")); assertEquals(fits,get("frame")) }
     }
     @Test fun keysInHalfAScreenPutTheButtonsAway() = inTheApp {
         main {

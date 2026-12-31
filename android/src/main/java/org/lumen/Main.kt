@@ -447,7 +447,7 @@ class Main : Activity() {
                 25 -> { comparison.heard(); post { later(seq == 1) } }
                 18 -> post { say(if (seq == 1) "Not typed: another window may be in front" else "This app doesn’t accept that character") }
                 19 -> post {
-                    laptops.edit().putBoolean("${device?.id} apps", seq and 1 != 0).apply()
+                    laptops.edit().putBoolean("${device?.id} apps", seq and 1 != 0).putBoolean("${device?.id} fill", seq and 8 != 0).apply()
                     if (seq and 1 != 0) offer(seq)
                 }
                 20 -> post { apps?.receive(seq, bytes) }
@@ -493,9 +493,11 @@ class Main : Activity() {
                 notice!!.apply { gravity = CENTER_VERTICAL; compoundDrawablePadding = 10.dp; setCompoundDrawablesWithIntrinsicBounds(before, null, after, null) }
             }
             apps!!.chosen = { mark = it }
+            apps!!.filling = { stream?.filling(it) }
             if (parts) again?.let(apps!!::bring)
             again = null
             stream!!.offer { call?.apps?.open() }
+            stream!!.fills(parts) { call?.apps?.front() }
         }
 
         private fun status(code: Int, bytes: ByteArray) {
@@ -652,8 +654,11 @@ class Main : Activity() {
             if (handle != 0L) Native.send(handle, kind, a, b, c)
         }
 
-        /** "Open apps" has its place, but works only once this connection offers it. Without the place the other tools would move. */
-        private fun reserve(screen: Stream) { if (laptops.getBoolean("${device?.id} apps", false)) screen.offer(null) }
+        /** "Open apps" and "Fill screen" have their place, but work only once this connection offers them. Without the place the other tools would move. */
+        private fun reserve(screen: Stream) {
+            if (laptops.getBoolean("${device?.id} apps", false)) screen.offer(null)
+            screen.fills(laptops.getBoolean("${device?.id} fill", false), null)
+        }
 
         /** The session's page, right after the tap. It is ready before the computer answers, and until then the landscape covers it. */
         fun open() {
