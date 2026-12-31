@@ -143,6 +143,7 @@ impl Sender {
 		self.native.telemetry.sync_rate(rate.snapshot());
 	}
 
+	#[cfg(target_os = "macos")]
 	pub fn mends(&self) {
 		self.mends.store(true, Ordering::Relaxed);
 	}

@@ -175,6 +175,7 @@ impl Media {
 		(place(a, x, width, w), place(b, y, height, h))
 	}
 	/// The viewer takes small repairs.
+	#[cfg(target_os = "macos")]
 	pub fn mends(&self) {
 		self.video.mends();
 	}
