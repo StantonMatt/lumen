@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, watch};
 #[cfg(target_os = "linux")]
 use {
 	crate::{ShutdownReason, capture, config::Config, follow, input::Injector, session::stream::audio, tray},
-	lumen_protocol::clipboard::wayland,
+	lumen_protocol::{clipboard::wayland, text},
 	tokio::sync::oneshot,
 };
 #[cfg(not(target_os = "android"))]
@@ -598,7 +598,13 @@ async fn stream(
 	#[cfg(target_os = "linux")]
 	let (pointers, others, clipboard, extras) = (
 		send_cursors(connection, shapes),
-		sort_streams(connection, opened, windows, (&video, &telemetry.view), &desktop.way),
+		sort_streams(
+			connection,
+			opened,
+			windows,
+			(&video, &telemetry.view),
+			(&desktop.way, config.input.then_some(&telemetry.text)),
+		),
 		wayland::host(connection, text, applied),
 		config.input,
 	);
@@ -766,6 +772,16 @@ async fn stream(
 					let pressed = matches!(kind, (2, _, 0x100..) | (3, 1, _) | (3, _, 2..) | (4 | 6, ..));
 					let typed = matches!(kind, (3, _, 2..))
 						|| injector.as_ref().is_some_and(|handler| kind.0 == 3 && kind.1 == 1 && handler.types(arg(6)));
+					#[cfg(target_os = "linux")]
+					if let Some(key) = match kind {
+						(3, _, 2..) => Some(video::text::Key::Letter),
+						(3 | 6, ..) if pressed => video::text::Key::of(arg(6), typed),
+						_ => None,
+					}
+					.filter(|_| injector.is_some())
+					{
+						video::text::tell(&telemetry.text, || video::text::Event::Key(Instant::now(), key));
+					}
 					telemetry.input(pressed, typed)
 				});
 				if let Some(handler) = &mut injector {
@@ -968,7 +984,7 @@ async fn sort_streams(
 	clipboard: oneshot::Sender<wayland::Streams>,
 	windows: Option<&follow::Follow>,
 	video: (&video::VideoStreamHandle, &watch::Sender<video::View>),
-	shown: &watch::Sender<String>,
+	told: (&watch::Sender<String>, Option<&video::text::Tap>),
 ) {
 	let programs = crate::apps::Programs::new();
 	let mut clipboard = Some(clipboard);
@@ -976,7 +992,7 @@ async fn sort_streams(
 	loop {
 		tokio::select! {
 			streams = connection.accept_bi() => match streams {
-				Ok(streams) => open.push(serve_stream(streams, windows, &programs, video, shown)),
+				Ok(streams) => open.push(serve_stream(streams, windows, &programs, video, told)),
 				Err(_) => std::future::pending().await, // The session is ending.
 			},
 			Some(text) = open.next() => {
@@ -995,7 +1011,8 @@ async fn serve_stream(
 	windows: Option<&follow::Follow>,
 	programs: &crate::apps::Programs,
 	video: (&video::VideoStreamHandle, &watch::Sender<video::View>),
-	shown: &watch::Sender<String>,
+	// Nobody types on a host that takes no input.
+	(shown, tap): (&watch::Sender<String>, Option<&video::text::Tap>),
 ) -> Option<wayland::Streams> {
 	match (input.read_u8().await.ok()?, windows) {
 		(b'C', _) => return Some((output, input)),
@@ -1006,6 +1023,9 @@ async fn serve_stream(
 				None => false,
 			};
 			let mut offer = vec![features::WAY, 1, 1];
+			if tap.is_some() {
+				offer.extend([features::TEXT, 1, 1]);
+			}
 			if ready {
 				let list = apps::WINDOWS | apps::STARTS | apps::ICONS;
 				offer.extend([features::APPS, 1, list, features::PART, 1, 1]);
@@ -1017,6 +1037,11 @@ async fn serve_stream(
 		},
 		(apps::STREAM, Some(windows)) => {
 			let _ = crate::apps::show(windows, programs, output, input).await;
+		},
+		(text::STREAM, _) => {
+			if let Some(tap) = tap {
+				let _ = video::text::serve(tap, (output, input)).await;
+			}
 		},
 		(part::STREAM, Some(windows)) => {
 			let _ = show_part(windows, video, (output, input)).await;

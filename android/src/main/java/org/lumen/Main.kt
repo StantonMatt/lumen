@@ -472,6 +472,7 @@ class Main : Activity() {
                 }
                 20 -> post { apps?.receive(seq, bytes) }
                 24 -> { val names = bytes.decodeToString(); post { stream?.way(names) } }
+                26 -> ByteBuffer.wrap(bytes).asCharBuffer().run { val x = get().code; val y = get().code; post { stream?.typed(x,y) } }
                 21 -> ByteBuffer.wrap(bytes).asCharBuffer().run { place(get().code, get().code, get().code, get().code) }.let { post { stream?.show(it); if (stream?.part != true) mark = null } }
             }
             return 0

@@ -28,6 +28,7 @@ pub mod features;
 pub mod pair;
 pub mod part;
 pub mod tailnet;
+pub mod text;
 pub mod way;
 
 pub const SERVER_NAME: &str = "lumen.invalid";

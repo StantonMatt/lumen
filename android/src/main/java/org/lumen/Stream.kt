@@ -358,6 +358,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     private fun settle() {
         if (closed || goal == wanted || !covered.contains(wanted)) return
         goal = wanted
+        stay(); moved = false
         if (part) whole.visibility = VISIBLE
         swap()
         settleTools()
@@ -420,7 +421,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         covered = Rect(0,0,w,h); wanted = covered; goal = covered; view.set(covered)
         movie.holder.setFixedSize(w,h); requestLayout()
     }
-    fun live() { if (!closed) { spot = null; active = true; shown = true; connected(); keepScreenOn = true; settleTools(); teach(); invalidate(); point() } }
+    fun live() { if (!closed) { if (keys) send(15,1,0,0); spot = null; active = true; shown = true; connected(); keepScreenOn = true; settleTools(); teach(); invalidate(); point() } }
     private var dimmed = false
     private var dark = 0f
     private var darkens: ValueAnimator? = null
@@ -439,7 +440,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
     fun hold() { release(); active = false; settled = true; connected(); teach(); point() }
     fun close() {
         release(); active = false; point(); closed = true; keepScreenOn = false; pending = null
-        glide?.cancel(); spring?.cancel(); windowInsetsController?.hide(ime)
+        stay(); glide?.cancel(); spring?.cancel(); windowInsetsController?.hide(ime)
     }
     fun back(): Boolean {
         if (keys) windowInsetsController?.hide(ime)
@@ -464,6 +465,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                 } else {
                     zoom = savedZoom; ox = savedOrigin.x; oy = savedOrigin.y
                 }
+                stay(); moved = false; send(15,if (open) 1 else 0,0,0)
                 keys = open; keyboard.contentDescription = if (open) "Hide keys" else "Keyboard"
             }
         }
@@ -592,6 +594,37 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         ox = ox.coerceIn(min(l,frame.right-view.right*scale),l)
         oy = oy.coerceIn(min(t,frame.bottom-view.bottom*scale),t)
     }
+
+    private var touching = false // A finger is on the screen.
+    private var moved = false // Somebody has moved the picture by hand. It stays there until the text is in view again.
+    private var slid = 0L
+    private var slide: ValueAnimator? = null
+    private var caret: PointF? = null
+    private val follow = Runnable { caret?.let(::follow) }
+    /** Where one types, on the monitor. The picture follows while the keyboard is open. */
+    fun typed(x: Int, y: Int) { caret = PointF(x.toFloat(),y.toFloat()); follow.run() }
+    /** Only when the text leaves the middle, so that the picture rests while one types a line, and at most twice a second. */
+    private fun follow(at: PointF) {
+        removeCallbacks(follow)
+        if (!keys || !allowed || touching || !settled || goal != wanted) return
+        val x = ox+at.x*scale-frame.left; val y = oy+at.y*scale-frame.top; val w = frame.width(); val h = frame.height()
+        if (moved && (x < 0 || x > w || y < 0 || y > h)) return
+        moved = false
+        val rest = slid+500-SystemClock.uptimeMillis()
+        if (rest > 0) { postDelayed(follow,rest); return }
+        val fromX = ox; val fromY = oy
+        if (x < .08f*w) ox += .15f*w-x else if (x > .88f*w) ox += .6f*w-x
+        if (y < .2f*h || y > .8f*h) oy += .4f*h-y
+        inside()
+        val toX = ox; val toY = oy; ox = fromX; oy = fromY
+        if (hypot(toX-ox,toY-oy) < 1f) return
+        slid = SystemClock.uptimeMillis()
+        slide = ValueAnimator.ofFloat(0f,1f).apply {
+            duration = 200; interpolator = PathInterpolator(.2f,.8f,.2f,1f)
+            addUpdateListener { val t = it.animatedValue as Float; ox = fromX+(toX-fromX)*t; oy = fromY+(toY-fromY)*t; viewport() }; start()
+        }
+    }
+    private fun stay() { slide?.cancel(); caret = null; removeCallbacks(follow) }
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; textSize = dp(15).toFloat() }
     private val arrow = PathParser.createPathFromPathData("M0 0L16 13H9L13 20L9 22L5 14L0 19Z")
@@ -846,7 +879,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
         ox += (ox+rx*scale).let { it.coerceIn(frame.left + margin,frame.right - margin) - it }
         oy += (oy+ry*scale).let { it.coerceIn(frame.top + margin,frame.bottom - margin) - it }
         inside()
-        if (ox != x || oy != y) viewport() else point()
+        if (ox != x || oy != y) { moved = true; viewport() } else point()
     }
     private val gestures get() = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures()) ?: Insets.NONE
     /** Where Android's own swipes begin in its window. This view can end before that, above a keyboard or beside Android's bars. */
@@ -859,13 +892,18 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
             else -> null
         } }
     }
-    override fun dispatchTouchEvent(e: MotionEvent) = touch(e).also { hint?.finger(e.actionMasked) }
+    override fun dispatchTouchEvent(e: MotionEvent) = touch(e).also {
+        if (!it && e.actionMasked == ACTION_DOWN) touching = false // Nothing here takes this finger, so nobody says when it goes.
+        hint?.finger(e.actionMasked)
+    }
     private fun touch(e: MotionEvent): Boolean {
         val action = e.actionMasked
         // A drag follows the finger that started it, whatever other fingers do.
         val i = if (stroke == Stroke.DRAG) max(0,e.findPointerIndex(finger)) else 0
         val a = e.getX(i); val b = e.getY(i)
+        touching = action != ACTION_UP && action != ACTION_CANCEL
         if (action == ACTION_DOWN) {
+            stay()
             finger = e.getPointerId(0)
             val nearby = e.eventTime-tapAt in 0L..300L && hypot(a-px,b-py) <= slop
             tapAt = -301L
@@ -978,7 +1016,7 @@ class Stream(context: Context, private val send: (Int, Int, Int, Int) -> Unit, p
                     val ay = if (!onPad) py-oy else if (atPointer) ry*scale else frame.exactCenterY()-oy
                     ox += dx + ax * (1-next/zoom)
                     oy += dy + ay * (1-next/zoom)
-                    zoom = next; viewport()
+                    zoom = next; moved = true; viewport()
                 } else {
                     // Slow fingers move less than one unit per sample. Carry the rest over.
                     rest += (if (stroke == Stroke.V) dy else -dx)*4/unitPx

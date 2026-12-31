@@ -23,6 +23,8 @@ pub(crate) use app::Sender;
 #[cfg(target_os = "linux")]
 mod pipeline;
 #[cfg(target_os = "linux")]
+pub(crate) mod text;
+#[cfg(target_os = "linux")]
 pub(crate) use linux::*;
 
 fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
@@ -112,6 +114,8 @@ pub(crate) struct NativeTelemetry {
 	priority: watch::Sender<Priority>,
 	#[cfg(target_os = "linux")]
 	pub view: watch::Sender<View>,
+	#[cfg(target_os = "linux")]
+	pub text: text::Tap,
 	pub captured: AtomicU64,
 	pub coalesced: AtomicU64,
 	/// Buffers of KWin that never arrived, indexed by `capture::Missed`.

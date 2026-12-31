@@ -72,6 +72,13 @@ pub(super) struct Known {
 }
 
 impl Known {
+	/// Which tiles of a new picture differ from the last one, if there was one.
+	pub fn changed(&self, tiles: &[u64]) -> Option<Vec<u16>> {
+		let pairs = self.screen.iter().zip(tiles);
+		let changed = (0..).zip(pairs).filter(|(_, (old, new))| old != new);
+		(self.screen.len() == tiles.len()).then(|| changed.map(|(i, _)| i).collect())
+	}
+
 	/// The encoder got a picture of about `bytes`: `new` tiles and whether input came shortly before, or the
 	/// same again, to sharpen it or after a loss.
 	pub fn picture(&mut self, order: u64, at: Instant, new: Option<(Vec<u64>, bool)>, bytes: usize) {

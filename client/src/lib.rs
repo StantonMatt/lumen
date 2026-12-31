@@ -22,7 +22,7 @@ use lumen_protocol::{
 	media::{self, Event, LATER, QUALITY, Receiver},
 	pair, part,
 	tailnet::{self, PORT},
-	way,
+	text, way,
 };
 use quinn::{
 	Connection, ConnectionError,
@@ -154,6 +154,8 @@ struct Controls {
 	pauses: tokio::sync::Notify,
 	/// The shape of the monitor's part the app wants to see, zeros for the whole monitor.
 	shape: watch::Sender<part::Shape>,
+	/// Whether the app's keyboard is open.
+	typing: watch::Sender<bool>,
 }
 
 pub struct Session {
@@ -572,6 +574,7 @@ pub unsafe extern "C" fn lumen_send(
 		(8, _, 0 | 1, 0) => tx.decoded.try_send((a as u32, b == 0)).is_ok(),
 		(11, 0..=5, 0..=65535, 0) => tx.apps.send((a as u8, b as u16)).is_ok(),
 		(12, 0, 0, 0) | (12, 200..=65535, 200..=65535, 0) => tx.shape.send([a as u16, b as u16]).is_ok(),
+		(15, 0 | 1, 0, 0) => tx.typing.send(a == 1).is_ok(),
 		_ => return -1,
 	};
 	if !sent && matches!(kind, 2..=6 | 8) {
@@ -1000,6 +1003,7 @@ async fn stream(
 	let (clipboard, mut text) = mpsc::channel(2);
 	let (list, taps) = mpsc::unbounded_channel();
 	let (shape, shapes) = watch::channel([0; 2]);
+	let (typing, typed) = watch::channel(false);
 	if flags & 2 == 0 {
 		text.close();
 	}
@@ -1016,6 +1020,7 @@ async fn stream(
 		paused: false.into(),
 		pauses: Default::default(),
 		shape,
+		typing,
 	});
 	let Controls { paused, pauses, .. } = commands.get().unwrap();
 	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[flags]);
@@ -1159,7 +1164,7 @@ async fn stream(
 		result = play(receiver, feedback, pauses, flags, sink, output, packets) => result,
 		() = wake => unreachable!(),
 		() = quality => unreachable!(),
-		() = extras(conn, (flags, size), taps, shapes, [width, height], sink) => unreachable!(),
+		() = extras(conn, (flags, size), taps, (shapes, typed), [width, height], sink) => unreachable!(),
 	}
 }
 
@@ -1168,7 +1173,7 @@ async fn extras(
 	conn: &Connection,
 	(flags, size): (u8, &AtomicU32),
 	taps: mpsc::UnboundedReceiver<(u8, u16)>,
-	shapes: watch::Receiver<part::Shape>,
+	(shapes, typing): (watch::Receiver<part::Shape>, watch::Receiver<bool>),
 	monitor: [u16; 2],
 	sink: &Sink,
 ) {
@@ -1207,7 +1212,12 @@ async fn extras(
 			sink.emit(24, 0, &[]);
 		}
 	};
-	tokio::join!(list, look, way);
+	let text = async {
+		if offered(features::TEXT) & 1 != 0 {
+			let _ = follow_text(conn, typing, monitor, sink).await;
+		}
+	};
+	tokio::join!(list, look, way, text);
 	std::future::pending().await
 }
 
@@ -1219,6 +1229,35 @@ async fn follow_way(conn: &Connection, sink: &Sink) -> io::Result<()> {
 		sink.emit(24, 0, way::read(&mut input).await?.as_bytes());
 		sleep(Duration::from_millis(50)).await; // A host that sends them without end has to wait.
 	}
+}
+
+/// Event 26 says where one types, from when kind 15 says that the app's keyboard is open until it's closed.
+async fn follow_text(
+	conn: &Connection,
+	mut typing: watch::Receiver<bool>,
+	[width, height]: [u16; 2],
+	sink: &Sink,
+) -> io::Result<()> {
+	while typing.wait_for(|open| *open).await.is_ok() {
+		let (mut output, mut input) = conn.open_bi().await?;
+		output.write_all(&[text::STREAM]).await?;
+		let places = async {
+			while let Ok(place @ [x, y]) = part::read(&mut input).await as io::Result<text::Place>
+				&& x < width && y < height
+			{
+				sink.emit(26, 0, place.map(u16::to_be_bytes).as_flattened());
+				sleep(Duration::from_millis(20)).await; // A host that sends them without end has to wait.
+			}
+			// The host has ended it, or sends nonsense. The next time the keyboard opens, there's a new one.
+			let _ = output.finish();
+			std::future::pending::<()>().await
+		};
+		select! {
+			() = places => {},
+			_ = typing.wait_for(|open| !*open) => {},
+		}
+	}
+	Ok(())
 }
 
 /// Kind 12 says which shape the app wants, event 21 which part of the monitor the pictures show from now on.
@@ -1754,6 +1793,7 @@ mod tests {
 			paused: false.into(),
 			pauses: Default::default(),
 			shape: watch::channel([0; 2]).0,
+			typing: Default::default(),
 		});
 		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
 		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
@@ -2027,11 +2067,12 @@ mod tests {
 		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
 		let address = listener.local_addr().unwrap();
 		let list = apps::List::default().encode();
+		let next = tokio::sync::Notify::new();
 		let desktop = async {
 			let session = listener.request().await.unwrap().admit().await.unwrap();
 			let (output, mut input) = session.accept_bi().await.unwrap();
 			assert_eq!(input.read_u8().await.unwrap(), features::QUESTION);
-			let offer = [features::APPS, 1, 7, features::PART, 1, 1];
+			let offer = [features::APPS, 1, 7, features::PART, 1, 1, features::TEXT, 1, 1];
 			let question = features::answer(output, input, &offer).await.unwrap();
 			assert_eq!(features::size(&question), Some([2065, 1335]));
 			let (mut output, mut input) = session.accept_bi().await.unwrap();
@@ -2068,6 +2109,19 @@ mod tests {
 			let mut requests = [0; 10];
 			input.read_exact(&mut requests).await.unwrap();
 			assert_eq!(requests, [apps::STREAM, 5, 3, 122, 6, 2, 28, 1, 0, 7]);
+			next.notify_one();
+			// The keyboard opens three times. The second time a place lies outside of the monitor.
+			let mut ends = Vec::new();
+			for places in [[[2559, 1439], [7, 300]], [[8, 1], [2560, 0]], [[9, 1], [9, 2]]] {
+				let (mut output, mut input) = session.accept_bi().await.unwrap();
+				assert_eq!(input.read_u8().await.unwrap(), text::STREAM);
+				for place in places {
+					part::write(&mut output, place).await.unwrap();
+				}
+				ends.push(input.read_to_end(0).await.is_ok());
+				next.notify_one();
+			}
+			assert_eq!(ends, [true; 3]);
 			session.close(0u32.into(), b"");
 		};
 		let events = Events::default();
@@ -2081,6 +2135,7 @@ mod tests {
 				.unwrap();
 			let (requests, queue) = mpsc::unbounded_channel();
 			let (shape, shapes) = watch::channel([0; 2]);
+			let (typing, typed) = watch::channel(false);
 			let seen = async |count| {
 				while events.lock().unwrap().len() < count {
 					sleep(Duration::from_millis(2)).await;
@@ -2107,11 +2162,29 @@ mod tests {
 				assert!(events.lock().unwrap().len() < 9 + 9);
 				requests.send((5, 0)).unwrap();
 				requests.send((1, 7)).unwrap();
+				let last = async |place: [u8; 4]| {
+					while events.lock().unwrap().last() != Some(&(26, 0, place.to_vec())) {
+						sleep(Duration::from_millis(2)).await;
+					}
+				};
+				next.notified().await;
+				typing.send(true).unwrap();
+				last([0, 7, 1, 44]).await;
+				typing.send(false).unwrap();
+				next.notified().await;
+				typing.send(true).unwrap();
+				last([0, 8, 0, 1]).await;
+				next.notified().await; // The viewer has ended that one itself.
+				typing.send(false).unwrap();
+				sleep(Duration::from_millis(50)).await;
+				typing.send(true).unwrap();
+				last([0, 9, 0, 2]).await;
+				typing.send(false).unwrap();
 				conn.closed().await;
 			};
 			let size = AtomicU32::new(2065 << 16 | 1335);
 			select! {
-				() = extras(&conn, (features::ASK, &size), queue, shapes, [2560, 1440], &sink) => unreachable!(),
+				() = extras(&conn, (features::ASK, &size), queue, (shapes, typed), [2560, 1440], &sink) => unreachable!(),
 				() = taps => conn.close(0u32.into(), b""),
 			}
 		};
@@ -2174,9 +2247,10 @@ mod tests {
 				.unwrap();
 			let (_requests, queue) = mpsc::unbounded_channel();
 			let (_shape, shapes) = watch::channel([0; 2]);
+			let (_typing, typed) = watch::channel(false);
 			let size = AtomicU32::new(0);
 			select! {
-				() = extras(&conn, (features::ASK, &size), queue, shapes, [2560, 1440], &sink) => unreachable!(),
+				() = extras(&conn, (features::ASK, &size), queue, (shapes, typed), [2560, 1440], &sink) => unreachable!(),
 				() = heard(4) => {}, // The connection is over: nothing of it stays.
 			}
 		};
