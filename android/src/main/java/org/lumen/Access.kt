@@ -27,6 +27,11 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
 
+/** What somebody types behind [before] as Tailscale writes it: "Anna's PC" is annas-pc there. Null if it's that already. Letter by letter it comes to the same. */
+internal fun spelled(typed: CharSequence, before: Char? = null): String? = buildString {
+    for (c in typed.toString().lowercase()) if (c.isWhitespace()) { if ((lastOrNull() ?: before) != '-') append('-') } else if (c !in "'’") append(c)
+}.takeIf { it != typed.toString() }
+
 fun validName(name: String): Boolean {
     val host = name.removeSuffix(".")
     val labels = host.split('.')

@@ -64,7 +64,8 @@ def write(file, text):
 def connected():
     """Whether someone uses this desktop through Lumen right now."""
     last = sp.run(["journalctl", "--user", "-u", SERVICE, "-n", "1", "-o", "cat", "-g",
-                   "Native session (launched|stopped)|lumen is ready"], capture_output=True, text=True).stdout
+                   "Native session (launched|stopped)|lumen is ready|This desktop isn't shared"],
+                  capture_output=True, text=True).stdout
     return "launched" in last
 
 

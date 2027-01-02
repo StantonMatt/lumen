@@ -6,6 +6,8 @@ use std::sync::{
 	atomic::{AtomicU64, Ordering},
 };
 
+use std::time::Instant;
+
 use async_shutdown::ShutdownManager;
 use lumen_protocol::Listener;
 use tokio::net::{TcpListener, TcpStream};
@@ -20,15 +22,25 @@ use crate::session::manager::{Activity, Desktop};
 mod stream;
 pub(crate) use stream::{Injector, Media, Streams};
 
-/// Windows come to a viewer only in KWin.
+#[cfg(target_os = "macos")]
+pub(crate) mod apps;
+#[cfg(target_os = "macos")]
+pub(crate) mod follow {
+	/// How long moved windows wait for a lost viewer to come back.
+	pub(crate) const GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+	pub(crate) use super::apps::Follow;
+}
+
+/// A phone shows only itself.
+#[cfg(target_os = "android")]
 pub(crate) mod follow {
 	pub(crate) const GRACE: std::time::Duration = std::time::Duration::ZERO;
 	pub(crate) enum Follow {}
 
 	impl Follow {
 		pub fn record(&self, _: u8, _: u16, _: u16, _: u16) {}
-		pub async fn uncover(&self) -> bool {
-			false
+		pub async fn uncover(&self) -> Option<bool> {
+			Some(false)
 		}
 	}
 }
@@ -40,6 +52,10 @@ pub(crate) struct Config {
 	pub native_peer: Option<IpAddr>,
 	sink: std::rc::Rc<Sink>,
 	open: stream::Open,
+	#[cfg(target_os = "macos")]
+	ask: apps::Ask,
+	#[cfg(target_os = "macos")]
+	covered: Arc<std::sync::atomic::AtomicBool>,
 	#[cfg(target_os = "android")]
 	local: IpAddr,
 }
@@ -49,6 +65,11 @@ impl Config {
 	pub fn shape(&self) -> (u16, u16, bool) {
 		let n = self.shape.load(Ordering::Relaxed);
 		((n >> 32) as u16, (n >> 16) as u16, n & 1 != 0)
+	}
+
+	#[cfg(target_os = "macos")]
+	pub fn windows(&self) -> follow::Follow {
+		follow::Follow::new(self.sink.clone(), self.ask, self.covered.clone())
 	}
 }
 
@@ -88,6 +109,11 @@ pub struct Host {
 	remove: mpsc::UnboundedSender<String>,
 	answer: Arc<Answer>,
 	shape: Arc<AtomicU64>,
+	shared: watch::Sender<bool>,
+	#[cfg(target_os = "macos")]
+	covered: Arc<std::sync::atomic::AtomicBool>,
+	#[cfg(target_os = "macos")]
+	way: watch::Sender<String>,
 	#[cfg(target_os = "android")]
 	tunnel: tailnet::Tunnel,
 }
@@ -164,20 +190,23 @@ impl Enrollment<'_> {
 		let alone = replacing || cfg!(target_os = "android");
 		let (sink, answer, desktop) = (self.sink, self.answer, self.desktop);
 		let mut reservation = None;
+		let until = Instant::now() + pair::WINDOW;
 		pair::request(
 			tcp,
 			self.host,
 			replacing,
 			true,
-			async |proof| {
+			async |proof, able| {
 				let pair::Approval::Compare(code) = proof else {
 					return Ok(None);
 				};
 				// A viewer must not allow a replacement in its own stream. An unanswered request gives way
 				// to a paired viewer, or any device on the account could keep them all out.
 				let mut viewers = desktop.changes();
-				if alone {
+				if alone && *viewers.borrow() == Some(Activity::Streaming) {
+					able.send_replace(false);
 					let _ = viewers.wait_for(|a| *a != Some(Activity::Streaming)).await;
+					able.send_replace(true);
 				}
 				let mut rx = answer.prompt(number);
 				let icon = match device.os.as_str() {
@@ -186,23 +215,29 @@ impl Enrollment<'_> {
 					"android" | "iOS" => 3,
 					_ => 0,
 				};
-				let prompt = [code.as_slice(), &[icon], device.name.as_bytes()].concat();
+				// The Mac and the phone show how many seconds are left.
+				let left = (until - Instant::now()).as_secs_f64().ceil() as u8;
+				let prompt = [&code[..], &[icon, left], device.name.as_bytes()].concat();
+				let gone = || Err(ErrorKind::TimedOut.into()); // Nobody has said no.
 				if sink.emit(3, number, &prompt) != 0 {
-					return Ok(None);
+					return gone();
 				}
-				tokio::select! {
+				let answer = tokio::select! {
 					biased;
-					_ = viewers.changed(), if alone => return Ok(None),
-					answered = rx.changed() => if answered.is_err() || *rx.borrow_and_update() != Some(true) {
-						return Ok(None);
-					},
+					_ = viewers.changed(), if alone => None,
+					answered = rx.changed() => answered.ok().and_then(|()| *rx.borrow_and_update()),
+				};
+				match answer {
+					Some(true) => {},
+					Some(false) => return Ok(None),
+					None => return gone(),
 				}
 				reservation = desktop.reserve(Activity::Pairing).ok();
 				if alone && reservation.is_none() {
-					return Ok(None);
+					return gone();
 				}
 				Ok(Some(async move {
-					let _ = rx.changed().await;
+					rx.changed().await.is_ok() && *rx.borrow() == Some(false)
 				}))
 			},
 			async || {
@@ -273,6 +308,7 @@ async fn serve(
 	stop: &ShutdownManager<()>,
 	answer: &Answer,
 	remove: mpsc::UnboundedReceiver<String>,
+	desktop: Desktop,
 ) -> io::Result<()> {
 	#[cfg(target_os = "macos")]
 	let (ip, detached) = {
@@ -299,7 +335,6 @@ async fn serve(
 	let tcp = pair::bind(local)?;
 	let mut quic = Listener::bind(local, host, ip, None)?;
 	pins.clone().apply(&mut quic, host, None)?;
-	let desktop = Desktop::default();
 	let (updates, mut rx) = mpsc::channel(1);
 	let mut enrollment = Enrollment {
 		host,
@@ -332,9 +367,7 @@ async fn serve(
 		}
 		result.unwrap_or(Ok(()))
 	};
-	// The Mac's app waits for the end of the host on its main thread.
-	#[cfg(target_os = "android")]
-	quic.finish().await;
+	quic.finish().await; // Up to 0.3 s. The app may be about to quit, and then nobody else tells the viewer.
 	result
 }
 
@@ -359,6 +392,7 @@ unsafe fn start(
 	(table, len): (*const u8, usize),
 	sink: Sink,
 	open: stream::Open,
+	#[cfg(target_os = "macos")] ask: apps::Ask,
 	#[cfg(target_os = "android")] phone: Phone,
 ) -> *mut Host {
 	if width == 0 || height == 0 || (n > 0 && key.is_null()) || (len > 0 && (table.is_null() || n == 0)) {
@@ -384,9 +418,17 @@ unsafe fn start(
 	let answer = Arc::new(Answer::default());
 	let shape = Arc::new(AtomicU64::new(shape(width, height, input)));
 	let stop = ShutdownManager::new();
+	#[cfg(target_os = "macos")]
+	let covered = Arc::<std::sync::atomic::AtomicBool>::default();
+	#[cfg(target_os = "macos")]
+	let covers = covered.clone();
 	let (cancel, prompt, current) = (stop.clone(), answer.clone(), shape.clone());
 	#[cfg(target_os = "android")]
 	let tunnel = phone.tunnel.clone();
+	let desktop = Desktop::default();
+	let shared = desktop.shared.clone();
+	#[cfg(target_os = "macos")]
+	let way = desktop.way.clone();
 	let worker = thread::Builder::new().spawn(move || {
 		#[cfg(target_os = "android")]
 		let phone = phone;
@@ -396,6 +438,10 @@ unsafe fn start(
 			native_peer: None,
 			sink: std::rc::Rc::new(sink),
 			open,
+			#[cfg(target_os = "macos")]
+			ask,
+			#[cfg(target_os = "macos")]
+			covered: covers,
 			#[cfg(target_os = "android")]
 			local: phone.local.into(),
 		};
@@ -403,7 +449,7 @@ unsafe fn start(
 			let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 			let mut host = identity(&bytes, &config.sink)?;
 			drop(bytes);
-			let serve = serve(&config, &host, pins, &cancel, &prompt, rx);
+			let serve = serve(&config, &host, pins, &cancel, &prompt, rx, desktop);
 			#[cfg(target_os = "android")]
 			let serve = tailnet::with_vpn(
 				move |fd, protocol| unsafe { (phone.bind)(phone.network, fd, protocol) == 0 },
@@ -424,6 +470,11 @@ unsafe fn start(
 		remove,
 		answer,
 		shape,
+		shared,
+		#[cfg(target_os = "macos")]
+		covered,
+		#[cfg(target_os = "macos")]
+		way,
 		#[cfg(target_os = "android")]
 		tunnel,
 	}))
@@ -442,10 +493,11 @@ pub unsafe extern "C" fn lumen_host_start(
 	len: usize,
 	callback: Callback,
 	open: stream::Open,
+	ask: apps::Ask,
 	context: *mut c_void,
 ) -> *mut Host {
 	let sink = Sink { callback, context };
-	unsafe { start((width, height, true, true), (key, n), (table, len), sink, open) }
+	unsafe { start((width, height, true, true), (key, n), (table, len), sink, open, ask) }
 }
 
 /// The fields of LumenAndroidHost.
@@ -509,12 +561,35 @@ pub unsafe extern "C" fn lumen_android_host_tunnel(host: &Host, index: u32) -> b
 	host.tunnel.set(index).is_ok()
 }
 
+/// While a phone sees one window: whether another has the keyboard. Before the next key or click, the app is asked to change that.
+/// # Safety
+/// The host must be live.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_covered(host: &Host, covered: bool) {
+	host.covered.store(covered, Ordering::Relaxed);
+}
+
 /// What the next viewer is told: the picture's size and whether input is accepted.
 /// # Safety
 /// The host must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_host_shape(host: &Host, width: u16, height: u16, input: bool) {
 	host.shape.store(shape(width, height, input), Ordering::Relaxed);
+}
+
+/// Which computer this Mac's own viewer shows in front, and what that one says itself (event 24, empty if nothing). No name: none.
+/// # Safety
+/// Both are readable for their lengths. The host must be live.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_host_way(host: &Host, next: *const u8, n: usize, further: *const u8, len: usize) {
+	let text = |bytes, count| match count {
+		0 => "",
+		_ => std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, count) }).unwrap_or_default(),
+	};
+	host.way
+		.send_replace(lumen_protocol::way::on(text(next, n), text(further, len)));
 }
 
 /// # Safety
@@ -543,10 +618,11 @@ pub unsafe extern "C" fn lumen_host_remove(host: &Host, id: *const std::ffi::c_c
 }
 
 /// # Safety
-/// Consume the handle exactly once, outside a callback.
+/// Consume the handle exactly once, outside a callback. `ended`: somebody has ended it, so the viewer doesn't try again.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lumen_host_stop(handle: *mut Host) {
+pub unsafe extern "C" fn lumen_host_stop(handle: *mut Host, ended: bool) {
 	let host = unsafe { Box::from_raw(handle) };
+	host.shared.send_replace(!ended);
 	let _ = host.stop.trigger_shutdown(());
 	let _ = host.worker.join();
 }

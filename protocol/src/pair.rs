@@ -9,18 +9,22 @@ use std::time::{Duration, SystemTime};
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::{Identity, SERVER_NAME, SETUP_TIMEOUT, check_path, check_pin};
 
 const ALPN: &[u8] = b"lumen-pair/3";
+const ALPN_NEWS: &[u8] = b"lumen-pair/4";
 const LOCAL_ONLY: &[u8] = b"lumen-pair/2";
 const CODE: &[u8] = b"lumen-compare/1";
+const CODE_NEWS: &[u8] = b"lumen-compare/2";
 const COMPARE: &[u8] = b"EXPORTER-Lumen display comparison";
 const EXPORTER: &[u8] = b"EXPORTER-Lumen SSH approval";
 pub type Binding = [u8; 32];
-const WINDOW: Duration = Duration::from_secs(120);
+/// How long pairing may take in all.
+pub const WINDOW: Duration = Duration::from_secs(120);
 const MAX_CERT: usize = 4096;
 const PENDING: u8 = 1;
 const DECLINED: u8 = 2;
@@ -29,6 +33,23 @@ const ACK: u8 = 4;
 const SAVED: u8 = 5;
 const REPLACING: u8 = 6;
 const STREAMING: u8 = 7;
+// Only with one of the two protocols above whose name ends in NEWS. There, DECLINED always means that somebody said no.
+/// It can't ask right now. The reason stays with the host.
+const LATER: u8 = 8;
+const ASKING: u8 = 9;
+/// The question went away without an answer.
+const GONE: u8 = 10;
+
+/// Somebody has pressed "Deny". The host then ignores this device for a minute.
+#[derive(Debug)]
+pub struct Denied;
+
+impl std::error::Error for Denied {}
+impl std::fmt::Display for Denied {
+	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+		f.write_str("denied")
+	}
+}
 
 pub fn generate_identity() -> io::Result<Identity> {
 	let keys = rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()]).map_err(Error::other)?;
@@ -134,47 +155,70 @@ pub async fn probe_code(local: IpAddr, host: SocketAddr) -> io::Result<()> {
 pub async fn enroll_code(
 	tcp: TcpStream,
 	pending: impl FnOnce([u8; 6]),
+	later: impl Fn(bool),
 	confirm: impl AsyncFnOnce(&Identity, &CertificateDer<'static>) -> io::Result<()>,
 ) -> io::Result<(Identity, CertificateDer<'static>)> {
-	enroll_with(tcp, true, |binding, _| pending(digits(binding.unwrap())), confirm).await
+	enroll_with(
+		tcp,
+		true,
+		|binding, _| pending(digits(binding.unwrap())),
+		later,
+		confirm,
+	)
+	.await
+}
+
+/// What the host says instead of a yes.
+fn no(byte: u8, news: bool) -> Error {
+	match byte {
+		DECLINED if news => Error::new(ErrorKind::PermissionDenied, Denied),
+		DECLINED => ErrorKind::PermissionDenied.into(),
+		STREAMING => ErrorKind::ResourceBusy.into(),
+		GONE if news => ErrorKind::TimedOut.into(),
+		_ => ErrorKind::InvalidData.into(),
+	}
 }
 
 /// Only a user-selected destination reaches this point. Recheck attribution
 /// before ACK. Once acknowledged, wait for the durable result even if the
-/// two-minute approval window closes.
+/// two-minute approval window closes. `later` hears when the host can't ask right now, and when it asks after all.
 pub async fn enroll(
 	tcp: TcpStream,
 	pending: impl FnOnce(Option<Binding>, bool),
+	later: impl Fn(bool),
 	confirm: impl AsyncFnOnce(&Identity, &CertificateDer<'static>) -> io::Result<()>,
 ) -> io::Result<(Identity, CertificateDer<'static>)> {
-	enroll_with(tcp, false, pending, confirm).await
+	enroll_with(tcp, false, pending, later, confirm).await
 }
 
 async fn enroll_with(
 	mut tcp: TcpStream,
 	code: bool,
 	pending: impl FnOnce(Option<Binding>, bool),
+	later: impl Fn(bool),
 	confirm: impl AsyncFnOnce(&Identity, &CertificateDer<'static>) -> io::Result<()>,
 ) -> io::Result<(Identity, CertificateDer<'static>)> {
-	let (mut tls, identity, pin) = within_window(async |until| {
+	let (mut tls, identity, pin, news) = within_window(async |until| {
 		let identity = generate_identity()?;
-		let (mut tls, pin) = timeout(SETUP_TIMEOUT, async {
+		let (mut tls, pin, news) = timeout(SETUP_TIMEOUT, async {
 			if code {
 				capability(&mut tcp, ADD).await?;
 			} else {
 				tcp.write_all(ENROLL).await?;
 			}
 			let pin = exchange(&mut tcp, &identity).await?;
-			let protocol = if code { CODE } else { ALPN };
-			let mut config = identity.client_tls(&pin, protocol)?;
+			let (protocol, newer) = if code { (CODE, CODE_NEWS) } else { (ALPN, ALPN_NEWS) };
+			let mut config = identity.client_tls(&pin, newer)?;
+			config.alpn_protocols.push(protocol.to_vec());
 			if !code {
 				config.alpn_protocols.push(LOCAL_ONLY.to_vec());
 			}
 			let connector = TlsConnector::from(Arc::new(config));
 			let mut tls = connector.connect(SERVER_NAME.try_into().unwrap(), tcp).await?;
 			check_pin(tls.get_ref().1.peer_certificates().and_then(|c| c.first()), &pin)?;
+			let news = tls.get_ref().1.alpn_protocol() == Some(newer);
 			let binding = match tls.get_ref().1.alpn_protocol() {
-				Some(selected) if selected == protocol => Some(
+				Some(selected) if news || selected == protocol => Some(
 					tls.get_ref()
 						.1
 						.export_keying_material([0; 32], if code { COMPARE } else { EXPORTER }, None)
@@ -188,35 +232,45 @@ async fn enroll_with(
 				REPLACING if !code && binding.is_some() => pending(binding, true),
 				_ => return Err(ErrorKind::InvalidData.into()),
 			}
-			Ok::<_, Error>((tls, pin))
+			Ok::<_, Error>((tls, pin, news))
 		})
 		.await??;
-		match tls.read_u8().await? {
+		let no = |byte| no(byte, news);
+		let mut waits = false;
+		let answer = loop {
+			match tls.read_u8().await? {
+				byte @ (LATER | ASKING) if news => {
+					if waits != (byte == LATER) {
+						waits = !waits;
+						later(waits);
+						// Whatever a host sends, nothing piles up on this side.
+						tokio::time::sleep(Duration::from_millis(200)).await;
+					}
+				},
+				byte => break byte,
+			}
+		};
+		match answer {
 			// The host can withdraw while the viewer is still comparing. A closed
 			// connection must not leave a prompt that can stage credentials later.
-			APPROVED if code => tokio::select! {
+			APPROVED if code || news => tokio::select! {
 				biased;
-				byte = tls.read_u8() => return Err(match byte? {
-					DECLINED => ErrorKind::PermissionDenied,
-					_ => ErrorKind::InvalidData,
-				}.into()),
+				byte = tls.read_u8() => return Err(no(byte?)),
 				result = confirm(&identity, &pin) => result?,
 			},
 			APPROVED => confirm(&identity, &pin).await?,
-			DECLINED => return Err(ErrorKind::PermissionDenied.into()),
-			STREAMING => return Err(ErrorKind::ResourceBusy.into()),
-			_ => return Err(ErrorKind::InvalidData.into()),
+			byte => return Err(no(byte)),
 		}
 		live(until)?;
-		Ok((tls, identity, pin))
+		Ok((tls, identity, pin, news))
 	})
 	.await?;
 	timeout(SETUP_TIMEOUT * 2, async {
 		send(&mut tls, &[ACK]).await?;
-		if tls.read_u8().await? != SAVED {
-			return Err(ErrorKind::InvalidData.into());
+		match tls.read_u8().await? {
+			SAVED => Ok((identity, pin)),
+			byte => Err(no(byte, news)),
 		}
-		Ok((identity, pin))
 	})
 	.await
 	.map_err(|_| ErrorKind::ConnectionAborted)?
@@ -252,34 +306,39 @@ pub enum Approval {
 	Compare([u8; 6]),
 }
 
-/// Called after peer attribution. A withdrawn CLI approval cancels the exchange.
-pub async fn request<F: Future<Output = ()>>(
+/// Called after peer attribution. A withdrawn CLI approval cancels the exchange. `approve` returns `None` only if somebody
+/// said no, and an error if the question went away. What it returns ends when
+/// the approval is withdrawn, with whether that was a no. It says through the sender whether it can ask right now.
+pub async fn request<F: Future<Output = bool>>(
 	mut tcp: TcpStream,
 	identity: &Identity,
 	replacing: bool,
 	code: bool,
-	approve: impl AsyncFnOnce(Approval) -> io::Result<Option<F>>,
+	approve: impl AsyncFnOnce(Approval, watch::Sender<bool>) -> io::Result<Option<F>>,
 	verify: impl AsyncFnOnce() -> io::Result<()>,
 	commit: impl AsyncFnOnce(Vec<u8>) -> io::Result<()>,
 ) -> io::Result<()> {
 	let (mut tls, pin) = within_window(async |until| {
-		let (mut tls, pin) = timeout(SETUP_TIMEOUT, async {
+		let (mut tls, pin, news) = timeout(SETUP_TIMEOUT, async {
 			let pin = exchange(&mut tcp, identity).await?;
-			let mut config = identity.server_tls(&pin, if code { CODE } else { ALPN })?;
+			let mut config = identity.server_tls(&pin, if code { CODE_NEWS } else { ALPN_NEWS })?;
+			config.alpn_protocols.push(if code { CODE } else { ALPN }.to_vec());
 			if !code {
 				config.alpn_protocols.push(LOCAL_ONLY.to_vec());
 			}
 			let acceptor = TlsAcceptor::from(Arc::new(config));
 			let mut tls = acceptor.accept(tcp).await?;
 			check_pin(tls.get_ref().1.peer_certificates().and_then(|c| c.first()), &pin)?;
-			let state = match tls.get_ref().1.alpn_protocol() {
-				Some(CODE) if code => PENDING,
-				Some(ALPN) if !code && replacing => REPLACING,
-				Some(ALPN | LOCAL_ONLY) if !code => PENDING,
+			let selected = tls.get_ref().1.alpn_protocol();
+			let news = matches!(selected, Some(CODE_NEWS | ALPN_NEWS));
+			let state = match selected {
+				Some(CODE_NEWS | CODE) if code => PENDING,
+				Some(ALPN_NEWS | ALPN) if !code && replacing => REPLACING,
+				Some(ALPN_NEWS | ALPN | LOCAL_ONLY) if !code => PENDING,
 				_ => return Err(ErrorKind::InvalidData.into()),
 			};
 			send(&mut tls, &[state]).await?;
-			Ok::<_, Error>((tls, pin))
+			Ok::<_, Error>((tls, pin, news))
 		})
 		.await??;
 		let binding = tls
@@ -292,14 +351,26 @@ pub async fn request<F: Future<Output = ()>>(
 		} else {
 			Approval::Legacy(binding)
 		};
-		let accepted = tokio::select! {
-			biased;
-			_ = tls.read_u8() => return Err(ErrorKind::ConnectionAborted.into()),
-			answer = approve(proof) => answer,
+		let (able, mut told) = watch::channel(true);
+		let approving = approve(proof, able);
+		tokio::pin!(approving);
+		let accepted = loop {
+			tokio::select! {
+				biased;
+				_ = tls.read_u8() => return Err(ErrorKind::ConnectionAborted.into()),
+				Ok(()) = told.changed() => {
+					let state = if *told.borrow_and_update() { ASKING } else { LATER };
+					if news {
+						send(&mut tls, &[state]).await?;
+					}
+				},
+				answer = &mut approving => break answer,
+			}
 		};
 		let Ok(Some(cancelled)) = accepted else {
 			// Enrollment has no previous pin and must not disclose an active stream.
-			send(&mut tls, &[DECLINED]).await?;
+			let denied = !news || accepted.is_ok();
+			send(&mut tls, &[if denied { DECLINED } else { GONE }]).await?;
 			return Err(ErrorKind::PermissionDenied.into());
 		};
 		let confirm = async {
@@ -323,9 +394,11 @@ pub async fn request<F: Future<Output = ()>>(
 		};
 		tokio::select! {
 			biased;
-			_ = cancelled => {
-				if code {
-					send(&mut tls, &[DECLINED]).await?;
+			denied = cancelled => {
+				if code || news {
+					send(&mut tls, &[if news && !denied { GONE } else { DECLINED }]).await?;
+					// Its last word may be on the way. Closing before that could lose this one.
+					let _ = timeout(Duration::from_secs(1), tls.read_u8()).await;
 				}
 				return Err(ErrorKind::ConnectionAborted.into());
 			},
@@ -377,7 +450,7 @@ mod tests {
 			assert_ne!(&op, ENROLL);
 		};
 		let client = dial(ip, addr).await.unwrap();
-		let attempt = enroll_code(client, |_| panic!(), async |_, _| panic!());
+		let attempt = enroll_code(client, |_| panic!(), |_| panic!(), async |_, _| panic!());
 		let ((), result) = tokio::join!(old, attempt);
 		assert!(result.is_err_and(|e| e.kind() == ErrorKind::Unsupported));
 		for (allow, applied) in [(false, false), (true, false), (true, true)] {
@@ -391,7 +464,7 @@ mod tests {
 					&host,
 					false,
 					true,
-					async |proof| {
+					async |proof, _| {
 						let Approval::Compare(code) = proof else {
 							panic!("comparison downgraded")
 						};
@@ -412,6 +485,7 @@ mod tests {
 			let viewer = enroll_code(
 				client,
 				|code| phone = Some(code),
+				|_| {},
 				async |_, pin| {
 					assert_eq!(*pin, host.certificate);
 					staged = true;
@@ -443,7 +517,7 @@ mod tests {
 					&host,
 					false,
 					true,
-					async |_| Ok(Some(std::future::pending())),
+					async |_, _| Ok(Some(std::future::pending())),
 					async || Ok(()),
 					async |_| {
 						saved = true;
@@ -454,6 +528,7 @@ mod tests {
 			};
 			let viewer = enroll_code(
 				client,
+				|_| {},
 				|_| {},
 				async |_, _| {
 					tokio::time::pause();
@@ -481,7 +556,7 @@ mod tests {
 			&host,
 			false,
 			true,
-			async |_| -> io::Result<Option<std::future::Pending<()>>> { panic!() },
+			async |_, _| -> io::Result<Option<std::future::Pending<bool>>> { panic!() },
 			async || panic!(),
 			async |_| panic!(),
 		);
@@ -492,6 +567,189 @@ mod tests {
 		};
 		let (result, connected) = tokio::join!(attempt, viewer);
 		assert!(result.is_err() && connected.is_err());
+	}
+
+	/// "Not now" says no reason, and a question that went away isn't a no. An older version on either side hears what it knows.
+	#[tokio::test]
+	async fn the_host_says_that_it_cannot_ask_right_now() {
+		let host = generate_identity().unwrap();
+		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+		let listener = bind((ip, 0).into()).unwrap();
+		let dial = async || {
+			let client = dial(ip, listener.local_addr().unwrap()).await.unwrap();
+			(client, listener.accept().await.unwrap().0)
+		};
+		let answer = async |server, code, denied: bool| {
+			let approve = async |_, able: watch::Sender<bool>| {
+				for now in [false, true] {
+					able.send_replace(now);
+					tokio::time::sleep(Duration::from_millis(20)).await;
+				}
+				if denied {
+					return Ok(None::<std::future::Pending<bool>>);
+				}
+				Err(ErrorKind::ResourceBusy.into())
+			};
+			request(server, &host, false, code, approve, async || Ok(()), async |_| panic!()).await
+		};
+		for (code, denied) in [(false, false), (false, true), (true, false), (true, true)] {
+			let (client, mut server) = dial().await;
+			let heard = std::cell::RefCell::new(Vec::new());
+			let later = |later| heard.borrow_mut().push(later);
+			let viewer = async {
+				if code {
+					enroll_code(client, |_| {}, later, async |_, _| panic!()).await
+				} else {
+					enroll(client, |_, _| {}, later, async |_, _| panic!()).await
+				}
+			};
+			let asked = async {
+				assert_eq!(enrolling(&mut server).await.unwrap(), Some(code));
+				answer(server, code, denied).await
+			};
+			let (result, _) = tokio::join!(viewer, asked);
+			let error = result.err().unwrap();
+			assert_eq!(*heard.borrow(), [true, false]);
+			let no = error.get_ref().is_some_and(|e| e.is::<Denied>());
+			let kind = if denied {
+				ErrorKind::PermissionDenied
+			} else {
+				ErrorKind::TimedOut
+			};
+			assert_eq!((error.kind(), no), (kind, denied));
+			// An older viewer
+			let (mut client, server) = dial().await;
+			let old = async {
+				let own = generate_identity().unwrap();
+				let pin = exchange(&mut client, &own).await.unwrap();
+				let config = own.client_tls(&pin, if code { CODE } else { ALPN }).unwrap();
+				let connector = TlsConnector::from(Arc::new(config));
+				let mut tls = connector
+					.connect(SERVER_NAME.try_into().unwrap(), client)
+					.await
+					.unwrap();
+				let mut said = Vec::new();
+				let _ = tls.read_to_end(&mut said).await;
+				said
+			};
+			assert_eq!(tokio::join!(old, answer(server, code, denied)).0, [PENDING, DECLINED]);
+			// An older host
+			let (client, mut server) = dial().await;
+			let old = async {
+				assert_eq!(enrolling(&mut server).await.unwrap(), Some(code));
+				let pin = exchange(&mut server, &host).await.unwrap();
+				let config = host.server_tls(&pin, if code { CODE } else { ALPN }).unwrap();
+				let mut tls = TlsAcceptor::from(Arc::new(config)).accept(server).await.unwrap();
+				send(&mut tls, &[PENDING, if denied { DECLINED } else { LATER }])
+					.await
+					.unwrap();
+				let _ = tls.read_u8().await;
+			};
+			let viewer = async {
+				if code {
+					enroll_code(client, |_| {}, |_| panic!(), async |_, _| panic!()).await
+				} else {
+					enroll(client, |_, _| {}, |_| panic!(), async |_, _| panic!()).await
+				}
+			};
+			let error = tokio::join!(viewer, old).0.err().unwrap();
+			let kind = if denied {
+				ErrorKind::PermissionDenied
+			} else {
+				ErrorKind::InvalidData
+			};
+			assert!(error.kind() == kind && error.get_ref().is_none());
+		}
+	}
+
+	/// A host that repeats itself is heard once for each change, and not more often than five times a second.
+	#[tokio::test]
+	async fn a_chatty_host_does_not_pile_up() {
+		let host = generate_identity().unwrap();
+		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+		let listener = bind((ip, 0).into()).unwrap();
+		let client = dial(ip, listener.local_addr().unwrap()).await.unwrap();
+		let mut server = listener.accept().await.unwrap().0;
+		let chatty = async {
+			enrolling(&mut server).await.unwrap();
+			let pin = exchange(&mut server, &host).await.unwrap();
+			let config = host.server_tls(&pin, CODE_NEWS).unwrap();
+			let mut tls = TlsAcceptor::from(Arc::new(config)).accept(server).await.unwrap();
+			let mut said = vec![PENDING, ASKING];
+			said.extend([LATER; 500]);
+			said.extend([ASKING, LATER, ASKING, DECLINED]);
+			send(&mut tls, &said).await.unwrap();
+			let _ = tls.read_u8().await;
+		};
+		let heard = std::cell::RefCell::new(Vec::new());
+		let started = std::time::Instant::now();
+		let later = |later| heard.borrow_mut().push(later);
+		let viewer = enroll_code(client, |_| {}, later, async |_, _| panic!());
+		assert!(tokio::join!(viewer, chatty).0.is_err());
+		assert_eq!(*heard.borrow(), [true, false, true, false]);
+		assert!(started.elapsed() >= Duration::from_millis(800));
+	}
+
+	/// Somebody changes their mind after "Allow", before the other side has answered and while it waits for the end.
+	#[tokio::test]
+	async fn a_late_no_arrives() {
+		let host = generate_identity().unwrap();
+		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+		let listener = bind((ip, 0).into()).unwrap();
+		for case in 0..8 {
+			let (code, denied, answered) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+			let client = dial(ip, listener.local_addr().unwrap()).await.unwrap();
+			let mut server = listener.accept().await.unwrap().0;
+			let now = tokio::sync::Notify::new();
+			let host = async {
+				enrolling(&mut server).await.unwrap();
+				let withdrawn = async {
+					now.notified().await;
+					denied
+				};
+				let verify = async || {
+					now.notify_one();
+					std::future::pending().await
+				};
+				request(
+					server,
+					&host,
+					false,
+					code,
+					async |_, _| Ok(Some(withdrawn)),
+					verify,
+					async |_| panic!(),
+				)
+				.await
+			};
+			let confirm = async |_: &Identity, _: &CertificateDer<'static>| {
+				if !answered {
+					now.notify_one();
+					std::future::pending::<()>().await;
+				}
+				Ok(())
+			};
+			let viewer = async {
+				if code {
+					enroll_code(client, |_| {}, |_| {}, confirm).await
+				} else {
+					enroll(client, |_, _| {}, |_| {}, confirm).await
+				}
+			};
+			let (viewer, host) = tokio::join!(viewer, host);
+			assert!(host.is_err());
+			let error = viewer.err().unwrap();
+			let kind = if denied {
+				ErrorKind::PermissionDenied
+			} else {
+				ErrorKind::TimedOut
+			};
+			assert_eq!(
+				(error.kind(), error.get_ref().is_some_and(|e| e.is::<Denied>())),
+				(kind, denied),
+				"{case}"
+			);
+		}
 	}
 
 	#[tokio::test]
@@ -513,7 +771,7 @@ mod tests {
 					&host,
 					allow,
 					false,
-					async |proof| {
+					async |proof, _| {
 						let Approval::Legacy(binding) = proof else { panic!() };
 						server_id = Some(binding);
 						if !allow && !confirmed {
@@ -535,6 +793,7 @@ mod tests {
 					assert_eq!(replacing, allow);
 					client_id = binding;
 				},
+				|_| {},
 				async |identity, pin| {
 					assert_eq!(*pin, host.certificate);
 					assert!(!identity.certificate.is_empty());
@@ -554,7 +813,14 @@ mod tests {
 				assert_eq!(saved, host.certificate);
 				assert_eq!(pin, Some(client.certificate.to_vec()));
 			} else {
-				assert!(result.is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+				// Never that the desktop is busy.
+				let gone = !allow && !confirmed;
+				let kind = if gone {
+					ErrorKind::TimedOut
+				} else {
+					ErrorKind::PermissionDenied
+				};
+				assert!(result.is_err_and(|e| e.kind() == kind));
 				assert!(done.is_err() && pin.is_none());
 			}
 		}
@@ -575,7 +841,7 @@ mod tests {
 				&host,
 				false,
 				false,
-				async |_| Ok(Some(std::future::pending())),
+				async |_, _| Ok(Some(std::future::pending())),
 				async || {
 					tx.send(()).unwrap();
 					std::future::pending().await
@@ -586,7 +852,7 @@ mod tests {
 		};
 		let disconnect = async {
 			tokio::select! {
-				_ = enroll(client, |_, _| {}, async |_, _| Ok(())) => panic!("unexpected result"),
+				_ = enroll(client, |_, _| {}, |_| {}, async |_, _| Ok(())) => panic!("unexpected result"),
 				_ = rx => {},
 			}
 		};

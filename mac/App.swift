@@ -22,9 +22,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @MainActor lazy var hosting = Hosting(self)
     let quality = NSTextField(labelWithString: "")
     let corner = NSStackView()
+    let leaveItem = NSMenuItem(title: "Quit Lumen", action: #selector(App.leave), keyEquivalent: "q")
     let closeItem = NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     let appsItem = NSMenuItem(title: "Open Apps", action: #selector(App.showApps), keyEquivalent: "O")
-    let appsButton = NSButton(title: "Open apps ⇧⌘O", image: NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "Open apps")!,
+    let appsButton = NSButton(title: "Open Apps ⇧⌘O", image: NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "Open Apps")!,
                               target: nil, action: #selector(App.showApps))
     let vault: Vault
     let defaults: UserDefaults
@@ -46,7 +47,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private(set) var selected: String?
     private var target: String?
     private var approval: Date?
-    private var tailnetOff = false, loadFailed = false, sheetOpen = false
+    private(set) var later = false // The other device can't ask anybody right now.
+    var drawAgain: (() -> Void)? // The page of the pairing sheet
+    var compared: Bool { link?.comparison.done == true }
+    private var declined = [String: Date]() // Somebody said no there. Until then it doesn't answer.
+    private(set) var tailnetOff = false
+    private var loadFailed = false, sheetOpen = false
     private(set) var session: Session?
     private var link: Link?
     private var network: NWPathMonitor?, path: NWPath?
@@ -70,11 +76,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var navigation = [NSButton]()
     private var unavailable = Set<UInt32>()
     private var watchdog: Timer?, poll: Timer?, retry: Timer?, deadline: Timer?, grace: Timer?
-    private var proof: Data?
+    private(set) var proof: Data? // For approving from here, once the other device had a moment to answer.
     private var ssh: Process?
     private var apps: Apps? { didSet { offer(apps: apps != nil) } }
     private var overlay: NSView?, notice: NSView?
     private(set) var tab: NSView?
+    private(set) var names = [String]() // In the title bar: it, and then the ones after it.
+    private var further = "" // What that computer shows in front itself, by its own word: names, one per line.
     private var level = Quality(), frames = 0, sampleStart = 0.0
 
     init(vault: Vault = Keychain(), defaults: UserDefaults = .standard, pasteboard: NSPasteboard = .general,
@@ -102,10 +110,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showHome() {
+        if NSApp.activationPolicy() == .accessory { NSApp.setActivationPolicy(.regular) } // After ⌘Q.
+        showList()
+        probe()
+    }
+
+    private func showList() {
         load()
+        if link == nil, !streaming { statuses = statuses.filter { Date().timeIntervalSince($0.value.1) <= 15 } } // The others are asked again right away.
         small.makeKeyAndOrderFront(nil)
         render()
-        probe()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -117,9 +131,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard link?.mayCancel() != false else { return .terminateCancel }
+        guard hosting.mayQuit(), link?.mayCancel() != false else { return .terminateCancel }
         hosting.prepareToQuit()
         return .terminateNow
+    }
+
+    /// ⌘Q. While this Mac is shared, only what is on its screen goes: the session, the windows and the icon in the Dock.
+    @MainActor @objc func leave() {
+        guard hosting.enabled else { return NSApp.terminate(nil) }
+        guard link?.mayCancel() != false else { return }
+        end(session?.dropped == nil ? .you : .stopped)
+        _ = windowShouldClose(small)
+        if let question = small.attachedSheet { small.endSheet(question) }
+        if NSApp.activationPolicy() == .regular { NSApp.setActivationPolicy(.accessory) }
+        hosting.stays()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -160,10 +185,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillBeginSheet(_ notification: Notification) { apps?.close() } // It takes the keyboard.
     func windowDidResignKey(_ notification: Notification) {
-        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.release() } }
+        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.release() }; tellHost() }
     }
     func windowDidBecomeKey(_ notification: Notification) {
-        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.syncCaps() } }
+        if (notification.object as? NSWindow) === stream { screen.interact { screen.input?.syncCaps() }; tellHost() }
     }
     /// Not behind a smaller window, where it would be seen, in full screen, where it would cover the picture, or while this
     /// Mac's own screen is shared. It goes in once the stream can be seen, so never alone or on another Space.
@@ -247,16 +272,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func render() {
         if loadFailed {
             home.center("Keychain unavailable", detail: "Check access to your login keychain.", spin: false,
-                        button: "Retry", action: #selector(showHome))
+                        button: "Try Again", action: #selector(showHome))
             return
         }
         let desktops = paired
         let others = found.map(\.0).filter { candidate in !desktops.contains { matches($0, candidate) } }
         if desktops.isEmpty && others.isEmpty {
             if tailnetOff {
-                home.center("Tailscale is off", detail: "", spin: false, button: "Open Tailscale", action: #selector(openTailscale))
-            } else {
+                let help = withoutTailscale
+                home.center(help.title, detail: help.detail, spin: false, button: help.button, action: #selector(openTailscale))
+            } else if !defaults.bool(forKey: "Hosting") {
                 home.center("Start Lumen on the other device", detail: "Looking for devices on Tailscale…", spin: true)
+            } else if defaults.bool(forKey: "Allowed") { // This Mac is only controlled. It has nothing to say.
+                home.show(paired: [], found: [], selected: nil)
+            } else {
+                home.center("Open Lumen on your other device", detail: "Then choose this Mac there.", spin: true)
             }
             return
         }
@@ -275,8 +305,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     var timeLeft: String {
-        let left = max(0, Int((approval ?? .distantPast).timeIntervalSinceNow.rounded(.up)))
-        return String(format: "%d:%02d", left / 60, left % 60)
+        clock(until: approval ?? .distantPast)
     }
 
     private func canTakeOver(_ key: String) -> Bool {
@@ -306,7 +335,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if let reason = failures[key] {
             let (title, hint) = issue(reason)
             (row.look, row.status, row.tone) = (.lost, title, .stop)
-            row.hint = hint.isEmpty ? nil : info.phone == true && reason == 2 ? "Open Lumen on the phone and tap Share." : hint
+            row.hint = hint.isEmpty ? nil : hint
+            if reason == 2 && info.phone == true { row.hint = "Open Lumen on the phone and tap Share." }
+            if reason == 2 && info.laptop == true { row.hint = "It may be asleep, locked or not shared." }
             if reason == 14 { (row.look, row.tone, row.detail) = (.used, .inUse, "Timed out") }
         } else if tailnetOff || check.map({ Date().timeIntervalSince($0.1) > 15 || $0.0 == .unknown }) == true {
             row.status = "Status unknown"
@@ -396,15 +427,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func confirmForget(_ id: String) {
         guard let pairing = pairings.first(where: { $0.desktop.key == id }) else { return }
-        let alert = NSAlert()
-        alert.messageText = "Forget \(pairing.desktop.address)?"
-        alert.informativeText = "This removes the saved pairing on this Mac. Revoke access on the other device separately."
-        let cancel = alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Forget").hasDestructiveAction = true
-        cancel.keyEquivalent = "\r"
-        alert.window.contentView?.addSubview(CancelOnEscape())
-        alert.beginSheetModal(for: small) { result in
-            guard result == .alertSecondButtonReturn else { return }
+        _ = question("Forget \(pairing.desktop.address)?", "This removes the saved pairing on this Mac. Revoke access on the other device separately.",
+                     "Forget", over: small) {
             self.probes.removeValue(forKey: id)?.stop() // A late answer must not outlive the pairing.
             if !pairing.accounts.allSatisfy(self.vault.delete) {
                 self.failedForget.insert(id)
@@ -419,11 +443,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private var tailscale: URL? {
+        ["io.tailscale.ipn.macsys", "io.tailscale.ipn.macos"].lazy
+            .compactMap(NSWorkspace.shared.urlForApplication(withBundleIdentifier:)).first
+    }
+    var withoutTailscale: (title: String, detail: String, button: String?) {
+        tailscaleHelp(app: tailscale != nil, command: ["/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+            .contains(where: FileManager.default.isExecutableFile))
+    }
+
     @objc func openTailscale() {
-        let space = NSWorkspace.shared
-        guard let app = ["io.tailscale.ipn.macsys", "io.tailscale.ipn.macos"].lazy
-            .compactMap(space.urlForApplication(withBundleIdentifier:)).first else { return }
-        space.openApplication(at: app, configuration: .init())
+        NSWorkspace.shared.open(tailscale ?? URL(string: "https://tailscale.com/download/mac")!)
     }
 
     // Refresh statuses every 5 s while Home is visible and nothing else is running.
@@ -524,11 +554,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let id = id(for: candidate)
         failedForget.remove(id)
         (failures[id], target, selected, approval) = (nil, id, id, nil)
+        start(.pair(candidate)) // Its page first, or the sheet would slide in empty.
         if !sheetOpen {
             sheetOpen = true
             small.beginSheet(sheet)
+            settled.again() // It has slid in only now, and its page may be the last one for a while.
         }
-        start(.pair(candidate))
         render()
     }
 
@@ -539,12 +570,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func closeSheet() {
         guard sheetOpen else { return }
         sheetOpen = false
-        small.endSheet(sheet)
+        small.endSheet(sheet) // Comes back once it has slid out.
+        if !sheetOpen { sheet.contentView = NSView() } // Else its dots would go on unseen.
     }
 
     private func start(_ request: Link.Request, takeover: Bool = false) {
         guard link == nil else { return }
-        if case let .pair(candidate) = request { page(candidate, "Pair with \(candidate.name)", "Connecting…", busy: true) }
+        later = false
+        if case let .pair(candidate) = request {
+            if let until = declined[String(candidate.id)], until > Date() { return pause(candidate) }
+            page(candidate, "Pair with \(candidate.name)", "Connecting…", busy: true)
+        }
         link = Link(request, vault: vault, takeover: takeover) { [weak self] sender, event in
             guard let self, self.link === sender else { return }
             self.receive(event, sender)
@@ -560,8 +596,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func codesMatch(_ button: NSButton) {
         guard button.window === sheet, settled.now, let link, case .pair = link.request else { return }
-        link.compared.store(true, ordering: .releasing)
-        (button.title, button.isEnabled, button.bezelColor) = ("Waiting…", false, nil) // White on pale blue can't be read.
+        if link.comparison.confirm() { drawAgain?() }
     }
 
     @objc func approve(_ button: NSButton) {
@@ -603,10 +638,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case let .offer(ticket):
             guard case let .connect(desktop) = sender.request, network != nil, ticket.count == 32 else { return cancel() }
             let alert = NSAlert()
-            alert.messageText = "Disconnect the other viewer?"
-            alert.informativeText = "Taking over \(desktop.address) will end its current stream immediately. Both devices stay paired."
+            alert.messageText = "Take over \(desktop.address)?"
+            alert.informativeText = "This disconnects the device that is connected now."
             let back = alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: "Disconnect and Take Over").hasDestructiveAction = true
+            alert.addButton(withTitle: "Take Over").hasDestructiveAction = true
             back.keyEquivalent = "\r"
             alert.window.contentView?.addSubview(CancelOnEscape())
             confirmation = alert.window
@@ -625,18 +660,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             render()
             if binding.count == 6 {
-                return page(candidate, "Pair with \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",
-                            digits: String(decoding: binding, as: UTF8.self), "Codes match", #selector(codesMatch(_:)))
+                page(candidate, "Compare codes on \(candidate.name)", "Confirm only if all six digits match on \(candidate.name).",
+                            digits: String(decoding: binding, as: UTF8.self), "Codes Match", #selector(codesMatch(_:)))
+                return
             }
-            page(candidate, "Approve on \(candidate.name)", "Click Allow for control, audio and clipboard access.", busy: true,
-                 binding.isEmpty ? nil : "Approve from This Mac")
+            waitThere(candidate, replacing: replacing, ssh: !binding.isEmpty)
             if !binding.isEmpty {
                 watchdog = after(3) {
                     self.proof = binding
-                    self.remoteChoice(candidate, replacing: replacing)
+                    self.drawAgain?()
                 }
             }
+        case .later(let now):
+            later = now
+            drawAgain?()
+            sender.comparison.shown(asks: !now)
         case .committing:
+            later = false
             watchdog?.invalidate()
             proof = nil
             if case let .pair(candidate) = sender.request { page(candidate, "Pair with \(candidate.name)", "Saving…", busy: true, cancel: false) }
@@ -698,6 +738,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             apps = Apps(Int(what), button: appsButton, screen: screen,
                         send: { [weak sender] in sender?.send(11, Int32($0), Int32($1)) }, say: { [weak self] in self?.toast($0) })
         case let .apps(kind, data): apps?.receive(Int(kind), data)
+        case let .way(names):
+            further = names
+            showNames()
+            tellHost()
         case .lost(let reason):
             if streaming && (reason == 1 || reason == 2) { recover(reason) }
             else { failure(reason) }
@@ -706,6 +750,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showApps() { apps?.toggle() }
+
+    /// The computer that has proved who it is, and after it what it only says: which one its own viewer shows, and so on.
+    private func showNames() {
+        names = [stream.title] + further.split(separator: "\n").map(String.init)
+        fitHeading()
+    }
+
+    /// The host here tells its own viewers which computer is in front on this screen. Nobody, while it isn't or can't be used.
+    func tellHost() {
+        let front = screen.input != nil && stream.isKeyWindow
+        MainActor.assumeIsolated { hosting.tell(front ? stream.title : "", front ? further : "") }
+    }
 
     private func show(quality rtt: Int, loss: Double) {
         guard screen.input != nil else { return }
@@ -743,7 +799,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             shape = .zero
             dress(phone: phone)
             closeItem.title = "Disconnect"
+            stream.animationBehavior = .none // The first picture is sharp at once.
             stream.makeKeyAndOrderFront(nil)
+            stream.animationBehavior = .default
             stream.makeFirstResponder(screen)
             if !phone, defaults.object(forKey: "FullScreen") as? Bool == true, !stream.styleMask.contains(.fullScreen) {
                 stream.toggleFullScreen(nil)
@@ -772,9 +830,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let control = !phone || offered & 16 != 0
         stream.subtitle = control ? "" : "View only"
-        heading.stringValue = stream.title
         watching.isHidden = control
-        fitHeading()
+        showNames()
         navigation.forEach { $0.isEnabled = control }
         screen.input = Input(suppressing: resuming ? NSEvent.modifierFlags : [], phone: phone) { [weak self, weak sender] kind, a, b, c in
             guard let self, let sender, control else { return }
@@ -783,6 +840,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         screen.input?.apps = apps != nil
         screen.input?.syncCaps()
+        tellHost()
         if offered & 1 != 0 && audio == nil && !unavailable.contains(1) {
             let output = Audio(sender.render)
             do {
@@ -864,7 +922,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func stop() {
+    /// [first]: comes before the sound output and the network, which hold up the main thread until they have ended.
+    private func stop(_ first: () -> Void = {}) {
         stopOffer()
         if let ssh, ssh.isRunning { ssh.terminate() }
         ssh = nil
@@ -875,9 +934,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         (screen.pending, screen.restore, screen.timing) = (nil, nil, nil)
         screen.input?.release()
         screen.input = nil
+        further = ""
+        showNames()
+        tellHost()
         screen.setCursor(Data())
-        audio?.stop()
-        audio = nil
         poll?.invalidate()
         poll = nil
         clipboard = nil
@@ -891,9 +951,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         frames = 0
         lastFrame = nil
         deferredFrame = nil
-        link?.stop()
-        link = nil
         (target, approval) = (nil, nil)
+        let (sound, old) = (audio, link)
+        (audio, link) = (nil, nil)
+        first()
+        sound?.stop()
+        old?.stop()
     }
 
     // MARK: Drops, sleep and outcomes
@@ -948,44 +1011,65 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Record how the session ended and close the stream. Returns whether a stream was open.
     @discardableResult
-    private func end(_ kind: Outcome.Kind, reason: UInt32? = nil) -> Bool {
+    private func end(_ kind: Outcome.Kind, reason: UInt32? = nil, home: Bool = false) -> Bool {
         if let session, let started = session.started {
             let at = kind == .you ? Date() : session.dropped ?? Date()
             let outcome = Outcome(kind: kind, at: at, duration: at.timeIntervalSince(started), drops: session.drops,
                                   reason: reason.map(ending))
             infos[session.desktop.key, default: Info()].last = outcome
             persist()
+            if kind == .you { statuses[session.desktop.key] = (.ready, at) }
         }
         (session, asleep) = (nil, false)
-        stop()
         endRecovery()
-        guard streaming else { return false }
-        streaming = false
-        closeItem.title = "Close"
-        MainActor.assumeIsolated { hosting.closing(stream) }
-        placeBehind() // Never alone on the screen.
-        stream.close()
-        screen.clearVideo()
-        return true
+        let shown = streaming
+        stop {
+            guard shown else { return }
+            streaming = false
+            closeItem.title = "Close"
+            MainActor.assumeIsolated { hosting.closing(stream) }
+            placeBehind() // Never alone on the screen.
+            stream.close()
+            screen.clearVideo()
+            guard home else { return }
+            showList()
+            CATransaction.flush()
+        }
+        return shown
     }
 
     @objc func cancel() {
         guard link?.mayCancel() != false else { return }
-        if end(session?.dropped == nil ? .you : .stopped) || !small.isVisible { return showHome() }
+        if end(session?.dropped == nil ? .you : .stopped, home: true) { return probe() }
+        if !small.isVisible { return showHome() }
         closeSheet()
         render()
         probe()
     }
 
+    /// After a no the other device answers nothing for a minute.
+    private func pause(_ candidate: Candidate) {
+        let retry = page(candidate, "Pair with \(candidate.name)", "It was declined on \(candidate.name).", problem: "Pairing declined", "Try Again", #selector(retryPair(_:)), key: true)
+        let show = { [weak self] in
+            let left = Int((self?.declined[String(candidate.id)]?.timeIntervalSinceNow ?? 0).rounded(.up))
+            (retry.isEnabled, retry.title) = (left <= 0, left > 0 ? String(format: "Try Again in %d:%02d", left / 60, left % 60) : "Try Again")
+            if left <= 0 { self?.countdown?.invalidate() }
+        }
+        countdown?.invalidate()
+        countdown = after(1, repeats: true, show)
+        show()
+    }
+
     private func failure(_ reason: UInt32, request: Link.Request? = nil) {
         let attempt = request ?? link?.request
+        later = false
         if streaming {
             if let key = session?.desktop.key, reason == 3 || reason == 13 {
                 statuses[key] = (.busy(pairing: false), Date())
             }
             if reason == 4, let key = session?.desktop.key { infos[key, default: Info()].refused = true }
-            end(Outcome.disconnected(reason, retrying: session?.dropped != nil), reason: reason)
-            showHome()
+            end(Outcome.disconnected(reason, retrying: session?.dropped != nil), reason: reason, home: true)
+            probe()
             if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
             return
         }
@@ -995,9 +1079,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch attempt {
         case let .pair(candidate):
             render()
+            if reason == 15 {
+                declined[String(candidate.id)] = Date() + 60
+                return pause(candidate)
+            }
             let (title, hint) = issue(reason)
-            page(candidate, "Pair with \(candidate.name)", reason == 5 ? "No pairing was saved." : hint, problem: title,
-                 "Retry", #selector(retryPair(_:)), key: true)
+            page(candidate, "Pair with \(candidate.name)", reason == 5 || reason == 6 ? "Unlock \(candidate.name), then try again." : hint, problem: title,
+                 "Try Again", #selector(retryPair(_:)), key: true)
         case let .connect(desktop):
             if reason == 3 && !asked { // In use since the last check. Now ask. Nobody has clicked again.
                 let click = begun
@@ -1020,20 +1108,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 func issue(_ reason: UInt32) -> (String, String) {
     switch reason {
-    case 1: ("Tailscale unavailable", "Connect to Tailscale, then retry.")
+    case 1: ("Tailscale unavailable", "Connect to Tailscale, then try again.")
     case 3: ("In use by another device", "")
     case 13: ("Taken over by another device", "")
     case 14: ("In use", "")
     case 11: ("Pairing in progress", "Finish or cancel pairing on the other device.")
     case 4: ("Device identity changed", "Pair again only if you expected this change.")
-    case 5: ("Pairing declined", "")
-    case 6: ("Pairing expired", "Make sure the other device is unlocked, then retry.")
+    case 5, 6: ("Pairing didn’t finish", "")
     case 7: ("Display unavailable", "Check the monitor there.")
     case 17: ("Disconnected on the other device", "")
     case 8: ("Can’t decode the video", "")
     case 9: ("Keychain unavailable", "Check access to your login keychain.")
     case 10: ("Can’t show the video", "")
-    default: ("Device unreachable", "Check Lumen and Tailscale there.")
+    default: ("Device unreachable", "Check Lumen, Tailscale and sharing there.")
     }
 }
 

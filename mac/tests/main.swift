@@ -101,42 +101,90 @@ for (shown, target) in [((2065, 1335), (2062, 1334)), ((2560, 1440), (2224, 1440
 }
 check(HostEncoder.size(1440, 900, shown: 2560 << 16 | 1440) == (1440, 900))
 
+// The start of a slice from VideoToolbox: a whole picture, two with a usual set of references, one with a list of them, two small
+// repairs, and one cut short.
+for (slice, head) in [("2801af0b58271a730ddfb219e7f79abb", (0, 0, 37)), ("0201d00dd310758271a2150848b5c598", (13, 1, 33)),
+                      ("0201d021d3106582716fe568bd1641239b72ff3e6d1e2b37", (33, 1, 32)), ("0201d01d067aaaa918816b04e2e42058", (29, 1, 37)),
+                      ("0201d02204cbaaa98832c138d1d104784b224b1888c24702", (34, 5, 32)),
+                      ("0201d07e1c5e620ab04e39f734df972e4b9523a3c194b054", (126, 11, 31)), ("0201d00dd310", nil)] as [(String, (Int, Int, Int)?)] {
+    let hex = Array(slice), bytes = stride(from: 0, to: hex.count, by: 2).map { UInt8(String(hex[$0...$0 + 1]), radix: 16)! }
+    check(HostEncoder.head(bytes) == head.map { HostEncoder.Head(number: $0, back: $1, quantizer: $2) })
+}
+
+// Which picture a small repair builds on. Only one that the viewer has shown counts, and that the encoder has heard of in time.
+do {
+    func head(_ number: Int, _ back: Int = 1) -> HostEncoder.Head { .init(number: number & 2047, back: back, quantizer: 30) }
+    var r = Repairs()
+    r.left(1, head(0, 0), token: 101)
+    check(!r.ready && r.base(head(4, 4)) == nil)
+    for id in 2...40 {
+        r.left(UInt32(id), head(id - 1), token: 100 + id)
+        if id > 2 { check(r.seen(UInt32(id - 2)) == 98 + id && r.seen(UInt32(id - 2)) == nil) }
+    }
+    check(r.ready && r.base(head(42, 5)) == 38 && r.base(head(42, 4)) == nil && r.base(nil) == nil)
+    r.left(42, head(40), token: nil) // Number 41 never left, and this one can't be confirmed.
+    for id in 43...2_100 { r.left(UInt32(id), head(id - 2), token: 100 + id) }
+    check(r.seen(2_042) == nil && r.base(head(2_098, 2_061)) == 38) // Too late, so 38 stays the last one.
+    check(r.seen(2_092) == 2_192 && r.base(head(2_102, 12)) == 2_092) // The numbers have begun again meanwhile.
+    r.left(2_101, head(0, 0), token: 1)
+    check(!r.ready && r.base(head(2, 2)) == nil)
+    for (finest, moves, last, limit) in [(30, true, 30, 36), (1, false, 26, 26), (1, false, nil, 30), (40, false, 30, 40)] {
+        check(Repairs.limit(finest, moves: moves, last: last) == limit)
+    }
+}
+
 // The order of events decides how finely the next picture may be drawn, and how often the last one goes out again.
 // l: a letter or a clock, s: a scrolled picture, k: one after Page Down, m: one that moves without input, M: such a one that is late,
-// x: a repeat that the encoder left out, r: a picture that answers a loss, -: 0.4 s of rest, .: 5 s of rest. Written as limits, and repeats after each rest.
+// x: a repeat that the encoder left out, r: a picture that answers a loss, w: a small window, -: 0.4 s of rest, .: 5 s of rest,
+// c: 5 s with a blinking cursor. Written as limits, and repeats after each rest. On a fast link three of them are large.
 for (events, bitrate, expected) in [
-    ("llllss.", 15_800_000, "1 1 1 1 30 30 x8"), // Type, then scroll.
-    ("llllss.ss.", 15_800_000, "1 1 1 1 30 30 x8 30 30 x0"), // And scroll again: as without typing.
-    ("ss.lss.", 15_800_000, "30 30 x0 1 30 30 x0"), // One hover or clock tick makes nothing fine.
-    ("ss.mmm.", 15_800_000, "30 30 x0 1 1 1 x0"), // Page Down after a scroll starts as sharp as ever.
-    ("llllMmm.", 15_800_000, "1 1 1 1 1 30 30 x8"), // After typing, it follows once a picture was late.
-    ("M.m.", 15_800_000, "1 x0 1 x0"), // The next page is one of its own.
+    ("llllss.", 15_800_000, "1 1 1 1 30 30 x7"), // Type, then scroll.
+    ("llllss.ss.", 15_800_000, "1 1 1 1 30 30 x7 30 30 x7"), // And scroll again.
+    ("ss.lss.", 15_800_000, "30 30 x7 1 30 30 x7"),
+    ("ss.mmm.", 15_800_000, "30 30 x7 30 30 30 x7"), // From a sharp page, a movement that nothing announces is drawn like any other.
+    ("llllMmm.", 15_800_000, "1 1 1 1 1 30 30 x7"), // It follows once a picture was late.
+    ("M.m.", 15_800_000, "1 x7 30 x7"), // So is the next page, and then it gets sharp.
     ("llllsxm.", 15_800_000, "1 1 1 1 30 1 1 x7"), // A repeat that was left out is no movement.
-    ("lllls-s.", 15_800_000, "1 1 1 1 30 x8 30 x0"),
+    ("lllls-s.", 15_800_000, "1 1 1 1 30 x7 30 x7"),
     ("lllls-s.", 4_400_000, "1 1 1 1 30 x0 30 x8"), // A slower link waits for a full second of rest.
     ("llllMmm.", 4_400_000, "1 1 1 1 1 1 1 x0"),
-    ("llllkk.", 15_800_000, "1 1 1 1 30 30 x8"), // Page Down after typing, as with the wheel.
-    ("llllkk.kk.ss.kk.", 15_800_000, "1 1 1 1 30 30 x8 30 30 x8 30 30 x0 1 1 x0"), // And the next one, on the page that got fine again.
-    ("kkrkk.", 15_800_000, "1 1 1 1 x0"), // A loss while reading makes nothing fine.
-    ("kk.lkk.", 15_800_000, "1 1 x0 1 1 1 x0"), // While reading, it stays as sharp as ever.
+    ("llllkk.", 15_800_000, "1 1 1 1 30 30 x7"), // Page Down after typing, as with the wheel.
+    ("llllkk.kk.ss.kk.", 15_800_000, "1 1 1 1 30 30 x7 30 30 x7 30 30 x7 30 30 x7"), // And the next one, on the page that got fine again.
+    ("kkrkk.", 15_800_000, "1 1 1 1 x7"), // A loss while reading makes nothing fine.
+    ("kk.lkk.", 15_800_000, "1 1 x7 1 30 30 x7"), // While reading, every page gets fine.
+    ("w.w-l.", 15_800_000, "1 x7 1 x7 1 x0"), // So does a small window, and a letter needs nothing.
+    ("wllll.", 15_800_000, "1 30 30 30 30 x7"), // Letters don't hold it up, and don't bring the sharpness themselves.
+    ("llllsc", 4_400_000, "1 1 1 1 30 x8"), // Nor does a cursor on a slower link.
+    ("lrc", 4_400_000, "1 x10"), // A loss there makes the page coarse, so it gets sharp again.
+    ("lrss.", 4_400_000, "1 30 30 x0"), // Unless something moves.
 ] {
     var movement = Movement(), now = 10.0, seen = [String]()
-    let screen = CGSize(width: 1920, height: 1242), letter = CGRect(x: 9, y: 9, width: 20, height: 30)
+    let screen = CGSize(width: 1920, height: 1242), letter = CGRect(x: 9, y: 9, width: 20, height: 30), half = CGRect(x: 0, y: 0, width: 960, height: 1242)
+    let window = CGRect(x: 0, y: 0, width: 480, height: 480)
     for event in events {
-        if event == "-" || event == "." {
+        if "-.c".contains(event) {
             var repeats = 0
-            for _ in 0..<(event == "." ? 150 : 12) {
+            for tick in 1...(event == "-" ? 12 : 150) {
                 now += 1.0 / 30
+                if event == "c" && tick % 16 == 0 {
+                    movement.changed([letter], of: screen, waiting: false, typing: false, at: now)
+                    _ = movement.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+                }
                 guard movement.again(at: now) else { continue }
                 _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+                movement.repeated(repeats < 3 ? 45_000 : 2_000)
                 repeats += 1
             }
             seen.append("x\(repeats)")
             continue
         }
         now += 1.0 / 60
-        if event == "r" { _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now); continue }
-        if event != "x" { movement.changed(event == "l" ? [letter] : [CGRect(x: 0, y: 0, width: 960, height: 1242)], of: screen, waiting: false, at: now) }
+        if event == "r" {
+            _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+            movement.sharpen(at: now, lost: true)
+            continue
+        }
+        if event != "x" { movement.changed([event == "l" ? letter : event == "w" ? window : half], of: screen, waiting: false, typing: event == "l", at: now) }
         else { _ = movement.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now) }
         let (finest, moves) = movement.next(new: true, sinceInput: event == "s" || event == "x" ? 0.02 : 9,
                                             sinceKey: event == "k" ? 0.02 : 9, bitrate: bitrate, at: now)
@@ -217,21 +265,137 @@ do { // A page in parts. Lines of 12 rows of noise, 12 rows apart, so a clean cu
 
     var movement = Movement()
     let size = CGSize(width: 320, height: 640), all = [CGRect(origin: .zero, size: size)]
-    movement.changed(all, of: size, waiting: false, at: 1)
+    movement.changed(all, of: size, waiting: false, typing: false, at: 1)
     check(movement.page(sinceInput: 9, at: 1) && !movement.page(sinceInput: 0.1, at: 1))
-    movement.changed(all, of: size, waiting: true, at: 1.02)
+    movement.changed(all, of: size, waiting: true, typing: false, at: 1.02)
     check(!movement.page(sinceInput: 9, at: 1.02))
-    movement.changed(all, of: size, waiting: false, at: 1.2)
+    movement.changed(all, of: size, waiting: false, typing: false, at: 1.2)
     check(movement.page(sinceInput: 9, at: 1.2))
-    check(movement.part(bitrate: 15_800_000, at: 1.2) == 1 && !movement.again(at: 9))
+    check(movement.part(bitrate: 15_800_000, at: 1.2) == 1 && !movement.again(at: 1.25) && movement.again(at: 1.35))
+    do { // After a sharp page, all its parts are drawn like a movement.
+        var next = movement
+        next.repeated(45_000)
+        check(next.sharp && next.part(bitrate: 15_800_000, at: 2) == 30 && next.part(bitrate: 15_800_000, at: 2.1) == 30)
+    }
     check(movement.part(bitrate: 4_400_000, at: 1.2) == 30 && !movement.again(at: 1.25) && movement.again(at: 1.35))
+    do { // The first letter after it doesn't bring its sharpness.
+        var typed = movement
+        typed.changed(all, of: size, waiting: false, typing: false, at: 1.25)
+        _ = typed.part(bitrate: 4_400_000, at: 1.25)
+        typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: 1.3)
+        check(typed.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 4_400_000, at: 1.3).finest == 28)
+    }
+    do { // After a loss on a slower link, a step the encoder leaves out goes again at once, but not before a letter.
+        var lost = Movement()
+        func step(_ now: Double) -> Int { lost.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: 4_400_000, at: now).finest }
+        lost.changed(all, of: size, waiting: false, typing: false, at: 1)
+        _ = step(1)
+        lost.sharpen(at: 1, lost: true)
+        check(!lost.again(at: 1.05) && lost.again(at: 1.11) && step(1.11) == 40)
+        lost.left()
+        check(lost.again(at: 1.12) && step(1.12) == 40 && !lost.again(at: 1.2))
+        lost.changed([CGRect(x: 9, y: 9, width: 20, height: 30)], of: size, waiting: false, typing: true, at: 1.125)
+        lost.left()
+        check(!lost.again(at: 1.24) && lost.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 4_400_000, at: 1.13).finest == 40)
+        for _ in 0..<12 { // Nearly empty before the first large one: the encoder is still paying for the answer.
+            _ = step(3)
+            lost.repeated(100)
+        }
+        check(lost.again(at: 4))
+        for _ in 0..<40 { // For as long as it helps.
+            _ = step(3)
+            lost.repeated(20_000)
+        }
+        for count in 1...6 { // Up to five small ones came before the next large one.
+            check(lost.again(at: 4) && step(3) == 10)
+            lost.repeated(3_000)
+            check(lost.again(at: 4) == (count < 6))
+        }
+    }
+    // Ten seconds of typing after a loss right behind a new page: it still gets sharp, and the letters too. On a long way a letter
+    // is always under way, so no repeat ever goes.
+    for (every, goes, bitrate) in [(0.13, true, 4_400_000), (0.35, true, 4_400_000), (0.13, false, 4_400_000), (0.13, false, 15_800_000)] {
+        var typed = Movement(), now = 1.0, limits = [Int](), left = 0.0
+        typed.changed(all, of: size, waiting: false, typing: true, at: now)
+        _ = typed.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+        typed.sharpen(at: now, lost: true)
+        while now < 11 {
+            now += 1.0 / 30
+            left -= 1.0 / 30
+            if left <= 0 {
+                left = every
+                typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: now)
+                limits.append(typed.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now).finest)
+            } else if goes && typed.again(at: now) {
+                _ = typed.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: bitrate, at: now)
+                typed.repeated(typed.sharp ? 0 : limits.count < Int(5 / every) ? 40_000 : 2_000)
+            }
+        }
+        check(limits[0] == (bitrate > 8_000_000 ? 30 : 40) && limits[Int(4 / every)] <= 13 && limits.last == 1)
+    }
+    do { // Typing right after a movement: a letter is as fine as the page, so that every step goes on from there until it's done.
+        var typed = Movement(), drawn = 33, seen = [String]()
+        func picture(_ limit: Int) -> Int { // The encoder gets at most 4 finer from one picture to the next.
+            let was = drawn
+            drawn = max(limit, 12, drawn - 4)
+            typed.drawn(drawn, number: typed.sending(limit, whole: false))
+            return was - drawn
+        }
+        typed.changed(all, of: size, waiting: false, typing: false, at: 1)
+        _ = typed.next(new: true, sinceInput: 0.1, sinceKey: 9, bitrate: 15_800_000, at: 1)
+        typed.drawn(drawn, number: typed.sending(30, whole: true))
+        for i in 0..<16 {
+            let now = 1.12 + Double(i) * 0.13
+            typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: now)
+            check(picture(typed.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 15_800_000, at: now).finest) == 0)
+            guard typed.again(at: now + 0.02) else { continue }
+            let finer = picture(typed.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: 15_800_000, at: now + 0.02).finest)
+            typed.repeated(finer > 0 ? 45_000 : 1_000)
+            seen.append("\(drawn)")
+        }
+        check(seen == ["31", "29", "27", "25", "23", "21", "19", "17", "15", "13", "12", "12", "12", "12", "12"] && !typed.again(at: 9))
+    }
+    do { // The next picture can come before the encoder has given back the last one.
+        var typed = Movement()
+        func letter(_ now: Double) -> Int {
+            typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: now)
+            return typed.next(new: true, sinceInput: 0.1, sinceKey: 9, bitrate: 15_800_000, at: now).finest
+        }
+        typed.drawn(12, number: typed.sending(1, whole: true)) // A sharp page.
+        typed.changed(all, of: size, waiting: false, typing: true, at: 1)
+        let page = typed.sending(typed.next(new: true, sinceInput: 0.1, sinceKey: 9, bitrate: 15_800_000, at: 1).finest, whole: true)
+        check(letter(1.01) == 30) // Not as finely as the page before.
+        typed.drawn(33, number: page)
+        check(letter(1.02) == 33 && typed.again(at: 1.12))
+        let step = typed.sending(typed.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: 15_800_000, at: 1.12).finest, whole: false)
+        check(letter(1.13) == 31) // As finely as the step before it, so that the next one goes on from there.
+        let last = typed.sending(31, whole: false)
+        typed.drawn(33, number: step)
+        check(letter(1.14) == 31)
+        typed.drawn(32, number: last)
+        check(letter(1.15) == 32)
+    }
+    do { // On a fast link one repeat goes between two letters, and the others once nobody types.
+        var typed = Movement(), went = [Int]()
+        for tick in 0..<60 { // 33 ms each.
+            let now = 1 + Double(tick) / 30
+            if tick == 0 { typed.changed(all, of: size, waiting: false, typing: false, at: now) }
+            if tick % 4 == 0 && (4...16).contains(tick) { typed.changed([CGRect(x: 9, y: 9, width: 4, height: 9)], of: size, waiting: false, typing: true, at: now) }
+            if tick % 4 == 0 && tick <= 16 { _ = typed.next(new: true, sinceInput: 0.1, sinceKey: 9, bitrate: 15_800_000, at: now) } else if typed.again(at: now) {
+                _ = typed.next(new: false, sinceInput: 9, sinceKey: 9, bitrate: 15_800_000, at: now)
+                typed.repeated(40_000)
+                went.append(tick)
+            }
+        }
+        check(went == [3, 5, 9, 13, 17] + Array(24...34))
+    }
     for sinceInput in [0.1, 9] { // Whatever moves, nothing is owed to that page any more.
         var moved = movement
-        moved.changed(all, of: size, waiting: false, at: 1.3)
+        moved.changed(all, of: size, waiting: false, typing: false, at: 1.3)
         moved.interrupts(at: 1.3)
         check(moved.next(new: true, sinceInput: sinceInput, sinceKey: 9, bitrate: 4_400_000, at: 1.3) == (30, true) && !moved.again(at: 9))
     }
-    movement.changed(all, of: size, waiting: false, at: 1.3)
+    movement.changed(all, of: size, waiting: false, typing: false, at: 1.3)
     movement.interrupts(at: 1.2)
     check(!movement.page(sinceInput: 9, at: 1.3) && movement.next(new: true, sinceInput: 9, sinceKey: 9, bitrate: 5_000_000, at: 1.3) == (30, true))
 }
@@ -311,6 +475,12 @@ do {
     }
     check(host.apply(3, 30, 1, 0) == 1 && posted.last!.flags.contains(.maskControl))
     check(host.apply(5, 0, 0, 0) == 0)
+    // Beside a phone's part, half a pixel is enough to reach another window.
+    host.sees(CGRect(x: 40.5, y: 0, width: 30, height: 50))
+    for (at, x) in [(UInt16(0), -59.5), (26_800, -59.5), (30_000, -100 + 30_000 * 99.0 / 65535), (.max, -29.51)] {
+        check(host.apply(1, at, 0, 0) == 0 && abs(posted.last!.location.x - x) < 0.001)
+    }
+    host.sees(nil)
     // Keys that can scroll announce a movement for as long as they're held. Letters, text and the wheel don't.
     for (inputs, expected) in [
         ([(4, 0, 0, 0)], "never"), ([(3, 30, 1, 0), (3, 30, 0, 0), (3, 57, 0, 2)], "never"),
@@ -492,7 +662,7 @@ func press(_ at: Double, _ key: UInt16? = nil, held: Bool = false, clicks: Int =
     return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: at, windowNumber: 0, context: nil,
                             characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: key)!
 }
-// A double click on Retry, and the digits come between its two clicks.
+// A double click on Try Again, and the digits come between its two clicks.
 check(sheet.takes(press(101)))
 sheet.front = 101.1
 check([nil, 36, 49, 76].allSatisfy { !sheet.takes(press(101.3, $0)) && sheet.takes(press(101.7, $0)) })
@@ -523,6 +693,16 @@ var quality = Quality()
 for (rtt, loss, time, band) in [(20, 0.0, 0.0, 0), (150, 0, 1, nil), (60, 0, 2, nil), (60, 0.02, 4.9, nil), (60, 0, 5, 1),
                                 (10, 0.06, 5.5, nil), (10, 0, 6, nil), (10, 0, 9, 0)] {
     check(quality.update(rtt: rtt, loss: loss, at: time) == band)
+}
+do { // The way in the title bar: the name that is verified always comes first, and the last one stays readable.
+    let font = NSFont.titleBarFont(ofSize: 0), long = String(repeating: "m", count: 63)
+    check(shortPath(["studio"], 10, font) == "studio" && shortPath(["studio", "macbook"], 400, font) == "studio › macbook")
+    check(shortPath(["studio", "macbook", "den"], 120, font) == "studio › … › den")
+    check(shortPath(["studio", long, "den"], 300, font) == "studio › … › den")
+    check(shortPath(["studio", "macbook", "den"], ("studio … den" as NSString).size(withAttributes: [.font: font]).width + 1, font) == "studio … den" && shortPath(["studio", "den"], 60, font).hasSuffix(" › den"))
+    let first = shortPath([long, "den"], 200, font), last = shortPath(["studio", long], 200, font)
+    check(first.hasPrefix("mm") && first.hasSuffix(" › den") && first.contains("…") && last.hasPrefix("studio › mm") && last.contains("…"))
+    for text in [first, last] { check((text as NSString).size(withAttributes: [.font: font]).width <= 200) }
 }
 check([0, 1, 2, 3, 4, 11, 12].map(Status.init) == [.ready, .unknown, .silent, .busy(pairing: false), .refused,
                                                    .busy(pairing: true), .offline])
@@ -731,6 +911,136 @@ check(events.count == 1)
 key(.keyDown, 0)
 check(events.last == [3,30,1,0])
 
+// This Mac's own list, read as a viewer reads it. A title that is too long is cut to what one byte can count.
+do {
+    var list = HostApps.List(monitors: 2, seen: 1, names: [4: "Notes", 300: "Photos", 7: "Not open"])
+    list.rows = [.init(id: 9, program: 300, monitor: 0, flags: HostApps.List.active, title: "Coast"),
+                 .init(id: 65535, program: 4, monitor: 1, flags: HostApps.List.elsewhere, title: String(repeating: "ñ", count: 200))]
+    var shown = AppList()
+    shown.read(1, list.data)
+    check(shown.rows.map(\.key) == [-2, 9, -258, 65535] && shown.rows.map(\.active) == [false, true, false, false])
+    check(shown.rows[1].program == .init(id: 300, name: "Photos") && shown.rows[3].title == String(repeating: "ñ", count: 120))
+    list.rows = (0..<300).map { .init(id: $0, program: 4, monitor: 0, flags: 0, title: "") }
+    shown = AppList()
+    shown.read(1, list.data)
+    check(shown.rows.count == 201)
+
+    // Two of one size and one hidden from screen sharing. Titles change between the two questions to macOS, and never may the
+    // hidden one's be taken for another's.
+    let frame = CGRect(x: 10, y: 40, width: 800, height: 600), wide = frame.insetBy(dx: -50, dy: 0)
+    func place(_ name: String, hidden: Bool = false, _ at: CGRect? = nil) -> HostApps.Place {
+        .init(pid: 5, name: name, frame: at ?? frame, hidden: hidden, visible: true)
+    }
+    let own = [place("Old"), place("Codes", hidden: true), place("Other")]
+    for (titles, matches) in [(["Old", "Codes", "Other"], [.place(0), .unsure, .place(2)]), (["New", "Codes", "Other"], [.unsure, .unsure, .place(2)]),
+                              (["Codes", "New", "Other"], [.unsure, .unsure, .place(2)]), (["Old", "Codes 2", "Other"], [.place(0), .unsure, .place(2)]),
+                              (["New", "Codes 2", "Other"], [.unsure, .unsure, .place(2)])] as [([String], [HostApps.Match])] {
+        check(HostApps.pair(titles.map { (frame.offsetBy(dx: 1, dy: 0), $0) }, own) == matches)
+    }
+    // The same title too, or the hidden one has just moved to where another was.
+    check(HostApps.pair([(frame, "a"), (frame, "a")], [place("a"), place("a", hidden: true)]) == [.unsure, .unsure])
+    check(HostApps.pair([(frame, "Codes 2")], [place("Old"), place("Codes", hidden: true, wide)]) == [.unsure])
+    check(HostApps.pair([(frame, "New"), (wide, "b"), (wide, "c")], [place("Old"), place("b", wide)]) == [.place(0), .place(1), .none])
+
+    // What the Window menu adds. Two windows can have one title.
+    let menu = ["a", "a", "Codes", "b", "", "Codes 2"].enumerated().map { (title: $1, element: $0) }
+    check(HostApps.others(menu, besides: ["a", "c"], [place("a")]).map(\.element) == [1, 2, 3, 5])
+    check(HostApps.others(menu, besides: ["a"], [place("a"), place("b"), place("Codes", hidden: true)]).map(\.element) == [1, 3])
+    let pages = ["Trip", "Trip 2", "Mail"].enumerated().map { (title: $1, element: $0) }
+    check(HostApps.others(pages, besides: ["Trip 2", "Trip - Browser"], []).map(\.element) == [2])
+
+    // A large monitor on the left, the shared one on the right.
+    let left = CGRect(x: -2560, y: -200, width: 2560, height: 1440), right = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    check(HostApps.monitor(CGRect(x: -100, y: 100, width: 800, height: 600), [left, right]) == 1)
+    check(HostApps.monitor(CGRect(x: 5000, y: 100, width: 800, height: 600), [left, right]) == nil)
+    for (window, came) in [(CGRect(x: -2500, y: -100, width: 800, height: 600), CGRect(x: 60, y: 100, width: 800, height: 600)),
+                           (CGRect(x: -700, y: 700, width: 700, height: 500), CGRect(x: 812, y: 482, width: 700, height: 500)),
+                           (left, CGRect(x: 0, y: 40, width: 1512, height: 942))] {
+        check(HostApps.fit(window, from: left, into: right) == came)
+    }
+    // A phone's shape in the corner above the Dock, larger for a window that can't be so narrow, never larger than the room.
+    let room = CGRect(x: 0, y: 34, width: 1710, height: 993), phone = CGSize(width: 540, height: 882)
+    for (least, place) in [(CGSize.zero, CGRect(x: 1170, y: 145, width: 540, height: 882)), (CGSize(width: 594, height: 400), CGRect(x: 1116, y: 56.8, width: 594, height: 970.2)),
+                           (CGSize(width: 1080, height: 400), CGRect(x: 630, y: 34, width: 1080, height: 993))] {
+        let corner = HostApps.corner(phone, least: least, in: room)
+        check(abs(corner.minX - place.minX) + abs(corner.minY - place.minY) + abs(corner.width - place.width) + abs(corner.height - place.height) < 0.01)
+    }
+    // The same in the pixels of the pictures: even, and never beyond the screen's edge.
+    let told = (width: 1920, height: 1242), whole = CGRect(x: 0, y: 0, width: 1710, height: 1107)
+    for part in [CGRect(x: 1170, y: 145, width: 540, height: 882), CGRect(x: 1169.6, y: 224.7, width: 540.4, height: 882.3), CGRect(x: 0, y: 0, width: 1710, height: 1107)] {
+        let cut = HostApps.cut(part, whole, of: told), scale = 1920.0 / 1710
+        check(cut.width % 2 == 0 && cut.height % 2 == 0 && cut.x + cut.width <= told.width && cut.y + cut.height <= told.height)
+        check(abs(cut.points.minX - part.minX) < 1.5 && abs(cut.points.maxY - part.maxY) < 2.5 && abs(Double(cut.width) - part.width * scale) <= 1)
+    }
+    let icon = HostApps.icon(URL(filePath: "/System/Library/CoreServices/Finder.app"))!
+    check(icon.prefix(4) == Data([0x89, 0x50, 0x4e, 0x47]) && Array(icon[16..<24]) == [0, 0, 0, 96, 0, 0, 0, 96] && icon.count < 65000)
+}
+
+// Requests end with their viewer and its list, and nothing moves after the visit.
+do {
+    let left = CGRect(x: -2560, y: 0, width: 2560, height: 1440), right = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let looks = Atomic(0), holds = Atomic(false), hold = DispatchSemaphore(value: 0), allowed = Atomic(true), wanted = Atomic(true)
+    nonisolated(unsafe) var opened = [URL](), finish: ((pid_t?) -> Void)?
+    let apps = HostApps(1, screens: {
+        looks.add(1, ordering: .relaxed)
+        if holds.load(ordering: .relaxed) { hold.wait() }
+        return [(1, right), (2, left)]
+    },
+                        open: { opened.append($0); finish = $1 }, permitted: { allowed.load(ordering: .relaxed) })
+    func ask(_ kind: UInt32, _ id: UInt32 = 0) -> Data? {
+        nonisolated(unsafe) var answer: Data?
+        apps.ask(kind, id, wanted: { wanted.load(ordering: .relaxed) }) { answer = $0 }
+        apps.finish()
+        return answer
+    }
+    let programs = [UInt8](ask(4)!), first = UInt32(programs[0]) << 8 | UInt32(programs[1])
+    check(programs.count > 3 && ask(2, 9999) == Data([3]) && opened.isEmpty)
+    // Disconnect or a closed list while the request still waits, and a locked Mac.
+    wanted.store(false, ordering: .relaxed)
+    check(ask(2, first) == Data([3]) && ask(1, 1) == Data([3]) && ask(0) == Data([1]) && opened.isEmpty)
+    wanted.store(true, ordering: .relaxed)
+    allowed.store(false, ordering: .relaxed)
+    check(ask(2, first) == Data([3]) && ask(0) == Data([1]) && opened.isEmpty)
+    check(ask(6) == Data([3]))
+    allowed.store(true, ordering: .relaxed)
+    check(ask(6) == Data([3])) // No window, so no key may go anywhere.
+    // The Mac gets locked while the answer is prepared.
+    for kind in [UInt32(3), 4] {
+        let asked = Atomic(0), late = HostApps(1, permitted: { asked.add(1, ordering: .relaxed).newValue < (kind == 3 ? 5 : 2) })
+        if kind == 3 { late.ask(4, 0) } // Asks twice, too.
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var answer = Data([9])
+        late.ask(kind, first) { answer = $0; done.signal() }
+        done.wait()
+        check(answer.isEmpty)
+    }
+    // The end of the session or the visit comes while a program still starts. Nobody looks for its window any more.
+    for (n, end) in [UInt32(255), 253, 254].enumerated() {
+        check(ask(2, first) == nil && opened.count == n + 1)
+        apps.ask(end, 0)
+        apps.finish()
+        let before = looks.load(ordering: .relaxed)
+        finish!(1)
+        usleep(400_000)
+        check((looks.load(ordering: .relaxed) == before) == (end != 254))
+    }
+    // Also in the middle of a search, and at once: every change asks this right before.
+    let may = apps.lasts(apps.sessions.load(ordering: .relaxed)), before = looks.load(ordering: .relaxed)
+    holds.store(true, ordering: .relaxed)
+    let limit = Date() + 5
+    while looks.load(ordering: .relaxed) == before && Date() < limit { usleep(1000) }
+    check(looks.load(ordering: .relaxed) == before + 1)
+    check(may())
+    apps.ask(253, 0)
+    check(!may())
+    holds.store(false, ordering: .relaxed)
+    hold.signal()
+    usleep(400_000)
+    check(looks.load(ordering: .relaxed) == before + 1)
+    apps.ask(255, 0)
+    apps.finish()
+}
+
 /// A message of protocol/src/apps.rs: three monitors, you see the middle one.
 func message(_ names: [String], _ windows: [(id: UInt8, program: UInt8, monitor: UInt8, flags: UInt8, title: String)]? = nil) -> Data {
     var data = Data(windows == nil ? [] : [0, 3, 1, 0, UInt8(names.count)])
@@ -931,7 +1241,7 @@ do {
     }
     check(apps.page!.list.query == "zz" && apps.page!.list.starting && sent.last == [4, 0])
     apps.receive(0, Data())
-    check(apps.page == nil && said.last == "Open apps isn’t available right now")
+    check(apps.page == nil && said.last == "Open Apps isn’t available right now")
     weak var titles: AppsPage?
     autoreleasepool {
         apps.toggle()
@@ -1138,5 +1448,23 @@ if CommandLine.arguments.count == 2 {
         }
     }
     check(submitted && ready.wait(timeout: .now() + 5) == .success)
+}
+do { // The digits count only while the other device shows them, and only what somebody clicks on the newest page.
+    let digits = Comparison()
+    check(!digits.done && digits.confirm() && digits.done && !digits.confirm())
+    digits.news()
+    check(!digits.done && !digits.confirm())
+    digits.shown(asks: false)
+    check(!digits.confirm())
+    digits.news()
+    check(!digits.confirm() && !digits.done) // It asks again, but the window doesn't show that yet.
+    digits.shown(asks: true)
+    check(digits.confirm() && digits.done)
+    for _ in 0..<4 { digits.news() } // It can't, it can, it can't, it can. The window shows one after the other.
+    for asks in [false, true, false, true] {
+        check(!digits.confirm() && !digits.done)
+        digits.shown(asks: asks)
+    }
+    check(!digits.done && digits.confirm() && digits.done)
 }
 print("\(checks) checks passed")

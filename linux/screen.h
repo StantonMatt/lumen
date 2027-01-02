@@ -14,7 +14,7 @@ public:
     ~Screen() override;
     void present(std::shared_ptr<AVFrame> frame, QWidget *beside = nullptr);
     void clear();
-    void dim(bool value);
+    void colour(double value); // 0 is grey.
     QRect videoRect() const;
     QSize area() const { return (QSizeF(size()) * devicePixelRatioF()).toSize(); } // In the screen's own pixels.
     static QRect fit(QSize area, QSize picture);
@@ -31,7 +31,8 @@ private:
 
     std::shared_ptr<AVFrame> frame;
     QSurfaceFormat requested;
-    bool fresh = false, dimmed = false, reported = false;
+    bool fresh = false, reported = false;
+    float chroma = 1;
     std::unique_ptr<QOpenGLShaderProgram> program;
     GLuint vao = 0;
     GLuint textures[2] = {};

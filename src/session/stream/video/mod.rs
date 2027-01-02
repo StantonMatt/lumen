@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -23,10 +23,95 @@ pub(crate) use app::Sender;
 #[cfg(target_os = "linux")]
 mod pipeline;
 #[cfg(target_os = "linux")]
+pub(crate) mod text;
+#[cfg(target_os = "linux")]
 pub(crate) use linux::*;
 
 fn lock_rate(rate: &Mutex<AdaptiveRate>) -> MutexGuard<'_, AdaptiveRate> {
 	rate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A question of its own to a link at home, large enough that the time of its ACKs hardly depends on how Wi-Fi bundles them,
+/// and how long the last input has to be ago. Whatever comes meanwhile ends it.
+const PROBE: usize = 44_000;
+/// So often somebody looks whether one is due. Not every 50 ms, or beside 20 pictures a second that's always the same moment.
+pub(crate) const LOOK: Duration = Duration::from_millis(47);
+const IDLE: Duration = Duration::from_secs(1);
+
+/// Whether the viewer is in the same house, and what came of that.
+pub(crate) struct Home {
+	start: Instant,
+	/// The viewer has an address as in the same house.
+	pub here: AtomicBool,
+	/// When the round trip has shown that it's near, and whether that was news.
+	near: OnceLock<(Duration, bool)>,
+	probes: AtomicU32,
+	/// The viewer has stopped the pictures for a while.
+	pub paused: AtomicBool,
+	/// A picture is on its way out.
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+	pub leaving: AtomicBool,
+}
+
+impl Default for Home {
+	fn default() -> Self {
+		Self {
+			start: Instant::now(),
+			here: AtomicBool::new(false),
+			near: OnceLock::new(),
+			probes: AtomicU32::new(0),
+			paused: AtomicBool::new(false),
+			leaving: AtomicBool::new(false),
+		}
+	}
+}
+
+impl Home {
+	/// Whether the viewer is near right now. The rate control hears of it.
+	fn look(&self, connection: &quinn::Connection, rate: &mut AdaptiveRate, now: Instant) -> bool {
+		let path = connection.stats().path;
+		// The shortest one is the whole session's. Meanwhile the way may have become another one.
+		let near = self.here.load(Ordering::Relaxed)
+			&& path.min_rtt <= lumen_protocol::HOME
+			&& path.rtt <= 2 * lumen_protocol::HOME;
+		if near {
+			let news = rate.fast.near(now);
+			self.near.get_or_init(|| (self.start.elapsed(), news));
+		} else {
+			rate.fast.away(now);
+		}
+		near
+	}
+
+	/// For the session log.
+	fn summary(&self, rate: &AdaptiveRate) -> String {
+		let near = match self.near.get() {
+			None => "false".into(),
+			Some((after, news)) => {
+				let then = match rate.fast.near {
+					_ if !news => "_already_fast",
+					Some(1..) => "_bad_answer",
+					_ => "",
+				};
+				format!("{}ms{then}", after.as_millis())
+			},
+		};
+		let (here, probes) = (self.here.load(Ordering::Relaxed), self.probes.load(Ordering::Relaxed));
+		format!("at_home={here} near={near} probes={probes}")
+	}
+}
+
+/// Whether the viewer is in the same house. After a rest, Tailscale begins with a relay and finds the straight way a moment
+/// later.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) async fn at_home(viewer: std::net::IpAddr) -> bool {
+	for _ in 0..4 {
+		if lumen_protocol::tailnet::near(viewer).await {
+			return true;
+		}
+		tokio::time::sleep(Duration::from_secs(1)).await;
+	}
+	false
 }
 
 /// Session-local counters shared by the capture, sender and logging tasks.
@@ -35,6 +120,8 @@ pub(crate) struct NativeTelemetry {
 	priority: watch::Sender<Priority>,
 	#[cfg(target_os = "linux")]
 	pub view: watch::Sender<View>,
+	#[cfg(target_os = "linux")]
+	pub text: text::Tap,
 	pub captured: AtomicU64,
 	pub coalesced: AtomicU64,
 	/// Buffers of KWin that never arrived, indexed by `capture::Missed`.
@@ -52,6 +139,7 @@ pub(crate) struct NativeTelemetry {
 	pub estimated_video: AtomicU64,
 	pub encoder: AtomicU64,
 	pub queue_ms: AtomicU64,
+	pub home: Home,
 	/// Whether the last input was the wheel.
 	pub scrolled: AtomicBool,
 }
@@ -223,6 +311,56 @@ impl Native {
 		self.decoded.load(Ordering::Relaxed)
 	}
 
+	/// While nothing happens, asks a link at home whether it's fast, so that the next large picture finds it so. It's sent as the
+	/// picture that the viewer has shown last: every viewer throws away what comes again. `look` says whether it's near right
+	/// now, and `calm` whether the next picture isn't on its way yet.
+	async fn probe(
+		&self,
+		rate: &Mutex<AdaptiveRate>,
+		look: impl Fn(&mut AdaptiveRate, Instant) -> bool,
+		calm: impl Fn() -> bool,
+	) {
+		let (id, last) = (self.ack(), self.sent.load(Ordering::Relaxed));
+		let idle = || {
+			let old = |at: Instant| at.elapsed() >= IDLE;
+			let quiet = self.telemetry.priority.borrow().received.is_none_or(old);
+			quiet && self.sent.load(Ordering::Relaxed) == last && calm()
+		};
+		// Beside a film, the viewer's word on the last picture would come too late.
+		if id == 0 || id + 1 < last {
+			return;
+		}
+		let Some(mtu) = self
+			.connection
+			.max_datagram_size()
+			.filter(|size| *size >= 600 && idle())
+		else {
+			return;
+		};
+		let picture = lumen_protocol::media::Picture {
+			id,
+			base: id - 1,
+			data: &[0; PROBE],
+			sent_ms: 0,
+		};
+		let start = Instant::now();
+		let bps = {
+			let mut rate = lock_rate(rate);
+			if look(&mut rate, start) {
+				rate.probe(start)
+			} else {
+				None
+			}
+		};
+		let (audio, mut handed) = ((self.datagram_capacity, self.audio), (0, 0));
+		if let Some(bps) = bps {
+			let send = picture.send_paced_fec(&self.connection, (mtu, 0), Some((bps, 4_800)), audio, &mut handed, idle);
+			let _ = tokio::time::timeout(Duration::from_millis(200), send).await;
+			lock_rate(rate).probed(handed.0, start, Instant::now());
+			self.telemetry.home.probes.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
 	fn transmit(
 		&self,
 		mut picture: lumen_protocol::media::Picture<'_>,
@@ -244,7 +382,7 @@ impl Native {
 		let (now, is_key) = (Instant::now(), picture.base == 0);
 		let recovery = is_key || picture.base != picture.id - 1;
 		let path = self.connection.stats().path;
-		let (parity, bytes, pace, delay) = {
+		let (parity, bytes, pace, delay, app) = {
 			let mut rate = lock_rate(rate);
 			let used_burst = burst && rate.consume_idle_burst(picture.data.len(), now);
 			if burst {
@@ -279,11 +417,11 @@ impl Native {
 			};
 			// The first keyframe has no earlier media to protect.
 			let pace = (picture.id > 1).then_some((if is_key { bps.max(1_000_000) } else { bps }, burst));
-			(parity, bytes, pace, delay)
+			let app = rate.fast.app.is_some() && !rate.fast.useless;
+			(parity, bytes, pace, delay, app)
 		};
 		let pace_ms = pace.map_or(0, |(b, burst)| (bytes.saturating_sub(burst) as u64 * 8_000) / b.max(1));
-		let (lo, pad, hi) = if is_key { (500, 300, 1_500) } else { (120, 90, 280) };
-		let wait = (delay.as_millis() as u64 + pace_ms + pad).clamp(lo, hi);
+		let wait = patience(is_key, app, delay.as_millis() as u64 + pace_ms);
 		let mut handed = (0, 0);
 		let mut begun = !optional;
 		// Asked before every packet, right after the first one got its time.
@@ -324,9 +462,32 @@ impl Native {
 	}
 }
 
+/// How long a picture may take, if its pace needs `needs` ms.
+fn patience(key: bool, app: bool, needs: u64) -> u64 {
+	let (least, room, most) = if key { (500, 300, 1_500) } else { (120, 90, 280) };
+	// An app's encoder can't take a picture back. One that is given up costs a key picture, and that takes several times as
+	// long as what was missing.
+	(needs + room).clamp(least, if app { 4_000 } else { most })
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_app_gives_no_picture_up_that_only_needs_its_time() {
+		for (key, app, needs, wait) in [
+			(false, false, 10, 120),
+			(false, false, 350, 280),
+			(false, true, 10, 120),
+			(false, true, 350, 440), // 100 kB at 2.3 Mbps, right after a cut.
+			(true, false, 1_600, 1_500),
+			(true, true, 1_600, 1_900),
+			(true, true, 9_000, 4_000),
+		] {
+			assert_eq!(patience(key, app, needs), wait, "{key} {app} {needs}");
+		}
+	}
 
 	#[test]
 	fn dispatch_ignores_stale_buffers_and_expires_without_damage() {

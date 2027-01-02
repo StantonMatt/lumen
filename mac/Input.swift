@@ -204,6 +204,7 @@ final class HostInput {
     private let source = CGEventSource(stateID: .privateState)
     private let post: (CGEvent) -> Void
     private let rect: CGRect
+    private var part = CGRect.infinite
     private let interval = NSEvent.doubleClickInterval
     private var point: CGPoint
     private var keys = Set<UInt16>(), buttons = Set<UInt16>()
@@ -213,6 +214,8 @@ final class HostInput {
     private var edge: CGPoint?, moved: CGPoint?, pushes: DispatchWorkItem?
     /// When a key that can scroll was last down. Never over while one is held, as macOS repeats it.
     let paged = Atomic(0.0)
+    /// The last key or click.
+    let typed = Atomic(0.0)
     private static let paging: Set<UInt16> = [57, 102, 103, 104, 105, 106, 107, 108, 109] // Space, Home to Page Down
     var dock = { CFPreferencesCopyAppValue("orientation" as CFString, "com.apple.dock" as CFString) as? String }
 
@@ -314,15 +317,20 @@ final class HostInput {
         (edge, moved) = (nil, nil)
     }
 
+    /// A viewer that sees a part of the screen can't click beside it. Its pixels are finer than the points, so an edge could.
+    func sees(_ part: CGRect?) { queue.sync { self.part = part?.offsetBy(dx: rect.minX, dy: rect.minY) ?? .infinite } }
+
     func apply(_ kind: UInt32, _ a: UInt16, _ b: UInt16, _ c: UInt16) -> Int32 {
         queue.sync { act(kind, a, b, c) }
     }
 
     private func act(_ kind: UInt32, _ a: UInt16, _ b: UInt16, _ c: UInt16) -> Int32 {
         let old = point, held = !keys.isDisjoint(with: Self.paging)
+        if [2, 3, 6].contains(kind) { typed.store(CACurrentMediaTime(), ordering: .relaxed) }
         if kind == 1 || kind == 2 {
             point = CGPoint(x: rect.minX + CGFloat(a) * (rect.width - 1) / 65535,
                             y: rect.minY + CGFloat(b) * (rect.height - 1) / 65535)
+            point = CGPoint(x: min(max(point.x, part.minX), part.maxX - 0.01), y: min(max(point.y, part.minY), part.maxY - 0.01))
         }
         switch kind {
         case 1:

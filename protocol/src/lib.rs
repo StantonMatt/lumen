@@ -23,11 +23,13 @@ pub mod apps;
 pub mod audio;
 pub mod clipboard;
 mod congestion;
-pub use congestion::{Carried, ROW, carried, proven, resumed};
+pub use congestion::{Carried, HOME, ROW, carried, filled, jammed, proven, resumed, silent};
 pub mod features;
 pub mod pair;
 pub mod part;
 pub mod tailnet;
+pub mod text;
+pub mod way;
 
 pub const SERVER_NAME: &str = "lumen.invalid";
 const ALPN: &[u8] = b"lumen/1";

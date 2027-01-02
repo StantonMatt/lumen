@@ -1,14 +1,19 @@
 package org.lumen
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.view.Gravity
 import android.view.View
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
+import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.PathParser
 import androidx.core.graphics.withSave
+import androidx.core.view.doOnAttach
+import androidx.core.view.doOnDetach
 import kotlin.math.max
 import kotlin.math.min
 
@@ -141,25 +146,45 @@ internal class Face(context: Context, val kind: Kind, private val look: Look, id
     @Deprecated("Android still asks for it") override fun getOpacity() = PixelFormat.TRANSLUCENT
 }
 
-/** The landscape of a computer across a card. What it shows fades over from [glow], how bright each one last was. */
+/** The landscape of a computer across a card. Its light and the shade of "In use" fade over from [glow], how each one last was. */
 internal class Scene(context: Context, kind: Kind, look: Look, id: String, asking: Boolean, night: Boolean, glow: MutableMap<String, Float>) : FrameLayout(context) {
     init {
         val land = land(id)
-        addView(object : View(context) {
-            override fun onDraw(canvas: Canvas) {
-                land.draw(canvas, RectF(0f, 0f, width.toFloat(), height.toFloat()))
-                if (look == Look.USED) canvas.drawColor(SHADE) else if (night) canvas.drawColor(0x29000000)
-            }
+        val dark = "$id shade"
+        var shade = glow[dark] ?: 0f
+        val picture = object : View(context) {
+            override fun onDraw(canvas: Canvas) = land.draw(canvas, RectF(0f, 0f, width.toFloat(), height.toFloat()))
         }.apply {
             setLayerType(LAYER_TYPE_HARDWARE, null) // Kept as a finished picture. A finger on the card would draw it anew each time.
             alpha = glow[id] ?: PALE
-            val next = when {
-                asking -> max(alpha, PALE) // Until there is an answer it stays as it was.
-                look == Look.OFF || look == Look.LOST -> 0f
-                else -> if (look == Look.UNKNOWN) PALE else 1f
+        }
+        val veil = object : View(context) {
+            override fun onDraw(canvas: Canvas) = canvas.drawColor(ColorUtils.blendARGB(if (night) (0x29 * picture.alpha).toInt() shl 24 else 0, SHADE, shade))
+        }
+        addView(picture)
+        addView(veil)
+        val light = picture.alpha
+        val was = shade
+        val next = when {
+            asking -> max(light, PALE) // Until there is an answer it stays as it was.
+            look == Look.OFF || look == Look.LOST -> 0f
+            else -> if (look == Look.UNKNOWN) PALE else 1f
+        }
+        val shaded = if (look == Look.USED) 1f else if (asking) was else 0f
+        if (light != next || was != shaded) doOnAttach {
+            val fade = ValueAnimator.ofFloat(0f, 1f).setDuration(200)
+            fade.interpolator = PathInterpolator(.2f, .8f, .2f, 1f)
+            fade.addUpdateListener {
+                val t = it.animatedValue as Float
+                picture.alpha = light + (next - light) * t
+                shade = was + (shaded - was) * t
+                veil.invalidate()
+                glow[id] = picture.alpha
+                glow[dark] = shade
             }
-            if (alpha != next) animate().alpha(next).setDuration(200).setUpdateListener { if (isAttachedToWindow) glow[id] = alpha }
-        })
+            doOnDetach { fade.cancel() }
+            fade.start()
+        }
         val unit = resources.displayMetrics.density
         if (look == Look.OFF || look == Look.LOST || look == Look.USED) addView(ImageView(context).apply {
             setImageDrawable(Face(context, kind, look, id, here = false, night))

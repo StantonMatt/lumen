@@ -2,12 +2,16 @@
 
 use std::time::{Duration, Instant};
 
+use lumen_protocol::media::MAX_FEC_DATA;
+
 use super::{
 	fast::Fast,
 	fec::{AdaptiveFec, FecTelemetry},
 };
 
 const MEASURE_WINDOW: Duration = Duration::from_millis(250);
+/// The shortest round trip in ms at home, where it is 5 to 7. Outside it has been 19 or more.
+const HOME: u32 = 15;
 /// Forward queue in ms that shows a full link. Ordinary delay noise stays below it.
 const FULL: u32 = 25;
 /// Picture bytes that try how much the link carries, how many of them are enough to tell, and how many of them have to leave
@@ -100,9 +104,15 @@ pub(super) struct AdaptiveRate {
 	pub link_seen: (u64, u64),
 	/// Also for the log: the pictures of short movements that got more, and all that asked for it.
 	pub movements: (u32, u32),
+	/// And the longest queue in ms, and the cuts because of a growing queue, a lasting one and losses.
+	longest: u32,
+	cuts: [u32; 3],
 	pub fast: Fast,
 	/// The next picture gets more than the usual rate, so it says nothing about what the usual one needs.
 	apart: bool,
+	/// For an app: the last row as of its last piece, and what the link carried when a piece last came slower than it left.
+	piece: Option<lumen_protocol::Carried>,
+	link: Option<(u64, Instant)>,
 }
 
 impl AdaptiveRate {
@@ -166,8 +176,12 @@ impl AdaptiveRate {
 			sent: 0,
 			link_seen: (0, 0),
 			movements: (0, 0),
+			longest: 0,
+			cuts: [0; 3],
 			fast: Fast::new(0, now),
 			apart: false,
+			piece: None,
+			link: None,
 		}
 	}
 
@@ -268,15 +282,64 @@ impl AdaptiveRate {
 
 	/// The round trip now, and how the last long row of packets passed the link.
 	pub fn passed(&mut self, rtt: Duration, row: Option<lumen_protocol::Carried>, now: Instant) {
+		if self.fast.app.is_some() {
+			self.watch(row, now);
+		}
 		if self.fast.moves(rtt, now) {
 			self.slow_down(now);
 		}
 		if let Some(row) = row
-			&& (self.fast.rate(now).is_some() || self.known(now).is_none_or(|c| c.full.is_none()))
+			// Sharpening may have found it full since. But a question asked after that wants its answer.
+			&& (self.fast.rate(now).is_some()
+				|| self.known(now).is_none_or(|c| c.full.is_none() || self.fast.answers(&row, c.at)))
 			&& self.fast.learn(row, now)
 		{
 			self.slow_down(now);
 		}
+	}
+
+	/// A row grows with each look. Its newest piece tells what the link carries now, also when it has dropped in the middle.
+	fn watch(&mut self, row: Option<lumen_protocol::Carried>, now: Instant) {
+		let Some(row) = row else { return };
+		let old = self.piece.filter(|old| old.start == row.start);
+		let (bytes, left, came) = old.map_or((row.bytes, row.left, row.came), |old| {
+			let newer = row.came.saturating_sub(old.came);
+			(
+				row.bytes.saturating_sub(old.bytes),
+				row.left.saturating_sub(old.left),
+				newer,
+			)
+		});
+		// Less of it can be a bundle of ACKs.
+		if old.is_some() && (bytes < 12_000 || came < Duration::from_millis(8)) {
+			return;
+		}
+		self.piece = Some(row);
+		let bps = (bytes as f64 * 8.0 / left.max(came).as_secs_f64().max(0.001)) as u64;
+		if came > left * 11 / 10 {
+			self.link = Some((bps, now));
+		} else if let Some((link, _)) = &mut self.link {
+			// It was only late before. The link carries at least the pace of a piece that came on time.
+			*link = bps.max(*link);
+		}
+	}
+
+	/// What the link carried when we last filled it, if that's newer than what a row has told.
+	#[cfg_attr(target_os = "linux", allow(dead_code))]
+	pub fn filled(&mut self, link: Option<(u64, Instant)>) {
+		if link.is_some_and(|(_, at)| self.link.is_none_or(|(_, old)| old < at)) {
+			self.link = link;
+		}
+	}
+
+	/// The pace of a key picture: a little less than the link has just carried. It has the same size at any rate. So right
+	/// after a cut it would take a second, and above what the link carries, its end gets lost and the next one is due.
+	#[cfg_attr(target_os = "linux", allow(dead_code))]
+	pub fn key_pace(&self, now: Instant) -> Option<u64> {
+		let (bps, at) = self.link?;
+		let most = self.target_wire_bps.max(self.initial_wire_bps);
+		let fresh = now.saturating_duration_since(at) < Duration::from_secs(2);
+		(fresh && self.fast.rate(now).is_none()).then_some((bps / 10 * 9).min(most))
 	}
 
 	/// The bytes a picture may still have that got `budget` at `submitted`. Less if the link has been too slow since.
@@ -466,6 +529,21 @@ impl AdaptiveRate {
 			.filter(|_| self.slowest(now).is_none() && self.fec.estimate().0 < 0.01)
 	}
 
+	/// The pace of a question that goes out by itself, if one is due.
+	pub fn probe(&self, now: Instant) -> Option<u64> {
+		self.fast
+			.probe(now)
+			.filter(|_| self.question(now).is_some() && self.fresh_qdelay(now) < 12)
+	}
+
+	/// So many bytes of it have left from `start` on. If something came in between too soon, it has asked nothing.
+	pub fn probed(&mut self, bytes: usize, start: Instant, now: Instant) {
+		if bytes >= super::fast::SMALLEST {
+			self.fast.asked(start);
+		}
+		self.fast.sent(bytes, now);
+	}
+
 	/// Spare-capacity wire rate for static refinement/burst, decaying stale queue once quiet.
 	/// An `optional` picture may ask a full link for more.
 	fn refine_wire_bps(&self, now: Instant, max_q: u32, optional: bool) -> Option<u64> {
@@ -561,6 +639,12 @@ impl AdaptiveRate {
 		used
 	}
 
+	/// Whether a picture gets a repair packet although nothing was lost lately. On Wi-Fi a single packet gets lost now and
+	/// then, and that would cost three or four pictures. Only on a fast link close by, where there's room for it.
+	fn spares(&self, data_shards: usize, now: Instant) -> bool {
+		self.fast.rate(now).is_some() && self.min_rtt_ms <= HOME && data_shards <= MAX_FEC_DATA
+	}
+
 	pub fn plan_native_frame(
 		&mut self,
 		(data_shards, data_wire): (usize, usize),
@@ -578,6 +662,8 @@ impl AdaptiveRate {
 		} else {
 			0
 		};
+		let spare = wanted == 0 && self.peer_fec && !refine && !optional && self.spares(data_shards, now);
+		let wanted = wanted.max(usize::from(spare));
 		// Count whole shards against sustained capacity. Pacing alone permits a short burst.
 		let sharpen = || {
 			let known = self.known(now).map_or(u64::MAX, |c| c.bps);
@@ -586,7 +672,9 @@ impl AdaptiveRate {
 				.unwrap_or(self.fast.rate(now).unwrap_or(0).max(usual))
 		};
 		let may = self.fast.app.is_some() && !recovery && !refine && !optional && self.fresh_qdelay(now) < 12;
-		let asks = self.question(now).filter(|&bps| may && self.fast.fits(bps, data_wire));
+		let asks = self
+			.question(now)
+			.filter(|&bps| may && self.fast.fits(bps, data_wire, now));
 		let extra = motion.or(asks).or_else(|| refine.then(sharpen));
 		let cap_bps = extra.unwrap_or(self.target(now));
 		let cost = |b: usize| Duration::from_secs_f64((b as f64 * 8.0) / cap_bps as f64);
@@ -610,7 +698,9 @@ impl AdaptiveRate {
 			self.fast.asked(now);
 		}
 		self.wire_at = (self.wire_at.max(now) + cost(bytes)).min(now + limit);
-		self.fec_ratio = self.fec.record_frame(data_wire, bytes, data_shards, parity);
+		// The spare one says nothing about the link, so the pictures don't get smaller or slower for it.
+		let counted = if spare { data_wire } else { bytes };
+		self.fec_ratio = self.fec.record_frame(data_wire, counted, data_shards, parity);
 		let plan = self.on_frame_packetized_fec(bytes, data_wire, (recovery, extra), now);
 		(parity, bytes, plan)
 	}
@@ -662,6 +752,12 @@ impl AdaptiveRate {
 		} else {
 			Some((now + Duration::from_millis(120), self.last_path_at))
 		};
+	}
+
+	/// For the session log. The ends of a fast rate aren't among the cuts.
+	pub fn summary(&self, now: Instant) -> String {
+		let (fast, queue, [growing, lasting, loss]) = (self.fast.summary(now), self.longest, self.cuts);
+		format!("{fast} queue_ms={queue} cuts: growing={growing} lasting={lasting} loss={loss}")
 	}
 
 	pub fn fec_telemetry(&self) -> (FecTelemetry, f64) {
@@ -763,6 +859,7 @@ impl AdaptiveRate {
 		let prev = self.queue_delay_ms;
 		let q = forward_queue;
 		self.queue_delay_ms = q;
+		self.longest = self.longest.max(q);
 		let fast = self.fast.rate(now).is_some();
 		self.window_qdelay.1 = self.window_qdelay.1.min(q);
 		if self.fast.waits(q, now) {
@@ -935,13 +1032,15 @@ impl AdaptiveRate {
 		now: Instant,
 	) -> (u64, Instant) {
 		self.sent += wire_bytes as u64;
+		self.fast.drew(now);
 		self.fast.sent(wire_bytes, now);
 		// On a fast link the usual control goes on for the pictures that get its rate, as if there were no others.
 		let apart = std::mem::take(&mut self.apart) && extra.is_none();
 		if !apart {
 			self.window_wire_bytes += wire_bytes as u64;
 		}
-		self.window_refined |= extra.is_some();
+		// An app's key picture gets a pace of its own, but it fills the link as before.
+		self.window_refined |= extra.is_some() && !(recovery && self.fast.app.is_some());
 		if !recovery && extra.is_none() && !apart {
 			let budget = (f64::from(self.usual_encoder_bps()) * self.frame_interval.as_secs_f64() / 8.0) as u64;
 			let (bytes, frames, clipped) = &mut self.window_active;
@@ -987,6 +1086,11 @@ impl AdaptiveRate {
 		{
 			return;
 		}
+		self.cuts[match reason {
+			"growing-queue" => 0,
+			"sustained-queue" => 1,
+			_ => 2,
+		}] += 1;
 		let min_w = self.min_wire();
 		let mut anchor = self.target_wire_bps;
 		let fresh = now.duration_since(self.window_start) <= 2 * MEASURE_WINDOW;
@@ -1013,6 +1117,52 @@ impl AdaptiveRate {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_key_picture_leaves_a_little_below_what_the_link_carries_now() {
+		let (t, ms) = (Instant::now(), Duration::from_millis);
+		let row = |bytes, left, came| {
+			Some(lumen_protocol::Carried {
+				start: t + ms(1),
+				bytes,
+				left: ms(left),
+				came: ms(came),
+			})
+		};
+		let later = |bytes, left, came| {
+			row(bytes, left, came).map(|row| lumen_protocol::Carried {
+				start: t + ms(150),
+				..row
+			})
+		};
+		for (rows, after, pace) in [
+			// 80 Mbps, then a drop to 5 in the middle of the row.
+			(
+				&[row(60_000, 20, 20), row(110_000, 40, 100), row(160_000, 60, 180)][..],
+				500,
+				Some(4_500_000),
+			),
+			(&[row(60_000, 20, 20), row(110_000, 40, 220)], 500, Some(1_800_000)), // To 2.
+			(&[row(60_000, 20, 20), row(66_000, 22, 60)], 500, None),              // Too little to tell.
+			(&[row(60_000, 100, 101)], 500, None),                                 // As fast as it left.
+			(&[row(60_000, 20, 40)], 500, Some(5_500_000)),
+			(&[row(50_000, 40, 80)], 2_500, None),
+			(&[row(30_000, 43, 83), later(30_000, 43, 43)], 500, Some(5_023_251)), // Only its last ACKs were late.
+			(&[row(30_000, 43, 83), later(30_000, 120, 120)], 500, Some(2_602_404)), // Sent too slowly to tell more.
+			(&[None], 500, None),
+		] {
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			r.fast = Fast::new(44_000_000, t);
+			r.fast.app = Some(24_000_000);
+			for &row in rows {
+				r.passed(ms(12), row, t + ms(200));
+			}
+			r.target_wire_bps = 1_300_000; // Whatever the cut has left of the rate.
+			assert_eq!(r.key_pace(t + ms(200 + after)), pace, "{:?}", rows.len());
+			r.fast.carried = 30_000_000;
+			assert_eq!(r.key_pace(t + ms(200 + after)), None);
+		}
+	}
 
 	#[test]
 	fn a_link_that_loses_a_hundredth_gets_no_question() {
@@ -1077,6 +1227,11 @@ mod tests {
 			s.report_path(36, ms - 36, t0 + Duration::from_millis(dt));
 			assert_eq!(s.encoder_bps(Instant::now()) < 4_000_000, dt == 660);
 		}
+		let summary = s.summary(t0);
+		assert!(
+			summary.ends_with(" queue_ms=124 cuts: growing=1 lasting=0 loss=0"),
+			"{summary}"
+		);
 	}
 
 	#[test]
@@ -1381,6 +1536,41 @@ mod tests {
 			let result = (known.full.is_some(), known.bps / 100_000 * 100, known.at == then);
 			assert_eq!(result, (full, kbps, counts), "{id}");
 			assert_eq!(r.slowest(then).map(|bps| bps / 100_000 * 100), slowest, "{id}");
+		}
+	}
+
+	#[test]
+	fn a_question_after_a_full_link_gets_its_answer() {
+		let ms = Duration::from_millis;
+		// How much longer the ACKs of a probe take than it does itself.
+		for (late, fast, bad) in [(1, true, 0), (60, false, 1)] {
+			let t = Instant::now();
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			r.fast = Fast::new(100_000_000, t);
+			assert!(r.fast.near(t));
+			// A sharpening burst finds it full.
+			r.begin_optional(1, t);
+			r.charge_optional((50_000, 50), (50_000, 50), (13_000_000, t));
+			r.begin_optional(2, t + ms(30));
+			r.learn(2, 40, 0, t + ms(80));
+			assert!(r.known(t + ms(80)).unwrap().full.is_some());
+			// Then it's calm, and only probes go out.
+			let mut last = None;
+			for n in 1..=3 {
+				let at = t + ms(11_000 + 100 * n);
+				r.passed(ms(6), last, at);
+				let Some(bps) = r.probe(at) else { break };
+				r.probed(48_000, at, at + ms(13));
+				let left = Duration::from_secs_f64(43_200.0 * 8.0 / bps as f64);
+				last = Some(lumen_protocol::Carried {
+					start: at,
+					bytes: 43_200,
+					left,
+					came: left + ms(late),
+				});
+			}
+			assert_eq!(r.fast.rate(t + ms(12_000)).is_some(), fast, "{late} ms");
+			assert_eq!(r.fast.near, Some(bad), "{late} ms");
 		}
 	}
 
@@ -1801,6 +1991,38 @@ mod tests {
 			}
 			assert!(total > bytes * (2 * hz) as usize && total * 4 <= 515_000);
 			assert!(send(&mut r, 3 * hz, true).0 >= 2);
+		}
+	}
+
+	#[test]
+	fn a_fast_link_at_home_gets_one_spare_repair_packet_that_counts_as_no_loss() {
+		let t = Instant::now();
+		// Carried Mbps, round trip, one packet in a hundred lost, data packets of a picture.
+		for (carried, rtt, loses, shards, wanted) in [
+			(40, 6, false, 20, 1),
+			(40, 15, false, 20, 1),
+			(40, 16, false, 20, 0),
+			(19, 6, false, 20, 0),
+			(100, 6, false, MAX_FEC_DATA, 1),
+			(100, 6, false, MAX_FEC_DATA + 1, 0),
+			(40, 6, false, 120, 0), // It would take more than two pictures' time.
+			(40, 6, true, 20, 3),   // No spare one on top of these.
+		] {
+			let mut r = AdaptiveRate::new(20_000_000, 16_000_000, 60, t);
+			(r.peer_fec, r.fast) = (true, Fast::new(100_000_000, t));
+			r.fast.carried = carried * 1_000_000;
+			let mut parity = 0;
+			for i in 0..60 {
+				let now = t + Duration::from_millis(100 * i);
+				r.report_path(rtt, 0, now);
+				let (sent, lost) = (100 * i, if loses { i } else { 0 });
+				let wire = |m| (shards + m) * 1_250;
+				let kind = (false, false, false);
+				(parity, ..) = r.plan_native_frame((shards, wire(0)), wire, kind, None, [sent, lost, lost], now);
+			}
+			let case = format!("{carried} Mbps, {rtt} ms, {shards} packets, loses {loses}");
+			assert_eq!(parity, wanted, "{case}");
+			assert_eq!(r.fec_telemetry().1 > 1.0, loses, "{case}");
 		}
 	}
 

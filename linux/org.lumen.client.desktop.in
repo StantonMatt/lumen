@@ -1,6 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Lumen
+GenericName=Remote Desktop
+Keywords=remote;screen;
 Exec="@CMAKE_INSTALL_FULL_BINDIR@/lumen-viewer"
 Icon=org.lumen.client
 Terminal=false

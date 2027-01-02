@@ -1,8 +1,18 @@
 import AppKit
 
+/// Every change takes 200 ms, quick at first and then settling, and Core Animation moves it without this app. With "reduce
+/// motion" it's there at once.
+func move(_ layer: CALayer?, _ key: String, from: Any, since: Double = CACurrentMediaTime()) {
+    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return }
+    let way = CABasicAnimation(keyPath: key)
+    (way.fromValue, way.duration, way.beginTime) = (from, 0.2, since)
+    way.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+    layer?.add(way, forKey: key)
+}
+
 /// Two devices and the lock between them, 180 by 41 points. This Mac is on the left while it asks, on the right while it is asked.
-/// Before there is one to pair with, [other] says how it looks. While this Mac searches, the dots light up one after the other.
-func link(_ left: DeviceIcon, _ right: DeviceIcon, viewing: Bool = true, other: Look? = nil) -> NSView {
+/// Before there is one to pair with, [other] says how it looks. While something is awaited, the dots light up one after the other.
+func link(_ left: DeviceIcon, _ right: DeviceIcon, viewing: Bool = true, other: Look? = nil, waits: Bool = false) -> NSView {
     let view = Flipped(frame: NSRect(x: 0, y: 0, width: 180, height: 41))
     for (icon, x) in [(left, 0), (right, 126)] {
         let image = NSImageView(image: mark(icon, x == 0 ? .lit : other ?? .lit, here: (x == 0) == viewing))
@@ -15,11 +25,12 @@ func link(_ left: DeviceIcon, _ right: DeviceIcon, viewing: Bool = true, other: 
     lock.frame = NSRect(x: 82, y: 13, width: 16, height: 16)
     if other == nil { view.addSubview(lock) }
     let now = CACurrentMediaTime()
-    for (i, x) in (other == nil ? [63, 69, 75, 103, 109, 115] : [65, 77, 89, 101, 113]).enumerated() {
+    let dots: [CGFloat] = other == nil ? [63, 69, 75, 103, 109, 115] : [65, 77, 89, 101, 113]
+    for (i, x) in dots.enumerated() {
         let dot = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)!.withSymbolConfiguration(.init(pointSize: 2, weight: .regular))!)
         dot.contentTintColor = .secondaryLabelColor
-        dot.frame = NSRect(x: CGFloat(x), y: 19, width: 3, height: 3)
-        if other == .found, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        dot.frame = NSRect(x: x, y: 19, width: 3, height: 3)
+        if waits, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             dot.wantsLayer = true
             let wave = CAKeyframeAnimation(keyPath: "opacity")
             (wave.values, wave.keyTimes, wave.duration, wave.repeatCount) = ([0.3, 1, 0.3, 0.3], [0, 0.15, 0.4, 1], 1.5, .infinity)
@@ -39,7 +50,7 @@ func wrapping(_ name: String) -> NSLineBreakMode {
 /// Every step of pairing in the same frame, on both sides: devices, title, sentence, then the digits or what the device may do,
 /// then two buttons. Only the words change. A step that offers nothing to confirm yet shows the button that will come, still grey.
 func pairingPage(_ link: NSView, _ name: String, _ title: String, _ detail: String, problem: String? = nil, digits: String? = nil, remaining: NSTextField? = nil,
-                 scope: String? = nil, warning: Bool = false, busy: Bool = false, _ back: NSButton, _ next: NSButton) -> NSView {
+                 scope: String? = nil, warning: Bool = false, _ back: NSButton, _ next: NSButton) -> NSView {
     let view = Flipped(frame: NSRect(x: 0, y: 0, width: 380, height: 264))
     /// All of it, whatever the name: smaller until it fits.
     func text(_ value: NSMutableAttributedString, _ y: CGFloat, _ height: CGFloat) {
@@ -79,12 +90,6 @@ func pairingPage(_ link: NSView, _ name: String, _ title: String, _ detail: Stri
         view.addSubview(remaining)
     }
     if let scope { text(styled(scope, .systemFont(ofSize: 12), warning ? .systemRed : .secondaryLabelColor), 148, 46) }
-    if busy {
-        let spinner = NSProgressIndicator(frame: NSRect(x: 178, y: 159, width: 24, height: 24))
-        spinner.style = .spinning
-        spinner.startAnimation(nil)
-        view.addSubview(spinner)
-    }
     for (button, x) in [(back, 22), (next, 195)] {
         button.controlSize = .large
         button.frame = NSRect(x: CGFloat(x), y: 214, width: 163, height: 32)
@@ -95,6 +100,64 @@ func pairingPage(_ link: NSView, _ name: String, _ title: String, _ detail: Stri
 
 private final class Notice: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// What to say when Tailscale doesn't answer, and the button that helps. Homebrew's Tailscale has no app to open.
+func tailscaleHelp(app: Bool, command: Bool) -> (title: String, detail: String, button: String?) {
+    if app { return ("Tailscale is off", "", "Open Tailscale") }
+    return command ? ("Tailscale is off", "Run “tailscale up” in Terminal.", nil) : ("Lumen needs Tailscale", "", "Get Tailscale")
+}
+
+func clock(until end: Date) -> String {
+    let left = max(0, Int(end.timeIntervalSinceNow.rounded(.up)))
+    return String(format: "%d:%02d", left / 60, left % 60)
+}
+
+/// Cancel is the button for Return and Escape.
+func question(_ title: String, _ detail: String, _ action: String, over window: NSWindow, _ confirmed: @escaping () -> Void) -> NSWindow {
+    let alert = NSAlert()
+    (alert.messageText, alert.informativeText) = (title, detail)
+    alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+    alert.addButton(withTitle: action).hasDestructiveAction = true
+    alert.window.contentView?.addSubview(CancelOnEscape())
+    alert.beginSheetModal(for: window) { if $0 == .alertSecondButtonReturn { confirmed() } }
+    return alert.window
+}
+
+/// A line above everything for a few seconds, also over a full screen. It takes no click and no focus.
+final class Note: NSPanel {
+    init(_ words: String) {
+        let icon = NSImageView(image: NSApp.applicationIconImage), text = NSTextField(labelWithString: words)
+        text.font = .systemFont(ofSize: 13, weight: .semibold)
+        icon.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        let line = NSStackView(views: [icon, text])
+        (line.spacing, line.edgeInsets) = (10, NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 18))
+        let back = NSVisualEffectView(frame: NSRect(origin: .zero, size: line.fittingSize))
+        (back.material, back.state) = (.popover, .active)
+        super.init(contentRect: back.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let round = NSImage(size: NSSize(width: 29, height: 29), flipped: false) { NSBezierPath(roundedRect: $0, xRadius: 14, yRadius: 14).fill(); return true }
+        (round.capInsets, round.resizingMode) = (NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14), .stretch)
+        back.maskImage = round
+        line.frame = back.bounds
+        back.addSubview(line)
+        contentView = back
+        (isOpaque, backgroundColor, level) = (false, .clear, .statusBar)
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        (ignoresMouseEvents, hidesOnDeactivate, canHide, isReleasedWhenClosed) = (true, false, false, false)
+        sharingType = .none
+    }
+
+    /// Its top edge in the middle of this line, whole on that screen.
+    func show(under top: NSPoint, on screen: NSScreen) {
+        let room = screen.frame.insetBy(dx: 10, dy: 0)
+        setFrameOrigin(NSPoint(x: max(room.minX, min(room.maxX - frame.width, top.x - frame.width / 2)).rounded(), y: top.y - frame.height))
+        orderFrontRegardless()
+        announce((contentView?.subviews.first as? NSStackView)?.views.compactMap { ($0 as? NSTextField)?.stringValue }.first ?? "")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { // This keeps it until then.
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.3; self.animator().alphaValue = 0 }) { self.orderOut(nil) }
+        }
+    }
 }
 
 // NSAlert gives Cancel only one key equivalent. Return is the safe default here.
@@ -116,7 +179,13 @@ extension App {
             entry.submenu = menu
             return menu
         }
-        menu("Lumen").addItem(withTitle: "Quit Lumen", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
+        let own = menu("Lumen") // While a stream has the keyboard, all but ⌘Q go to the other computer.
+        own.addItem(withTitle: "About Lumen", action: #selector(NSApp.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        own.addItem(.separator())
+        own.addItem(withTitle: "Hide Lumen", action: #selector(NSApp.hide(_:)), keyEquivalent: "h")
+        own.addItem(.separator())
+        leaveItem.target = self
+        own.addItem(leaveItem)
         let edit = menu("Edit")
         for (name,key,action) in [("Cut","x","cut:"),("Copy","c","copy:"),("Paste","v","paste:"),
                                   ("Select All","a","selectAll:"),("Undo","z","undo:")] {
@@ -125,6 +194,7 @@ extension App {
         let window = menu("Window")
         window.addItem(closeItem)
         window.addItem(appsItem)
+        window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)),
                        keyEquivalent: "f").keyEquivalentModifierMask = [.command,.control]
         NSApp.mainMenu = bar
@@ -201,10 +271,15 @@ extension App {
     func fitHeading() {
         guard let line = heading.superview else { return }
         let side = watching.isHidden ? 0 : 7 + watching.intrinsicContentSize.width
-        let picture: CGFloat = 42, need = min(picture + 7 + heading.intrinsicContentSize.width, 260)
+        let picture: CGFloat = 42, most: CGFloat = names.count > 1 ? 420 : 260
         let buttons = stream.standardWindowButton(.zoomButton)?.frame.maxX ?? 70
         let room = stream.frame.width - buttons - (corner.isHidden ? 0 : corner.frame.width) - side - 12
+        heading.setAccessibilityLabel(names.joined(separator: " › ")) // All of it, however little is shown.
+        heading.stringValue = shortPath(names, min(room, most) - picture - 13, .titleBarFont(ofSize: 0))
+        let need = min(picture + 7 + heading.intrinsicContentSize.width, most)
         heading.isHidden = room < min(need, picture + 47)
+        portrait.setAccessibilityElement(heading.isHidden) // Then the picture says it.
+        portrait.setAccessibilityLabel(heading.accessibilityLabel())
         line.frame.size.width = max(0, min(heading.isHidden ? picture : need, room) + side)
     }
 
@@ -249,8 +324,15 @@ extension App {
         stream.setFrameAutosaveName(name)
     }
 
+    @discardableResult
     func page(_ candidate: Candidate, _ title: String, _ detail: String, problem: String? = nil, digits: String? = nil, scope: String? = nil, warning: Bool = false,
-              busy: Bool = false, cancel: Bool = true, _ name: String? = "Codes match", _ action: Selector? = nil, key: Bool = false) {
+              busy: Bool = false, cancel: Bool = true, _ name: String? = "Codes Match", _ action: Selector? = nil, key: Bool = false) -> NSButton {
+        drawAgain = { [weak self] in
+            self?.page(candidate, title, detail, problem: problem, digits: digits, scope: scope, warning: warning, busy: busy, cancel: cancel, name, action, key: key)
+        }
+        // It keeps the reason to itself. The question comes there as soon as it can.
+        let detail = later ? "\(candidate.name) can’t ask right now. It asks as soon as nobody is connected there and its screen is unlocked."
+            : digits != nil && compared ? "Waiting for approval on \(candidate.name)…" : detail
         settled.again() // The button in this place means something else now.
         sheet.makeFirstResponder(nil)
         sheet.defaultButtonCell = nil
@@ -259,19 +341,23 @@ extension App {
         back.isEnabled = cancel
         let next = NSButton(title: name ?? "", target: self, action: action)
         next.cell?.representedObject = candidate
-        (next.isEnabled, next.isHidden) = (action != nil, name == nil)
+        let approves = action == #selector(approve(_:))
+        (next.isEnabled, next.isHidden) = (action != nil && (!approves || proof != nil) && !(digits != nil && (later || compared)), name == nil)
+        if approves { next.toolTip = "With this Mac’s SSH access" }
         // Return confirms only a retry.
-        if key { next.keyEquivalent = "\r" } else if action != nil { next.bezelColor = .controlAccentColor }
+        if key { next.keyEquivalent = "\r" } else if next.isEnabled { next.bezelColor = .controlAccentColor }
         remaining.stringValue = timeLeft
-        sheet.contentView = pairingPage(link(.laptop, candidate.phone ? .phone : .desktop), candidate.name, title, detail, problem: problem, digits: digits,
-                                        remaining: digits == nil ? nil : remaining, scope: scope, warning: warning, busy: busy, back, next)
+        sheet.contentView = pairingPage(link(.laptop, candidate.phone ? .phone : .desktop, waits: busy || digits != nil && (later || compared)), candidate.name, title, detail, problem: problem, digits: digits,
+                                        remaining: digits == nil ? nil : remaining, scope: scope, warning: warning, back, next)
+        return next
     }
 
-    func remoteChoice(_ candidate: Candidate, replacing: Bool) {
-        let scope = replacing ? "This Mac will replace the paired device and gain control, audio and clipboard access."
-                              : "This Mac can view and control the desktop, hear audio and sync clipboard text."
-        page(candidate, "Approve pairing with \(candidate.name)", "Click Allow on the desktop or use this Mac’s SSH access.",
-             scope: scope, warning: replacing, "Approve from This Mac", #selector(approve(_:)))
+    /// All of it stands there from the start. Only the button lights up later.
+    func waitThere(_ candidate: Candidate, replacing: Bool, ssh: Bool) {
+        let scope = replacing ? "This Mac will replace the paired device and gain control, sound and copied text."
+                              : "This Mac can view and control the desktop, hear its sound and share copied text."
+        page(candidate, "Pair with \(candidate.name)", "Click Allow on \(candidate.name).", scope: scope, warning: replacing,
+             ssh ? "Approve from This Mac" : nil, #selector(approve(_:)))
     }
 
     func remoteFailure(_ candidate: Candidate, trust: Bool) {
@@ -282,20 +368,14 @@ extension App {
         }
     }
 
-    /// A dimmed, greyed overlay with Disconnect, or a passing notice at the top of the stream.
+    /// A dimmed overlay with Disconnect, or a passing notice at the top of the stream.
     func banner(_ text: String, picture: NSImage? = nil, dim: Bool) -> NSView {
         let backdrop = dim ? NSView(frame: screen.bounds) : Notice(frame: screen.bounds)
         backdrop.autoresizingMask = [.width, .height]
         backdrop.wantsLayer = true
         if dim {
-            backdrop.layerUsesCoreImageFilters = true
-            backdrop.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.44).cgColor
-            let grey = CALayer()
-            grey.frame = backdrop.bounds
-            grey.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-            grey.backgroundColor = NSColor.gray.cgColor
-            grey.compositingFilter = CIFilter(name: "CISaturationBlendMode")
-            backdrop.layer?.addSublayer(grey)
+            backdrop.layer?.backgroundColor = NSColor(srgbRed: 0.047, green: 0.063, blue: 0.078, alpha: 0.57).cgColor // As on the desktop.
+            move(backdrop.layer, "backgroundColor", from: NSColor.clear.cgColor)
         }
         let bar = NSStackView()
         bar.appearance = NSAppearance(named: .darkAqua)

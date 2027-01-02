@@ -152,7 +152,7 @@ private var repeats: Bool {
     return event.type == .keyDown ? event.isARepeat : [.leftMouseDown, .leftMouseUp].contains(event.type) && event.clickCount > 1
 }
 
-private func announce(_ text: String) {
+func announce(_ text: String) {
     NSAccessibility.post(element: NSApp!, notification: .announcementRequested,
                          userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
 }
@@ -222,7 +222,7 @@ final class AppsPage: NSViewController, NSSearchFieldDelegate, NSTableViewDataSo
     private func show() {
         let count = list.rows.count, onButton = list.chosen == count
         table.selectRowIndexes(list.chosen == nil || onButton ? [] : [list.chosen!], byExtendingSelection: false)
-        button.title = list.starting ? "Open apps" : "Start an app"
+        button.title = list.starting ? "Open Apps" : "Start an App"
         button.image = NSImage(systemSymbolName: list.starting ? "chevron.left" : "plus", accessibilityDescription: button.title)
         (button.isBordered, button.isHidden) = (onButton, !list.turns)
         verb.stringValue = onButton ? "Open" : list.starting ? "Start" : "Bring here"
@@ -293,7 +293,7 @@ final class AppsPage: NSViewController, NSSearchFieldDelegate, NSTableViewDataSo
         icon.cell?.setAccessibilityElement(row.alert)
         icon.cell?.setAccessibilityLabel("Wants attention")
         guard let program = row.program else {
-            icon.image = sign(row.monitors, row.place == AppList.here ? .systemGreen : .linkColor)
+            icon.image = sign(row.monitors, seen: row.place == AppList.here)
             return NSStackView(views: [icon, NSTextField(labelWithAttributedString: text(row.title, 11, .semibold, .secondaryLabelColor))])
         }
         (icon.image, icon.imageScaling) = (apps?.icon(program), .scaleProportionallyUpOrDown)
@@ -327,16 +327,21 @@ final class AppsPage: NSViewController, NSSearchFieldDelegate, NSTableViewDataSo
         return line
     }
 
-    /// The monitors from left to right, filled where these windows are.
-    private func sign(_ lit: Set<Int>, _ color: NSColor) -> NSImage {
+    /// The monitors from left to right. The one that is shown is filled, and where these windows are is strong.
+    private func sign(_ lit: Set<Int>, seen: Bool) -> NSImage {
         NSImage(size: NSSize(width: 11 * list.monitors - 1, height: 12), flipped: true) { [count = list.monitors] _ in
             for i in 0..<count {
                 let left = CGFloat(i) * 11, frame = NSRect(x: left + 0.5, y: 1.5, width: 9, height: 7)
                 let path = NSBezierPath(roundedRect: frame, xRadius: 1.5, yRadius: 1.5)
-                color.withAlphaComponent(lit.contains(i) ? 1 : 0.45).set()
+                let color = NSColor.there, strong = lit.contains(i)
+                if strong {
+                    color.withAlphaComponent(seen ? 1 : 0.2).set()
+                    path.fill()
+                    path.lineWidth = 1.4
+                }
+                color.withAlphaComponent(strong ? 1 : 0.45).set()
                 path.stroke()
-                guard lit.contains(i) else { continue }
-                path.fill()
+                guard strong else { continue }
                 NSRect(x: left + 2, y: 10, width: 6, height: 1).fill()
             }
             return true
@@ -359,11 +364,11 @@ final class AppsPage: NSViewController, NSSearchFieldDelegate, NSTableViewDataSo
     }
 }
 
-/// "Open apps" for one session: the list in a popover below its button, and the icons it has seen.
+/// "Open apps" for one session: the list in a popover below its button.
 final class Apps: NSObject, NSPopoverDelegate {
     let screen: Screen, send: (Int, Int) -> Void
     private let offer: Int, button: NSButton, popover: NSPopover, say: (String) -> Void
-    private var icons = [Int: NSImage](), coming = [Int: AppList.Program]() // By program. Its number stays the same for the session.
+    private var icons = [Int: NSImage](), coming = [Int: AppList.Program]() // By program.
     private var clicks: Any?
     private(set) var page: AppsPage? { didSet { button.tintProminence = page == nil ? .none : .secondary } }
     var height: CGFloat = 300 // The list opens before the desktop answers, as high as last time.
@@ -410,6 +415,7 @@ final class Apps: NSObject, NSPopoverDelegate {
         clicks = nil // Removing it twice would crash.
         popover.close()
         popover.contentViewController = nil
+        icons.removeAll()
         coming.removeAll()
         screen.input?.paused = false
         screen.input?.syncCaps(ifChanged: true) // Caps Lock was kept here too.
@@ -424,7 +430,7 @@ final class Apps: NSObject, NSPopoverDelegate {
         switch kind {
         case 0:
             close()
-            say("Open apps isn’t available right now")
+            say("Open Apps isn’t available right now")
         case 1, 2: page.change { $0.read(kind, data) }
         case 3:
             let id = Int(bytes[0]) << 8 | Int(bytes[1])

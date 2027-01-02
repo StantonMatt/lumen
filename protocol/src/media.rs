@@ -25,6 +25,8 @@ pub const PAUSE: u16 = 1;
 pub const RESUME: u16 = 2;
 /// The active app ignored a typed character. Older viewers ignore this.
 pub const REFUSED: &[u8] = &[0x95];
+/// A key was dropped, because another window than the one a phone shows may have the keyboard. Older viewers take it for `REFUSED`.
+pub const ELSEWHERE: &[u8] = &[0x95, 1];
 
 const VIDEO: u8 = 1;
 const VIDEO_PARITY: u8 = 2;
@@ -388,7 +390,7 @@ pub enum Event<'a> {
 	Video { id: u32, data: &'a [u8] },
 	Audio { seq: u16, data: Bytes },
 	AudioUnavailable,
-	Refused,
+	Refused { elsewhere: bool },
 	Quality { rtt_ms: u16, loss_per_mille: u16 },
 	Later { ms: u16 },
 }
@@ -464,7 +466,11 @@ impl Receiver {
 					});
 				},
 				0x81 => return Ok(Event::AudioUnavailable),
-				0x95 => return Ok(Event::Refused),
+				0x95 => {
+					return Ok(Event::Refused {
+						elsewhere: *packet == ELSEWHERE[1..],
+					});
+				},
 				LATER if packet.len() == 2 => return Ok(Event::Later { ms: packet.get_u16() }),
 				QUALITY if packet.len() == 4 => {
 					return Ok(Event::Quality {
@@ -624,6 +630,48 @@ mod tests {
 			out.push((true, shard(id, base, data.len(), chunk as u16, p as u16, &pbuf)));
 		}
 		out
+	}
+
+	#[test]
+	fn a_probe_changes_nothing() {
+		let probe = |id: u32, video: &mut Video, now: u32| {
+			let before = format!(
+				"{:?} {:?} {:?} {}",
+				video.status, video.current.data, video.current.seen, video.submitted
+			);
+			for index in [0u16, 1, 17, 38] {
+				let mut p = BytesMut::new();
+				for n in [id, id - 1, 0, 44_000] {
+					p.put_u32(n);
+				}
+				p.put_u16(1150);
+				p.put_u16(index);
+				p.extend_from_slice(&[0; 1150][..if index == 38 { 300 } else { 1150 }]);
+				assert!(video.push(p.freeze(), now).is_none());
+			}
+			let after = format!(
+				"{:?} {:?} {:?} {}",
+				video.status, video.current.data, video.current.seen, video.submitted
+			);
+			assert_eq!(before, after);
+		};
+		let mut video = Video::default();
+		for index in [1, 0] {
+			video.push(fragment(1, 0, index), 40);
+		}
+		assert_eq!((video.submitted, video.status.delay_ms), (1, 10));
+		probe(1, &mut video, 90_000);
+		// A picture begins, and the rest of the probe comes in the middle of it.
+		assert!(video.push(fragment(2, 1, 0), 43).is_none());
+		probe(1, &mut video, 90_001);
+		assert_eq!(video.push(fragment(2, 1, 1), 45), Some(2));
+		// The decoder has failed, or another one takes over.
+		video.status.lost = 1;
+		probe(2, &mut video, 90_002);
+		video.restart();
+		probe(2, &mut video, 90_003);
+		assert_eq!(video.stats.late_packets, 16);
+		assert_eq!(video.stats.bad_packets, 0);
 	}
 
 	#[test]

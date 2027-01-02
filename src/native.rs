@@ -10,6 +10,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
+#[cfg(not(target_os = "android"))]
+use lumen_protocol::way;
 use lumen_protocol::{
 	HOST_DISCONNECTED, Listener, Request,
 	clipboard::{Order, Step},
@@ -23,9 +25,13 @@ use tokio::sync::{mpsc, watch};
 #[cfg(target_os = "linux")]
 use {
 	crate::{ShutdownReason, capture, config::Config, follow, input::Injector, session::stream::audio, tray},
-	futures_util::{StreamExt, stream::FuturesUnordered},
-	lumen_protocol::{apps, clipboard::wayland, part},
+	lumen_protocol::{clipboard::wayland, text},
 	tokio::sync::oneshot,
+};
+#[cfg(not(target_os = "android"))]
+use {
+	futures_util::{StreamExt, stream::FuturesUnordered},
+	lumen_protocol::{apps, part},
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -59,13 +65,42 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 	let Ok(delay) = shutdown.delay_shutdown_token() else {
 		return Err(());
 	};
+	let mut desktop = desktop;
+	desktop.screen = config.output.as_str().into();
 	tokio::spawn(async move {
 		let _delay = delay;
 		let mut reported = None;
 		let mut retry = 1;
 		let mut lending = Lending::default();
+		let list = dir.join("native/paired.toml");
+		let mut asked = false;
 		// Plasma may finish login before Tailscale is ready.
 		loop {
+			if !asked {
+				match crate::window::is_off(&list) {
+					Ok(off) => drop(desktop.shared.send_replace(!off)),
+					Err(error) => {
+						tracing::warn!("Nobody can say whether this desktop is shared: {error}");
+						tokio::select! {
+							_ = shutdown.wait_shutdown_triggered() => return,
+							_ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+						}
+					},
+				}
+				asked = true;
+			}
+			if !*desktop.shared.borrow() {
+				tracing::info!("This desktop isn't shared");
+				let closed = tokio::select! {
+					_ = shutdown.wait_shutdown_triggered() => return,
+					closed = crate::window::closed(&list, &desktop) => closed,
+				};
+				if let Err(error) = closed {
+					tracing::warn!("Lumen's window can't be answered: {error}");
+					tokio::time::sleep(Duration::from_secs(5)).await;
+				}
+				continue;
+			}
 			let start = async {
 				let local = if bind.is_unspecified() {
 					let v6 = config.native_peer.is_some_and(|ip| ip.is_ipv6());
@@ -124,6 +159,9 @@ pub fn serve(config: Arc<Config>, desktop: Desktop, shutdown: ShutdownManager<Sh
 				},
 				Err(_) => {},
 			}
+			if !*desktop.shared.borrow() {
+				continue;
+			}
 			tokio::select! {
 				_ = shutdown.wait_shutdown_triggered() => return,
 				_ = tokio::time::sleep(Duration::from_secs(retry)) => {},
@@ -152,7 +190,12 @@ pub(crate) async fn sessions(
 	let mut windows_until = Instant::now();
 	// A viewer that was out of reach when somebody pressed Disconnect, and how many packets it had sent.
 	let mut unaware: Option<(Connection, u64, Instant)> = None;
+	#[cfg(target_os = "linux")]
+	let mut last: Option<(IpAddr, String)> = None;
 	loop {
+		// Who had it until somebody else took it.
+		#[cfg(target_os = "linux")]
+		let before = last.take().filter(|_| next.is_some());
 		let (request, checked, _name) = match next.take() {
 			Some(request) => request,
 			None => tokio::select! {
@@ -201,12 +244,23 @@ pub(crate) async fn sessions(
 		waiting.set(authorized(listener, Some(ip), desktop));
 		let started = Instant::now();
 		tracing::info!("Native session launched");
+		#[cfg(target_os = "linux")]
+		if let Ok(dir) = crate::config::state_dir() {
+			let (node, name) = (node.clone(), _name.clone());
+			tokio::task::spawn_blocking(move || crate::window::remember(&dir.join("native/paired.toml"), &node, &name));
+		}
 		// Another device doesn't get the windows of the one before.
 		windows = windows.filter(|(device, _)| *device == ip);
 		#[cfg(target_os = "linux")]
 		if config.input {
 			let (_, windows) = windows.get_or_insert_with(|| (ip, follow::Follow::new(config.output.clone())));
 			windows.record(5, 0, 0, 0);
+		}
+		#[cfg(target_os = "macos")]
+		if config.shape().2 {
+			windows.get_or_insert_with(|| (ip, config.windows()));
+		} else {
+			windows = None;
 		}
 		let telemetry = Arc::new(video::NativeTelemetry::default());
 		let stop = ShutdownManager::new();
@@ -217,7 +271,14 @@ pub(crate) async fn sessions(
 			#[cfg(target_os = "linux")]
 			let _shown = desktop.show(&_name); // In Lumen's own window as long as in the tray.
 			#[cfg(target_os = "linux")]
-			let disconnect = tray::show(_name);
+			let disconnect = async {
+				let before = before.filter(|(device, _)| *device != ip).map(|(_, name)| name);
+				tokio::select! {
+					() = tray::show(_name.clone()) => {},
+					() = desktop.ending.notified() => {},
+					() = crate::notice::taken_over(&_name, before) => {},
+				}
+			};
 			// Disconnect in the app's menu. It ends the media too, so this must be looked at before `stop`.
 			#[cfg(not(target_os = "linux"))]
 			let disconnect = async {
@@ -233,19 +294,21 @@ pub(crate) async fn sessions(
 				&mut streams,
 				(started, stats),
 				&node,
-				(windows.as_ref().map(|(_, windows)| windows), &mut *lending),
+				(windows.as_ref().map(|(_, windows)| windows), &mut *lending, desktop),
 			);
 			let rates = log_rates(&connection, &telemetry);
 			tokio::pin!(media, rates, disconnect);
 			loop {
 				break tokio::select! {
 					biased;
-					// Someone stopped sharing on the phone. Anywhere else the host may come back, and the viewer should try.
-					_ = shutdown.wait_shutdown_triggered(), if cfg!(target_os = "android") => {
-						message = HOST_DISCONNECTED;
-						2
+					// Somebody has ended it. Otherwise the host may come back, and the viewer should try.
+					_ = shutdown.wait_shutdown_triggered() => {
+						if !*desktop.shared.borrow() {
+							message = HOST_DISCONNECTED;
+							break 2;
+						}
+						0
 					},
-					_ = shutdown.wait_shutdown_triggered() => 0,
 					update = pins.recv() => {
 						if let Some((grants, applied)) = update {
 							if grants.devices.iter().any(|g| g.ip == ip && g.node == node && g.certificate == pin.as_ref()) {
@@ -257,6 +320,12 @@ pub(crate) async fn sessions(
 							} else {
 								change = Some((grants, applied));
 							}
+						}
+						// This desktop isn't shared any more. The viewer must not try by itself.
+						#[cfg(target_os = "linux")]
+						if !*desktop.shared.borrow() {
+							message = HOST_DISCONNECTED;
+							break 2;
 						}
 						3
 					},
@@ -315,6 +384,13 @@ pub(crate) async fn sessions(
 		crate::gpu::warm();
 		log_summary(&connection, &telemetry, started.elapsed());
 		tracing::info!("Native session stopped");
+		#[cfg(target_os = "linux")]
+		{
+			last = Some((ip, _name));
+			if !*desktop.shared.borrow() {
+				return None;
+			}
+		}
 		if reason == 3 {
 			return change;
 		}
@@ -436,8 +512,8 @@ async fn stream(
 	streams: &mut Streams,
 	(started, telemetry): (Instant, Arc<video::NativeTelemetry>),
 	_node: &str,
-	// Both outlive a session.
-	(windows, lending): (Option<&follow::Follow>, &mut Lending),
+	// They outlive a session.
+	(windows, lending, desktop): (Option<&follow::Follow>, &mut Lending, &Desktop),
 ) -> io::Result<()> {
 	#[cfg(target_os = "linux")]
 	let context = {
@@ -522,7 +598,13 @@ async fn stream(
 	#[cfg(target_os = "linux")]
 	let (pointers, others, clipboard, extras) = (
 		send_cursors(connection, shapes),
-		sort_streams(connection, opened, windows, (&video, &telemetry.view)),
+		sort_streams(
+			connection,
+			opened,
+			windows,
+			(&video, &telemetry.view),
+			(&desktop.way, config.input.then_some(&telemetry.text)),
+		),
 		wayland::host(connection, text, applied),
 		config.input,
 	);
@@ -531,7 +613,7 @@ async fn stream(
 		drop(applied);
 		(
 			std::future::pending::<()>(),
-			answer(connection, &video),
+			answer(connection, &video, windows, desktop),
 			std::future::pending::<io::Result<()>>(),
 			false,
 		)
@@ -557,12 +639,15 @@ async fn stream(
 	// Records that act next, before the stream brings more. One copy can bring several.
 	let mut due = VecDeque::new();
 	let mut given_back = false;
-	let refuse = || {
-		let _ = try_send(connection, media::REFUSED.to_vec());
+	let refuse = |why: &[u8]| {
+		let _ = try_send(connection, why.to_vec());
 	};
+	let mut reason = media::REFUSED;
 	#[cfg(target_os = "linux")]
 	let mut views = telemetry.view.subscribe();
-	#[cfg(not(target_os = "linux"))] // It always shows its whole screen.
+	#[cfg(target_os = "macos")]
+	let mut views = video.view.subscribe();
+	#[cfg(target_os = "android")] // It always shows its whole screen.
 	let mut views = watch::channel(()).1;
 	loop {
 		// Another character joins a run. Anything else ends it, or a moment without one.
@@ -574,7 +659,7 @@ async fn stream(
 			let pid = injector.as_ref().map_or(0, Injector::picky_process);
 			steps = lending.order(Some(std::mem::take(&mut ignored.0)), pid);
 			if steps.is_none() {
-				refuse();
+				refuse(media::REFUSED);
 			}
 		}
 		tokio::select! {
@@ -582,10 +667,12 @@ async fn stream(
 			step = async { steps.as_mut().unwrap().recv().await }, if steps.is_some() => match step {
 				Some(Step::Paste(pressed)) => {
 					// By now something may lie over the window a phone shows, or it may show another.
-					if let Some(windows) = windows {
-						windows.uncover().await;
-					}
-					let _ = pressed.send(injector.as_mut().and_then(Injector::paste));
+					reason = match windows {
+						Some(windows) if windows.uncover().await.is_none() => media::ELSEWHERE,
+						_ => media::REFUSED,
+					};
+					let there = reason == media::REFUSED;
+					let _ = pressed.send(injector.as_mut().filter(|_| there).and_then(Injector::paste));
 				},
 				// The character is still needed, and the paste that waits would repeat it or take its place. Drop that.
 				Some(Step::Done(false)) if given_back => {
@@ -596,7 +683,7 @@ async fn stream(
 					steps = None;
 					// Only a character can be refused, not the user's copy on its way back.
 					if !given_back && !matches!(taken, Some(Step::Done(true))) {
-						refuse();
+						refuse(std::mem::replace(&mut reason, media::REFUSED));
 					}
 				},
 			},
@@ -673,6 +760,7 @@ async fn stream(
 				};
 				if let Some(paused) = paused {
 					tracing::info!("Viewer {}", if paused { "paused" } else { "resumed" });
+					telemetry.home.paused.store(paused, Ordering::Relaxed);
 					streams.pause(paused);
 					record[6..8].fill(0); // Everything held is released either way.
 				}
@@ -684,6 +772,16 @@ async fn stream(
 					let pressed = matches!(kind, (2, _, 0x100..) | (3, 1, _) | (3, _, 2..) | (4 | 6, ..));
 					let typed = matches!(kind, (3, _, 2..))
 						|| injector.as_ref().is_some_and(|handler| kind.0 == 3 && kind.1 == 1 && handler.types(arg(6)));
+					#[cfg(target_os = "linux")]
+					if let Some(key) = match kind {
+						(3, _, 2..) => Some(video::text::Key::Letter),
+						(3 | 6, ..) if pressed => video::text::Key::of(arg(6), typed),
+						_ => None,
+					}
+					.filter(|_| injector.is_some())
+					{
+						video::text::tell(&telemetry.text, || video::text::Event::Key(Instant::now(), key));
+					}
 					telemetry.input(pressed, typed)
 				});
 				if let Some(handler) = &mut injector {
@@ -697,16 +795,22 @@ async fn stream(
 						telemetry.acted();
 					}
 					// Something may lie over the window a phone shows. Then a tap or scroll only brings that window back,
-					// and keys go there.
+					// and keys go there. `None`: nobody knows whether it's back, and a password must not land in another window.
+					// Letting go never waits.
 					let touch = record[4] == 4 || record[4] == 2 && arg(10) & 0x100 != 0;
+					let key = matches!((record[4], arg(8), arg(10)), (6, ..) | (3, 1, _) | (3, _, 2..));
 					let covered = match windows {
-						Some(windows) if touch || matches!(record[4], 3 | 6) => windows.uncover().await,
-						_ => false,
+						Some(windows) if touch || key => windows.uncover().await,
+						_ => Some(false),
 					};
-					if record[4] == 4 && !covered {
+					if key && covered.is_none() {
+						refuse(media::ELSEWHERE);
+					} else if touch && covered != Some(false) {
+						// Nothing under the finger gets this one.
+					} else if record[4] == 4 {
 						handler.native(1, arg(10), arg(12), 0);
 						handler.native(4, arg(6), arg(8), 0);
-					} else if !(touch && covered) {
+					} else {
 						handler.native(record[4], arg(6), arg(8), arg(10));
 						if handler.refused() && let Some(c) = character {
 							ignored = (c.into(), Some(Instant::now() + RUN));
@@ -786,23 +890,90 @@ async fn stream(
 	}
 }
 
-/// An app offers only pictures in the viewer's size, and so far only a Mac does.
-#[cfg(not(target_os = "linux"))]
-async fn answer(connection: &Connection, video: &Media) {
-	let offer: &[u8] = if cfg!(target_os = "macos") {
-		&[features::SIZE, 1, 1]
-	} else {
-		&[]
-	};
+/// A phone as host offers nothing here.
+#[cfg(target_os = "android")]
+async fn answer(connection: &Connection, video: &Media, _: Option<&follow::Follow>, _: &Desktop) {
 	while let Ok((output, mut input)) = connection.accept_bi().await {
 		if input.read_u8().await.ok() == Some(features::QUESTION)
-			&& let Ok(question) = features::answer(output, input, offer).await
+			&& let Ok(question) = features::answer(output, input, &[]).await
 			&& let Some([width, height]) = features::size(&question)
 		{
 			video.wish(u32::from(width) << 16 | u32::from(height));
 		}
 	}
 	std::future::pending().await
+}
+
+/// Pictures in the viewer's size and the list of open windows. Each stream is read by itself.
+#[cfg(target_os = "macos")]
+async fn answer(connection: &Connection, video: &Media, windows: Option<&follow::Follow>, desktop: &Desktop) {
+	const LIST: u8 = apps::WINDOWS | apps::STARTS | apps::ICONS;
+	let offer: &[u8] = match windows {
+		Some(_) => &[
+			features::SIZE,
+			1,
+			1,
+			features::WAY,
+			1,
+			1,
+			features::APPS,
+			1,
+			LIST,
+			features::PART,
+			1,
+			1,
+		],
+		None => &[features::SIZE, 1, 1, features::WAY, 1, 1],
+	};
+	let read = async |(output, mut input): (_, quinn::RecvStream)| match input.read_u8().await.ok()? {
+		features::QUESTION => {
+			if let Ok(question) = features::answer(output, input, offer).await {
+				if question.contains_key(&features::REPAIRS) {
+					video.mends();
+				}
+				if let Some([width, height]) = features::size(&question) {
+					video.wish(u32::from(width) << 16 | u32::from(height));
+				}
+			}
+			None
+		},
+		kind @ (apps::STREAM | part::STREAM) => Some((kind, output, input)),
+		way::STREAM => {
+			let _ = way::serve(output, desktop.way.subscribe()).await;
+			None
+		},
+		_ => None,
+	};
+	let mut open = FuturesUnordered::new();
+	let mut session = windows.map(crate::host::apps::Session);
+	let stop = video.stop();
+	// One of each kind at a time: a new one ends the one before. They can arrive in another order.
+	let (mut list, mut newest) = (None, 0);
+	let (mut shape, mut latest) = (None, 0);
+	loop {
+		tokio::select! {
+			streams = connection.accept_bi() => match streams {
+				Ok(streams) => open.push(read(streams)),
+				Err(_) => std::future::pending().await, // The session is ending.
+			},
+			Some(opened) = open.next() => {
+				if let (Some((kind, output, input)), Some(windows)) = (opened, windows) {
+					let id = output.id().index();
+					if kind == apps::STREAM && id >= newest {
+						newest = id;
+						list = Some(Box::pin(crate::host::apps::open(windows, video.stop(), output, input)));
+					} else if kind == part::STREAM && id >= latest {
+						latest = id;
+						shape = Some(Box::pin(crate::host::apps::show_part(windows, video, output, input)));
+					}
+				}
+			},
+			() = async { list.as_mut().unwrap().await }, if list.is_some() => list = None,
+			() = async { shape.as_mut().unwrap().await }, if shape.is_some() => shape = None,
+			// Somebody pressed Disconnect. The rest of the session can still take a second.
+			_ = stop.wait_shutdown_triggered(), if session.is_some() => (list, shape, session) = (None, None, None),
+		}
+	}
 }
 
 /// The viewer's two-way streams, told apart by their first byte. Each is read by itself, so a lost packet in one never
@@ -813,6 +984,7 @@ async fn sort_streams(
 	clipboard: oneshot::Sender<wayland::Streams>,
 	windows: Option<&follow::Follow>,
 	video: (&video::VideoStreamHandle, &watch::Sender<video::View>),
+	told: (&watch::Sender<String>, Option<&video::text::Tap>),
 ) {
 	let programs = crate::apps::Programs::new();
 	let mut clipboard = Some(clipboard);
@@ -820,7 +992,7 @@ async fn sort_streams(
 	loop {
 		tokio::select! {
 			streams = connection.accept_bi() => match streams {
-				Ok(streams) => open.push(serve_stream(streams, windows, &programs, video)),
+				Ok(streams) => open.push(serve_stream(streams, windows, &programs, video, told)),
 				Err(_) => std::future::pending().await, // The session is ending.
 			},
 			Some(text) = open.next() => {
@@ -839,6 +1011,8 @@ async fn serve_stream(
 	windows: Option<&follow::Follow>,
 	programs: &crate::apps::Programs,
 	video: (&video::VideoStreamHandle, &watch::Sender<video::View>),
+	// Nobody types on a host that takes no input.
+	(shown, tap): (&watch::Sender<String>, Option<&video::text::Tap>),
 ) -> Option<wayland::Streams> {
 	match (input.read_u8().await.ok()?, windows) {
 		(b'C', _) => return Some((output, input)),
@@ -848,22 +1022,26 @@ async fn serve_stream(
 				Some(windows) => windows.shape([0; 2]).await,
 				None => false,
 			};
-			let offer: &[u8] = if ready {
-				&[
-					features::APPS,
-					1,
-					apps::WINDOWS | apps::STARTS | apps::ICONS,
-					features::PART,
-					1,
-					1,
-				]
-			} else {
-				&[]
-			};
-			let _ = features::answer(output, input, offer).await;
+			let mut offer = vec![features::WAY, 1, 1];
+			if tap.is_some() {
+				offer.extend([features::TEXT, 1, 1]);
+			}
+			if ready {
+				let list = apps::WINDOWS | apps::STARTS | apps::ICONS;
+				offer.extend([features::APPS, 1, list, features::PART, 1, 1]);
+			}
+			let _ = features::answer(output, input, &offer).await;
+		},
+		(way::STREAM, _) => {
+			let _ = way::serve(output, shown.subscribe()).await;
 		},
 		(apps::STREAM, Some(windows)) => {
 			let _ = crate::apps::show(windows, programs, output, input).await;
+		},
+		(text::STREAM, _) => {
+			if let Some(tap) = tap {
+				let _ = video::text::serve(tap, (output, input)).await;
+			}
 		},
 		(part::STREAM, Some(windows)) => {
 			let _ = show_part(windows, video, (output, input)).await;
@@ -945,6 +1123,11 @@ async fn log_rates(connection: &Connection, t: &video::NativeTelemetry) {
 }
 
 fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Duration) {
+	tracing::info!("Native session summary: {}", summary(connection, t, elapsed));
+}
+
+/// Goes into a log on any host, so never a device's name or address.
+pub(crate) fn summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Duration) -> String {
 	let seconds = elapsed.as_secs_f64().max(0.001);
 	let [cap, coal, enc, sent, idr, inv, timeouts, _] = t.counts();
 	let [missed, rescued, refused, stale] = [0, 1, 2, 3].map(|i| t.missed[i].load(Ordering::Relaxed));
@@ -952,17 +1135,29 @@ fn log_summary(connection: &Connection, t: &video::NativeTelemetry, elapsed: Dur
 	let path = stats.path;
 	let avg = (stats.udp_tx.bytes as f64 * 0.008 / seconds).round() as u64;
 	let peak = t.peak_target.load(Ordering::Relaxed) / 1000;
-	tracing::info!(
-		"Native session summary: duration_s={seconds:.1} cap={cap} enc={enc} sent={sent} coal={coal} idr={idr} \
+	// An app counts `cap` and `coal` itself, and the others can't happen there.
+	let own = |fields: &[(&str, u64)]| -> String {
+		let fields = fields.iter().filter(|_| cfg!(target_os = "linux"));
+		fields.map(|(name, n)| format!(" {name}={n}")).collect()
+	};
+	let (cap, coal) = (own(&[("cap", cap)]), own(&[("coal", coal)]));
+	let missed = own(&[
+		("missed", missed),
+		("rescued", rescued),
+		("refused", refused),
+		("stale", stale),
+		("refused_rates", t.refused_rates.load(Ordering::Relaxed)),
+	]);
+	format!(
+		"duration_s={seconds:.1}{cap} enc={enc} sent={sent}{coal} idr={idr} \
          inv={inv} timeouts={timeouts} avg_sent_kbps={avg} peak_target_kbps={peak} rtt_ms={} min_rtt_ms={} \
-         lost_pkts={} sent_pkts={} cong={} missed={missed} rescued={rescued} refused={refused} stale={stale} refused_rates={}",
+         lost_pkts={} sent_pkts={} cong={}{missed}",
 		path.rtt.as_millis(),
 		path.min_rtt.as_millis(),
 		path.lost_packets,
 		path.sent_packets,
-		path.congestion_events,
-		t.refused_rates.load(Ordering::Relaxed)
-	);
+		path.congestion_events
+	)
 }
 
 #[cfg(target_os = "linux")]

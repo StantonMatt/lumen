@@ -76,6 +76,8 @@ class Share : Service() {
     private var display: VirtualDisplay? = null
     private var capture: Capture? = null
     private var hosting: Hosting? = null
+    internal var remote: Viewer? = null
+        private set
     internal var viewer: String? = null
         private set
     internal var request: Request? = null
@@ -160,6 +162,7 @@ class Share : Service() {
         val shared = display ?: return viewer.close()
         shown = screen
         lit.acquire()
+        remote = viewer
         this.viewer = name
         controls()
         capture = Capture(shared, shown.width(), shown.height(), viewer) { main.post { if (capture === it) end(FAILED) } }
@@ -171,11 +174,19 @@ class Share : Service() {
         val old = capture ?: return
         capture = null
         viewer = null
+        remote = null
         controls()
         old.stop()
         lit.release()
         getSystemService(NotificationManager::class.java).notify(2, notice(null))
         changed()
+    }
+
+    /** Only this session, not a later one of the same device. It may come again, and sharing goes on. */
+    internal fun disconnect(seen: Viewer) {
+        if (remote !== seen) return
+        seen.end()
+        disconnected()
     }
 
     fun end() = end(null)

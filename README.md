@@ -27,14 +27,25 @@ You can also [open a Mac or a phone](#open-a-mac-or-a-phone).
 Run these host steps only on the desktop you want to control.
 
 From a Plasma Wayland session with Rust and the build dependencies installed,
-run `./install.sh` as your regular user. On Kubuntu you can install the
-build dependencies with `sudo apt-get install libpipewire-0.3-dev libspa-0.2-dev libclang-dev libopus-dev`.
+run `./install.sh` as your regular user. On Kubuntu 26.04 these are the
+build dependencies:
 
-The installer builds a release, installs `~/.local/bin/lumen`, registers its
-KWin permissions and enables the user service at graphical login. It starts
+```sh
+sudo apt-get install build-essential cmake pkg-config qt6-base-dev libqt6opengl6-dev qt6-wayland \
+  liblayershellqtinterface-dev libwayland-dev libavcodec-dev libavutil-dev libpipewire-0.3-dev \
+  libspa-0.2-dev libclang-dev libopus-dev
+```
+
+The installer builds a release and puts the host, Lumen's window and the
+question for new devices into `~/.local/bin`. It registers the host's KWin
+permissions and enables the user service at graphical login. It starts
 the host immediately on a fresh install. An existing host keeps running until
 the next login. If KWin hasn't picked up the new permissions, log out and
-back in. The installer leaves settings and pairings alone.
+back in. The installer leaves settings and pairings alone. It changes nothing
+if a `lumen.service` of your own starts Lumen from another place.
+
+To remove Lumen again, run `./install.sh --remove`. That ends a running session.
+Settings and pairings stay, and it says where they are.
 
 When upgrading, remove any retired keys from `~/.config/lumen/config.toml`
 before restarting. The host rejects `name`, `port`, `rtsp_port`,
@@ -101,11 +112,16 @@ after changing settings.
 Each viewer has its own approval. Re-pairing replaces only that device’s
 grant. For code-based pairing, check the phone name and all six digits on
 the unlocked desktop. You can do this through an active stream from another
-paired viewer when adding a new phone. Open the notification bell on the
-streamed screen to find the pairing request. If the name and code match,
+paired viewer when adding a new phone. The question comes in the middle of the
+shared screen. It’s a notification instead if `lumen-ask` isn’t installed beside
+`lumen`, or while a screen reader is running. It’s only built when
+`liblayershellqtinterface-dev` and `libwayland-dev` are installed. If the name and code match,
 confirm **Codes match** on the phone and **Allow** on the desktop in either order.
 Cancel if either prompt is missing or the codes differ.
 After **Deny**, that device can ask again in a minute.
+A locked desktop asks once it is unlocked. While a viewer is connected, a device without a
+code and one that is already paired have to wait until the viewer has gone. Meanwhile the
+other device says that this desktop can’t ask right now, but never why.
 The digits help the desktop user identify the requesting
 phone and check that both screens show the same pairing session. They cannot
 authenticate a host on their own. Trust still depends on Tailscale, binding
@@ -116,7 +132,10 @@ must explicitly confirm a takeover if its client offers one.
 
 While a viewer is connected, Lumen’s icon in the system tray shows its name.
 **Disconnect** in the icon’s menu ends the session, and the viewer may connect
-again. To keep a device out, use `lumen unpair`.
+again. When another device takes over, a notice says so. **This desktop** in
+Lumen’s window has the same button, a switch that stops all sharing until it is
+turned on again there, and the menu **•••** with the devices that may connect.
+**Remove** there keeps a device out, like `lumen unpair`.
 
 Protect the keys in `~/.local/state/lumen/native/`. `lumen paired` lists the
 paired viewers with their stable Tailscale node IDs and when they were paired.
@@ -183,15 +202,23 @@ disconnects. Allow a new device only if both screens show the same six digits.
 
 Picture, mouse and keyboard work on both. A phone also needs the Accessibility
 permission for Lumen, or you can only watch. A Mac sends its sound, a phone doesn't.
-Neither syncs the clipboard or lists its open windows, and Lumen never wakes or
-unlocks them. While a password field is on the phone's screen, Android makes the
-picture black.
+**Open Apps** lists a Mac's windows and programs as on the desktop, also those on
+other Spaces. Neither syncs the clipboard, and Lumen never wakes or unlocks them.
+While a password field is on the phone's screen, Android makes the picture black.
+
+A Mac can be opened until its screen turns off, it is locked, or its lid is closed
+without another monitor. **••• → Keep the Screen On While Plugged In** prevents the
+first, but then it doesn't lock itself either. ⌘Q only closes Lumen's windows while the
+Mac is shared. **Quit Lumen** in the menu bar ends sharing too. When you set it up, and
+about once a month after that, macOS asks whether Lumen may go on recording the screen.
+Answer that at the Mac.
 
 ## Kubuntu viewer
 
 On a Kubuntu 26.04 laptop, use Plasma Wayland, KWallet, PipeWire, Tailscale,
 Rust and a hardware HEVC decoder. Install the viewer as your regular user.
-This installs a Lumen application launcher and leaves host services alone.
+This installs a Lumen application launcher and leaves host services alone. A
+desktop with the [host](#install-on-linux) already has it.
 
 ```sh
 sudo apt-get install build-essential cmake pkg-config qt6-base-dev libqt6opengl6-dev qt6-wayland \
@@ -219,31 +246,32 @@ Use **Pair Again…** if the desktop’s saved pairing changes.
 
 ## Build on macOS
 
-The client uses a Rust static library, AppKit, VideoToolbox hardware HEVC
-decode, Metal and stereo Opus. On Apple silicon with macOS 26 or newer,
-install Xcode, Rust, pkg-config and Opus, then run these commands in the
-repository.
+On Apple silicon with macOS 26 or newer, install Xcode 27 or newer, Rust, pkg-config and Opus,
+then run this in the repository. It builds Lumen, puts it into Applications and
+opens it.
 
 ```sh
-./mac/build.sh
-open target/release/Lumen.app
+./mac/build.sh install
 ```
 
-The build signs locally. Set `SIGN_IDENTITY` to a valid development signing
-identity for consistent Keychain access across builds. You can move
-`Lumen.app` to Applications. A Mac can pair with several desktops, each with
-its own Keychain record. A record saved by an earlier version stays where it
-is until that desktop is paired again or forgotten. Lumen always opens to
-Home, even with one paired desktop. Click **Connect** or press Return to
-start streaming from the selected desktop. Disconnecting or reopening Home
-from the Dock leaves you on the device list.
+Run it again to update. It installs nothing while somebody is connected. To remove
+Lumen again, run `./mac/build.sh remove`. Settings and pairings stay, and it says
+where they are.
+
+Set `SIGN_IDENTITY` to a valid signing identity of your own. Without one, macOS takes
+every build for a different program and forgets Lumen's two permissions and its access
+to the Keychain. If Lumen is already on in those lists after an update, remove it with
+**−** and add it again.
+
+A Mac can pair with several desktops, each with its own Keychain record. Lumen always
+opens to Home. Click **Connect** or press Return to start streaming from the selected
+desktop.
 
 Home refreshes every 5 s while it is visible. Paired desktops show **Ready**,
-**In use**, **Not shared right now**, **Offline**, **Needs pairing** or
-**Status unknown**. Only a paired desktop answers whether it is in use, and only after
-both sides prove their pinned certificates. The check never starts, replaces
-or interrupts a stream. Older hosts can still connect while their status is
-unknown. Each row also shows how its latest session ended. **Connect** also works for a
+**In use**, **No answer**, **Offline**, **Needs pairing** or **Status unknown**.
+Only a paired desktop answers whether it is in use, and only after both sides prove
+their pinned certificates. The check never starts, replaces or interrupts a stream.
+Each row also shows how its latest session ended. **Connect** also works for a
 desktop that is in use: it asks before it disconnects the other viewer.
 
 To replace a pairing, choose **••• → Pair Again…** on that desktop.
@@ -252,7 +280,7 @@ before asking the desktop to commit. It keeps the old record active until
 the desktop confirms. Cancelling, declining or letting the request expire
 keeps the old pairing. If the final confirmation is lost or Keychain fails
 after the desktop commits, use **Pair Again…** to restore access. If the app shows **Device unreachable**,
-**Not shared right now** or **Offline**, check that Lumen is running there and both
+**No answer** or **Offline**, check that Lumen is running there and both
 devices are connected first. A timeout cannot prove that access was revoked.
 
 **Forget…** removes this Mac's Keychain record for that desktop. Revoke access
@@ -268,7 +296,7 @@ the indicator for desktop-to-Mac loss and frame rate.
 
 The entire monitor fits in the window. Use Control-Command-F for full screen,
 Command-W (**Window → Disconnect**) to return to Home and Command-Q to quit.
-Shift-Command-O (**Open apps** in the title bar) lists the desktop's open windows
+Shift-Command-O (**Open Apps** in the title bar) lists the desktop's open windows
 and brings the one you pick to the monitor in view. Command-C, X, V, A, Z and
 Shift-Command-Z map to Linux Control shortcuts. Copy and paste in a recognized
 standalone terminal add Shift. Embedded terminals use their editor’s mapping.

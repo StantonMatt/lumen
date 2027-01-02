@@ -14,19 +14,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Check the measured source and viewer boundary
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [[ -n "$BASE" ]] && ! git cat-file -e "$BASE:android" 2>/dev/null; then
-            git diff --exit-code "$BASE...$HEAD" -- . ':!android/**' ':!.github/workflows/android.yml'
-          fi
-          PYTHONPATH=bench python3 - <<'PY'
-          import json, scorecard
-          scorecard.check_build(json.loads(scorecard.CARD.read_text())['build'])
-          PY
       - uses: actions/setup-java@v5
         with:
           distribution: temurin

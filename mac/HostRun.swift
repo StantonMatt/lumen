@@ -16,6 +16,20 @@ final class HostMedia {
     deinit { lumen_media_release(pointer) }
 }
 
+/// What a viewer asks about windows. The library takes it back with the answer, so there is always exactly one.
+final class HostQuestion {
+    private var reply: UnsafeMutableRawPointer?
+    init(_ reply: UnsafeMutableRawPointer?) { self.reply = reply }
+    /// Whether that viewer is still connected and has the list open.
+    var wanted: Bool { reply.map { lumen_host_wanted($0) } ?? false }
+    func answer(_ data: Data) {
+        guard let reply else { return }
+        self.reply = nil
+        data.withUnsafeBytes { lumen_host_reply(reply, $0.bindMemory(to: UInt8.self).baseAddress, data.count) }
+    }
+    deinit { answer(Data()) }
+}
+
 /// One generation of the listener. Join before discarding this callback context.
 final class HostRun {
     private let vault: Vault
@@ -24,11 +38,18 @@ final class HostRun {
     let display = CGMainDisplayID()
     let size: (width: Int, height: Int)
     private weak var owner: Hosting?
+    private lazy var apps = HostApps(display, view: { [weak self] part in self?.post { $0.show(part) } }, covered: { [weak self] on in
+        // Only the main thread knows whether the host still runs.
+        DispatchQueue.main.async { if let handle = self?.handle { lumen_host_covered(handle, on) } }
+    }) { [weak self, display] in availableDisplay(display) && self?.canControl() == true }
     private(set) var handle: UnsafeMutableRawPointer?
     private(set) var face: Int?
     /// When the viewer last scrolled or dragged. A click whose mouse slips by a pixel counts as a drag.
     let moved = Atomic(0.0)
+    /// Where the viewer can click, in points.
+    func sees(_ part: CGRect?) { input.sees(part) }
     var paged: Double { input.paged.load(ordering: .relaxed) }
+    var typed: Double { input.typed.load(ordering: .relaxed) }
 
     init?(_ hosting: Hosting, vault: Vault) {
         guard let mode = CGDisplayCopyDisplayMode(display) else { return nil }
@@ -59,6 +80,10 @@ final class HostRun {
                 let media = HostMedia(packet!)
                 let node = String(decoding: UnsafeBufferPointer(start: id, count: size), as: UTF8.self)
                 run.post { $0.connected(media, node: node) }
+            }, { context, reply, kind, id in
+                let run = Unmanaged<HostRun>.fromOpaque(context!).takeUnretainedValue()
+                let question = HostQuestion(reply)
+                run.apps.ask(kind, id, wanted: { question.wanted }, answer: question.answer)
             }, Unmanaged.passUnretained(self).toOpaque())
         }}
         guard handle != nil else { throw CocoaError(.fileReadCorruptFile) }
@@ -72,8 +97,11 @@ final class HostRun {
         return Int(id[0] % 3) << 3 | Int(id[1] % 8)
     }
 
-    func stop() {
-        if let handle { lumen_host_stop(handle); self.handle = nil }
+    func stop(ended: Bool) {
+        guard let handle else { return }
+        lumen_host_stop(handle, ended)
+        self.handle = nil
+        apps.finish()
     }
 
     static func permitted() -> Bool { CGPreflightScreenCaptureAccess() && AXIsProcessTrusted() }
@@ -107,11 +135,12 @@ final class HostRun {
                 return -1
             }
         case 3:
-            guard bytes.count > 7 else { return -1 }
+            guard bytes.count > 8 else { return -1 }
             let code = String(decoding: bytes.prefix(6), as: UTF8.self)
             let icon = DeviceIcon(rawValue: bytes[6]) ?? .generic
-            let name = String(decoding: bytes.dropFirst(7), as: UTF8.self)
-            post { $0.approve(seq, name, code, icon) }
+            let end = Date() + Double(bytes[7])
+            let name = String(decoding: bytes.dropFirst(8), as: UTF8.self)
+            post { $0.approve(seq, name, code, icon, until: end) }
         case 4: post { $0.dismiss(seq) }
         case 5: post { $0.ready() }
         case 6: post { $0.unavailable() }

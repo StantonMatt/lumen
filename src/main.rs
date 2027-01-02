@@ -12,9 +12,11 @@ mod input;
 mod native;
 mod notice;
 mod priority;
+mod question;
 mod session;
 mod state;
 mod tray;
+mod window;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,7 +33,8 @@ use crate::session::manager::Desktop;
 const USAGE: &str = "Usage: lumen [--config <path>]   run the host (default config: ~/.config/lumen/config.toml)
        lumen pair                 approve a waiting device from a terminal
        lumen paired               list the paired devices
-       lumen unpair [NODE|--all]  revoke one device (only if unique without NODE), or all";
+       lumen unpair [NODE|--all]  revoke one device (only if unique without NODE), or all
+       lumen --version            print the version";
 
 /// Reasons for initiating a global shutdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +51,10 @@ fn main() -> ExitCode {
 		["unpair", id] if !id.is_empty() => return enrollment::command(Some(id)),
 		["pair", "--approve"] => return enrollment::approve(),
 		["paired"] => return enrollment::paired(),
+		["--version"] => {
+			println!("lumen {}", env!("CARGO_PKG_VERSION"));
+			return ExitCode::SUCCESS;
+		},
 		["restore-sound"] => return u8::from(session::stream::outputs::restore().is_err()).into(),
 		["icon", file] => {
 			let icon = apps::draw(Path::new(file)).unwrap_or_default();

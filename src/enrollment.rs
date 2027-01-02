@@ -7,10 +7,10 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
-use lumen_protocol::{Identity, Listener, pair, tailnet};
+use lumen_protocol::{Identity, Listener, pair, tailnet, way};
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -22,6 +22,7 @@ use crate::{
 	grants::{Denials, Grant, Pin, Update, accept},
 	session::manager::{Activity, Desktop},
 	state::write_private,
+	window,
 };
 
 type Registration = (Arc<Identity>, Listener, mpsc::Receiver<Update>);
@@ -47,7 +48,7 @@ fn identity(dir: &Path) -> io::Result<Identity> {
 	})
 }
 
-fn load(path: &Path, allowed: Option<IpAddr>) -> io::Result<Pin> {
+pub(crate) fn load(path: &Path, allowed: Option<IpAddr>) -> io::Result<Pin> {
 	match fs::read_to_string(path) {
 		Ok(data) => {
 			let pin: Pin = toml::from_str(&data)
@@ -83,7 +84,6 @@ pub fn serve(
 	shutdown: ShutdownManager<ShutdownReason>,
 ) -> io::Result<Registration> {
 	let listener = pair::bind(local)?;
-	let socket = socket_path()?;
 	let dir = state_dir.join("native");
 	let path = dir.join("paired.toml");
 	let host = Arc::new(identity(&dir)?);
@@ -91,13 +91,7 @@ pub fn serve(
 	let mut quic = Listener::bind(local, &host, local.ip(), None)?;
 	pin.apply(&mut quic, &host, allowed)?;
 	let delay = shutdown.delay_shutdown_token().map_err(|_| ErrorKind::Interrupted)?;
-	if fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
-		&& std::os::unix::net::UnixStream::connect(&socket).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
-	{
-		fs::remove_file(&socket)?;
-	}
-	let control = UnixListener::bind(&socket)?;
-	fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+	let (control, socket) = control()?;
 	let (pins, updates) = mpsc::channel(1);
 	let identity = host.clone();
 	tokio::spawn(async move {
@@ -125,14 +119,31 @@ pub fn serve(
 	Ok((host, quic, updates))
 }
 
+/// The local socket, and where it is.
+pub(crate) fn control() -> io::Result<(UnixListener, PathBuf)> {
+	let socket = socket_path()?;
+	if fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
+		&& std::os::unix::net::UnixStream::connect(&socket).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+	{
+		fs::remove_file(&socket)?;
+	}
+	let control = UnixListener::bind(&socket)?;
+	fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+	Ok((control, socket))
+}
+
+/// The inner result says whether it's certainly on the disk.
+pub(crate) fn save(path: &Path, pin: &Pin) -> io::Result<io::Result<()>> {
+	let dir = fs::File::open(path.parent().unwrap())?;
+	pin.validate()?;
+	write_private(path, toml::to_string(pin).map_err(Error::other)?.as_bytes())?;
+	let _ = fs::remove_file(path.with_file_name("client.der"));
+	Ok(dir.sync_all())
+}
+
 async fn change(path: &Path, pins: &mpsc::Sender<Update>, pin: Pin, adding: bool) -> io::Result<()> {
 	let slot = pins.reserve().await.map_err(|_| ErrorKind::BrokenPipe)?;
-	let dir = fs::File::open(path.parent().unwrap())?;
-	let legacy = path.with_file_name("client.der");
-	pin.validate()?;
-	write_private(path, toml::to_string(&pin).map_err(Error::other)?.as_bytes())?;
-	let _ = fs::remove_file(legacy);
-	let synced = dir.sync_all();
+	let synced = save(path, &pin)?;
 	if adding && synced.is_err() {
 		return synced;
 	}
@@ -184,17 +195,19 @@ async fn run(
 				let mut pin = load(path, allowed)?;
 				let replacing = pin.devices.iter().any(|g| g.node == peer.id);
 				let mut reservation = None;
+				let until = Instant::now() + pair::WINDOW;
 				pair::request(
 					tcp,
 					host,
 					replacing,
 					code,
-					async |proof| {
+					async |proof, able| {
 						// A viewer must not allow these in its own stream. An unanswered request gives way
 						// to a paired viewer, or any device on the account could keep them all out.
 						let alone = !code || replacing;
 						let mut viewers = desktop.changes();
-						if alone {
+						if alone && *viewers.borrow_and_update() == Some(Activity::Streaming) {
+							able.send_replace(false);
 							let _ = viewers.wait_for(|a| *a != Some(Activity::Streaming)).await;
 						}
 						let (tx, rx) = oneshot::channel::<UnixStream>();
@@ -213,16 +226,21 @@ async fn run(
 							let yes = cli.read_u8().await? == b'Y';
 							Ok::<_, Error>(yes.then_some(cli))
 						};
+						let gone = || Err(ErrorKind::TimedOut.into()); // Nobody has said no.
+						let mut asked = None;
 						let input = tokio::select! {
 							biased;
-							_ = viewers.changed(), if alone => return Ok(None),
-							answer = crate::notice::approve(&peer.name, replacing, digits) => {
-								if answer == Some(false) {
-									let _ = refused.set(addr.ip());
+							_ = viewers.changed(), if alone => return gone(),
+							(answer, window) = crate::notice::approve(&peer.name, replacing, digits, (&desktop.screen, until), &able) => {
+								match answer {
+									Some(true) => {},
+									Some(false) => {
+										let _ = refused.set(addr.ip());
+										return Ok(None);
+									},
+									None => return gone(),
 								}
-								if answer != Some(true) {
-									return Ok(None);
-								}
+								asked = window;
 								None
 							}
 							cli = terminal, if !code => match cli? {
@@ -241,11 +259,19 @@ async fn run(
 						});
 						reservation = desktop.reserve(Activity::Pairing).ok();
 						if alone && reservation.is_none() {
-							return Ok(None);
+							return gone();
 						}
+						let refused = &refused;
 						Ok(Some(async move {
 							if let Some(mut cli) = input {
 								let _ = cli.read_u8().await;
+								false
+							} else if let Some(mut window) = asked {
+								let denied = window.withdrawn().await; // Until then it says who it waits for.
+								if denied {
+									let _ = refused.set(addr.ip());
+								}
+								denied
 							} else {
 								std::future::pending().await
 							}
@@ -267,7 +293,10 @@ async fn run(
 						pin.devices.push(grant);
 						change(path, &pins, pin, !replacing)
 							.await
-							.inspect(|()| drop(write_private(&since(path, &peer.id), now().to_string().as_bytes())))
+							.inspect(|()| {
+								let _ = write_private(&since(path, &peer.id), now().to_string().as_bytes());
+								window::remember(path, &peer.id, &peer.name);
+							})
 							.inspect_err(|e| tracing::error!("Could not commit pairing: {}", e.kind()))
 					},
 				)
@@ -284,6 +313,7 @@ async fn run(
 					// Never queue a second approval behind an outstanding request.
 					_ = accept(listener), if pending => continue,
 				};
+				while windows.try_join_next().is_some() {}
 				match tokio::time::timeout(Duration::from_secs(1), cli.read_u8()).await {
 					Ok(Ok(b'P')) => match waiting.try_recv() {
 						Ok(tx) => {
@@ -294,20 +324,33 @@ async fn run(
 						},
 					},
 					Ok(Ok(b'S')) => {
-						while windows.try_join_next().is_some() {}
 						windows.spawn(report(cli, desktop.viewer()));
 					},
+					Ok(Ok(way::VIEWER)) => {
+						let (lock, open) = watch::channel(false);
+						let way = desktop.way.clone();
+						windows.spawn(async {
+							tokio::select! {
+								() = hear(cli, way, open) => {},
+								() = crate::follow::unlocked(lock) => {},
+							}
+						});
+					},
+					Ok(Ok(window::ROW)) => {
+						windows.spawn(window::row(cli, desktop.clone()));
+					},
+					Ok(Ok(window::LIST)) => drop(windows.spawn(window::list(cli, path.to_owned()))),
+					Ok(Ok(window::END)) => window::end(cli, desktop).await,
+					Ok(Ok(window::SHARE)) => {
+						if window::share(&mut cli, path, desktop).await && !*desktop.shared.borrow() {
+							return Ok(()); // It ends the session too.
+						}
+					},
 					Ok(Ok(b'A')) => forward_approval(cli, binding.get(), &mut remote).await,
-					Ok(Ok(op @ (b'U' | b'R'))) => {
+					Ok(Ok(op @ (b'U' | b'R' | window::REMOVE))) => {
 						let mut id = Vec::new();
 						let result = async {
-							if op == b'R' {
-								tokio::time::timeout(Duration::from_secs(1), (&mut cli).take(97).read_to_end(&mut id))
-									.await??;
-								if id.is_empty() {
-									return Err(ErrorKind::InvalidInput.into());
-								}
-							}
+							id = window::whom(op, &mut cli).await?;
 							let mut pin = load(path, allowed)?;
 							pin.revoke(&id)?;
 							change(path, &pins, pin, false).await
@@ -342,10 +385,7 @@ async fn run(
 /// where Tailscale gives no name.
 async fn report(mut window: UnixStream, mut viewer: watch::Receiver<String>) {
 	loop {
-		let name = match viewer.borrow_and_update().as_str() {
-			address if address.parse::<IpAddr>().is_ok() => "Another device".into(),
-			name => name.to_owned(),
-		};
+		let name = window::label(&viewer.borrow_and_update());
 		let mut message = vec![name.len() as u8];
 		message.extend_from_slice(name.as_bytes());
 		if window.write_all(&message).await.is_err() {
@@ -355,6 +395,58 @@ async fn report(mut window: UnixStream, mut viewer: watch::Receiver<String>) {
 			_ = window.read_u8() => return,
 			changed = viewer.changed() => if changed.is_err() { return },
 		}
+	}
+}
+
+/// Lumen's own viewer says which computer it shows in front, until it closes. Behind the lock screen nobody hears it.
+async fn hear(mut viewer: UnixStream, way: watch::Sender<String>, mut open: watch::Receiver<bool>) {
+	let (says, mut said) = watch::channel(String::new());
+	let mut front = Front(way, String::new());
+	let read = async {
+		while let Ok(names) = way::read(&mut viewer).await {
+			says.send_replace(names);
+		}
+	};
+	let show = async {
+		loop {
+			let names = said.borrow_and_update().clone();
+			front.show(if *open.borrow_and_update() {
+				names
+			} else {
+				String::new()
+			});
+			tokio::select! {
+				Ok(()) = said.changed() => {},
+				Ok(()) = open.changed() => {},
+				else => break,
+			}
+		}
+	};
+	tokio::select! {
+		() = read => {},
+		() = show => {},
+	}
+}
+
+/// What one viewer has said. It goes with the viewer, however that ends, but not what another one has said since.
+struct Front(watch::Sender<String>, String);
+
+impl Front {
+	fn show(&mut self, names: String) {
+		let before = std::mem::replace(&mut self.1, names);
+		self.0.send_if_modified(|now| {
+			let change = *now != self.1 && (!self.1.is_empty() || *now == before);
+			if change {
+				now.clone_from(&self.1);
+			}
+			change
+		});
+	}
+}
+
+impl Drop for Front {
+	fn drop(&mut self) {
+		self.show(String::new());
 	}
 }
 
@@ -415,7 +507,10 @@ fn invoke(target: Option<&str>) -> io::Result<()> {
 	let deadline = std::time::Instant::now() + Duration::from_secs(120);
 	let mut waiting = false;
 	let mut cli = loop {
-		let mut cli = std::os::unix::net::UnixStream::connect(&path)?;
+		let mut cli = std::os::unix::net::UnixStream::connect(&path).map_err(|e| match e.kind() {
+			ErrorKind::NotFound | ErrorKind::ConnectionRefused => Error::other("Lumen isn't running."),
+			_ => e,
+		})?;
 		match target {
 			Some("") => cli.write_all(b"U")?,
 			Some(id) => {
@@ -441,7 +536,7 @@ fn invoke(target: Option<&str>) -> io::Result<()> {
 			return Err(ErrorKind::InvalidData.into());
 		}
 		eprintln!(
-			"Allow {} to view and control your desktop, hear audio and share clipboard text? Type yes to pair and replace only this device’s previous approval.",
+			"Allow {} to view and control your desktop, hear its sound and share copied text? Type yes to pair and replace only this device’s previous approval.",
 			String::from_utf8_lossy(&name)
 		);
 		// The command exits on cancellation or expiry even while waiting for input.
@@ -489,6 +584,10 @@ pub fn paired() -> ExitCode {
 		let pin = load(&path, None)?;
 		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 		let online = runtime.block_on(tailnet::Network::read()).map(|n| n.peers);
+		if pin.devices.is_empty() {
+			println!("No paired devices.");
+			return Ok(());
+		}
 		row("Name", "Node ID", "Address", "Paired");
 		for g in &pin.devices {
 			let peer = online.iter().flatten().find(|p| p.id == g.node);
@@ -549,6 +648,55 @@ mod tests {
 		assert_eq!(&name, b"\x0eAnother device");
 		drop(window);
 		task.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn the_viewer_says_what_it_shows_until_it_closes() {
+		let desktop = Desktop::default();
+		let (mut viewer, host) = UnixStream::pair().unwrap();
+		let (_lock, open) = watch::channel(true);
+		let task = tokio::spawn(hear(host, desktop.way.clone(), open));
+		let mut heard = desktop.way.subscribe();
+		for names in ["macbook\nden", "", "attic"] {
+			way::write(&mut viewer, names).await.unwrap();
+			heard.changed().await.unwrap();
+			assert_eq!(*heard.borrow_and_update(), names);
+		}
+		way::write(&mut viewer, "not a name").await.unwrap();
+		task.await.unwrap();
+		assert_eq!(*desktop.way.borrow(), "");
+	}
+
+	#[tokio::test]
+	async fn what_a_viewer_shows_goes_with_the_lock_and_with_the_viewer() {
+		let desktop = Desktop::default();
+		let mut heard = desktop.way.subscribe();
+		let (mut viewer, host) = UnixStream::pair().unwrap();
+		let (lock, open) = watch::channel(false); // Nobody knows yet.
+		let task = tokio::spawn(hear(host, desktop.way.clone(), open));
+		way::write(&mut viewer, "macbook").await.unwrap();
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert_eq!(*heard.borrow(), "");
+		for (unlocked, names) in [(true, "macbook"), (false, ""), (true, "macbook")] {
+			lock.send_replace(unlocked);
+			heard.changed().await.unwrap();
+			assert_eq!(*heard.borrow_and_update(), names);
+		}
+		// Another window comes to the front, and only then this one says that it isn't there any more.
+		let (mut other, host) = UnixStream::pair().unwrap();
+		let (_lock, open) = watch::channel(true);
+		let mut windows = JoinSet::new();
+		windows.spawn(hear(host, desktop.way.clone(), open));
+		way::write(&mut other, "den").await.unwrap();
+		heard.changed().await.unwrap();
+		way::write(&mut viewer, "").await.unwrap();
+		drop(viewer);
+		task.await.unwrap();
+		assert_eq!(*heard.borrow_and_update(), "den");
+		// The listener is torn down in the middle of it.
+		drop(windows);
+		heard.changed().await.unwrap();
+		assert_eq!(*heard.borrow(), "");
 	}
 
 	#[test]

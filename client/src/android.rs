@@ -120,6 +120,7 @@ fn stage(sink: &Sink, id: &Identity, pin: &CertificateDer<'_>, failure: &mut u32
 fn finish(sink: &Sink, result: io::Result<Peer>, shown: bool, failure: u32) -> Result<(), u32> {
 	let p = result.map_err(|e| match e.kind() {
 		_ if failure != 0 => failure,
+		ErrorKind::PermissionDenied if e.get_ref().is_some_and(|e| e.is::<pair::Denied>()) => DENIED,
 		ErrorKind::PermissionDenied if shown => DECLINED,
 		ErrorKind::TimedOut if shown => EXPIRED,
 		ErrorKind::Unsupported => 10,
@@ -160,6 +161,9 @@ impl Operation {
 					let result = pair::enroll_code(
 						tcp,
 						|code| pending(sink, code, &mut shown),
+						|later| {
+							sink.emit(25, later.into(), &[]);
+						},
 						async |id, pin| {
 							super::wait_for_comparison(sink).await?;
 							stage(sink, id, pin, &mut failure)
@@ -299,6 +303,8 @@ mod tests {
 				assert!(e.log[3].0 == 2 && e.log[3].2 == e.log[2].2);
 			}
 		}
+		let denied = std::io::Error::new(ErrorKind::PermissionDenied, pair::Denied);
+		assert_eq!(finish(&sink, Err(denied), true, 0), Err(DENIED));
 		status(&sink, Ok((None, true)));
 		assert_eq!(e.log.pop(), Some((12, 0, vec![1])));
 		status(&sink, Ok((Some([0; 32]), false)));

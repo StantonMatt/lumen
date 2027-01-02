@@ -22,6 +22,7 @@ use lumen_protocol::{
 	media::{self, Event, LATER, QUALITY, Receiver},
 	pair, part,
 	tailnet::{self, PORT},
+	text, way,
 };
 use quinn::{
 	Connection, ConnectionError,
@@ -74,6 +75,8 @@ const PAIRING: u32 = 11;
 const OFFLINE: u32 = 12;
 #[cfg(not(target_os = "android"))]
 const OFFER_EXPIRED: u32 = 14;
+/// Declined, and that by somebody. The other device then ignores this one for a minute.
+const DENIED: u32 = 15;
 const HOST_DISCONNECTED: u32 = 17;
 
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
@@ -151,6 +154,8 @@ struct Controls {
 	pauses: tokio::sync::Notify,
 	/// The shape of the monitor's part the app wants to see, zeros for the whole monitor.
 	shape: watch::Sender<part::Shape>,
+	/// Whether the app's keyboard is open.
+	typing: watch::Sender<bool>,
 }
 
 pub struct Session {
@@ -569,6 +574,7 @@ pub unsafe extern "C" fn lumen_send(
 		(8, _, 0 | 1, 0) => tx.decoded.try_send((a as u32, b == 0)).is_ok(),
 		(11, 0..=5, 0..=65535, 0) => tx.apps.send((a as u8, b as u16)).is_ok(),
 		(12, 0, 0, 0) | (12, 200..=65535, 200..=65535, 0) => tx.shape.send([a as u16, b as u16]).is_ok(),
+		(15, 0 | 1, 0, 0) => tx.typing.send(a == 1).is_ok(),
 		_ => return -1,
 	};
 	if !sent && matches!(kind, 2..=6 | 8) {
@@ -795,6 +801,9 @@ async fn pair_device(
 		}
 		Ok(())
 	};
+	let later = |later: bool| {
+		sink.emit(25, later.into(), &[]);
+	};
 	let result = if compare {
 		pair::enroll_code(
 			tcp,
@@ -802,6 +811,7 @@ async fn pair_device(
 				pending = true;
 				sink.emit(1, 0, &digits);
 			},
+			later,
 			stage,
 		)
 		.await
@@ -812,6 +822,7 @@ async fn pair_device(
 				pending = true;
 				sink.emit(1, replacing.into(), binding.as_slice().as_flattened());
 			},
+			later,
 			stage,
 		)
 		.await
@@ -819,6 +830,7 @@ async fn pair_device(
 	let (identity, pin) = result.map_err(|e| match e.kind() {
 		ErrorKind::NetworkUnreachable => NO_TAILNET,
 		_ if failure.is_some() => failure.unwrap(),
+		ErrorKind::PermissionDenied if e.get_ref().is_some_and(|e| e.is::<pair::Denied>()) => DENIED,
 		ErrorKind::PermissionDenied | ErrorKind::ResourceBusy => DECLINED,
 		ErrorKind::TimedOut if pending => EXPIRED,
 		_ => LOST,
@@ -991,6 +1003,7 @@ async fn stream(
 	let (clipboard, mut text) = mpsc::channel(2);
 	let (list, taps) = mpsc::unbounded_channel();
 	let (shape, shapes) = watch::channel([0; 2]);
+	let (typing, typed) = watch::channel(false);
 	if flags & 2 == 0 {
 		text.close();
 	}
@@ -1007,6 +1020,7 @@ async fn stream(
 		paused: false.into(),
 		pauses: Default::default(),
 		shape,
+		typing,
 	});
 	let Controls { paused, pauses, .. } = commands.get().unwrap();
 	sink.emit(3, u32::from(width) << 16 | u32::from(height), &[flags]);
@@ -1150,16 +1164,16 @@ async fn stream(
 		result = play(receiver, feedback, pauses, flags, sink, output, packets) => result,
 		() = wake => unreachable!(),
 		() = quality => unreachable!(),
-		() = extras(conn, (flags, size), taps, shapes, [width, height], sink) => unreachable!(),
+		() = extras(conn, (flags, size), taps, (shapes, typed), [width, height], sink) => unreachable!(),
 	}
 }
 
-/// Event 19 says what the desktop offers. An older one offers nothing, and lumen_send then refuses kinds 11 and 12.
+/// Event 19 says what the desktop offers, 0 if nothing, as an older one. lumen_send then refuses kinds 11 and 12.
 async fn extras(
 	conn: &Connection,
 	(flags, size): (u8, &AtomicU32),
 	taps: mpsc::UnboundedReceiver<(u8, u16)>,
-	shapes: watch::Receiver<part::Shape>,
+	(shapes, typing): (watch::Receiver<part::Shape>, watch::Receiver<bool>),
 	monitor: [u16; 2],
 	sink: &Sink,
 ) {
@@ -1168,7 +1182,9 @@ async fn extras(
 		_ => {
 			let size = size.load(Ordering::Relaxed);
 			let size = (size != 0).then_some([(size >> 16) as u16, size as u16]);
-			features::ask(conn, size).await.unwrap_or_default()
+			// Every viewer's decoder has been tried with a Mac's small repairs: the Mac's own, Intel's and NVIDIA's on the desktop,
+			// and Qualcomm's on a phone.
+			features::ask(conn, size, true).await.unwrap_or_default()
 		},
 	};
 	let offered = |kind| {
@@ -1178,9 +1194,7 @@ async fn extras(
 			.unwrap_or(0)
 	};
 	let (apps, part) = (offered(features::APPS) & 7, offered(features::PART) & 1);
-	if apps | part != 0 {
-		sink.emit(19, u32::from(apps | part << 3), &[]);
-	}
+	sink.emit(19, u32::from(apps | part << 3), &[]);
 	let shape = (part != 0).then(|| shapes.clone());
 	let list = async {
 		if apps != 0 {
@@ -1192,8 +1206,58 @@ async fn extras(
 			let _ = show_part(conn, shapes, monitor, sink).await;
 		}
 	};
-	tokio::join!(list, look);
+	let way = async {
+		if offered(features::WAY) & 1 != 0 {
+			let _ = follow_way(conn, sink).await;
+			sink.emit(24, 0, &[]);
+		}
+	};
+	let text = async {
+		if offered(features::TEXT) & 1 != 0 {
+			let _ = follow_text(conn, typing, monitor, sink).await;
+		}
+	};
+	tokio::join!(list, look, way, text);
 	std::future::pending().await
+}
+
+/// Event 24 says which computer that one's own viewer shows in front, if any.
+async fn follow_way(conn: &Connection, sink: &Sink) -> io::Result<()> {
+	let (mut output, mut input) = conn.open_bi().await?;
+	output.write_all(&[way::STREAM]).await?;
+	loop {
+		sink.emit(24, 0, way::read(&mut input).await?.as_bytes());
+		sleep(Duration::from_millis(50)).await; // A host that sends them without end has to wait.
+	}
+}
+
+/// Event 26 says where one types, from when kind 15 says that the app's keyboard is open until it's closed.
+async fn follow_text(
+	conn: &Connection,
+	mut typing: watch::Receiver<bool>,
+	[width, height]: [u16; 2],
+	sink: &Sink,
+) -> io::Result<()> {
+	while typing.wait_for(|open| *open).await.is_ok() {
+		let (mut output, mut input) = conn.open_bi().await?;
+		output.write_all(&[text::STREAM]).await?;
+		let places = async {
+			while let Ok(place @ [x, y]) = part::read(&mut input).await as io::Result<text::Place>
+				&& x < width && y < height
+			{
+				sink.emit(26, 0, place.map(u16::to_be_bytes).as_flattened());
+				sleep(Duration::from_millis(20)).await; // A host that sends them without end has to wait.
+			}
+			// The host has ended it, or sends nonsense. The next time the keyboard opens, there's a new one.
+			let _ = output.finish();
+			std::future::pending::<()>().await
+		};
+		select! {
+			() = places => {},
+			_ = typing.wait_for(|open| !*open) => {},
+		}
+	}
+	Ok(())
 }
 
 /// Kind 12 says which shape the app wants, event 21 which part of the monitor the pictures show from now on.
@@ -1390,10 +1454,10 @@ async fn play(
 				sink.emit(13, u32::from(rtt_ms) << 16 | u32::from(loss_per_mille), &[]);
 			},
 			Event::Later { ms } => output.waited.store(ms.into(), Ordering::Relaxed),
-			Event::Refused if due(&mut refused) => {
-				sink.emit(18, 0, &[]);
+			Event::Refused { elsewhere } if due(&mut refused) => {
+				sink.emit(18, elsewhere.into(), &[]);
 			},
-			Event::Quality { .. } | Event::Refused => {},
+			Event::Quality { .. } | Event::Refused { .. } => {},
 			Event::AudioUnavailable => {
 				if std::mem::take(&mut audio) {
 					sink.emit(8, 1, &[]);
@@ -1483,7 +1547,7 @@ mod tests {
 			(vec![1], Ok(())),
 			(vec![0, 1], Ok(())),
 			(vec![-1], Err(DECLINED)),
-			(vec![], Err(DECLINED)),
+			(vec![], Err(DENIED)),
 		] {
 			let deny = decisions.is_empty();
 			let mut view = View {
@@ -1506,15 +1570,15 @@ mod tests {
 					&host,
 					false,
 					true,
-					async |proof| {
+					async |proof, _| {
 						let pair::Approval::Compare(code) = proof else { panic!() };
 						digits = code;
 						Ok(Some(async {
 							if deny {
 								waiting.notified().await;
-							} else {
-								std::future::pending().await
+								return true;
 							}
+							std::future::pending().await
 						}))
 					},
 					async || Ok(()),
@@ -1618,13 +1682,18 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "current_thread")]
-	async fn the_host_hears_how_late_the_sound_is_and_answers() {
-		unsafe extern "C" fn event(_: *mut c_void, _: u32, _: u32, _: *const u8, _: usize) -> i32 {
+	async fn the_host_hears_how_late_the_sound_is_and_its_signals_arrive() {
+		/// Remembers why a key wasn't typed.
+		unsafe extern "C" fn event(why: *mut c_void, kind: u32, seq: u32, _: *const u8, _: usize) -> i32 {
+			if kind == 18 {
+				unsafe { &*why.cast::<AtomicU32>() }.store(seq, Ordering::Relaxed);
+			}
 			0
 		}
+		let why = AtomicU32::new(9);
 		let sink = Sink {
 			callback: event,
-			context: ptr::null_mut(),
+			context: ptr::from_ref(&why).cast_mut().cast(),
 		};
 		let ip = "127.0.0.1".parse().unwrap();
 		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
@@ -1644,10 +1713,16 @@ mod tests {
 			while output.waited.load(Ordering::Relaxed) != 270 {
 				sleep(Duration::from_millis(1)).await;
 			}
+			for (reason, signal) in [(0, media::REFUSED), (1, media::ELSEWHERE)] {
+				while why.load(Ordering::Relaxed) != reason {
+					desktop.send_datagram(signal.into()).unwrap();
+					sleep(Duration::from_millis(50)).await;
+				}
+			}
 		};
 		select! {
 			_ = stream(&conn, &commands, &NO_SIZE, &sink, &output, packets) => panic!("the session ended"),
-			_ = timeout(Duration::from_secs(5), answer) => assert_eq!(output.waited.load(Ordering::Relaxed), 270),
+			done = timeout(Duration::from_secs(5), answer) => done.unwrap(),
 		}
 	}
 
@@ -1718,6 +1793,7 @@ mod tests {
 			paused: false.into(),
 			pauses: Default::default(),
 			shape: watch::channel([0; 2]).0,
+			typing: Default::default(),
 		});
 		let send = |kind, a, b, c| unsafe { lumen_send(session, kind, a, b, c, ptr::null(), 0) };
 		let copy = |data: &[u8]| unsafe { lumen_send(session, 7, 0, 0, 0, data.as_ptr(), data.len()) };
@@ -1991,11 +2067,12 @@ mod tests {
 		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
 		let address = listener.local_addr().unwrap();
 		let list = apps::List::default().encode();
+		let next = tokio::sync::Notify::new();
 		let desktop = async {
 			let session = listener.request().await.unwrap().admit().await.unwrap();
 			let (output, mut input) = session.accept_bi().await.unwrap();
 			assert_eq!(input.read_u8().await.unwrap(), features::QUESTION);
-			let offer = [features::APPS, 1, 7, features::PART, 1, 1];
+			let offer = [features::APPS, 1, 7, features::PART, 1, 1, features::TEXT, 1, 1];
 			let question = features::answer(output, input, &offer).await.unwrap();
 			assert_eq!(features::size(&question), Some([2065, 1335]));
 			let (mut output, mut input) = session.accept_bi().await.unwrap();
@@ -2032,6 +2109,19 @@ mod tests {
 			let mut requests = [0; 10];
 			input.read_exact(&mut requests).await.unwrap();
 			assert_eq!(requests, [apps::STREAM, 5, 3, 122, 6, 2, 28, 1, 0, 7]);
+			next.notify_one();
+			// The keyboard opens three times. The second time a place lies outside of the monitor.
+			let mut ends = Vec::new();
+			for places in [[[2559, 1439], [7, 300]], [[8, 1], [2560, 0]], [[9, 1], [9, 2]]] {
+				let (mut output, mut input) = session.accept_bi().await.unwrap();
+				assert_eq!(input.read_u8().await.unwrap(), text::STREAM);
+				for place in places {
+					part::write(&mut output, place).await.unwrap();
+				}
+				ends.push(input.read_to_end(0).await.is_ok());
+				next.notify_one();
+			}
+			assert_eq!(ends, [true; 3]);
 			session.close(0u32.into(), b"");
 		};
 		let events = Events::default();
@@ -2045,6 +2135,7 @@ mod tests {
 				.unwrap();
 			let (requests, queue) = mpsc::unbounded_channel();
 			let (shape, shapes) = watch::channel([0; 2]);
+			let (typing, typed) = watch::channel(false);
 			let seen = async |count| {
 				while events.lock().unwrap().len() < count {
 					sleep(Duration::from_millis(2)).await;
@@ -2071,11 +2162,29 @@ mod tests {
 				assert!(events.lock().unwrap().len() < 9 + 9);
 				requests.send((5, 0)).unwrap();
 				requests.send((1, 7)).unwrap();
+				let last = async |place: [u8; 4]| {
+					while events.lock().unwrap().last() != Some(&(26, 0, place.to_vec())) {
+						sleep(Duration::from_millis(2)).await;
+					}
+				};
+				next.notified().await;
+				typing.send(true).unwrap();
+				last([0, 7, 1, 44]).await;
+				typing.send(false).unwrap();
+				next.notified().await;
+				typing.send(true).unwrap();
+				last([0, 8, 0, 1]).await;
+				next.notified().await; // The viewer has ended that one itself.
+				typing.send(false).unwrap();
+				sleep(Duration::from_millis(50)).await;
+				typing.send(true).unwrap();
+				last([0, 9, 0, 2]).await;
+				typing.send(false).unwrap();
 				conn.closed().await;
 			};
 			let size = AtomicU32::new(2065 << 16 | 1335);
 			select! {
-				() = extras(&conn, (features::ASK, &size), queue, shapes, [2560, 1440], &sink) => unreachable!(),
+				() = extras(&conn, (features::ASK, &size), queue, (shapes, typed), [2560, 1440], &sink) => unreachable!(),
 				() = taps => conn.close(0u32.into(), b""),
 			}
 		};
@@ -2088,5 +2197,66 @@ mod tests {
 		expected.push((20, 0, vec![]));
 		expected.push((21, 0, vec![7, 228, 2, 38, 2, 28, 3, 122]));
 		assert_eq!(events.lock().unwrap()[..9], expected);
+	}
+
+	#[tokio::test]
+	async fn a_host_that_can_says_which_computer_comes_next() {
+		type Events = Mutex<Vec<String>>;
+		unsafe extern "C" fn event(ctx: *mut c_void, kind: u32, _: u32, data: *const u8, len: usize) -> i32 {
+			if kind == 24 {
+				let names = String::from_utf8(unsafe { slice::from_raw_parts(data, len) }.to_vec()).unwrap();
+				unsafe { &*ctx.cast::<Events>() }.lock().unwrap().push(names);
+			}
+			0
+		}
+		let ip = "127.0.0.1".parse().unwrap();
+		let (host, viewer) = (generate_identity().unwrap(), generate_identity().unwrap());
+		let listener = lumen_protocol::Listener::bind((ip, 0).into(), &host, ip, viewer.certificate.clone()).unwrap();
+		let address = listener.local_addr().unwrap();
+		let shown = watch::Sender::new("macbook\nden".to_owned());
+		let events = Events::default();
+		let heard = async |count: usize| {
+			while events.lock().unwrap().len() < count {
+				sleep(Duration::from_millis(2)).await;
+			}
+		};
+		let desktop = async {
+			let session = listener.request().await.unwrap().admit().await.unwrap();
+			let (output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), features::QUESTION);
+			features::answer(output, input, &[features::WAY, 1, 1]).await.unwrap();
+			let (output, mut input) = session.accept_bi().await.unwrap();
+			assert_eq!(input.read_u8().await.unwrap(), way::STREAM);
+			let changes = async {
+				heard(1).await;
+				shown.send_replace(String::new());
+				heard(2).await;
+				shown.send_replace("attic".into());
+				heard(3).await;
+				session.close(0u32.into(), b"");
+			};
+			let _ = tokio::join!(way::serve(output, shown.subscribe()), changes);
+		};
+		let sink = Sink {
+			callback: event,
+			context: ptr::from_ref(&events).cast_mut().cast(),
+		};
+		let app = async {
+			let conn = lumen_protocol::connect(ip, &viewer, address, &host.certificate)
+				.await
+				.unwrap();
+			let (_requests, queue) = mpsc::unbounded_channel();
+			let (_shape, shapes) = watch::channel([0; 2]);
+			let (_typing, typed) = watch::channel(false);
+			let size = AtomicU32::new(0);
+			select! {
+				() = extras(&conn, (features::ASK, &size), queue, (shapes, typed), [2560, 1440], &sink) => unreachable!(),
+				() = heard(4) => {}, // The connection is over: nothing of it stays.
+			}
+		};
+		timeout(Duration::from_secs(5), async { tokio::join!(desktop, app) })
+			.await
+			.unwrap();
+		assert_eq!(*events.lock().unwrap(), ["macbook\nden", "", "attic", ""]);
 	}
 }

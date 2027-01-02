@@ -23,18 +23,23 @@
 // 0 while waiting (queried again), or negative to decline before staging.
 // 19 what the desktop offers (seq 1 its open windows, 2 starting programs, 4 icons, 8 a part of the
 // monitor in the viewer's shape, added together), once.
-// None from an older desktop. 20 from the list of windows while it is open (seq 1 windows, 2 programs,
+// 0 if nothing, as from an older desktop. 20 from the list of windows while it is open (seq 1 windows, 2 programs,
 // 3 icon, 4 result, 0 ended by the desktop), checked, in the layout of protocol/src/apps.rs.
 // After an ended list, a later seq 1 means that it's open again.
 // Titles are private. Never log or persist them.
 // 21 what the pictures show from now on: x, y, width and height on the monitor in pixels, 2 bytes each,
 // big-endian. It can also change unasked. Older pictures can still follow, so take the size from the picture
 // itself. The first one of the new size is a key frame. Drop touches until that one is on the screen.
+// 24 which computer that one's own viewer shows in front, then the one shown there, and so on: names, one per line, empty if
+// none. It is that computer's word, never verified: show it after the name you know, and never decide by it.
+// 25 the other device can't ask anybody right now (seq 1), or it asks after all (0). It keeps the reason to itself.
+// 26 where one types: x and y on the monitor in pixels, 2 bytes each, big-endian, after a key that showed it. Never log it.
 // Return zero to accept video submission (4) or authorize the pairing commit (11).
 // Return 9 on Keychain failure to abort before the host changes the pairing.
 // After accepting 11, wait for 2 or 7 before stopping.
 // Reasons 1 no tailnet, 2 unreachable/session lost, 3 busy, 4 identity/revoked,
 // 5 declined, 6 expired, 7 display unavailable, 11 pairing in progress, 12 offline, 13 taken over.
+// 15 declined, and that by somebody. That device then answers nothing for a minute. 5 is any other end without a yes.
 // During an offer, 0 means the desktop became free and 14 means the offer expired.
 // 17 means the user disconnected at the host.
 // Never log the exporter or credentials.
@@ -68,6 +73,7 @@ void *lumen_offer(const char *address, const uint8_t *credentials, size_t length
 // Until it's known, nothing is kept in hand for pauses of the connection.
 // 14 how large the app draws the whole monitor (a = width, b = height, in real pixels, at least 200 each). Any thread,
 // right after lumen_start. A host that can sends pictures of that size. Then they may be larger than event 3 says.
+// 15 whether the app's keyboard is open (a = 1 or 0). Until it closes, event 26 says where one types.
 // Empty data for other kinds.
 // Serialize kinds 1-7 on one thread.
 // If kind 7 fails, skip its paste shortcut. Only accepted copies count.
@@ -89,26 +95,48 @@ size_t lumen_audio_summary(void *session, uint8_t *buffer, size_t capacity);
 #include <stdbool.h>
 // The app's host worker uses a separate context and event space. All its callbacks
 // are serial. Save 1 identity and 2 grants synchronously, returning zero on success.
-// 3 compare (six digits, one byte 0 generic/1 desktop/2 laptop/3 phone, then name, seq request ID),
+// 3 compare (six digits, one byte 0 generic/1 desktop/2 laptop/3 phone, the seconds left, then name, seq request ID),
 // 4 withdraw, 5 ready, 6 failed,
 // 8 disconnected, 9 input (seq kind, three BE u16s, return holding | dragging << 1). Kind 3 with c >= 2
 // is the character (c - 2) << 16 | a.
 typedef void (*LumenConnected)(void *, const void *media, const uint8_t *node, size_t length);
-void *lumen_host_start(uint16_t width, uint16_t height, const uint8_t *key, size_t keyLen,
-                       const uint8_t *pins, size_t pinsLen, LumenEvent event, LumenConnected connected, void *context);
+// A question about windows: kind 0 the list, or a request of a viewer in protocol/src/apps.rs (1 bring window id, 2 start
+// program id, 3 its icon, 4 the programs). Answer once, on any thread and within 5 s, with the content of the message
+// there, for 1 and 2 with the code alone. 5: a phone wants a picked window in its own shape, id = width << 16 | height in
+// points, or 0 for the whole screen. 6: that window comes to the front again. Both are answered with anything once done.
+// Without a reply: 253 the session is over, 254 the list was closed, 255 moved windows return.
+// Titles are private. Never log or persist them.
+typedef void (*LumenAsk)(void *, void *reply, uint32_t kind, uint32_t id);
+void lumen_host_reply(void *reply, const uint8_t *data, size_t length);
+// Whether the viewer is still there and has that list open. Ask right before anything it leads to, never after the answer.
+bool lumen_host_wanted(const void *reply);
+// While a phone sees one window: whether another has the keyboard. Before its next key or click, question 6 comes.
+void lumen_host_covered(void *host, bool covered);
+void *lumen_host_start(uint16_t width, uint16_t height, const uint8_t *key, size_t keyLen, const uint8_t *pins, size_t pinsLen,
+                       LumenEvent event, LumenConnected connected, LumenAsk ask, void *context);
 void lumen_host_answer(void *host, uint32_t request, bool allow);
+// Which computer this Mac's own viewer shows in front, and the names that one has told (event 24). No name: none.
+void lumen_host_way(const void *host, const uint8_t *next, size_t nextLen, const uint8_t *further, size_t furtherLen);
 void lumen_host_dismiss(void *host, uint32_t request);
 bool lumen_host_remove(void *host, const char *node);
-void lumen_host_stop(void *host);
+// Waits until a viewer has been told, usually 0.1 s, and 1.3 s at most. ended: by somebody, so it doesn't try again.
+void lumen_host_stop(void *host, bool ended);
 // Release the connected reference once, after all media callbacks have finished.
 bool lumen_video_refresh(const void *media, bool check_ack);
+// Whether the viewer has shown every picture and none waits. Before that, the same picture again would hold up a letter.
+bool lumen_video_shown(const void *media);
 // How many pictures a second the screen gives at most. 60 if never called.
 void lumen_video_pictures(const void *media, uint32_t per_second);
 // Width << 16 | height the viewer shows the pictures at, unchecked. 0 until it says so.
 uint32_t lumen_video_size(const void *media);
+// From the next picture on, which is a key picture, they show this part of the screen, or all of it if the width is 0. In pixels
+// of the size given to lumen_host_start, and exactly as large as the pictures. Only with no picture underway.
+bool lumen_video_view(const void *media, uint16_t x, uint16_t y, uint16_t width, uint16_t height);
 typedef struct {
     uint32_t bits_per_second;
+    uint32_t seen; // The newest picture that the viewer has shown, 0 for none.
     bool key;
+    bool repair; // Instead of the key picture, one that builds on a picture the viewer has shown will do.
 } LumenPicture;
 // 1: encode the next picture now, 0: once lumen_video_packet has returned, -1: the session is over.
 // changed is 0 for the same screen again, UINT32_MAX if unknown. Every 1 needs one packet, with size 0 if the encoder left it out.
@@ -116,7 +144,16 @@ int32_t lumen_video_next(const void *media, uint32_t changed, LumenPicture *pict
 // The same for the next part of a page. After a 0, ask again a few milliseconds later.
 int32_t lumen_video_part(const void *media, LumenPicture *picture);
 bool lumen_video_packet(const void *media, const uint8_t *data, size_t size, bool key);
+// The same for such a repair. base is the picture it builds on, UINT32_MAX if unknown. If the viewer hasn't shown that one, nothing
+// leaves, and the next picture is a key picture.
+bool lumen_video_repair(const void *media, const uint8_t *data, size_t size, uint32_t base);
+// Whether the viewer has said that its decoder takes such repairs.
+bool lumen_video_repairs(const void *media);
+// The number of the last picture that left. For the queue that sends them.
+uint32_t lumen_video_sent(const void *media);
 void lumen_audio_packet(const void *media, const float *stereo, size_t frames);
+// At the end of a session, for the log. Returns the length. Nothing private, not terminated.
+size_t lumen_media_summary(const void *media, uint8_t *buffer, size_t capacity);
 void lumen_media_end(const void *media, bool by_user);
 void lumen_media_release(const void *media);
 #endif

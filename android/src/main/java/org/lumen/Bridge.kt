@@ -46,5 +46,7 @@ object Host {
     external fun waiting(media: Long, overdue: Boolean): Boolean
     external fun turned(media: Long)
     external fun send(media: Long, picture: java.nio.ByteBuffer, size: Int, key: Boolean): Boolean
+    /** The user ends the session here. The viewer hears that and doesn't come back by itself. */
+    external fun end(media: Long)
     external fun release(media: Long)
 }
